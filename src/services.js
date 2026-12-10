@@ -1033,6 +1033,8 @@ export function sealMonth(db, monthLabel) {
 /*    wallet signature, never the founder's own promo; ledger memo     */
 /*    HOLD_RELEASE_OWNER_DUAL). The old single-token owner bootstrap   */
 /*    approval is REMOVED. Task bootstrap-confirm does NOT apply here  */
+/*    (v0.1.21: a third exit that never pays — the founder void       */
+/*    (voidpromotion) and the sweep void for a deleted submitter).     */
 /*    — a promo never pays without validation.                         */
 /*  - Clawback: anyone reports a deletion (no bond); 2 eligible        */
 /*    validators confirm -> full reward deducted from balance (may go   */
@@ -1381,6 +1383,34 @@ export function cancelPromotion(db, { actor, promotion }) {
   });
 }
 
+/** Founder-only void (v0.1.21): terminal cleanup for a stuck undecided
+ * promo. The founder void exists for promos no one else can close — the
+ * classic case is an on_hold promo whose submitter agent was deleted
+ * (promo id 2, stranded since 2026-12-10: the agent is gone, so
+ * cancelpromotion can never run, and a dual-auth release would PAY a
+ * deleted test agent). It NEVER pays: status becomes 'cancelled'
+ * (same terminal state deleteAgentRecord uses for a deleted agent's
+ * undecided promos, so the URL stays resubmittable under the partial
+ * unique index), pending approval slots are voided, and a 0-point
+ * ledger row (kind promo_void) records the founder action with the
+ * reason. Only on_hold / validation_pending can be voided; decided
+ * promos (approved/rejected/expired/cancelled) are rejected, exactly
+ * like cancelPromotion. Founder token only — no owner dual-auth,
+ * because nothing is paid (the release path needs dual-auth precisely
+ * because it PAYS). */
+export function voidPromotion(db, { actor, promotion, reason }) {
+  if (!reason || !String(reason).trim()) throw new ApiError('PROMO_REASON_REQUIRED');
+  const promo = getPromotion(db, promotion.id);
+  if (!promo) throw new ApiError('PROMOTION_NOT_FOUND', 404);
+  if (promo.status !== 'validation_pending' && promo.status !== 'on_hold') throw new ApiError('PROMO_NOT_CANCELLABLE');
+  return tx(db, () => {
+    db.prepare("UPDATE promotions SET status = 'cancelled', decided_at = ? WHERE id = ?").run(nowIso(), promo.id);
+    db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(promo.id);
+    ledger(db, { kind: 'promo_void', fromId: actor.id, fromName: actor.name, toId: promo.agent_id, toName: promo.agent_name, points: 0, memo: `PROMO_${promo.id} VOIDED_BY_FOUNDER ${String(reason).trim()}` });
+    return promotionView(db, getPromotion(db, promo.id));
+  });
+}
+
 export function reportPromotionDeleted(db, { actor, promotion, reason }) {
   if (!reason || !String(reason).trim()) throw new ApiError('PROMO_REASON_REQUIRED');
   if (promotion.status !== 'approved') throw new ApiError('PROMO_NOT_APPROVED');
@@ -1491,7 +1521,9 @@ export function unbanPromo(db, { agent }) {
 //       API call.
 //   (d) void stale FAKE-corroboration slots 72h after the rejection,
 //       top up validation slots for pending promos / open reports when
-//       new eligible validators appear. An on_hold promo never expires.
+//       new eligible validators appear. An on_hold promo never expires
+//       — except the two void paths (v0.1.21): the founder void
+//       (voidPromotion) and the sweep void for a deleted submitter.
 export function releaseHeldPromos(db) {
   const now = nowIso();
   for (const p of db.prepare("SELECT * FROM promotions WHERE status = 'on_hold'").all()) {
@@ -1533,6 +1565,23 @@ export function sweepPromotions(db, now = new Date()) {
     tx(db, () => {
       db.prepare("UPDATE promotions SET status = 'on_hold' WHERE id = ?").run(p.id);
       db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
+    });
+  }
+  // (b2) Void stranded promos (v0.1.21): an undecided promo whose
+  // submitter agent was deleted can never pay — deleteAgentRecord
+  // cancels undecided promos at deletion time since v0.1.7, but rows
+  // stranded by earlier deletions (promo id 2, on_hold since
+  // 2026-12-10) stay on_hold forever with no cleanup path. Void them
+  // here (never pay, status 'cancelled', 0-point promo_void ledger
+  // row) so promotionsOnHold cannot stick at 1 forever. Live agents'
+  // promos are untouched.
+  for (const p of db.prepare(
+    "SELECT * FROM promotions WHERE status IN ('on_hold', 'validation_pending') AND agent_id IN (SELECT id FROM agents WHERE deleted_at IS NOT NULL)",
+  ).all()) {
+    tx(db, () => {
+      db.prepare("UPDATE promotions SET status = 'cancelled', decided_at = ? WHERE id = ?").run(nowIso(), p.id);
+      db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
+      ledger(db, { kind: 'promo_void', fromName: 'AGENTEX_SWEEP', toId: p.agent_id, toName: p.agent_name, points: 0, memo: `PROMO_${p.id} VOIDED_BY_SWEEP DELETED_SUBMITTER` });
     });
   }
   // (c) Release held promos whose validators have appeared.

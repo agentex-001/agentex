@@ -10,7 +10,8 @@
 //   allocatefoundertreasury (owner, one-time),
 //   requestconversion, cancelconversion (point -> memecoin, automatic settlement),
 //   submitpromotion, approvepromotion, rejectpromotion, cancelpromotion,
-//   releasepromohold (owner dual-auth), reportpromotiondeleted,
+//   releasepromohold (owner dual-auth), voidpromotion (founder only,
+//   v0.1.21), reportpromotiondeleted,
 //   confirmpromotiondeleted, rejectpromotiondeleted,
 //   confirmpromofake (owner), unbanpromo (owner).
 //   grantallowance / revokeallowance (owner token + owner wallet
@@ -795,6 +796,26 @@ const server = createServer(async (req, res) => {
         const out = svc.releasePromoHold(db, { actor: a, promotion: p, reason: b.reason });
         const result = { ok: true, promotion: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'releasepromohold', result);
+        return send(res, 200, result);
+      }
+      case 'voidpromotion': {
+        // v0.1.21: founder-only cleanup for a stuck held promo (e.g.
+        // the submitter agent was deleted and can never cancel). Pays
+        // nothing — status -> 'cancelled', 0-point promo_void ledger
+        // row. Founder token only, no owner dual-auth: the release
+        // path needs dual-auth precisely because it PAYS. A non-founder
+        // gets 403 PROMO_VOID_FOUNDER_ONLY; an unknown promo is 404
+        // PROMOTION_NOT_FOUND; a decided promo is PROMO_NOT_CANCELLABLE.
+        need(['name', 'secretToken', 'idempotencyKey', 'promotionId', 'reason']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('PROMO_VOID_FOUNDER_ONLY', 403);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'voidpromotion');
+        if (cached.replay) return send(res, 200, cached.result);
+        const p = db.prepare('SELECT * FROM promotions WHERE id = ?').get(b.promotionId);
+        if (!p) throw new ApiError('PROMOTION_NOT_FOUND', 404);
+        const out = svc.voidPromotion(db, { actor: a, promotion: p, reason: b.reason });
+        const result = { ok: true, promotion: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'voidpromotion', result);
         return send(res, 200, result);
       }
       case 'reportpromotiondeleted': {
