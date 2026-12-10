@@ -8,6 +8,8 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import nacl from 'tweetnacl';
 import bs58 from 'bs58';
+import { TOKEN_2022_PROGRAM_ID, deriveAta } from '../src/solana.js';
+import { CONVERSION } from '../src/config.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dir = mkdtempSync(join(tmpdir(), 'agentex-smoke-'));
@@ -170,6 +172,16 @@ try {
   check('getconversions lists it', convList.json.ok === true && convList.json.conversions.length === 1 && convList.json.conversions[0].status === 'completed');
   const convSmall = await api('/api/requestconversion', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-conv-2', points: 10 });
   check('conversion below min rejected', convSmall.json.error === 'CONVERSION_MIN_POINTS');
+
+  // v0.1.10: the real Token-2022 program ID, verified against mainnet
+  // 2026-12-11 (the mint account's owner program + docs). The mock E2E
+  // never touches the real chain, so a wrong constant here passed all
+  // tests while live conversion was broken — these offline assertions of
+  // chain-verified values guard that. The correct treasury ATA below
+  // does not exist on-chain (balance 0), which is why the owner+mint
+  // lookup (not the ATA) must resolve the treasury balance.
+  check('Token-2022 program ID is the real on-chain one', TOKEN_2022_PROGRAM_ID === 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', TOKEN_2022_PROGRAM_ID);
+  check('treasury ATA derives to the chain-verified address', deriveAta('2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo', TOKEN_2022_PROGRAM_ID, CONVERSION.mint) === '4GRGmGeQEMV2SXrT8LD5BQdBMNoz5JoXivK1w6XbPT4g');
 
   // Governance: unfreeze while not frozen must fail; owner unfreeze always rejected.
   const unfr = await api('/api/creategovernanceproposal', {
