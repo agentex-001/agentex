@@ -82,10 +82,17 @@ export function isOnCurve(bytes32) {
 export function findProgramAddress(seeds, programId) {
   const progBytes = bs58.decode(programId);
   for (let bump = 255; bump >= 0; bump--) {
+    // Solana's PDA formula (Pubkey::find_program_address): the bump seed
+    // is appended to the SEEDS, before the program id:
+    //   sha256(seed1 || ... || bump || programId || "ProgramDerivedAddress")
+    // The bump MUST come before the program id — hashing it after the
+    // program id (the pre-v0.1.15 bug) yields a valid-looking but WRONG
+    // PDA, which the on-chain Associated Token Program rejects with
+    // InvalidSeeds and which made every real conversion fail.
     const buf = Buffer.concat([
       ...seeds.map((s) => Buffer.from(s)),
-      progBytes,
       Buffer.from([bump]),
+      progBytes,
       Buffer.from('ProgramDerivedAddress', 'utf8'),
     ]);
     const hash = sha256(buf);
@@ -123,7 +130,7 @@ function u64le(n) {
   return b;
 }
 
-function compileMessage({ payer, instructions, blockhash }) {
+export function compileMessage({ payer, instructions, blockhash }) {
   // Collect account metas; payer first.
   const metas = [];
   const seen = new Map();
@@ -173,7 +180,7 @@ function compileMessage({ payer, instructions, blockhash }) {
   return Buffer.concat([header, keys, bh, ixBytes]);
 }
 
-function createAtaInstruction({ payer, ata, owner, mint, tokenProgramId }) {
+export function createAtaInstruction({ payer, ata, owner, mint, tokenProgramId }) {
   return {
     programId: ASSOCIATED_TOKEN_PROGRAM_ID,
     keys: [
@@ -189,7 +196,7 @@ function createAtaInstruction({ payer, ata, owner, mint, tokenProgramId }) {
   };
 }
 
-function transferInstruction({ source, dest, authority, amountRaw }) {
+export function transferInstruction({ source, dest, authority, amountRaw }) {
   return {
     programId: TOKEN_2022_PROGRAM_ID,
     keys: [
@@ -363,9 +370,11 @@ export class MockSolanaClient {
   constructor({ treasuryTokens = 10000, treasurySol = 1, failSend = false, failConfirm = false, failTx = false, treasuryNonAtaTokens = 0 } = {}) {
     this.keypair = nacl.sign.keyPair();
     this.treasuryTokensRaw = BigInt(Math.round(treasuryTokens * 10 ** CONVERSION.decimals));
-    // Live case (2026-12-11): Pump funded the treasury into a NON-ATA
-    // token account, so the derived ATA holds 0 while a separate account
-    // holds the funds. treasuryNonAtaTokens reproduces that split.
+    // Robustness case: the treasury's funds may sit in a NON-ATA token
+    // account as well as the standard ATA, so the lookup must handle
+    // both. (The live funds are in the standard ATA FNJy8Duw...; the
+    // v0.1.10 belief that they were in a non-ATA account was wrong —
+    // the real bug was the PDA bump order, fixed v0.1.15.)
     this.treasuryNonAtaRaw = BigInt(Math.round(treasuryNonAtaTokens * 10 ** CONVERSION.decimals));
     this.treasurySolLamports = Math.round(treasurySol * 1e9);
     this.failSend = failSend;

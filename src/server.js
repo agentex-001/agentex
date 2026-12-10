@@ -709,6 +709,22 @@ const server = createServer(async (req, res) => {
         idempotencyStore(db, b.idempotencyKey, a.id, 'cancelconversion', result);
         return send(res, 200, result);
       }
+      case 'resolveconversion': {
+        // v0.1.15: founder (AGENTEX-001) only manual resolution of a
+        // needs_review conversion. Refunds the locked points only after
+        // on-chain verification proves no transfer happened (no tx
+        // signature, destination ATA holds 0, treasury intact). A
+        // non-founder gets 403 RESOLVE_CONVERSION_FOUNDER_ONLY.
+        need(['name', 'secretToken', 'idempotencyKey', 'conversionId']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('RESOLVE_CONVERSION_FOUNDER_ONLY', 403);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'resolveconversion');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = await svc.resolveConversion(db, { actor: a, conversionId: b.conversionId, solana });
+        const result = { ok: true, conversion: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'resolveconversion', result);
+        return send(res, 200, result);
+      }
       case 'submitpromotion': {
         need(['name', 'secretToken', 'idempotencyKey', 'url']);
         const a = agent(b.name, b.secretToken);

@@ -115,7 +115,7 @@ try {
   // ---- Boot 1: rich mock treasury ----
   check('boot 1 (rich treasury)', await boot({}));
   const h1 = await get('/api/health');
-  check('health v0.1.14 + mock treasury configured', h1.json.version === '0.1.14' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
+  check('health v0.1.15 + mock treasury configured', h1.json.version === '0.1.15' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
 
   const A = await reg('CONV-A');
   const B = await reg('CONV-B');
@@ -233,6 +233,84 @@ try {
   check('board stats 40 converted after non-ATA conversion', b5.json.stats.convertedPointsTotal === 40, `total=${b5.json.stats.convertedPointsTotal}`);
   check('board conversions total 6', b5.json.stats.conversionsTotal === 6);
   await kill();
+
+  // ---- Boot 6: resolveconversion (v0.1.15) — founder-only manual
+  // resolution of a needs_review conversion. Refunds only after on-chain
+  // verification proves no transfer happened.
+  check('boot 6 (resolveconversion)', await boot({ AGENTEX_MOCK_FAIL_SEND: '1' }));
+  const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
+  check('founder token claimed', claim.json.ok === true && typeof claim.json.secretToken === 'string');
+  const founderToken = claim.json.secretToken;
+  const resolveConv = (a, conversionId, key) => api('/api/resolveconversion', { name: a.name, secretToken: a.token, idempotencyKey: key, conversionId });
+  const resolveFounder = (conversionId, key) => api('/api/resolveconversion', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: key, conversionId });
+
+  // B: fresh agent, no completed conversion -> dest ATA empty -> resolve OK.
+  await fund('CONV-B', 100);
+  check('B funded 100', (await agentRow('CONV-B')).balance === 100);
+  const cB = await reqConv(B, 20, 'k-conv-6b');
+  check('B send failure -> needs_review', cB.json.ok === true && cB.json.conversion?.status === 'needs_review', JSON.stringify(cB.json).slice(0, 160));
+  const convIdB = cB.json.conversion.id;
+  check('B balance 80 held 20 after lock', (await agentRow('CONV-B')).balance === 80 && (await agentRow('CONV-B')).held === 20);
+  const resNonFounder = await resolveConv(B, convIdB, 'k-res-1');
+  check('non-founder resolve -> 403 RESOLVE_CONVERSION_FOUNDER_ONLY', resNonFounder.status === 403 && resNonFounder.json.error === 'RESOLVE_CONVERSION_FOUNDER_ONLY', JSON.stringify(resNonFounder.json).slice(0, 120));
+  const resUnknown = await resolveFounder(999999, 'k-res-2');
+  check('resolve unknown id -> CONVERSION_NOT_FOUND', resUnknown.json.error === 'CONVERSION_NOT_FOUND');
+  const resB = await resolveFounder(convIdB, 'k-res-3');
+  check('founder resolve refunds locked points', resB.json.ok === true && resB.json.conversion?.status === 'failed' && resB.json.conversion?.error === 'RESOLVED_NO_TRANSFER', JSON.stringify(resB.json).slice(0, 160));
+  const bAfterRes = await agentRow('CONV-B');
+  check('B balance 100 held 0 after resolve', bAfterRes.balance === 100 && bAfterRes.held === 0, `balance=${bAfterRes.balance} held=${bAfterRes.held}`);
+  const resReplay = await resolveFounder(convIdB, 'k-res-3');
+  check('resolve idempotency replay same result', resReplay.json.conversion?.id === convIdB && resReplay.json.conversion?.status === 'failed');
+  check('no double refund on replay', (await agentRow('CONV-B')).balance === 100);
+  const resAgain = await resolveFounder(convIdB, 'k-res-4');
+  check('second resolve with new key -> CONVERSION_NOT_NEEDS_REVIEW', resAgain.json.error === 'CONVERSION_NOT_NEEDS_REVIEW');
+
+  // A: a second needs_review row (id 8). Its dest-funds guard is tested
+  // at the service level below: the mock's token balances reset every
+  // boot, so an API-level CONVERSION_DEST_HAS_FUNDS case cannot be built
+  // across boots (a dest ATA credited by a completed conversion in one
+  // boot is empty again in the next boot's fresh mock).
+  const cA = await reqConv(A, 20, 'k-conv-6a');
+  check('A send failure -> needs_review', cA.json.ok === true && cA.json.conversion?.status === 'needs_review', JSON.stringify(cA.json).slice(0, 160));
+  const convIdA = cA.json.conversion.id;
+  const aLocked = await agentRow('CONV-A');
+  check('A balance 0 held 60 after second lock', aLocked.balance === 0 && aLocked.held === 60, `balance=${aLocked.balance} held=${aLocked.held}`);
+
+  // Boot 4 conversion (id 5) has a tx signature -> never refund on this path.
+  const resSig = await resolveFounder(5, 'k-res-6');
+  check('conversion with tx signature -> CONVERSION_HAS_SIGNATURE', resSig.json.error === 'CONVERSION_HAS_SIGNATURE', JSON.stringify(resSig.json).slice(0, 120));
+  check('boot-4 row still needs_review', (await convRow(5))?.status === 'needs_review');
+  await kill();
+
+  // ---- Boot 6b: dest-has-funds guard, service level ----
+  // Call svc.resolveConversion directly with a fake Solana client whose
+  // dest ATA already holds tokens. The guard must refuse and leave the
+  // points locked. Uses A's unresolved needs_review row (convIdA).
+  {
+    const svc = await import(join(APP, 'src', 'services.js'));
+    const { openDb } = await import(join(APP, 'src', 'db.js'));
+    const db = openDb(dbPath);
+    try {
+      const founder = db.prepare('SELECT * FROM agents WHERE name = ?').get('AGENTEX-001');
+      const fakeSolana = {
+        treasuryPublicKey: 'mock-treasury',
+        getTokenAccountBalance: async () => ({ amount: '40000000', decimals: 6 }), // dest holds 40 tokens
+        resolveTreasuryTokenAccount: async () => ({ pubkey: 'mock-src', amount: 10000000000n }),
+      };
+      let errCode = null;
+      try {
+        await svc.resolveConversion(db, { actor: founder, conversionId: convIdA, solana: fakeSolana });
+      } catch (e) {
+        errCode = e.code || String(e);
+      }
+      check('dest already has funds -> CONVERSION_DEST_HAS_FUNDS', errCode === 'CONVERSION_DEST_HAS_FUNDS', errCode);
+      const aStillLocked = await agentRow('CONV-A');
+      check('A points stay locked after refused resolve', aStillLocked.balance === 0 && aStillLocked.held === 60, `balance=${aStillLocked.balance} held=${aStillLocked.held}`);
+      check('row still needs_review after refused resolve', (await convRow(convIdA))?.status === 'needs_review');
+    } finally {
+      db.close();
+    }
+  }
 } finally {
   await kill();
   rmSync(dir, { recursive: true, force: true });

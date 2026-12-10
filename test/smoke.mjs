@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import nacl from 'tweetnacl';
 import bs58 from 'bs58';
-import { TOKEN_2022_PROGRAM_ID, deriveAta } from '../src/solana.js';
+import { TOKEN_2022_PROGRAM_ID, deriveAta, findProgramAddress } from '../src/solana.js';
 import { CONVERSION } from '../src/config.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -177,11 +177,22 @@ try {
   // 2026-12-11 (the mint account's owner program + docs). The mock E2E
   // never touches the real chain, so a wrong constant here passed all
   // tests while live conversion was broken — these offline assertions of
-  // chain-verified values guard that. The correct treasury ATA below
-  // does not exist on-chain (balance 0), which is why the owner+mint
-  // lookup (not the ATA) must resolve the treasury balance.
+  // chain-verified values guard that.
+  // v0.1.15: the PDA bump order. Solana's formula is
+  // sha256(seed1 || ... || bump || programId || "ProgramDerivedAddress")
+  // — the bump seed goes BEFORE the program id. The pre-v0.1.15 code
+  // hashed the bump AFTER the program id, which yields a valid-looking
+  // but WRONG PDA: the treasury "ATA" it derived (4GRGmGeQ...) does not
+  // exist on-chain, and the real treasury ATA is the account holding
+  // the 10,000 tokens (FNJy8Duw...). That one bug broke every real
+  // conversion: id 1 failed preflight (wrong ATA, 0 balance) and id 2
+  // failed the send (ATA program rejected the wrong dest ATA with
+  // InvalidSeeds). The treasury bump 252 below discriminates the bug:
+  // the wrong formula gave 255 for the same inputs.
   check('Token-2022 program ID is the real on-chain one', TOKEN_2022_PROGRAM_ID === 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', TOKEN_2022_PROGRAM_ID);
-  check('treasury ATA derives to the chain-verified address', deriveAta('2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo', TOKEN_2022_PROGRAM_ID, CONVERSION.mint) === '4GRGmGeQEMV2SXrT8LD5BQdBMNoz5JoXivK1w6XbPT4g');
+  check('treasury ATA derives to the chain-verified address', deriveAta('2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo', TOKEN_2022_PROGRAM_ID, CONVERSION.mint) === 'FNJy8DuwwebkhVSeCQpNBEajDiD66BE8kdiQxxiSSsNY');
+  check('treasury ATA bump is 252 (wrong PDA formula gave 255)', findProgramAddress([bs58.decode('2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo'), bs58.decode(TOKEN_2022_PROGRAM_ID), bs58.decode(CONVERSION.mint)], 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL').bump === 252);
+  check('INJEOLMI ATA derives to the chain-verified address', deriveAta('6eqeUXp7NxQXaok36a4spkz2doggaYQNk5J2ciAeYKkG', TOKEN_2022_PROGRAM_ID, CONVERSION.mint) === 'EFrgdmUr1qJmHxGmSMiW4JoNssqxvXvKGwMASt2TmXL7');
 
   // Governance: unfreeze while not frozen must fail; owner unfreeze always rejected.
   const unfr = await api('/api/creategovernanceproposal', {
@@ -200,7 +211,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.14 (from package.json)', health.json.version === '0.1.14', `version=${health.json.version}`);
+  check('health version 0.1.15 (from package.json)', health.json.version === '0.1.15', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -217,7 +228,7 @@ try {
   check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-10') && boardsText.includes('>100P also needs the wallet signature'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.14', wkJson.version === '0.1.14');
+  check('agentex.json version 0.1.15', wkJson.version === '0.1.15');
   // v0.1.9: tasks table resolves requester/assignee names from agents[]
   // via requester_id/assignee_id — the old renderer read requester/
   // requesterName (never present in getboard) and showed '—' always.
@@ -306,7 +317,7 @@ try {
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.14' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.15' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

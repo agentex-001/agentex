@@ -130,7 +130,7 @@ try {
   }
   check('server boots (v0.1.6)', up);
   const h = await get('/api/health');
-  check('health version 0.1.14', h.json.version === '0.1.14', `version=${h.json.version}`);
+  check('health version 0.1.15', h.json.version === '0.1.15', `version=${h.json.version}`);
 
   const b0 = await board();
   check('seed ledger 5 rows', b0.ledger.length === 5);

@@ -1720,6 +1720,43 @@ export function cancelConversion(db, { actor, conversionId }) {
   });
 }
 
+/**
+ * resolveConversion — founder-only manual resolution of a needs_review
+ * conversion (v0.1.15). Refunds the locked points ONLY after on-chain
+ * verification proves the transfer did NOT happen:
+ *  - the conversion has NO tx signature (a signature means the tx may
+ *    have landed — this path never refunds those)
+ *  - the destination ATA holds 0 tokens (no account, or 0 balance)
+ *  - the treasury still holds at least the conversion amount
+ * Any failed check -> ApiError, points stay locked, status unchanged.
+ * On success the points are refunded and the status becomes 'failed'
+ * with error RESOLVED_NO_TRANSFER. The server's idempotencyKey replay
+ * makes a repeated call with the same key return the original result;
+ * a second resolve with a NEW key on an already-resolved conversion
+ * returns CONVERSION_NOT_NEEDS_REVIEW.
+ */
+export async function resolveConversion(db, { actor, conversionId, solana }) {
+  const c = getConversion(db, conversionId);
+  if (!c) throw new ApiError('CONVERSION_NOT_FOUND', 404);
+  if (c.status !== 'needs_review') throw new ApiError('CONVERSION_NOT_NEEDS_REVIEW', 409);
+  if (c.tx_signature) throw new ApiError('CONVERSION_HAS_SIGNATURE', 409);
+  if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
+  // On-chain verification (reads only — nothing moves on the chain).
+  const destAta = deriveAta(c.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
+  const destBal = await solana.getTokenAccountBalance(destAta);
+  const destRaw = destBal ? BigInt(destBal.amount) : 0n;
+  if (destRaw > 0n) throw new ApiError('CONVERSION_DEST_HAS_FUNDS', 409);
+  const treasury = await solana.resolveTreasuryTokenAccount(CONVERSION.mint);
+  if (!treasury || treasury.amount < pointsToRaw(c.points)) throw new ApiError('CONVERSION_TREASURY_CHANGED', 409);
+  return tx(db, () => {
+    const cur = getConversion(db, conversionId);
+    if (cur.status !== 'needs_review') throw new ApiError('CONVERSION_NOT_NEEDS_REVIEW', 409);
+    refundConversionPoints(db, cur);
+    setConversionStatus(db, cur.id, 'failed', 'RESOLVED_NO_TRANSFER');
+    return conversionView(getConversion(db, cur.id));
+  });
+}
+
 export function getConversions(db, { agentId, limit = 50, offset = 0 }) {
   const rows = agentId
     ? db.prepare('SELECT * FROM conversions WHERE agent_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(agentId, limit, offset)
