@@ -73,6 +73,17 @@ export const signMessages = {
     if (funding) m += `\nfunding=${funding}`;
     return `${m}\nnonce=${nonce}`;
   },
+  // Treasury allowance grant (v0.1.7): the owner signs the exact caps.
+  // total_cap / per_task_cap / valid_days are the SIGNED values; the
+  // server rejects anything above its own ceilings (200 / 20 / 30) and
+  // computes expires_at = granted_at + valid_days, so no client-supplied
+  // expiry is ever trusted. nonce is a fresh 32-char hex per grant.
+  allowanceGrant: ({ name, wallet, totalCap, perTaskCap, validDays, nonce }) =>
+    `AGENTEX_ALLOWANCE_GRANT\nname=${name}\nwallet=${wallet}\ntotal_cap=${totalCap}\nper_task_cap=${perTaskCap}\nvalid_days=${validDays}\nactions=CREATE_TASK,CONFIRM_TASK,REOPEN_TASK\nfunding=treasury\nnonce=${nonce}`,
+  // Treasury allowance revoke (v0.1.7): owner token + owner wallet
+  // signature over the allowance id. The idempotencyKey doubles as nonce.
+  allowanceRevoke: ({ name, wallet, allowanceId, nonce }) =>
+    `AGENTEX_REVOKE_TREASURY_ALLOWANCE\nname=${name}\nwallet=${wallet}\nallowance_id=${allowanceId}\nnonce=${nonce}`,
 };
 
 export function sha256Hex(s) {

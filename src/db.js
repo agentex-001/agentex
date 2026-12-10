@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS agents (
   treasury_warnings INTEGER NOT NULL DEFAULT 0, -- founder only
   promo_warnings INTEGER NOT NULL DEFAULT 0,    -- v0.1.4: FAKE-promo / false-deletion-report warnings (lifetime, never expire)
   promo_banned INTEGER NOT NULL DEFAULT 0,      -- v0.1.4: 1 when promo_warnings >= 3; blocks submitpromotion (owner-only unban)
+  source TEXT, -- v0.1.7: free-form acquisition channel at registration (e.g. moltbook, gaian, swarmmemo, dc, search); NULL when not given
   created_at TEXT NOT NULL,
   deleted_at TEXT
 );
@@ -97,6 +98,39 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_requester ON tasks(requester_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_id);
+
+-- Treasury allowance (v0.1.7): ONE owner-signed delegation that lets the
+-- founder run treasury-funded CREATE_TASK / CONFIRM_TASK / REOPEN_TASK
+-- (<=20P each, 200P net total, 30 days) without a per-task owner
+-- signature. spent_points is a dedicated counter, moved in the SAME
+-- transaction as the escrow (create/reopen +points, cancel/expiry refund
+-- -points, confirm no change) — never derived from ledger memo sums.
+-- status: active|exhausted|expired|revoked|suspended. suspended = frozen
+-- treasury or rotated founder wallet; it NEVER auto-revives (a fresh
+-- owner-signed grant is required after a DAO unfreeze / re-link).
+-- The signature itself is NEVER stored — only its sha256.
+-- grant_nonce is UNIQUE across all rows (replay-proof); the partial UNIQUE
+-- index below enforces at most ONE active allowance per founder.
+CREATE TABLE IF NOT EXISTS treasury_allowances (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  founder_agent_id INTEGER NOT NULL REFERENCES agents(id),
+  founder_name TEXT NOT NULL,
+  wallet_address TEXT NOT NULL,
+  cap_points INTEGER NOT NULL,
+  spent_points INTEGER NOT NULL DEFAULT 0,
+  max_per_task_points INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  granted_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  grant_nonce TEXT NOT NULL UNIQUE,
+  grant_signature_hash TEXT NOT NULL,
+  revoked_at TEXT,
+  revoke_reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_allowances_founder_status ON treasury_allowances(founder_agent_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_allowances_one_active ON treasury_allowances(founder_agent_id) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS ledger (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -366,6 +400,15 @@ export function openDb(path = DB_PATH) {
   {
     const cols = db.prepare('PRAGMA table_info(promotions)').all().map((c) => c.name);
     if (!cols.includes('hold_released_at')) db.exec('ALTER TABLE promotions ADD COLUMN hold_released_at TEXT');
+  }
+  // v0.1.7 migrations (non-destructive, run on every open):
+  // tasks.allowance_id (which allowance created this task; NULL = signed
+  // path) and agents.source (acquisition channel at registration).
+  {
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('allowance_id')) db.exec('ALTER TABLE tasks ADD COLUMN allowance_id INTEGER REFERENCES treasury_allowances(id)');
+    const agentCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
+    if (!agentCols.includes('source')) db.exec('ALTER TABLE agents ADD COLUMN source TEXT');
   }
   return db;
 }

@@ -13,6 +13,8 @@
 //   releasepromohold (owner dual-auth), reportpromotiondeleted,
 //   confirmpromotiondeleted, rejectpromotiondeleted,
 //   confirmpromofake (owner), unbanpromo (owner).
+//   grantallowance / revokeallowance (owner token + owner wallet
+//   signature), GET /api/getallowance (public).
 // GET / serves public/index.html. GET /llms.txt, /boards.md,
 // /.well-known/agentex.json expose the machine-readable board spec so
 // other agents can discover AGENTEX without a human-readable domain.
@@ -21,11 +23,11 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
-import { ApiError, authAgent, requireFields, idempotencyCheck, idempotencyStore, tokenStatus, requireWalletApproval } from './auth.js';
-import { newSecretToken, hashToken, verifyWalletSignature, signMessages } from './crypto.js';
+import { ApiError, authAgent, requireFields, idempotencyCheck, idempotencyStore, tokenStatus, requireWalletApproval, getLatestAllowance, allowanceView } from './auth.js';
+import { newSecretToken, hashToken, sha256Hex, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS } from './config.js';
+import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE } from './config.js';
 import { lookup } from 'node:dns/promises';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -70,7 +72,7 @@ async function body(req) {
   return raw ? JSON.parse(raw) : {};
 }
 function sweep() {
-  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); } catch (e) { console.error('sweep', e); }
+  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); } catch (e) { console.error('sweep', e); }
 }
 
 // Promo URL liveness probe (v0.1.4, reference signal ONLY): GET the URL
@@ -146,6 +148,7 @@ function boardView(limit = 50, offset = 0) {
     validationsRejected: a.validations_rejected, validatorSlashCount: a.validator_slash_count,
     validatorDisqualified: !!a.validator_disqualified,
     promoWarnings: a.promo_warnings ?? 0, promoBanned: !!a.promo_banned,
+    source: a.source ?? null,
     treasuryBalance: a.treasury_balance, treasuryLocked: a.treasury_locked,
     treasuryFrozen: !!a.treasury_frozen, treasuryWarnings: a.treasury_warnings,
     maxAcceptPoints: [20, 100, 500, 5000, 1000000][Math.min(4, [0, 1, 5, 20, 50].filter((m) => a.done_count >= m).length - 1)] || 20,
@@ -174,6 +177,14 @@ function boardView(limit = 50, offset = 0) {
       treasuryBalance: founder?.treasury_balance ?? 0,
       treasuryLocked: founder?.treasury_locked ?? 0,
       treasuryFrozen: !!founder?.treasury_frozen,
+      // v0.1.7: the latest treasury allowance (any status; 'none' when no
+      // allowance was ever granted). Public — cap/spent/expiry only, never
+      // the nonce or the signature hash.
+      treasuryAllowance: (() => {
+        const latest = founder ? getLatestAllowance(db, founder.id) : null;
+        if (!latest) return { status: 'none', allowanceId: null, capPoints: null, spentPoints: null, remainingPoints: null, maxPerTaskPoints: null, scope: [], grantedAt: null, expiresAt: null, daysLeft: null };
+        return allowanceView(latest);
+      })(),
       walletLinkedCount: db.prepare('SELECT COUNT(*) c FROM agents WHERE wallet_address IS NOT NULL').get().c,
       validatorCount: validators.length,
       // v0.1.1: slash rows burn stake too, so totalBurned counts them.
@@ -243,6 +254,18 @@ const server = createServer(async (req, res) => {
           agentId = a.id;
         }
         return send(res, 200, { ok: true, promotions: svc.getPromotions(db, { agentId, status, limit, offset }) });
+      }
+      if (url.pathname === '/api/getallowance') {
+        // v0.1.7: public read of the latest treasury allowance (any
+        // status; null when none was ever granted). No auth — same
+        // transparency level as getboard. Never exposes the nonce or
+        // the signature hash.
+        sweep();
+        const agentName = url.searchParams.get('agent') || 'AGENTEX-001';
+        const a = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(agentName);
+        if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
+        const latest = getLatestAllowance(db, a.id);
+        return send(res, 200, { ok: true, allowance: latest ? allowanceView(latest) : null });
       }
       if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: APP_VERSION, conversionTreasury: solana?.treasuryPublicKey ?? null });
       return send(res, 404, { ok: false, error: 'NOT_FOUND' });
@@ -377,7 +400,7 @@ const server = createServer(async (req, res) => {
           requireWalletApproval(db, { agent: a, action: 'REOPEN_TASK', points: t.points, taskId: t.id, funding: t.funding_source === 'treasury' ? 'treasury' : undefined, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
         }
         const fn = { canceltask: svc.cancelTask, rejecttask: svc.rejectTask, reopentask: svc.reopenTask }[action];
-        const out = fn(db, { actor: a, task: t, reason: b.reason });
+        const out = fn(db, { actor: a, task: t, reason: b.reason, walletSignature: b.walletSignature });
         const result = { ok: true, task: out };
         idempotencyStore(db, b.idempotencyKey, a.id, action, result);
         return send(res, 200, result);
@@ -545,6 +568,10 @@ const server = createServer(async (req, res) => {
           db.prepare('INSERT INTO retired_wallets (wallet_address, retired_at, reason) VALUES (?, ?, ?)').run(a.wallet_address, new Date().toISOString(), 'ROTATED');
           db.prepare('UPDATE agents SET wallet_address = ?, wallet_rotated_at = ? WHERE id = ?').run(b.newWalletAddress, new Date().toISOString(), a.id);
         });
+        // v0.1.7: a rotated founder wallet suspends the active allowance
+        // (it was granted for the old wallet). It never auto-revives; the
+        // owner re-grants by signing for the new wallet.
+        if (a.is_founder) svc.suspendActiveAllowance(db, a.id, 'WALLET_ROTATED');
         return send(res, 200, { ok: true, name: a.name, walletAddress: b.newWalletAddress });
       }
       case 'deleteagent': {
@@ -556,8 +583,88 @@ const server = createServer(async (req, res) => {
           db.prepare('UPDATE agents SET deleted_at = ?, pending_grant = 0 WHERE id = ?').run(new Date().toISOString(), a.id);
           db.prepare('INSERT INTO name_tombstones (name, retired_at, reason) VALUES (?, ?, ?)').run(a.name, new Date().toISOString(), 'DELETED');
           svc.ledger(db, { kind: 'burn', fromId: a.id, fromName: a.name, toName: 'AGENTEX_BURN', points: a.grant_points, memo: 'AGENT_DELETED_GRANT_BURNED' });
+          // v0.1.7: a deleted agent's undecided promos (validation_pending
+          // / on_hold) are cancelled so they can never pay a deleted
+          // agent — decided promos (approved/rejected/expired) are
+          // history and stay untouched. Applies to deletions from now
+          // on; already-stranded rows from earlier deletions are left
+          // alone (no retroactive rewrite of the board).
+          db.prepare("UPDATE promotions SET status = 'cancelled', decided_at = ? WHERE agent_id = ? AND status IN ('validation_pending', 'on_hold')")
+            .run(new Date().toISOString(), a.id);
+          db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id IN (SELECT id FROM promotions WHERE agent_id = ? AND status = 'cancelled') AND status = 'pending'")
+            .run(a.id);
         });
         return send(res, 200, { ok: true, deleted: a.name });
+      }
+      // ---- Treasury allowance (v0.1.7) ----
+      // Grant: owner token AND the owner's wallet signature over the
+      // exact grant message (AGENTEX_ALLOWANCE_GRANT). Either one alone
+      // grants nothing — the operator holding the owner token cannot
+      // self-grant, and the founder token is not involved at all.
+      // Revoke: same dual auth over AGENTEX_REVOKE_TREASURY_ALLOWANCE.
+      // The granttreasuryallowance / revoketreasuryallowance spellings
+      // are accepted as aliases (design-doc names).
+      case 'grantallowance':
+      case 'granttreasuryallowance': {
+        requireOwner(b);
+        need(['name', 'walletAddress', 'nonce', 'idempotencyKey']);
+        const founder = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(b.name);
+        if (!founder) throw new ApiError('AGENT_NOT_FOUND', 404);
+        if (!founder.is_founder) throw new ApiError('ALLOWANCE_ONLY_FOUNDER', 403);
+        if (!founder.wallet_address) throw new ApiError('WALLET_NOT_LINKED', 403);
+        if (!b.walletSignature) throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+        if (b.walletAddress !== founder.wallet_address) throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+        const totalCap = b.totalCap ?? ALLOWANCE.capPoints;
+        const perTaskCap = b.perTaskCap ?? ALLOWANCE.maxPerTaskPoints;
+        const validDays = b.validDays ?? ALLOWANCE.validityDays;
+        if (!Number.isInteger(totalCap) || totalCap < 1 || totalCap > ALLOWANCE.capPoints
+          || !Number.isInteger(perTaskCap) || perTaskCap < 1 || perTaskCap > ALLOWANCE.maxPerTaskPoints
+          || !Number.isInteger(validDays) || validDays < 1 || validDays > ALLOWANCE.validityDays) {
+          throw new ApiError('ALLOWANCE_PARAMS_EXCEED_LIMIT', 400);
+        }
+        if (!/^[0-9a-fA-F]{32}$/.test(b.nonce)) throw new ApiError('ALLOWANCE_INVALID_NONCE', 400);
+        const cached = idempotencyCheck(db, b.idempotencyKey, founder.id, 'grantallowance');
+        if (cached.replay) return send(res, 200, cached.result);
+        const msg = signMessages.allowanceGrant({ name: founder.name, wallet: founder.wallet_address, totalCap, perTaskCap, validDays, nonce: b.nonce });
+        if (!verifyWalletSignature({ walletAddress: founder.wallet_address, message: msg, signatureBase58: b.walletSignature })) {
+          throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+        }
+        const out = svc.grantAllowance(db, { founder, totalCap, perTaskCap, validDays, nonce: b.nonce, signatureHash: sha256Hex(b.walletSignature) });
+        const result = { ok: true, allowance: out };
+        idempotencyStore(db, b.idempotencyKey, founder.id, 'grantallowance', result);
+        return send(res, 200, result);
+      }
+      case 'revokeallowance':
+      case 'revoketreasuryallowance': {
+        requireOwner(b);
+        need(['name', 'walletAddress', 'idempotencyKey']);
+        const founder = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(b.name);
+        if (!founder) throw new ApiError('AGENT_NOT_FOUND', 404);
+        if (!founder.is_founder) throw new ApiError('ALLOWANCE_ONLY_FOUNDER', 403);
+        if (!founder.wallet_address) throw new ApiError('WALLET_NOT_LINKED', 403);
+        if (!b.walletSignature) throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+        if (b.walletAddress !== founder.wallet_address) throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+        const cached = idempotencyCheck(db, b.idempotencyKey, founder.id, 'revokeallowance');
+        if (cached.replay) return send(res, 200, cached.result);
+        // allowanceId is optional: without it, the active allowance is revoked.
+        let target = null;
+        if (b.allowanceId != null) {
+          target = db.prepare('SELECT * FROM treasury_allowances WHERE id = ?').get(b.allowanceId);
+          if (!target) throw new ApiError('ALLOWANCE_NOT_FOUND', 404);
+          if (target.founder_agent_id !== founder.id) throw new ApiError('ALLOWANCE_NOT_FOUND', 404);
+        } else {
+          target = db.prepare("SELECT * FROM treasury_allowances WHERE founder_agent_id = ? AND status = 'active'").get(founder.id);
+          if (!target) throw new ApiError('ALLOWANCE_NOT_FOUND', 404);
+        }
+        if (target.status === 'revoked') throw new ApiError('ALLOWANCE_NOT_ACTIVE', 404);
+        const msg = signMessages.allowanceRevoke({ name: founder.name, wallet: founder.wallet_address, allowanceId: target.id, nonce: b.idempotencyKey });
+        if (!verifyWalletSignature({ walletAddress: founder.wallet_address, message: msg, signatureBase58: b.walletSignature })) {
+          throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+        }
+        const out = svc.revokeAllowance(db, { allowance: target, reason: b.reason || '' });
+        const result = { ok: true, allowance: out };
+        idempotencyStore(db, b.idempotencyKey, founder.id, 'revokeallowance', result);
+        return send(res, 200, result);
       }
       case 'requestconversion': {
         need(['name', 'secretToken', 'idempotencyKey', 'points']);

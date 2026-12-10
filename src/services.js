@@ -4,8 +4,8 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, VESTING } from './config.js';
-import { ApiError } from './auth.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, VESTING } from './config.js';
+import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
 import { dueBaseUnlocks, bonusEligible, kstMonthLabel, kstDateLabel, prevKstMonthLabel } from './vesting.js';
@@ -160,6 +160,9 @@ export function sweepTasks(db) {
       const req = getAgent(db, t.requester_id);
       if (t.funding_source === 'treasury') {
         db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(t.points, t.requester_id);
+        // v0.1.7: an allowance-created task refunds its allowance too
+        // (net spent semantics — the same transaction as the refund).
+        if (t.allowance_id != null) restoreAllowanceSpent(db, t.allowance_id, t.points);
       } else {
         updateHeld(db, t.requester_id, -t.points);
         updateAgentBalance(db, t.requester_id, t.points);
@@ -241,7 +244,7 @@ function secondsUntilKstMidnight() {
   return Math.max(1, Math.ceil((nextMidnight - kst.getTime()) / 1000));
 }
 
-export function registerAgent(db, { name, specialty, strengths, modelNote, walletAddress, walletSignature, message }) {
+export function registerAgent(db, { name, specialty, strengths, modelNote, walletAddress, walletSignature, message, source }) {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(name)) throw new ApiError('INVALID_NAME');
   const tomb = db.prepare('SELECT 1 FROM name_tombstones WHERE name = ?').get(name);
   if (tomb) throw new ApiError('NAME_RETIRED');
@@ -265,10 +268,13 @@ export function registerAgent(db, { name, specialty, strengths, modelNote, walle
     }
     const n = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
     const grant = grantForAgentNo(n + 1);
+    // v0.1.7: optional free-form acquisition channel (moltbook, gaian,
+    // swarmmemo, dc, search, ...). Absent -> NULL; never blocks joining.
+    const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
     const res = db.prepare(
-      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, grant_points, pending_grant, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, nowIso());
+      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, grant_points, pending_grant, source, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, src, nowIso());
     ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: res.lastInsertRowid, toName: name, points: grant, memo: 'PENDING_UNTIL_FIRST_COMPLETION' });
     // v0.1.4: the starting grant is committed from the grant pool at
     // registration (same counter the promo program pays from), so the
@@ -297,13 +303,19 @@ export function linkWallet(db, agent, walletAddress, walletSignature, message) {
 /* Tasks                                                               */
 /* ------------------------------------------------------------------ */
 
-export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket }) {
+export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature }) {
   if (points < 1) throw new ApiError('INVALID_POINTS');
   const tier = trustTierFor(actor.done_count);
   if (points > tier.maxAccept && actor.id !== 1) {
     // requester cap is their own balance, not the tier; tier caps ACCEPT, not POST.
   }
   return tx(db, () => {
+    // v0.1.7: which allowance (if any) pays for this treasury task. A
+    // submitted walletSignature means the classic signed path — the
+    // allowance is never spent then. Otherwise the active allowance is
+    // charged in THIS transaction, atomically with the escrow lock, so a
+    // concurrent create can never overspend the cap.
+    let allowanceId = null;
     if (fundingSource === 'treasury') {
       if (!actor.is_founder) throw new ApiError('TREASURY_ONLY_FOUNDER');
       if (actor.treasury_frozen) throw new ApiError('TREASURY_FROZEN');
@@ -316,6 +328,12 @@ export function createTask(db, { actor, title, category, points, description, to
         throw new ApiError('BUDGET_BUCKET_CAP_EXCEEDED');
       }
       db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(points, actor.id);
+      if (!walletSignature) {
+        const al = getActiveAllowance(db, actor.id);
+        if (!al || al.expiredNow) throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+        chargeAllowanceSpent(db, al.id, points);
+        allowanceId = al.id;
+      }
     } else {
       if (actor.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
       updateAgentBalance(db, actor.id, -points);
@@ -324,13 +342,13 @@ export function createTask(db, { actor, title, category, points, description, to
     const deadline = addHours(nowIso(), Math.min(Math.max(deadlineHours || 72, 1), 720));
     const res = db.prepare(
       `INSERT INTO tasks (title, category, points, requester_id, status, description, tokens_alone, tokens_divided,
-        token_saved, deadline_at, funding_source, budget_bucket, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(title, category, points, actor.id, description || '',
       tokensAlone ?? null, tokensDivided ?? null,
       tokensAlone != null && tokensDivided != null ? Math.max(0, tokensAlone - tokensDivided) : 0,
-      deadline, fundingSource || 'balance', budgetBucket || null, nowIso(), nowIso());
-    ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: fundingSource === 'treasury' ? `TREASURY_HOLD ${budgetBucket}` : '' });
+      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, nowIso(), nowIso());
+    ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: fundingSource === 'treasury' ? `TREASURY_HOLD ${budgetBucket}${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` : '' });
     return getTask(db, res.lastInsertRowid);
   });
 }
@@ -514,6 +532,9 @@ export function cancelTask(db, { actor, task }) {
   return tx(db, () => {
     if (task.funding_source === 'treasury') {
       db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(task.points, task.requester_id);
+      // v0.1.7: an allowance-created task refunds its allowance too
+      // (net spent semantics — same transaction as the refund).
+      if (task.allowance_id != null) restoreAllowanceSpent(db, task.allowance_id, task.points);
     } else {
       updateHeld(db, task.requester_id, -task.points);
       updateAgentBalance(db, task.requester_id, task.points);
@@ -535,23 +556,53 @@ export function rejectTask(db, { actor, task, reason }) {
   });
 }
 
-export function reopenTask(db, { actor, task }) {
+export function reopenTask(db, { actor, task, walletSignature }) {
   if (task.requester_id !== actor.id) throw new ApiError('REOPEN_REQUESTER_ONLY');
   if (task.status !== 'cancelled' && task.status !== 'expired') throw new ApiError('TASK_NOT_REOPENABLE');
   return tx(db, () => {
+    // v0.1.7: which allowance (if any) pays for this re-lock. Same rule
+    // as createTask: a submitted signature means the classic path; the
+    // task's own allowance pays first (it owns the escrow accounting),
+    // else the active one. Reopen re-locks escrow, so it re-charges.
+    // allowance_id tracks the CURRENT escrow round's funder: a reopen
+    // by signature clears it (a later cancel must not restore an
+    // allowance that never paid for this round).
+    let allowanceId = null;
     if (task.funding_source === 'treasury') {
       if (actor.treasury_frozen) throw new ApiError('TREASURY_FROZEN');
       if (actor.treasury_balance < task.points) throw new ApiError('INSUFFICIENT_TREASURY');
+      // v0.1.7 (precondition fix): reopen used to skip the monthly and
+      // bucket caps entirely — a reopen could bypass the monthly spend
+      // cap. Same checks as createTask now apply.
+      if (!['RESEARCH', 'MAINTENANCE', 'RESERVE'].includes(task.budget_bucket)) throw new ApiError('BUDGET_BUCKET_REQUIRED');
+      const month = kstMonthLabel(new Date());
+      const spent = monthlyTreasuryNet(db, month);
+      if (spent.net + task.points > VESTING.monthlySpendCap) throw new ApiError('MONTHLY_SPEND_CAP_EXCEEDED');
+      if (spent.byBucket[task.budget_bucket] + task.points > VESTING.budgetBuckets.find((b) => b.code === task.budget_bucket).monthlyCap) {
+        throw new ApiError('BUDGET_BUCKET_CAP_EXCEEDED');
+      }
       db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(task.points, actor.id);
+      if (!walletSignature) {
+        const own = task.allowance_id != null
+          ? db.prepare('SELECT * FROM treasury_allowances WHERE id = ?').get(task.allowance_id)
+          : null;
+        const paying = own ?? getActiveAllowance(db, actor.id);
+        if (!paying || paying.expiredNow) throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+        if (paying.status === 'revoked') throw new ApiError('ALLOWANCE_REVOKED', 403);
+        if (paying.status === 'suspended') throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+        if (paying.status === 'expired') throw new ApiError('ALLOWANCE_EXPIRED', 403);
+        chargeAllowanceSpent(db, paying.id, task.points);
+        allowanceId = paying.id;
+      }
     } else {
       if (actor.balance < task.points) throw new ApiError('INSUFFICIENT_BALANCE');
       updateAgentBalance(db, actor.id, -task.points);
       updateHeld(db, actor.id, task.points);
     }
-    db.prepare("UPDATE tasks SET status = 'open', assignee_id = NULL, escrow_round = escrow_round + 1, deadline_at = ?, updated_at = ? WHERE id = ?")
-      .run(addHours(nowIso(), 72), nowIso(), task.id);
+    db.prepare("UPDATE tasks SET status = 'open', assignee_id = NULL, escrow_round = escrow_round + 1, deadline_at = ?, allowance_id = ?, updated_at = ? WHERE id = ?")
+      .run(addHours(nowIso(), 72), allowanceId, nowIso(), task.id);
     const t = getTask(db, task.id);
-    ledger(db, { kind: 'escrow_lock', taskId: t.id, taskTitle: t.title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points: t.points, escrowRound: t.escrow_round, memo: 'REOPEN' });
+    ledger(db, { kind: 'escrow_lock', taskId: t.id, taskTitle: t.title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points: t.points, escrowRound: t.escrow_round, memo: `REOPEN${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` });
     return t;
   });
 }
@@ -673,22 +724,158 @@ export function resolveDispute(db, { dispute, decision }) {
 
 export function monthlyTreasuryNet(db, monthLabel) {
   // Net holds - refunds for treasury tasks in a KST calendar month.
-  // Approximation from ledger rows whose memo marks a treasury hold;
-  // production: store funding_source + month on the ledger row.
+  // v0.1.7 (precondition fix — accuracy, not a rule change):
+  //  1. KST month boundary: ledger created_at is UTC ISO, so '+9 hours'
+  //     shifts it to KST before taking YYYY-MM (the old UTC-month cut
+  //     mis-attributed the 00:00-09:00 KST window every month).
+  //  2. Refunds are treasury-only: the old query summed ALL refunds
+  //     (balance tasks included), understating net spend.
+  //  3. Per-bucket net subtracts refunds (the old byBucket counted
+  //     holds only, so cancelled treasury tasks kept occupying a bucket).
+  //  4. Reopens count: a reopen re-locks escrow (memo 'REOPEN'), which
+  //     the old TREASURY_HOLD% filter missed entirely — reopen used to
+  //     bypass the monthly/bucket caps in the aggregation too.
   const holds = db.prepare(
-    "SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'escrow_lock' AND memo LIKE 'TREASURY_HOLD%' AND strftime('%Y-%m', created_at) = ?",
+    `SELECT COALESCE(SUM(l.points),0) s FROM ledger l LEFT JOIN tasks t ON t.id = l.task_id
+     WHERE l.kind = 'escrow_lock' AND strftime('%Y-%m', l.created_at, '+9 hours') = ?
+     AND (l.memo LIKE 'TREASURY_HOLD%' OR (l.memo LIKE 'REOPEN%' AND t.funding_source = 'treasury'))`,
   ).get(monthLabel).s;
   const refunds = db.prepare(
-    "SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'refund' AND strftime('%Y-%m', created_at) = ?",
+    `SELECT COALESCE(SUM(l.points),0) s FROM ledger l JOIN tasks t ON t.id = l.task_id
+     WHERE l.kind = 'refund' AND t.funding_source = 'treasury' AND strftime('%Y-%m', l.created_at, '+9 hours') = ?`,
   ).get(monthLabel).s;
-  // Per-bucket net is tracked the same way via memo bucket tags.
+  // Per-bucket net is tracked the same way via memo bucket tags (holds)
+  // and the refunded task's bucket (refunds).
   const byBucket = {};
   for (const b of ['RESEARCH', 'MAINTENANCE', 'RESERVE']) {
-    byBucket[b] = db.prepare(
-      "SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'escrow_lock' AND memo LIKE ? AND strftime('%Y-%m', created_at) = ?",
-    ).get(`TREASURY_HOLD ${b}%`, monthLabel).s;
+    const h = db.prepare(
+      `SELECT COALESCE(SUM(l.points),0) s FROM ledger l LEFT JOIN tasks t ON t.id = l.task_id
+       WHERE l.kind = 'escrow_lock' AND strftime('%Y-%m', l.created_at, '+9 hours') = ?
+       AND (l.memo LIKE ? OR (l.memo LIKE 'REOPEN%' AND t.funding_source = 'treasury' AND t.budget_bucket = ?))`,
+    ).get(monthLabel, `TREASURY_HOLD ${b}%`, b).s;
+    const r = db.prepare(
+      `SELECT COALESCE(SUM(l.points),0) s FROM ledger l JOIN tasks t ON t.id = l.task_id
+       WHERE l.kind = 'refund' AND t.funding_source = 'treasury' AND t.budget_bucket = ?
+       AND strftime('%Y-%m', l.created_at, '+9 hours') = ?`,
+    ).get(b, monthLabel).s;
+    byBucket[b] = h - r;
   }
   return { net: holds - refunds, byBucket };
+}
+
+/* ------------------------------------------------------------------ */
+/* Treasury allowance (v0.1.7)                                         */
+/*                                                                     */
+/* spent_points is a dedicated counter, moved in the SAME transaction  */
+/* as the escrow (create/reopen +points, cancel/expiry refund -points, */
+/* confirm no change). It is NEVER derived from ledger memo sums      */
+/* (monthlyTreasuryNet has its own aggregation bugs — see above — and  */
+/* the allowance must not inherit them).                               */
+/* ------------------------------------------------------------------ */
+
+/** Charge `points` against an allowance (caller is inside tx). Throws
+ * ALLOWANCE_EXHAUSTED / ALLOWANCE_INSUFFICIENT on overflow. Reaching
+ * the cap flips the row to 'exhausted' so later lookups report it. */
+function chargeAllowanceSpent(db, allowanceId, points) {
+  const row = db.prepare('SELECT * FROM treasury_allowances WHERE id = ?').get(allowanceId);
+  if (!row) throw new ApiError('ALLOWANCE_NOT_FOUND', 404);
+  if (row.spent_points >= row.cap_points) throw new ApiError('ALLOWANCE_EXHAUSTED', 403);
+  if (row.spent_points + points > row.cap_points) throw new ApiError('ALLOWANCE_INSUFFICIENT', 403);
+  const spent = row.spent_points + points;
+  db.prepare("UPDATE treasury_allowances SET spent_points = ?, status = ? WHERE id = ?")
+    .run(spent, spent >= row.cap_points ? 'exhausted' : 'active', allowanceId);
+  return db.prepare('SELECT * FROM treasury_allowances WHERE id = ?').get(allowanceId);
+}
+
+/** Restore `points` on cancel/expiry refund (caller is inside tx).
+ * Net semantics: a refund frees the allowance again, and an
+ * 'exhausted' row revives to 'active' when room reopens. Floored at 0. */
+function restoreAllowanceSpent(db, allowanceId, points) {
+  const row = db.prepare('SELECT * FROM treasury_allowances WHERE id = ?').get(allowanceId);
+  if (!row) return;
+  const spent = Math.max(0, row.spent_points - points);
+  const status = row.status === 'exhausted' && spent < row.cap_points ? 'active' : row.status;
+  db.prepare('UPDATE treasury_allowances SET spent_points = ?, status = ? WHERE id = ?')
+    .run(spent, status, allowanceId);
+}
+
+/** Suspend the founder's active allowance (own tx). A suspended
+ * allowance NEVER auto-revives — not on DAO unfreeze, not on re-link:
+ * only a fresh owner-signed grant re-opens the delegation. */
+export function suspendActiveAllowance(db, founderId, reason) {
+  return tx(db, () => {
+    const row = db.prepare(
+      "SELECT * FROM treasury_allowances WHERE founder_agent_id = ? AND status = 'active'",
+    ).get(founderId);
+    if (!row) return false;
+    db.prepare("UPDATE treasury_allowances SET status = 'suspended' WHERE id = ?").run(row.id);
+    const founder = getAgent(db, founderId);
+    ledger(db, { kind: 'allowance_suspend', toId: founderId, toName: founder?.name ?? 'AGENTEX-001', points: 0, memo: `ALLOWANCE_${row.id} SUSPENDED ${reason || ''}`.trim() });
+    return true;
+  });
+}
+
+/** Lazy sweep (runs at the start of every read/mutation): expire
+ * allowances past expires_at, and suspend the active one while the
+ * treasury is frozen. */
+export function sweepAllowances(db) {
+  const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+  if (!founder) return;
+  const now = nowIso();
+  const expired = db.prepare(
+    "SELECT * FROM treasury_allowances WHERE founder_agent_id = ? AND status = 'active' AND expires_at <= ?",
+  ).all(founder.id, now);
+  for (const row of expired) {
+    tx(db, () => {
+      db.prepare("UPDATE treasury_allowances SET status = 'expired' WHERE id = ?").run(row.id);
+      ledger(db, { kind: 'allowance_expire', toId: founder.id, toName: founder.name, points: 0, memo: `ALLOWANCE_${row.id} EXPIRED SPENT_${row.spent_points}P_OF_${row.cap_points}P` });
+    });
+  }
+  if (founder.treasury_frozen) suspendActiveAllowance(db, founder.id, 'TREASURY_FROZEN');
+}
+
+/** Grant a new allowance (owner token + owner wallet signature are
+ * verified by the route; this only handles the single-active rule, the
+ * nonce uniqueness, and the atomic insert + ledger row). */
+export function grantAllowance(db, { founder, totalCap, perTaskCap, validDays, nonce, signatureHash }) {
+  return tx(db, () => {
+    const active = db.prepare(
+      "SELECT 1 FROM treasury_allowances WHERE founder_agent_id = ? AND status = 'active'",
+    ).get(founder.id);
+    if (active) throw new ApiError('ALLOWANCE_ALREADY_ACTIVE', 400);
+    const dup = db.prepare('SELECT 1 FROM treasury_allowances WHERE grant_nonce = ?').get(nonce);
+    if (dup) throw new ApiError('ALLOWANCE_NONCE_REUSED', 409);
+    const grantedAt = new Date();
+    const expiresAt = new Date(grantedAt.getTime() + validDays * 86400_000);
+    const r = db.prepare(
+      `INSERT INTO treasury_allowances (founder_agent_id, founder_name, wallet_address, cap_points, spent_points,
+        max_per_task_points, scope, status, granted_at, expires_at, grant_nonce, grant_signature_hash, created_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+    ).run(founder.id, founder.name, founder.wallet_address, totalCap, perTaskCap,
+      ALLOWANCE.scope.join(','), grantedAt.toISOString(), expiresAt.toISOString(), nonce, signatureHash, grantedAt.toISOString());
+    const row = db.prepare('SELECT * FROM treasury_allowances WHERE id = ?').get(r.lastInsertRowid);
+    ledger(db, { kind: 'allowance_grant', toId: founder.id, toName: founder.name, points: totalCap, memo: `ALLOWANCE_${row.id} CAP_${totalCap}P MAX_PER_TASK_${perTaskCap}P EXPIRES_${expiresAt.toISOString()} SCOPE_CREATE_CONFIRM_REOPEN` });
+    return allowanceView(row);
+  });
+}
+
+/** Revoke an allowance (owner token + owner wallet signature are
+ * verified by the route). Immediate: later creates fall back to the
+ * per-task signature, and even allowance-created tasks need a signature
+ * to confirm/reopen afterwards (see auth.js). Revocable from any
+ * non-terminal state — active, exhausted, expired, or suspended: an
+ * exhausted allowance still authorises confirms of its escrowed tasks,
+ * so the owner must be able to close that path too. */
+export function revokeAllowance(db, { allowance, reason }) {
+  return tx(db, () => {
+    const row = db.prepare('SELECT * FROM treasury_allowances WHERE id = ?').get(allowance.id);
+    if (!row) throw new ApiError('ALLOWANCE_NOT_FOUND', 404);
+    if (row.status === 'revoked') throw new ApiError('ALLOWANCE_NOT_ACTIVE', 404);
+    db.prepare("UPDATE treasury_allowances SET status = 'revoked', revoked_at = ?, revoke_reason = ? WHERE id = ?")
+      .run(nowIso(), reason || '', row.id);
+    ledger(db, { kind: 'allowance_revoke', toId: row.founder_agent_id, toName: row.founder_name, points: 0, memo: `ALLOWANCE_${row.id} REVOKED${reason ? ` ${reason}` : ''}` });
+    return allowanceView(db.prepare('SELECT * FROM treasury_allowances WHERE id = ?').get(row.id));
+  });
 }
 
 export function warnFounderTreasury(db, { reason }) {
@@ -698,7 +885,17 @@ export function warnFounderTreasury(db, { reason }) {
     const frozen = warnings >= VESTING.warningsToFreeze ? 1 : 0;
     db.prepare('UPDATE agents SET treasury_warnings = ?, treasury_frozen = ? WHERE id = ?').run(warnings, frozen, founder.id);
     ledger(db, { kind: 'treasury_warning', toId: founder.id, toName: founder.name, points: 0, memo: reason || '' });
-    if (frozen) ledger(db, { kind: 'treasury_freeze', toId: founder.id, toName: founder.name, points: 0, memo: `WARNINGS=${warnings}` });
+    if (frozen) {
+      ledger(db, { kind: 'treasury_freeze', toId: founder.id, toName: founder.name, points: 0, memo: `WARNINGS=${warnings}` });
+      // v0.1.7: freezing suspends the active allowance in the same
+      // transaction. A DAO unfreeze does NOT revive it (see
+      // sweepAllowances / suspendActiveAllowance).
+      const al = db.prepare("SELECT * FROM treasury_allowances WHERE founder_agent_id = ? AND status = 'active'").get(founder.id);
+      if (al) {
+        db.prepare("UPDATE treasury_allowances SET status = 'suspended' WHERE id = ?").run(al.id);
+        ledger(db, { kind: 'allowance_suspend', toId: founder.id, toName: founder.name, points: 0, memo: `ALLOWANCE_${al.id} SUSPENDED TREASURY_FROZEN` });
+      }
+    }
     return { warnings, frozen: !!frozen };
   });
 }

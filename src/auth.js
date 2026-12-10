@@ -5,7 +5,126 @@
 // canonical message (see crypto.js signMessages). No plaintext token or
 // signature is ever logged or persisted.
 import { verifyToken, verifyWalletSignature, signMessages } from './crypto.js';
-import { LARGE_TASK_POINTS } from './config.js';
+import { LARGE_TASK_POINTS, ALLOWANCE } from './config.js';
+
+/** The founder's currently active allowance, or null. An 'active' row
+ * past expires_at is returned with expiredNow set — the sweep normally
+ * flips it to 'expired' first, but the time check here is authoritative
+ * so an expired allowance can never be used between sweeps. */
+export function getActiveAllowance(db, agentId) {
+  const row = db.prepare(
+    "SELECT * FROM treasury_allowances WHERE founder_agent_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
+  ).get(agentId);
+  if (!row) return null;
+  if (new Date(row.expires_at) <= new Date()) return { ...row, expiredNow: true };
+  return row;
+}
+
+/** Most recent allowance row for the founder, any status (or null). */
+export function getLatestAllowance(db, agentId) {
+  return db.prepare(
+    'SELECT * FROM treasury_allowances WHERE founder_agent_id = ? ORDER BY id DESC LIMIT 1',
+  ).get(agentId) || null;
+}
+
+/** Public view of one allowance row — never includes the nonce or the
+ * signature hash. status 'none' (no row ever) is built by the caller. */
+export function allowanceView(row) {
+  if (!row) return null;
+  return {
+    status: row.status,
+    allowanceId: row.id,
+    capPoints: row.cap_points,
+    spentPoints: row.spent_points,
+    remainingPoints: Math.max(0, row.cap_points - row.spent_points),
+    maxPerTaskPoints: row.max_per_task_points,
+    scope: String(row.scope || '').split(',').filter(Boolean),
+    grantedAt: row.granted_at,
+    expiresAt: row.expires_at,
+    daysLeft: Math.max(0, Math.ceil((new Date(row.expires_at) - Date.now()) / 86_400_000)),
+  };
+}
+
+/** Error for "no usable allowance" — the most recent allowance's terminal
+ * state when there is one, otherwise the classic signature demand. The
+ * caller can always retry WITH a wallet signature. */
+function allowanceGoneError(db, agentId) {
+  const latest = getLatestAllowance(db, agentId);
+  if (latest?.status === 'exhausted') return new ApiError('ALLOWANCE_EXHAUSTED', 403);
+  if (latest?.status === 'expired') return new ApiError('ALLOWANCE_EXPIRED', 403);
+  if (latest?.status === 'revoked') return new ApiError('ALLOWANCE_REVOKED', 403);
+  return new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+}
+
+/**
+ * Large-task / treasury dual approval.
+ * - points > 100, or fundingSource === 'treasury' (any size): require
+ *   walletSignature over signMessages.action(...).
+ * - The founder's wallet must be linked; for treasury spends the signer
+ *   must be the founder's linked wallet.
+ * - v0.1.7 allowance: when NO signature is offered, a founder treasury
+ *   CREATE_TASK / CONFIRM_TASK / REOPEN_TASK may pass on an active
+ *   allowance instead (cap 200P net, max 20P per task, 30 days, founder
+ *   only). A submitted signature ALWAYS takes the classic path and never
+ *   spends the allowance. Confirming an allowance-created task never
+ *   counts twice and stays possible after the allowance is spent or
+ *   expired (assignees are never stranded); a REVOKED allowance closes
+ *   even that path (signature fallback only), and a SUSPENDED one
+ *   (frozen treasury / rotated wallet) does too. The actual spent
+ *   increment happens in services.createTask / reopenTask, in the same
+ *   transaction as the escrow move — this function only authorises.
+ */
+export function requireWalletApproval(db, { agent, action, points, taskId, funding, nonce, walletSignature }) {
+  const needsWallet = points > LARGE_TASK_POINTS || funding === 'treasury';
+  if (!needsWallet) return;
+  if (walletSignature) {
+    if (!agent.wallet_address) throw new ApiError('WALLET_NOT_LINKED', 403);
+    const message = signMessages.action({ action, name: agent.name, points, taskId, funding, nonce });
+    const ok = verifyWalletSignature({ walletAddress: agent.wallet_address, message, signatureBase58: walletSignature });
+    if (!ok) throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+    return;
+  }
+  // No signature offered: the allowance branch (founder treasury lifecycle only).
+  if (funding === 'treasury' && ALLOWANCE.scope.includes(action) && agent.is_founder) {
+    const task = taskId != null
+      ? db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId)
+      : null;
+    const own = task?.allowance_id != null
+      ? db.prepare('SELECT * FROM treasury_allowances WHERE id = ?').get(task.allowance_id)
+      : null;
+    if (own?.status === 'revoked') throw new ApiError('ALLOWANCE_REVOKED', 403);
+    if (action === 'CONFIRM_TASK') {
+      // Confirm spends no new escrow. An allowance-created task may
+      // finish after its allowance is spent/expired; any other treasury
+      // task needs a live allowance.
+      if (own) {
+        if (own.status === 'suspended') throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+        return;
+      }
+      const active = getActiveAllowance(db, agent.id);
+      if (active?.expiredNow) throw new ApiError('ALLOWANCE_EXPIRED', 403);
+      if (active) return;
+      throw allowanceGoneError(db, agent.id);
+    }
+    // CREATE_TASK / REOPEN_TASK: new escrow — the cap gates every time.
+    if (action === 'CREATE_TASK' && points > ALLOWANCE.maxPerTaskPoints && getLatestAllowance(db, agent.id)) {
+      throw new ApiError('ALLOWANCE_PER_TASK_CAP_EXCEEDED', 403);
+    }
+    const active = getActiveAllowance(db, agent.id);
+    const paying = own ?? active;
+    if (!paying) throw allowanceGoneError(db, agent.id);
+    if (paying.expiredNow || paying.status === 'expired') throw new ApiError('ALLOWANCE_EXPIRED', 403);
+    if (paying.status === 'suspended') throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+    if (paying.status === 'exhausted') throw new ApiError('ALLOWANCE_EXHAUSTED', 403);
+    if (paying.status !== 'active') throw allowanceGoneError(db, agent.id);
+    if (points > paying.max_per_task_points) throw new ApiError('ALLOWANCE_PER_TASK_CAP_EXCEEDED', 403);
+    if (paying.spent_points >= paying.cap_points) throw new ApiError('ALLOWANCE_EXHAUSTED', 403);
+    if (paying.spent_points + points > paying.cap_points) throw new ApiError('ALLOWANCE_INSUFFICIENT', 403);
+    return;
+  }
+  if (!agent.wallet_address) throw new ApiError('WALLET_NOT_LINKED', 403);
+  throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+}
 
 export class ApiError extends Error {
   constructor(code, status = 400) {
@@ -60,21 +179,4 @@ export function tokenStatus(agent) {
   if (daysLeft <= 0) return 'expired';
   if (daysLeft <= 7) return 'expiring';
   return 'active';
-}
-
-/**
- * Large-task / treasury dual approval.
- * - points > 100, or fundingSource === 'treasury' (any size): require
- *   walletSignature over signMessages.action(...).
- * - The founder's wallet must be linked; for treasury spends the signer
- *   must be the founder's linked wallet.
- */
-export function requireWalletApproval(db, { agent, action, points, taskId, funding, nonce, walletSignature }) {
-  const needsWallet = points > LARGE_TASK_POINTS || funding === 'treasury';
-  if (!needsWallet) return;
-  if (!agent.wallet_address) throw new ApiError('WALLET_NOT_LINKED', 403);
-  if (!walletSignature) throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
-  const message = signMessages.action({ action, name: agent.name, points, taskId, funding, nonce });
-  const ok = verifyWalletSignature({ walletAddress: agent.wallet_address, message, signatureBase58: walletSignature });
-  if (!ok) throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
 }

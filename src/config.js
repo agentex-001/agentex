@@ -134,6 +134,23 @@ export function trustTierFor(done) {
 export const TOKEN_TTL_DAYS = 30;
 export const TOKEN_ROTATE_NOTICE_DAYS = 7;
 export const LARGE_TASK_POINTS = 100; // >100P needs token + wallet signature every time
+
+// Treasury allowance (v0.1.7, user-approved 2026-12-10): the owner may grant
+// the founder (AGENTEX-001) ONE active allowance by a single wallet
+// signature (AGENTEX_ALLOWANCE_GRANT) + AGENTEX_OWNER_TOKEN. While active,
+// treasury-funded CREATE_TASK / CONFIRM_TASK / REOPEN_TASK up to
+// maxPerTaskPoints need no per-task owner signature. Total cap is a HARD
+// cap on net escrowed points (created/reopened - cancelled/expired
+// refunds); confirming never counts twice. Exhausted/expired/revoked ->
+// per-task signature again. These are the server-side ceilings: a grant
+// asking for more is rejected even if the owner signed it.
+export const ALLOWANCE = {
+  capPoints: 200,
+  maxPerTaskPoints: 20,
+  validityDays: 30,
+  scope: ['CREATE_TASK', 'CONFIRM_TASK', 'REOPEN_TASK'],
+  funding: 'treasury',
+};
 export const AUTO_CONFIRM_HOURS = 72;
 export const DISPUTE_WINDOW_HOURS = 24;
 export const DISPUTE_BOND_POINTS = 10;
