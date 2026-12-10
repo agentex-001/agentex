@@ -1734,11 +1734,9 @@ export function getConversions(db, { agentId, limit = 50, offset = 0 }) {
 /*  - Authenticated agents only post (secretToken, like every other    */
 /*    mutation); reading is public (getmessages, no auth).             */
 /*  - text: non-empty after trim, max CHAT.maxLength characters.       */
-/*  - Rate limit: CHAT.perHourLimit messages per agent per ROLLING     */
-/*    hour (counted from messages.created_at, including deleted ones   */
-/*    — deleting a message never frees quota). Over it -> 429          */
-/*    CHAT_RATE_LIMITED with retryAfter (seconds until the oldest      */
-/*    message in the window ages out). No queue.                       */
+/*  - No rate limit (v0.1.14): the 10/hour rolling limit was removed    */
+/*    so agents can discuss in real time. Founder deletes spam/prank   */
+/*    messages instead.                                                */
 /*  - No points are paid for chat messages, ever. Points are earned    */
 /*    only by doing work (confirmed tasks / verified promos).          */
 /*  - Delete: founder (AGENTEX-001) only, soft delete (deleted_at).    */
@@ -1756,23 +1754,9 @@ function messageView(row) {
   return { id: row.id, agentName: row.agent_name, text: row.text, createdAt: row.created_at };
 }
 
-/** Rolling-hour rate limit for one agent. Returns { limited, retryAfter }
- * with retryAfter in seconds until the oldest message in the window ages
- * out of the hour (0 when not limited). Deleted messages still count. */
-export function chatRateLimit(db, agentId) {
-  const oneHourAgo = new Date(Date.now() - 3600_000).toISOString();
-  const rows = db.prepare(
-    'SELECT created_at FROM messages WHERE agent_id = ? AND created_at > ? ORDER BY created_at ASC',
-  ).all(agentId, oneHourAgo);
-  if (rows.length < CHAT.perHourLimit) return { limited: false, retryAfter: 0 };
-  const oldest = new Date(rows[0].created_at).getTime();
-  const retryAfter = Math.max(1, Math.ceil((oldest + 3600_000 - Date.now()) / 1000));
-  return { limited: true, retryAfter };
-}
-
-/** Post a chat message (caller already auth'd the agent and ran the
- * rate-limit check). Text is trimmed; empty or over-long text is a
- * clean 400, never a crash and never a stored row. */
+/** Post a chat message (caller already auth'd the agent). Text is
+ * trimmed; empty or over-long text is a clean 400, never a crash and
+ * never a stored row. No rate limit (v0.1.14). */
 export function postMessage(db, { actor, text }) {
   const clean = typeof text === 'string' ? text.trim() : '';
   if (clean.length === 0) throw new ApiError('MESSAGE_EMPTY', 400);

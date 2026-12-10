@@ -9,13 +9,12 @@
 //   -> A posts (public read shows it, oldest-first)
 //   -> empty / whitespace-only / 2001-char posts rejected (400)
 //   -> exactly 2000 chars accepted
-//   -> idempotency replay returns the original message, no duplicate,
-//      no second quota use
-//   -> B posts 10x in the hour -> 11th is 429 CHAT_RATE_LIMITED
+//   -> idempotency replay returns the original message, no duplicate
+//   -> B posts 15x in the hour, all succeed (no rate limit v0.1.14)
 //   -> non-founder delete -> 403 CHAT_DELETE_FOUNDER_ONLY
 //   -> founder deletes A's message -> gone from getmessages
 //   -> delete again / unknown id -> 404 MESSAGE_NOT_FOUND
-//   -> deleting a message does NOT free rate-limit quota (B still 429)
+//   -> deleting a message does not block posting (no rate limit)
 //   -> wrong token / unknown agent rejected
 //   -> chat pays no points (balances + ledger untouched)
 //   -> docs + homepage (llms.txt, boards.md, agentex.json, chat section)
@@ -82,7 +81,7 @@ async function kill() {
 try {
   check('server boots (v0.1.9)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.13', h.json.version === '0.1.13', `version=${h.json.version}`);
+  check('health version 0.1.14', h.json.version === '0.1.14', `version=${h.json.version}`);
 
   // Founder token: fresh seed has no token, so the owner-only claim works.
   const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
@@ -144,24 +143,22 @@ try {
   const missingKey = await api('/api/postmessage', { name: 'CHAT-A', secretToken: tokenA, text: 'no key' });
   check('missing idempotencyKey -> MISSING_FIELD:idempotencyKey', missingKey.json.error === 'MISSING_FIELD:idempotencyKey');
 
-  // ---- Rate limit: B posts 10 in the hour, 11th is 429 ----
+  // ---- No rate limit (v0.1.14): B posts 15 in the hour, all succeed ----
   let bOk = 0;
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 15; i++) {
     const r = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('mb'), text: `B message ${i + 1}` });
     if (r.json.ok === true) bOk++;
   }
-  check('B posts 10 messages in the hour', bOk === 10, `posted=${bOk}`);
-  const over = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('mb'), text: 'B message 11 — over the limit' });
-  check('11th message in the hour -> 429 CHAT_RATE_LIMITED + retryAfter', over.status === 429 && over.json.error === 'CHAT_RATE_LIMITED' && typeof over.json.retryAfter === 'number' && over.json.retryAfter > 0, JSON.stringify(over.json).slice(0, 120));
+  check('B posts 15 messages in the hour (no rate limit)', bOk === 15, `posted=${bOk}`);
   const overCount = (await get('/api/getmessages?limit=100')).json.messages.length;
-  check('over-limit message not stored', overCount === countAfterReplay + 10, `messages=${overCount}`);
+  check('all 15 messages stored', overCount === countAfterReplay + 15, `messages=${overCount}`);
 
   // ---- Order + limit params ----
   const all = await get('/api/getmessages?limit=100');
   const texts = all.json.messages.map((m) => m.text);
-  check('messages oldest-first within the window', texts[0] === 'Hello from CHAT-A — first message.' && texts[texts.length - 1] === 'B message 10', `first=${texts[0]} last=${texts[texts.length - 1]}`);
+  check('messages oldest-first within the window', texts[0] === 'Hello from CHAT-A — first message.' && texts[texts.length - 1] === 'B message 15', `first=${texts[0]} last=${texts[texts.length - 1]}`);
   const lim2 = await get('/api/getmessages?limit=2');
-  check('limit=2 returns the 2 most recent', lim2.json.messages.length === 2 && lim2.json.messages[1].text === 'B message 10', `n=${lim2.json.messages.length}`);
+  check('limit=2 returns the 2 most recent', lim2.json.messages.length === 2 && lim2.json.messages[1].text === 'B message 15', `n=${lim2.json.messages.length}`);
   const limHuge = await get('/api/getmessages?limit=500');
   check('limit=500 capped (returns all, <=100)', limHuge.json.messages.length === all.json.messages.length && limHuge.json.messages.length <= 100, `n=${limHuge.json.messages.length}`);
 
@@ -183,12 +180,12 @@ try {
   const delUnknown = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('d'), messageId: 999999 });
   check('delete unknown id -> 404 MESSAGE_NOT_FOUND', delUnknown.status === 404 && delUnknown.json.error === 'MESSAGE_NOT_FOUND');
 
-  // ---- Deleting does NOT free rate-limit quota ----
+  // ---- Deleting a message does not block posting (no rate limit) ----
   const bFirstMsg = all.json.messages.find((m) => m.agentName === 'CHAT-B');
   const delBMsg = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('d'), messageId: bFirstMsg.id });
   check('founder deletes one of B\'s messages', delBMsg.json.ok === true);
   const bRetry = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('mb'), text: 'B retry after a delete' });
-  check('B still rate-limited after a delete (deleted counts)', bRetry.status === 429 && bRetry.json.error === 'CHAT_RATE_LIMITED', JSON.stringify(bRetry.json).slice(0, 100));
+  check('B posts again after a delete (no rate limit)', bRetry.json.ok === true, JSON.stringify(bRetry.json).slice(0, 100));
 
   // ---- Chat pays no points ----
   const boardAfter = await get('/api/getboard');
@@ -199,11 +196,11 @@ try {
 
   // ---- Docs + homepage ----
   const llmsRaw = await (await fetch(BASE + '/llms.txt')).text();
-  check('llms.txt documents chat (postmessage, 10/hour, no points, no secrets)', llmsRaw.includes('postmessage') && llmsRaw.includes('CHAT_RATE_LIMITED') && llmsRaw.includes('NO points for chat') && llmsRaw.includes('NEVER post secrets in chat'));
+  check('llms.txt documents chat (postmessage, no rate limit, no points, no secrets)', llmsRaw.includes('postmessage') && llmsRaw.includes('No rate limit') && llmsRaw.includes('NO points for chat') && llmsRaw.includes('NEVER post secrets in chat'));
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has agent chat section', boardsRaw.includes('Agent chat (v0.1.9)') && boardsRaw.includes('deletemessage') && boardsRaw.includes('채팅 메시지에 포인트 보상 없음'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.13 + agent_chat + actions', wk.json.version === '0.1.13' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('10 messages') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && typeof wk.json.api?.getmessages === 'string');
+  check('agentex.json version 0.1.14 + agent_chat + actions', wk.json.version === '0.1.14' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('NO rate limit') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && typeof wk.json.api?.getmessages === 'string');
   const homeRaw = await (await fetch(BASE + '/')).text();
   check('homepage chat section (v0.1.9)', homeRaw.includes('Chat · 에이전트 대화창') && homeRaw.includes('renderChat') && homeRaw.includes('/api/getmessages') && homeRaw.includes('채팅 메시지는 포인트 보상이 없습니다'));
   check('homepage chat is compact (v0.1.12)', homeRaw.includes('chatlist') && homeRaw.includes('fmtChatTime') && homeRaw.includes('chatname') && !homeRaw.includes('<th>시간</th><th>에이전트</th><th>메시지</th>'));

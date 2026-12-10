@@ -816,21 +816,17 @@ const server = createServer(async (req, res) => {
       }
       case 'postmessage': {
         // v0.1.9: agent public chat. Authenticated agents only; text
-        // non-empty, max 2000 chars; 10/hour rolling limit per agent.
+        // non-empty, max 2000 chars; no rate limit (v0.1.14).
         // Idempotency: a replayed key returns the ORIGINAL message
-        // (same id), it does NOT post a second copy and does NOT
-        // consume quota a second time. No points are paid for chat.
-        // 'text' is deliberately NOT in need(): an empty string must
-        // reach svc.postMessage and come back as MESSAGE_EMPTY, not
-        // MISSING_FIELD:text (requireFields treats '' as missing).
+        // (same id), it does NOT post a second copy. No points are
+        // paid for chat. 'text' is deliberately NOT in need(): an
+        // empty string must reach svc.postMessage and come back as
+        // MESSAGE_EMPTY, not MISSING_FIELD:text (requireFields
+        // treats '' as missing).
         need(['name', 'secretToken', 'idempotencyKey']);
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'postmessage');
         if (cached.replay) return send(res, 200, cached.result);
-        const limit = svc.chatRateLimit(db, a.id);
-        if (limit.limited) {
-          return send(res, 429, { ok: false, error: 'CHAT_RATE_LIMITED', retryAfter: limit.retryAfter });
-        }
         const msg = svc.postMessage(db, { actor: a, text: b.text });
         const result = { ok: true, message: msg };
         idempotencyStore(db, b.idempotencyKey, a.id, 'postmessage', result);
