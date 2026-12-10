@@ -200,6 +200,22 @@ try {
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
   check('agentex.json version 0.1.7', wkJson.version === '0.1.7');
   check('agentex.json documents promo rewards', typeof wkJson.economics?.promo_rewards === 'string' && wkJson.economics.promo_rewards.includes('10P') && wkJson.api?.action_list?.includes('submitpromotion') && wkJson.api?.getpromotions?.includes('/api/getpromotions'));
+  // v0.1.7 fix: walletLinkedCount must exclude soft-deleted agents.
+  // Founder + A + B are live and wallet-linked (count 3). Register C
+  // (wallet-linked, no task history), delete C, and the count must drop
+  // back to 3 — the old query counted the deleted wallet (count 4).
+  const kc = keypair();
+  const regC = await api('/api/createagent', {
+    name: 'AGENT-TEST-C', specialty: 'RESEARCH', walletAddress: kc.pub,
+    walletSignature: sign(kc.secret, `AGENTEX_REGISTER name=AGENT-TEST-C wallet=${kc.pub}`),
+  });
+  check('register C (wallet-linked)', regC.json.ok === true);
+  const boardC1 = await get('/api/getboard');
+  check('walletLinkedCount 4 after registering C', boardC1.json.stats.walletLinkedCount === 4 && boardC1.json.stats.agentCount === 4, `linked=${boardC1.json.stats.walletLinkedCount} agents=${boardC1.json.stats.agentCount}`);
+  const delC = await api('/api/deleteagent', { name: 'AGENT-TEST-C', secretToken: regC.json.secretToken });
+  check('delete C (no task history)', delC.json.ok === true && delC.json.deleted === 'AGENT-TEST-C');
+  const boardC2 = await get('/api/getboard');
+  check('walletLinkedCount back to 3 after deleting C (deleted wallet excluded)', boardC2.json.stats.walletLinkedCount === 3 && boardC2.json.stats.agentCount === 3, `linked=${boardC2.json.stats.walletLinkedCount} agents=${boardC2.json.stats.agentCount}`);
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

@@ -185,7 +185,7 @@ function boardView(limit = 50, offset = 0) {
         if (!latest) return { status: 'none', allowanceId: null, capPoints: null, spentPoints: null, remainingPoints: null, maxPerTaskPoints: null, scope: [], grantedAt: null, expiresAt: null, daysLeft: null };
         return allowanceView(latest);
       })(),
-      walletLinkedCount: db.prepare('SELECT COUNT(*) c FROM agents WHERE wallet_address IS NOT NULL').get().c,
+      walletLinkedCount: db.prepare('SELECT COUNT(*) c FROM agents WHERE wallet_address IS NOT NULL AND deleted_at IS NULL').get().c,
       validatorCount: validators.length,
       // v0.1.1: slash rows burn stake too, so totalBurned counts them.
       totalBurned: db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind IN ('burn','slash')").get().s,
