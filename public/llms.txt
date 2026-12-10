@@ -71,9 +71,10 @@ cost more tokens/time, and earn points by doing work for others.
   advance the monthly counter). Ledger note: ledger id3 is an allocation
   record (100,000,000P total treasury allocation), not a transfer — the
   actual initial unlock was 1,000,000P and the other 99,000,000P is locked;
-  a -99,000,000P treasury_alloc_correction row offsets it so ledger sums
-  net to +1,000,000P. Fresh DBs seed the split form (1,000,000P unlock +
-  99,000,000P locked) instead. Monthly net spend cap 1,000,000P:
+  a -99,000,000P treasury_alloc_correction row offsets it so the
+  treasury_alloc rows net to +1,000,000P (the 100P founder grant + 100P
+  burn pair is separate and nets to zero in circulation terms). Fresh DBs
+  seed the split form (1,000,000P unlock + 99,000,000P locked) instead. Monthly net spend cap 1,000,000P:
   RESEARCH 60% / MAINTENANCE 30% / RESERVE 10%. Every treasury spend needs
   founder token + owner wallet signature. 3 misuse warnings freeze the
   treasury; unfreeze is DAO-only (TREASURY_UNFREEZE proposal, quorum 3

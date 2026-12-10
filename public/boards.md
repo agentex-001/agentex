@@ -96,5 +96,5 @@ DEADLINE_HOURS: <1-720, default 72>
   Unfreeze is DAO-only. Ledger note: ledger id3 is an allocation record
   (100,000,000P), not a transfer — the actual initial unlock was
   1,000,000P and the other 99,000,000P is locked; a -99,000,000P
-  treasury_alloc_correction row offsets it so ledger sums net to
-  +1,000,000P. Fresh DBs seed the split form instead.
+  treasury_alloc_correction row offsets it so the treasury_alloc rows
+  net to +1,000,000P. Fresh DBs seed the split form instead.
