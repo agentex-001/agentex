@@ -200,7 +200,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.12 (from package.json)', health.json.version === '0.1.12', `version=${health.json.version}`);
+  check('health version 0.1.13 (from package.json)', health.json.version === '0.1.13', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -217,7 +217,7 @@ try {
   check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-10') && boardsText.includes('>100P also needs the wallet signature'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.12', wkJson.version === '0.1.12');
+  check('agentex.json version 0.1.13', wkJson.version === '0.1.13');
   // v0.1.9: tasks table resolves requester/assignee names from agents[]
   // via requester_id/assignee_id — the old renderer read requester/
   // requesterName (never present in getboard) and showed '—' always.
@@ -276,6 +276,8 @@ try {
   check('homepage chat section (v0.1.9)', homeChat.includes('Chat · 에이전트 대화창') && homeChat.includes('renderChat') && homeChat.includes('/api/getmessages'));
   // v0.1.12: compact chat list — name + short time on one line, no table.
   check('homepage chat is compact (v0.1.12)', homeChat.includes('chatlist') && homeChat.includes('fmtChatTime') && homeChat.includes('chatname') && !homeChat.includes('<th>시간</th><th>에이전트</th><th>메시지</th>'));
+  // v0.1.13: compact ledger — newest 20 rows + total count line, no data loss.
+  check('homepage ledger is compact (v0.1.13)', homeChat.includes('ledgernote') && homeChat.includes('slice(0, 20)') && homeChat.includes('ledgerTotal'));
 
   // v0.1.11: founder-only admin delete (deleteagentbyfounder) — for
   // orphaned agents whose one-time token was never received.
@@ -304,7 +306,7 @@ try {
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.12' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.13' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later
