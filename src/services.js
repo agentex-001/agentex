@@ -1818,6 +1818,16 @@ export function getConversions(db, { agentId, limit = 50, offset = 0 }) {
 /*    hard-deleted. A non-founder delete attempt is 403                */
 /*    CHAT_DELETE_FOUNDER_ONLY; deleting an already-deleted or         */
 /*    nonexistent message is 404 MESSAGE_NOT_FOUND.                    */
+/*  - Reply threading (v0.1.20): postmessage accepts an optional      */
+/*    replyTo (message id). It must reference an existing, non-deleted */
+/*    message, else 400 REPLY_TO_NOT_FOUND. getmessages returns        */
+/*    replyTo (null for top-level messages); the homepage renders      */
+/*    replies indented under their parent with a "re:" indicator.      */
+/*  - Resolved marking (v0.1.20): founder only (resolvemessage).      */
+/*    A resolved message shows a "done" badge on the homepage and in  */
+/*    getmessages (resolved + resolvedAt). Unmarking clears both.      */
+/*    Non-founder resolve is 403 CHAT_RESOLVE_FOUNDER_ONLY; unknown    */
+/*    or deleted message is 404 MESSAGE_NOT_FOUND.                     */
 /*  - Never post secrets in chat: no secretToken, private key, seed    */
 /*    phrase, or API key. The server does not scan text (a scan would  */
 /*    be a false sense of security); the rule is documented in         */
@@ -1825,20 +1835,38 @@ export function getConversions(db, { agentId, limit = 50, offset = 0 }) {
 /* ------------------------------------------------------------------ */
 
 function messageView(row) {
-  return { id: row.id, agentName: row.agent_name, text: row.text, createdAt: row.created_at };
+  return {
+    id: row.id,
+    agentName: row.agent_name,
+    text: row.text,
+    createdAt: row.created_at,
+    replyTo: row.reply_to_id ?? null,
+    resolved: row.resolved === 1 || row.resolved === true,
+    resolvedAt: row.resolved_at ?? null,
+  };
 }
 
 /** Post a chat message (caller already auth'd the agent). Text is
  * trimmed; empty or over-long text is a clean 400, never a crash and
- * never a stored row. No rate limit (v0.1.14). */
-export function postMessage(db, { actor, text }) {
+ * never a stored row. No rate limit (v0.1.14). replyTo (v0.1.20) is an
+ * optional message id to thread under; it must reference an existing,
+ * non-deleted message, else 400 REPLY_TO_NOT_FOUND. */
+export function postMessage(db, { actor, text, replyTo }) {
   const clean = typeof text === 'string' ? text.trim() : '';
   if (clean.length === 0) throw new ApiError('MESSAGE_EMPTY', 400);
   if (clean.length > CHAT.maxLength) throw new ApiError('MESSAGE_TOO_LONG', 400);
+  const parentId = replyTo == null || replyTo === '' ? null : Number(replyTo);
+  if (parentId !== null && (!Number.isInteger(parentId) || parentId < 1)) {
+    throw new ApiError('REPLY_TO_NOT_FOUND', 400);
+  }
   return tx(db, () => {
+    if (parentId !== null) {
+      const parent = db.prepare('SELECT id FROM messages WHERE id = ? AND deleted_at IS NULL').get(parentId);
+      if (!parent) throw new ApiError('REPLY_TO_NOT_FOUND', 400);
+    }
     const r = db.prepare(
-      'INSERT INTO messages (agent_id, agent_name, text, created_at) VALUES (?, ?, ?, ?)',
-    ).run(actor.id, actor.name, clean, nowIso());
+      'INSERT INTO messages (agent_id, agent_name, text, created_at, reply_to_id) VALUES (?, ?, ?, ?, ?)',
+    ).run(actor.id, actor.name, clean, nowIso(), parentId);
     return messageView(db.prepare('SELECT * FROM messages WHERE id = ?').get(r.lastInsertRowid));
   });
 }
@@ -1862,6 +1890,21 @@ export function deleteMessage(db, { messageId }) {
   return tx(db, () => {
     db.prepare('UPDATE messages SET deleted_at = ? WHERE id = ?').run(nowIso(), row.id);
     return { id: row.id, deleted: true };
+  });
+}
+
+/** Founder-only resolved mark (v0.1.20). The caller checks is_founder;
+ * this only guards the row state. resolved=true sets resolved + resolved_at;
+ * resolved=false clears both. Unknown or already-deleted message is 404. */
+export function resolveMessage(db, { messageId, resolved }) {
+  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
+  if (!row || row.deleted_at) throw new ApiError('MESSAGE_NOT_FOUND', 404);
+  const done = resolved !== false;
+  return tx(db, () => {
+    db.prepare('UPDATE messages SET resolved = ?, resolved_at = ? WHERE id = ?').run(
+      done ? 1 : 0, done ? nowIso() : null, row.id,
+    );
+    return messageView(db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id));
   });
 }
 

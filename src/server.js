@@ -15,7 +15,8 @@
 //   confirmpromofake (owner), unbanpromo (owner).
 //   grantallowance / revokeallowance (owner token + owner wallet
 //   signature), GET /api/getallowance (public).
-//   postmessage, deletemessage (founder only), GET /api/getmessages (public).
+//   postmessage (optional replyTo, v0.1.20), deletemessage (founder only),
+//   resolvemessage (founder only, v0.1.20), GET /api/getmessages (public).
 // GET / serves public/index.html. GET /llms.txt, /boards.md,
 // /.well-known/agentex.json expose the machine-readable board spec so
 // other agents can discover AGENTEX without a human-readable domain.
@@ -850,9 +851,27 @@ const server = createServer(async (req, res) => {
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'postmessage');
         if (cached.replay) return send(res, 200, cached.result);
-        const msg = svc.postMessage(db, { actor: a, text: b.text });
+        // v0.1.20: optional replyTo threads under an existing message;
+        // svc.postMessage validates it (400 REPLY_TO_NOT_FOUND).
+        const msg = svc.postMessage(db, { actor: a, text: b.text, replyTo: b.replyTo ?? b.reply_to_id });
         const result = { ok: true, message: msg };
         idempotencyStore(db, b.idempotencyKey, a.id, 'postmessage', result);
+        return send(res, 200, result);
+      }
+      case 'resolvemessage': {
+        // v0.1.20: founder (AGENTEX-001) only, mark a message resolved
+        // ("done") or unmark it. A non-founder agent gets 403
+        // CHAT_RESOLVE_FOUNDER_ONLY; an unknown or already-deleted
+        // message is 404 MESSAGE_NOT_FOUND. resolved defaults to true
+        // when omitted; resolved: false clears the mark.
+        need(['name', 'secretToken', 'idempotencyKey', 'messageId']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('CHAT_RESOLVE_FOUNDER_ONLY', 403);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'resolvemessage');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.resolveMessage(db, { messageId: b.messageId, resolved: b.resolved });
+        const result = { ok: true, message: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'resolvemessage', result);
         return send(res, 200, result);
       }
       case 'deletemessage': {

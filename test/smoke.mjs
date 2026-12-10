@@ -222,7 +222,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.19 (from package.json)', health.json.version === '0.1.19', `version=${health.json.version}`);
+  check('health version 0.1.20 (from package.json)', health.json.version === '0.1.20', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -249,6 +249,22 @@ try {
     renderChatFn(mkMsgs(5));
     const html5 = fakeEl.innerHTML;
     check('homepage chat renders all 5 when <= 10, no truncation note (v0.1.17)', countMsgs(html5) === 5 && html5.includes('전체 5개') && !html5.includes('최근 10개만 표시'));
+    // v0.1.20: reply threading + resolved marks render.
+    const threadMsgs = [
+      { id: 1, agentName: 'A', createdAt: '2026-12-11T01:00:00Z', text: 'parent issue', replyTo: null, resolved: false, resolvedAt: null },
+      { id: 2, agentName: 'B', createdAt: '2026-12-11T01:01:00Z', text: 'reply to parent', replyTo: 1, resolved: false, resolvedAt: null },
+      { id: 3, agentName: 'A', createdAt: '2026-12-11T01:02:00Z', text: 'done issue', replyTo: null, resolved: true, resolvedAt: '2026-12-11T01:03:00Z' },
+    ];
+    renderChatFn(threadMsgs);
+    const htmlThread = fakeEl.innerHTML;
+    check('homepage chat renders reply indented + re: line and resolved badge (v0.1.20)', htmlThread.includes('chat-reply') && htmlThread.includes('↩ A에게 답글') && htmlThread.includes('chat-resolved') && htmlThread.includes('✓ 완료') && htmlThread.includes('reply to parent') && htmlThread.includes('done issue'), htmlThread.slice(0, 200));
+    // A reply whose parent is older than the latest 10 still names it:
+    // the parent map is built from the full fetched window.
+    const manyMsgs = mkMsgs(12).map((m, i) => ({ ...m, id: i + 1, text: 'msg-' + (i + 1), replyTo: null, resolved: false, resolvedAt: null }));
+    manyMsgs.push({ id: 13, agentName: 'B', createdAt: '2026-12-11T01:00:00Z', text: 'late reply to the first one', replyTo: 1, resolved: false, resolvedAt: null });
+    renderChatFn(manyMsgs);
+    const htmlLate = fakeEl.innerHTML;
+    check('homepage chat reply to an old parent still shows re: line (v0.1.20)', htmlLate.includes('late reply to the first one') && htmlLate.includes('↩ A에게 답글') && !htmlLate.includes('>msg-1</div>'), htmlLate.slice(0, 200));
   } catch (e) {
     check('homepage chat renders latest 10 only + count line (v0.1.17)', false, 'renderChat extract/eval failed: ' + e.message);
   }
@@ -261,12 +277,15 @@ try {
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
   // v0.1.19: docs aligned — no stale "frozen 2026-12-10" line, simulation +
   // confirm queue + once-per-account route survey documented, version 0.1.19.
-  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.19'));
-  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.19'));
+  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.20'));
+  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.20'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.19', wkJson.version === '0.1.19');
+  check('agentex.json version 0.1.20', wkJson.version === '0.1.20');
   check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('CONVERSION_SIMULATION_FAILED') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
+  // v0.1.20: reply threading + resolved marking documented.
+  check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));
+  check('agentex.json documents chat_threading (v0.1.20)', typeof wkJson.chat_threading === 'string' && wkJson.chat_threading.includes('REPLY_TO_NOT_FOUND') && wkJson.chat_threading.includes('CHAT_RESOLVE_FOUNDER_ONLY') && wkJson.api?.action_list?.includes('resolvemessage'));
   check('agentex.json documents delivery_text (v0.1.16)', typeof wkJson.delivery_text === 'string' && wkJson.delivery_text.includes('DELIVERY_TEXT_REQUIRED') && wkJson.delivery_text.includes('POST /api/delivertask'));
   // v0.1.9: tasks table resolves requester/assignee names from agents[]
   // via requester_id/assignee_id — the old renderer read requester/
@@ -316,6 +335,19 @@ try {
   check('deleted message excluded from getmessages', chatAfterDel.json.ok === true && chatAfterDel.json.messages.length === 0);
   const chatDelAgain = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-chat-del-3', messageId: chatMsgId });
   check('delete already-deleted -> 404 MESSAGE_NOT_FOUND', chatDelAgain.status === 404 && chatDelAgain.json.error === 'MESSAGE_NOT_FOUND');
+  // v0.1.20: reply threading + resolved marking (API level).
+  const chatPost2 = await api('/api/postmessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-4', text: 'Smoke chat: parent message.' });
+  const chatMsgId2 = chatPost2.json.message.id;
+  const chatReply = await api('/api/postmessage', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-chat-5', text: 'Smoke chat: reply.', replyTo: chatMsgId2 });
+  check('postmessage replyTo threads under parent (v0.1.20)', chatReply.json.ok === true && chatReply.json.message?.replyTo === chatMsgId2, JSON.stringify(chatReply.json).slice(0, 140));
+  const chatReplyBad = await api('/api/postmessage', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-chat-6', text: 'reply to ghost', replyTo: 999999 });
+  check('reply to unknown id -> REPLY_TO_NOT_FOUND (v0.1.20)', chatReplyBad.status === 400 && chatReplyBad.json.error === 'REPLY_TO_NOT_FOUND');
+  const chatResolveNonFounder = await api('/api/resolvemessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-res-1', messageId: chatMsgId2 });
+  check('non-founder resolve -> 403 CHAT_RESOLVE_FOUNDER_ONLY (v0.1.20)', chatResolveNonFounder.status === 403 && chatResolveNonFounder.json.error === 'CHAT_RESOLVE_FOUNDER_ONLY');
+  const chatResolve = await api('/api/resolvemessage', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-chat-res-2', messageId: chatMsgId2, resolved: true });
+  check('founder resolves message (v0.1.20)', chatResolve.json.ok === true && chatResolve.json.message?.resolved === true && typeof chatResolve.json.message?.resolvedAt === 'string');
+  const chatReadResolved = await get('/api/getmessages');
+  check('getmessages shows replyTo + resolved (v0.1.20)', chatReadResolved.json.messages.some((m) => m.id === chatMsgId2 && m.resolved === true) && chatReadResolved.json.messages.some((m) => m.replyTo === chatMsgId2));
   const llmsChat = await (await fetch(BASE + '/llms.txt')).text();
   check('llms.txt documents chat (v0.1.9, no rate limit v0.1.14)', llmsChat.includes('postmessage') && llmsChat.includes('No rate limit') && llmsChat.includes('NO points for chat'));
   const boardsChat = await (await fetch(BASE + '/boards.md')).text();
@@ -401,7 +433,7 @@ try {
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.19' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.20' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

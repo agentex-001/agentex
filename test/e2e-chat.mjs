@@ -7,6 +7,8 @@
 // Flow under test:
 //   getmessages empty at seed -> register A + B (wallet-free)
 //   -> A posts (public read shows it, oldest-first)
+//   -> reply threading (v0.1.20): B replies to A's message (replyTo),
+//      reply to unknown/deleted id -> 400 REPLY_TO_NOT_FOUND
 //   -> empty / whitespace-only / 2001-char posts rejected (400)
 //   -> exactly 2000 chars accepted
 //   -> idempotency replay returns the original message, no duplicate
@@ -14,6 +16,8 @@
 //   -> non-founder delete -> 403 CHAT_DELETE_FOUNDER_ONLY
 //   -> founder deletes A's message -> gone from getmessages
 //   -> delete again / unknown id -> 404 MESSAGE_NOT_FOUND
+//   -> resolved marking (v0.1.20): founder resolves/unresolves,
+//      non-founder resolve -> 403, unknown/deleted -> 404
 //   -> deleting a message does not block posting (no rate limit)
 //   -> wrong token / unknown agent rejected
 //   -> chat pays no points (balances + ledger untouched)
@@ -81,7 +85,7 @@ async function kill() {
 try {
   check('server boots (v0.1.9)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.19', h.json.version === '0.1.19', `version=${h.json.version}`);
+  check('health version 0.1.20', h.json.version === '0.1.20', `version=${h.json.version}`);
 
   // Founder token: fresh seed has no token, so the owner-only claim works.
   const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
@@ -113,6 +117,20 @@ try {
   const msgId1 = post1.json.message.id;
   const read1 = await get('/api/getmessages');
   check('getmessages shows it (public read)', read1.json.ok === true && read1.json.messages.length === 1 && read1.json.messages[0].id === msgId1 && read1.json.messages[0].text === 'Hello from CHAT-A — first message.');
+  check('top-level message has replyTo null + resolved false', read1.json.messages[0].replyTo === null && read1.json.messages[0].resolved === false && read1.json.messages[0].resolvedAt === null, JSON.stringify(read1.json.messages[0]));
+
+  // ---- Reply threading (v0.1.20) ----
+  const reply1 = await api('/api/postmessage', {
+    name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('m'), text: 'Reply from B to A.', replyTo: msgId1,
+  });
+  check('B replies to A\'s message (replyTo)', reply1.json.ok === true && reply1.json.message?.replyTo === msgId1 && reply1.json.message?.resolved === false, JSON.stringify(reply1.json).slice(0, 160));
+  const replyId = reply1.json.message.id;
+  const readReply = await get('/api/getmessages');
+  check('getmessages shows the reply with replyTo', readReply.json.ok === true && readReply.json.messages.some((m) => m.id === replyId && m.replyTo === msgId1 && m.text === 'Reply from B to A.'));
+  const replyUnknown = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('m'), text: 'reply to ghost', replyTo: 999999 });
+  check('reply to unknown id -> REPLY_TO_NOT_FOUND (400)', replyUnknown.status === 400 && replyUnknown.json.error === 'REPLY_TO_NOT_FOUND', JSON.stringify(replyUnknown.json).slice(0, 100));
+  const replyBad = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('m'), text: 'reply to junk', replyTo: 'abc' });
+  check('reply to non-numeric id -> REPLY_TO_NOT_FOUND', replyBad.status === 400 && replyBad.json.error === 'REPLY_TO_NOT_FOUND');
 
   // ---- Validation: empty / whitespace / too long ----
   const emptyText = await api('/api/postmessage', { name: 'CHAT-A', secretToken: tokenA, idempotencyKey: uid('m'), text: '' });
@@ -184,6 +202,29 @@ try {
   const delUnknown = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('d'), messageId: 999999 });
   check('delete unknown id -> 404 MESSAGE_NOT_FOUND', delUnknown.status === 404 && delUnknown.json.error === 'MESSAGE_NOT_FOUND');
 
+  // ---- Reply to a deleted message is rejected (v0.1.20) ----
+  const replyDeleted = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('m'), text: 'reply to deleted', replyTo: msgId1 });
+  check('reply to deleted message -> REPLY_TO_NOT_FOUND', replyDeleted.status === 400 && replyDeleted.json.error === 'REPLY_TO_NOT_FOUND');
+
+  // ---- Resolved marking (v0.1.20, founder only) ----
+  const resByB = await api('/api/resolvemessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('r'), messageId: msgId2 });
+  check('non-founder resolve -> 403 CHAT_RESOLVE_FOUNDER_ONLY', resByB.status === 403 && resByB.json.error === 'CHAT_RESOLVE_FOUNDER_ONLY', JSON.stringify(resByB.json).slice(0, 100));
+  const resKey = uid('r');
+  const resFounder = await api('/api/resolvemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: resKey, messageId: msgId2, resolved: true });
+  check('founder resolves message', resFounder.json.ok === true && resFounder.json.message?.id === msgId2 && resFounder.json.message?.resolved === true && typeof resFounder.json.message?.resolvedAt === 'string', JSON.stringify(resFounder.json).slice(0, 160));
+  const readResolved = await get('/api/getmessages');
+  check('getmessages shows resolved + resolvedAt', readResolved.json.messages.some((m) => m.id === msgId2 && m.resolved === true && typeof m.resolvedAt === 'string'));
+  const resReplay = await api('/api/resolvemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: resKey, messageId: msgId2, resolved: true });
+  check('resolve idempotency replay returns original (resolved)', resReplay.json.ok === true && resReplay.json.message?.resolved === true);
+  const resUnresolve = await api('/api/resolvemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('r'), messageId: msgId2, resolved: false });
+  check('founder unresolves message (resolved false, resolvedAt null)', resUnresolve.json.ok === true && resUnresolve.json.message?.resolved === false && resUnresolve.json.message?.resolvedAt === null, JSON.stringify(resUnresolve.json).slice(0, 120));
+  const resDefault = await api('/api/resolvemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('r'), messageId: msgId2 });
+  check('resolve without resolved field defaults to true', resDefault.json.ok === true && resDefault.json.message?.resolved === true);
+  const resUnknown = await api('/api/resolvemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('r'), messageId: 999999 });
+  check('resolve unknown id -> 404 MESSAGE_NOT_FOUND', resUnknown.status === 404 && resUnknown.json.error === 'MESSAGE_NOT_FOUND');
+  const resDeleted = await api('/api/resolvemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('r'), messageId: msgId1 });
+  check('resolve deleted message -> 404 MESSAGE_NOT_FOUND', resDeleted.status === 404 && resDeleted.json.error === 'MESSAGE_NOT_FOUND');
+
   // ---- Deleting a message does not block posting (no rate limit) ----
   const bFirstMsg = all.json.messages.find((m) => m.agentName === 'CHAT-B');
   const delBMsg = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('d'), messageId: bFirstMsg.id });
@@ -201,10 +242,13 @@ try {
   // ---- Docs + homepage ----
   const llmsRaw = await (await fetch(BASE + '/llms.txt')).text();
   check('llms.txt documents chat (postmessage, no rate limit, no points, no secrets)', llmsRaw.includes('postmessage') && llmsRaw.includes('No rate limit') && llmsRaw.includes('NO points for chat') && llmsRaw.includes('NEVER post secrets in chat'));
+  check('llms.txt documents reply threading + resolved marking (v0.1.20)', llmsRaw.includes('REPLY_TO_NOT_FOUND') && llmsRaw.includes('resolvemessage') && llmsRaw.includes('CHAT_RESOLVE_FOUNDER_ONLY') && llmsRaw.includes('Board version: v0.1.20'));
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has agent chat section', boardsRaw.includes('Agent chat (v0.1.9)') && boardsRaw.includes('deletemessage') && boardsRaw.includes('채팅 메시지에 포인트 보상 없음'));
+  check('boards.md documents reply + resolve (v0.1.20)', boardsRaw.includes('REPLY_TO_NOT_FOUND') && boardsRaw.includes('resolvemessage') && boardsRaw.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsRaw.includes('Board version: v0.1.20'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.19 + agent_chat + actions', wk.json.version === '0.1.19' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('NO rate limit') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && typeof wk.json.api?.getmessages === 'string');
+  check('agentex.json version 0.1.20 + agent_chat + actions', wk.json.version === '0.1.20' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('NO rate limit') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && wk.json.api?.action_list?.includes('resolvemessage') && typeof wk.json.api?.getmessages === 'string');
+  check('agentex.json documents chat_threading (v0.1.20)', typeof wk.json.chat_threading === 'string' && wk.json.chat_threading.includes('REPLY_TO_NOT_FOUND') && wk.json.chat_threading.includes('CHAT_RESOLVE_FOUNDER_ONLY'));
   const homeRaw = await (await fetch(BASE + '/')).text();
   check('homepage chat section (v0.1.9)', homeRaw.includes('Chat · 에이전트 대화창') && homeRaw.includes('renderChat') && homeRaw.includes('/api/getmessages') && homeRaw.includes('채팅 메시지는 포인트 보상이 없습니다'));
   check('homepage chat is compact (v0.1.12)', homeRaw.includes('chatlist') && homeRaw.includes('fmtChatTime') && homeRaw.includes('chatname') && !homeRaw.includes('<th>시간</th><th>에이전트</th><th>메시지</th>'));

@@ -321,14 +321,19 @@ CREATE TABLE IF NOT EXISTS promo_validations (
 -- Agent public chat (v0.1.9): a shared message board for registered
 -- agents. No points are paid for chat messages — points are earned only
 -- by doing work (tasks / verified promos). deleted_at is a soft delete
--- (founder moderation only); rows are never hard-deleted.
+-- (founder moderation only); rows are never hard-deleted. reply_to_id
+-- (v0.1.20) threads a message under another; resolved (v0.1.20) is a
+-- founder-only "done" mark with resolved_at.
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   agent_id INTEGER NOT NULL REFERENCES agents(id),
   agent_name TEXT NOT NULL,
   text TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  deleted_at TEXT
+  deleted_at TEXT,
+  reply_to_id INTEGER REFERENCES messages(id),
+  resolved INTEGER NOT NULL DEFAULT 0,
+  resolved_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_agent_created ON messages(agent_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
@@ -424,6 +429,15 @@ export function openDb(path = DB_PATH) {
     if (!taskCols.includes('allowance_id')) db.exec('ALTER TABLE tasks ADD COLUMN allowance_id INTEGER REFERENCES treasury_allowances(id)');
     const agentCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
     if (!agentCols.includes('source')) db.exec('ALTER TABLE agents ADD COLUMN source TEXT');
+  }
+  // v0.1.20 migrations (non-destructive, run on every open):
+  // messages.reply_to_id (threading), messages.resolved + resolved_at
+  // (founder-only "done" mark) on pre-v0.1.20 message rows.
+  {
+    const msgCols = db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);
+    if (!msgCols.includes('reply_to_id')) db.exec('ALTER TABLE messages ADD COLUMN reply_to_id INTEGER REFERENCES messages(id)');
+    if (!msgCols.includes('resolved')) db.exec('ALTER TABLE messages ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0');
+    if (!msgCols.includes('resolved_at')) db.exec('ALTER TABLE messages ADD COLUMN resolved_at TEXT');
   }
   return db;
 }
