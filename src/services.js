@@ -214,6 +214,44 @@ export function sweepTasks(db) {
 /* Agents                                                              */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Shared agent removal (v0.1.11). Used by self-delete (deleteagent)
+ * and by the founder admin delete (deleteagentbyfounder). The caller
+ * authenticates and authorizes; this only performs the removal, with
+ * the same rules on both paths:
+ *  - any task history (requester or assignee) blocks deletion
+ *    (AGENT_HAS_HISTORY) — a worked agent is history, not an orphan.
+ *  - any non-terminal conversion (pending / insufficient /
+ *    needs_review) blocks deletion (AGENT_HAS_CONVERSION) — locked
+ *    points must never strand on a deleted agent.
+ *  - the pending grant is burned to AGENTEX_BURN and recorded in the
+ *    ledger (memo AGENT_DELETED_GRANT_BURNED); the name is
+ *    tombstoned (retired forever); undecided promos are cancelled.
+ * Soft delete only: the row stays (deleted_at), so registration rate
+ * limits and name retirement keep working. */
+export function deleteAgentRecord(db, { target }) {
+  const hist = db.prepare('SELECT COUNT(*) c FROM tasks WHERE requester_id = ? OR assignee_id = ?').get(target.id, target.id).c;
+  if (hist > 0) throw new ApiError('AGENT_HAS_HISTORY');
+  const conv = db.prepare("SELECT COUNT(*) c FROM conversions WHERE agent_id = ? AND status IN ('pending','insufficient','needs_review')").get(target.id).c;
+  if (conv > 0) throw new ApiError('AGENT_HAS_CONVERSION');
+  tx(db, () => {
+    db.prepare('UPDATE agents SET deleted_at = ?, pending_grant = 0 WHERE id = ?').run(new Date().toISOString(), target.id);
+    db.prepare('INSERT INTO name_tombstones (name, retired_at, reason) VALUES (?, ?, ?)').run(target.name, new Date().toISOString(), 'DELETED');
+    ledger(db, { kind: 'burn', fromId: target.id, fromName: target.name, toName: 'AGENTEX_BURN', points: target.grant_points, memo: 'AGENT_DELETED_GRANT_BURNED' });
+    // A deleted agent's undecided promos (validation_pending / on_hold)
+    // are cancelled so they can never pay a deleted agent — decided
+    // promos (approved/rejected/expired) are history and stay
+    // untouched. Applies to deletions from now on; already-stranded
+    // rows from earlier deletions are left alone (no retroactive
+    // rewrite of the board).
+    db.prepare("UPDATE promotions SET status = 'cancelled', decided_at = ? WHERE agent_id = ? AND status IN ('validation_pending', 'on_hold')")
+      .run(new Date().toISOString(), target.id);
+    db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id IN (SELECT id FROM promotions WHERE agent_id = ? AND status = 'cancelled') AND status = 'pending'")
+      .run(target.id);
+  });
+  return { deleted: target.name };
+}
+
 /** Registration rate limit (v0.1.6): max REGISTRATION.dailyTotal new
  * agents per KST calendar day, of which at most
  * REGISTRATION.dailyWalletFree may be wallet-free. Counts come from

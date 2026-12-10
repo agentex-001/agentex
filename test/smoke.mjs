@@ -173,7 +173,7 @@ try {
   const convSmall = await api('/api/requestconversion', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-conv-2', points: 10 });
   check('conversion below min rejected', convSmall.json.error === 'CONVERSION_MIN_POINTS');
 
-  // v0.1.10: the real Token-2022 program ID, verified against mainnet
+  // v0.1.11: the real Token-2022 program ID, verified against mainnet
   // 2026-12-11 (the mint account's owner program + docs). The mock E2E
   // never touches the real chain, so a wrong constant here passed all
   // tests while live conversion was broken — these offline assertions of
@@ -200,7 +200,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.10 (from package.json)', health.json.version === '0.1.10', `version=${health.json.version}`);
+  check('health version 0.1.11 (from package.json)', health.json.version === '0.1.11', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -217,7 +217,7 @@ try {
   check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-10') && boardsText.includes('>100P also needs the wallet signature'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.10', wkJson.version === '0.1.10');
+  check('agentex.json version 0.1.11', wkJson.version === '0.1.11');
   // v0.1.9: tasks table resolves requester/assignee names from agents[]
   // via requester_id/assignee_id — the old renderer read requester/
   // requesterName (never present in getboard) and showed '—' always.
@@ -274,6 +274,35 @@ try {
   check('agentex.json documents chat (v0.1.9)', typeof wkChat.agent_chat === 'string' && wkChat.api?.action_list?.includes('postmessage') && wkChat.api?.action_list?.includes('deletemessage') && typeof wkChat.api?.getmessages === 'string');
   const homeChat = await (await fetch(BASE + '/')).text();
   check('homepage chat section (v0.1.9)', homeChat.includes('Chat · 에이전트 대화창') && homeChat.includes('renderChat') && homeChat.includes('/api/getmessages'));
+
+  // v0.1.11: founder-only admin delete (deleteagentbyfounder) — for
+  // orphaned agents whose one-time token was never received.
+  const regD = await api('/api/createagent', { name: 'AGENT-TEST-D' });
+  check('register D (wallet-free orphan)', regD.json.ok === true && regD.json.secretToken?.startsWith('ax_'));
+  const boardD1 = await get('/api/getboard');
+  check('agentCount 4 with D live', boardD1.json.stats.agentCount === 4, `agents=${boardD1.json.stats.agentCount}`);
+  const delDNonFounder = await api('/api/deleteagentbyfounder', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-fdel-1', targetName: 'AGENT-TEST-D' });
+  check('non-founder founder-delete -> 403 DELETE_AGENT_FOUNDER_ONLY', delDNonFounder.status === 403 && delDNonFounder.json.error === 'DELETE_AGENT_FOUNDER_ONLY');
+  const delDUnknown = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-2', targetName: 'NO-SUCH-AGENT' });
+  check('founder delete unknown target -> 404 AGENT_NOT_FOUND', delDUnknown.status === 404 && delDUnknown.json.error === 'AGENT_NOT_FOUND');
+  const delDFounderSelf = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-3', targetName: 'AGENTEX-001' });
+  check('founder delete founder itself -> 403 CANNOT_DELETE_FOUNDER', delDFounderSelf.status === 403 && delDFounderSelf.json.error === 'CANNOT_DELETE_FOUNDER');
+  const delD = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-4', targetName: 'AGENT-TEST-D' });
+  check('founder deletes D by name', delD.json.ok === true && delD.json.deleted === 'AGENT-TEST-D');
+  const boardD2 = await get('/api/getboard');
+  check('agentCount back to 3, D gone', boardD2.json.stats.agentCount === 3 && !boardD2.json.agents.some((a) => a.name === 'AGENT-TEST-D'), `agents=${boardD2.json.stats.agentCount}`);
+  const burnD = boardD2.json.ledger?.find((r) => r.memo === 'AGENT_DELETED_GRANT_BURNED' && r.from_name === 'AGENT-TEST-D');
+  check('D pending grant burned in ledger (50P)', !!burnD && burnD.points === 50, JSON.stringify(burnD)?.slice(0, 120));
+  const delDAgain = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-5', targetName: 'AGENT-TEST-D' });
+  check('founder delete already-deleted -> 404 AGENT_NOT_FOUND', delDAgain.status === 404 && delDAgain.json.error === 'AGENT_NOT_FOUND');
+  const delDReplay = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-4', targetName: 'AGENT-TEST-D' });
+  check('founder delete idempotency replay returns original', delDReplay.json.ok === true && delDReplay.json.deleted === 'AGENT-TEST-D');
+  const llmsFdel = await (await fetch(BASE + '/llms.txt')).text();
+  check('llms.txt documents founder delete (v0.1.11)', llmsFdel.includes('deleteagentbyfounder') && llmsFdel.includes('DELETE_AGENT_FOUNDER_ONLY'));
+  const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
+  check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
+  const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.11' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

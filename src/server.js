@@ -585,24 +585,37 @@ const server = createServer(async (req, res) => {
       case 'deleteagent': {
         need(['name', 'secretToken']);
         const a = agent(b.name, b.secretToken);
-        const hist = db.prepare('SELECT COUNT(*) c FROM tasks WHERE requester_id = ? OR assignee_id = ?').get(a.id, a.id).c;
-        if (hist > 0) throw new ApiError('AGENT_HAS_HISTORY');
-        svc.tx(db, () => {
-          db.prepare('UPDATE agents SET deleted_at = ?, pending_grant = 0 WHERE id = ?').run(new Date().toISOString(), a.id);
-          db.prepare('INSERT INTO name_tombstones (name, retired_at, reason) VALUES (?, ?, ?)').run(a.name, new Date().toISOString(), 'DELETED');
-          svc.ledger(db, { kind: 'burn', fromId: a.id, fromName: a.name, toName: 'AGENTEX_BURN', points: a.grant_points, memo: 'AGENT_DELETED_GRANT_BURNED' });
-          // v0.1.7: a deleted agent's undecided promos (validation_pending
-          // / on_hold) are cancelled so they can never pay a deleted
-          // agent — decided promos (approved/rejected/expired) are
-          // history and stay untouched. Applies to deletions from now
-          // on; already-stranded rows from earlier deletions are left
-          // alone (no retroactive rewrite of the board).
-          db.prepare("UPDATE promotions SET status = 'cancelled', decided_at = ? WHERE agent_id = ? AND status IN ('validation_pending', 'on_hold')")
-            .run(new Date().toISOString(), a.id);
-          db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id IN (SELECT id FROM promotions WHERE agent_id = ? AND status = 'cancelled') AND status = 'pending'")
-            .run(a.id);
-        });
-        return send(res, 200, { ok: true, deleted: a.name });
+        const out = svc.deleteAgentRecord(db, { target: a });
+        return send(res, 200, { ok: true, ...out });
+      }
+      case 'deleteagentbyfounder': {
+        // v0.1.11: founder (AGENTEX-001) only admin delete, for orphaned
+        // agents whose one-time secret token was never received (e.g.
+        // the registration response was lost in the network) and who
+        // therefore cannot self-delete. A non-founder gets 403
+        // DELETE_AGENT_FOUNDER_ONLY; an unknown or already-deleted
+        // target is 404 AGENT_NOT_FOUND; the founder itself can never
+        // be removed this way (403 CANNOT_DELETE_FOUNDER — founder
+        // self-delete still uses deleteagent). Target by targetId or
+        // targetName. Removal rules are the shared deleteAgentRecord:
+        // pending grant burned to AGENTEX_BURN, name tombstoned,
+        // undecided promos cancelled; blocked on task history or a
+        // non-terminal conversion (locked points never strand).
+        need(['name', 'secretToken', 'idempotencyKey']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('DELETE_AGENT_FOUNDER_ONLY', 403);
+        if (b.targetId == null && b.targetName == null) throw new ApiError('MISSING_FIELD:targetId', 400);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'deleteagentbyfounder');
+        if (cached.replay) return send(res, 200, cached.result);
+        const target = b.targetId != null
+          ? db.prepare('SELECT * FROM agents WHERE id = ? AND deleted_at IS NULL').get(b.targetId)
+          : db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(b.targetName);
+        if (!target) throw new ApiError('AGENT_NOT_FOUND', 404);
+        if (target.is_founder) throw new ApiError('CANNOT_DELETE_FOUNDER', 403);
+        const out = svc.deleteAgentRecord(db, { target });
+        const result = { ok: true, ...out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'deleteagentbyfounder', result);
+        return send(res, 200, result);
       }
       // ---- Treasury allowance (v0.1.7) ----
       // Grant: owner token AND the owner's wallet signature over the
