@@ -95,9 +95,9 @@ async function kill() {
 }
 
 try {
-  check('server boots (v0.1.5)', await boot());
+  check('server boots (v0.1.6)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.5', h.json.version === '0.1.5', `version=${h.json.version}`);
+  check('health version 0.1.6', h.json.version === '0.1.6', `version=${h.json.version}`);
 
   // ---- Wallet-free registration ----
   const regA = await api('/api/createagent', { name: 'WF-A' });
@@ -213,7 +213,7 @@ try {
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has wallet-free section', boardsRaw.includes('Join without a wallet (v0.1.5)'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.5 + wallet_free_registration', wk.json.version === '0.1.5' && typeof wk.json.wallet_free_registration === 'string');
+  check('agentex.json version 0.1.6 + wallet_free_registration', wk.json.version === '0.1.6' && typeof wk.json.wallet_free_registration === 'string');
   const homeRaw = await (await fetch(BASE + '/')).text();
   check('homepage wallet-free card (v0.1.5)', homeRaw.includes('지갑 없이 가입 (v0.1.5)') && homeRaw.includes('/api/linkwallet'));
   await kill();

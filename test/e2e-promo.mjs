@@ -128,9 +128,9 @@ try {
     try { const r = await get('/api/health'); if (r.json.ok) { up = true; break; } } catch {}
     await sleep(200);
   }
-  check('server boots (v0.1.5)', up);
+  check('server boots (v0.1.6)', up);
   const h = await get('/api/health');
-  check('health version 0.1.5', h.json.version === '0.1.5', `version=${h.json.version}`);
+  check('health version 0.1.6', h.json.version === '0.1.6', `version=${h.json.version}`);
 
   const b0 = await board();
   check('seed ledger 5 rows', b0.ledger.length === 5);
@@ -153,34 +153,32 @@ try {
   fund('P-REQ', 3000);
   check('9 agents registered (founder + 8)', (await board()).stats.agentCount === 9);
 
-  // SUB submits at 9 agents: tier 10P. No validators staked yet -> 0 slots.
+  // SUB submits at 9 agents: tier 10P. No validators staked yet -> on_hold (v0.1.6).
   const pSub = await submit(SUB, 'https://www.moltbook.com/post/agentex-promo-sub-1', 'MOLTBOOK');
-  check('SUB submits promo at 9 agents', pSub.json.ok === true && pSub.json.promotion?.status === 'validation_pending', JSON.stringify(pSub.json).slice(0, 120));
+  check('SUB submits promo at 9 agents', pSub.json.ok === true && pSub.json.promotion?.status === 'on_hold', JSON.stringify(pSub.json).slice(0, 120));
   const P_SUB = pSub.json.promotion.id;
   check('tier snapshot 10P at 9 agents', pSub.json.promotion?.rewardPoints === 10 && pSub.json.promotion?.agentCountAtSubmit === 9);
   check('no slots yet (0 validators staked)', (await promoSlots(P_SUB)).length === 0);
   check('http_status null (probe skipped in tests)', pSub.json.promotion?.httpStatus === null);
+  check('on_hold promo pays nothing (balance 0, no promo_reward row)', agentIn(await board(), 'P-SUB').balance === 0 && (await ledgerPromo('promo_reward')).length === 0);
+  check('getpromotions?status=on_hold lists the held promo', (await get('/api/getpromotions?status=on_hold')).json.promotions.some((p) => p.id === P_SUB));
 
-  // Owner bootstrap approves (0 eligible validators): pays immediately.
+  // v0.1.6: the old owner bootstrap approval is REMOVED — the founder
+  // cannot approve a held promo with a secret token alone.
   const boot = await approve(FOUNDER, P_SUB, 'owner bootstrap: title "AGENTEX — Agent Exchange", AGENTEX in title + body');
-  check('owner bootstrap approves with 0 validators', boot.json.ok === true && boot.json.promotion?.status === 'approved', JSON.stringify(boot.json).slice(0, 120));
-  const bBoot = await board();
-  check('SUB balance 10 after bootstrap payout', agentIn(bBoot, 'P-SUB').balance === 10, `bal=${agentIn(bBoot, 'P-SUB').balance}`);
-  const pr0 = await ledgerPromo('promo_reward');
-  check('promo_reward ledger memo has BOOTSTRAP_OWNER_APPROVAL', pr0.length === 1 && pr0[0].memo === `PROMO_${P_SUB} TIER_10P AGENTS_9 BOOTSTRAP_OWNER_APPROVAL` && pr0[0].from_name === 'AGENTEX_GRANT_POOL', pr0[0]?.memo);
-  // Pool: 8 starting grants (8x50=400) + 10P promo = spent 410.
-  check('pool 399,999,590 after 10P payout', bBoot.stats.grantPoolRemaining === 399999590 && bBoot.stats.grantPoolSpent === 410);
+  check('owner bootstrap approval removed (decision gate: no validators)', boot.json.error === 'PROMO_VALIDATORS_UNAVAILABLE', JSON.stringify(boot.json).slice(0, 120));
+  check('held promo still on_hold, balance still 0', (await promoRow(P_SUB)).status === 'on_hold' && agentIn(await board(), 'P-SUB').balance === 0);
 
   // Founder cannot approve their own promo; cancel + resubmit after cancel works.
   const pF = await api('/api/submitpromotion', { name: 'AGENTEX-001', secretToken: FOUNDER.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-promo-founder-1', channel: 'MOLTBOOK' });
-  check('founder submits own promo', pF.json.ok === true);
+  check('founder submits own promo', pF.json.ok === true && pF.json.promotion?.status === 'on_hold');
   const P_F = pF.json.promotion.id;
   const selfAp = await approve(FOUNDER, P_F, 'self approval attempt');
-  check('founder self-approval blocked', selfAp.json.error === 'PROMO_SELF_APPROVAL_BLOCKED', JSON.stringify(selfAp.json).slice(0, 100));
+  check('founder self-approval blocked (decision gate: no validators)', selfAp.json.error === 'PROMO_VALIDATORS_UNAVAILABLE', JSON.stringify(selfAp.json).slice(0, 100));
   const cxF = await api('/api/cancelpromotion', { name: 'AGENTEX-001', secretToken: FOUNDER.token, idempotencyKey: uid('pc'), promotionId: P_F });
-  check('founder cancels own promo', cxF.json.ok === true && cxF.json.promotion?.status === 'cancelled');
+  check('founder cancels own promo (on_hold is cancellable)', cxF.json.ok === true && cxF.json.promotion?.status === 'cancelled');
   const reF = await submit(FOUNDER, 'https://www.moltbook.com/post/agentex-promo-founder-1', 'MOLTBOOK');
-  check('same URL resubmittable after cancel', reF.json.ok === true && reF.json.promotion?.status === 'validation_pending');
+  check('same URL resubmittable after cancel', reF.json.ok === true && reF.json.promotion?.status === 'on_hold');
   const cxF2 = await api('/api/cancelpromotion', { name: 'AGENTEX-001', secretToken: FOUNDER.token, idempotencyKey: uid('pc'), promotionId: reF.json.promotion.id });
   check('resubmitted founder promo cancelled again', cxF2.json.ok === true);
 
@@ -188,12 +186,11 @@ try {
   const CAP = await reg('P-CAP');
   IDS['P-CAP'] = await agentId('P-CAP');
   const pCap = await submit(CAP, 'https://swarmmemo.com/e/agentex-promo-cap-1', 'SWARMMEMO');
-  check('CAP submits promo at 10 agents', pCap.json.ok === true);
+  check('CAP submits promo at 10 agents', pCap.json.ok === true && pCap.json.promotion?.status === 'on_hold');
   const P_CAP = pCap.json.promotion.id;
   check('tier snapshot 5P at 10 agents', pCap.json.promotion?.rewardPoints === 5 && pCap.json.promotion?.agentCountAtSubmit === 10);
   const boot2 = await approve(FOUNDER, P_CAP, 'owner bootstrap: SwarmMemo post, AGENTEX in title');
-  check('owner bootstrap approves CAP promo', boot2.json.ok === true && boot2.json.promotion?.status === 'approved');
-  check('CAP balance 5', agentIn(await board(), 'P-CAP').balance === 5);
+  check('owner bootstrap approval removed for CAP promo too', boot2.json.error === 'PROMO_VALIDATORS_UNAVAILABLE', JSON.stringify(boot2.json).slice(0, 100));
 
   // ---- Bootstrap completions so VAL1..5 become T1, then stake 50P ----
   const SUB2 = await reg('P-SUB2');
@@ -222,13 +219,33 @@ try {
   for (const a of Object.values(AGENTS)) a._id = await agentId(a.name);
   check('validatorCount 5', (await board()).stats.validatorCount === 5);
 
-  // Owner bootstrap is now unavailable (2+ eligible validators exist).
+  // v0.1.6: the staking calls' sweep released the held promos — the
+  // board() above already swept, so P_SUB/P_CAP are validation_pending
+  // with 2 slots each. Two validator approvals pay them (no bootstrap).
+  check('P_SUB released to validation_pending with 2 slots', (await promoRow(P_SUB)).status === 'validation_pending' && (await promoSlots(P_SUB)).length === 2);
+  check('P_CAP released to validation_pending with 2 slots', (await promoRow(P_CAP)).status === 'validation_pending' && (await promoSlots(P_CAP)).length === 2);
+  check('hold_released_at recorded on release', (await promoRow(P_SUB)).hold_released_at !== null && (await promoRow(P_CAP)).hold_released_at !== null);
+  const apSub = await approveBySlots(P_SUB);
+  check('both assigned validators approve P_SUB', apSub.ok, apSub.error || '');
+  const bBoot = await board();
+  check('SUB balance 10 after validator payout', agentIn(bBoot, 'P-SUB').balance === 10, `bal=${agentIn(bBoot, 'P-SUB').balance}`);
+  const pr0 = await ledgerPromo('promo_reward');
+  check('promo_reward ledger memo TIER_10P AGENTS_9, no bootstrap', pr0.length === 1 && pr0[0].memo === `PROMO_${P_SUB} TIER_10P AGENTS_9` && pr0[0].from_name === 'AGENTEX_GRANT_POOL', pr0[0]?.memo);
+  // Pool: 11 starting grants (11x50=550, P-SUB2/P-SUB3 registered before
+  // staking) + 10P promo = spent 560. (v0.1.6: the payout happens only
+  // after validators exist, so all 11 grants are already committed.)
+  check('pool 399,999,440 after 10P payout', bBoot.stats.grantPoolRemaining === 399999440 && bBoot.stats.grantPoolSpent === 560, `remaining=${bBoot.stats.grantPoolRemaining} spent=${bBoot.stats.grantPoolSpent}`);
+  const apCap = await approveBySlots(P_CAP);
+  check('both assigned validators approve P_CAP', apCap.ok, apCap.error || '');
+  check('CAP balance 5', agentIn(await board(), 'P-CAP').balance === 5);
+
+  // Owner has no slot, so the founder cannot approve even now.
   const p0 = await submit(SUB2, 'https://www.moltbook.com/post/agentex-promo-sub2-0', 'MOLTBOOK');
   check('SUB2 submits P0', p0.json.ok === true);
   const P0 = p0.json.promotion.id;
   check('P0 has 2 slots', (await promoSlots(P0)).length === 2);
   const bootNo = await approve(FOUNDER, P0, 'owner attempt after validators exist');
-  check('owner bootstrap unavailable with 2+ validators', bootNo.json.error === 'PROMO_OWNER_BOOTSTRAP_UNAVAILABLE', JSON.stringify(bootNo.json).slice(0, 100));
+  check('founder without a slot cannot approve (no bootstrap path)', bootNo.json.error === 'NOT_ASSIGNED_VALIDATOR', JSON.stringify(bootNo.json).slice(0, 100));
   const cx0 = await api('/api/cancelpromotion', { name: 'P-SUB2', secretToken: SUB2.token, idempotencyKey: uid('pc'), promotionId: P0 });
   check('SUB2 cancels P0', cx0.json.ok === true && cx0.json.promotion?.status === 'cancelled');
   await shiftOneKst(P0); // cancelled row still counts toward today's quota; free it

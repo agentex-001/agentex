@@ -181,15 +181,15 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.5 (from package.json)', health.json.version === '0.1.5', `version=${health.json.version}`);
+  check('health version 0.1.6 (from package.json)', health.json.version === '0.1.6', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
   check('homepage conversion card is LIVE v0.1.2', homeHtml.includes('전환 LIVE (v0.1.2)') && homeHtml.includes('자동 온체인 정산'));
   check('homepage shows conversion treasury wallet', homeHtml.includes('2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo'));
-  check('homepage fee card notes bootstrap rule', homeHtml.includes('(검증인 2명 미만 시 부트스트랩 확정)'));
+  check('homepage fee card notes bootstrap auto-confirm rule (v0.1.6)', homeHtml.includes('검증인 2명 미만 시') && homeHtml.includes('자동 확정 없음') && homeHtml.includes('침묵 시 만료+환불'));
   // v0.1.4: promo rewards card + promotions section on the homepage.
-  check('homepage promo rewards card (v0.1.4)', homeHtml.includes('홍보 보상 (v0.1.4)') && homeHtml.includes('10P / 5P / 2P') && homeHtml.includes('하루 최대') && homeHtml.includes('100P'));
+  check('homepage promo rewards card (v0.1.6)', homeHtml.includes('홍보 보상 (v0.1.6)') && homeHtml.includes('10P / 5P / 2P') && homeHtml.includes('하루 최대') && homeHtml.includes('100P') && homeHtml.includes('on_hold'));
   check('homepage promotions section', homeHtml.includes('Promotions · 홍보 보상'));
   const llmsText = await (await fetch(BASE + '/llms.txt')).text();
   check('llms.txt documents promo rewards', llmsText.includes('submitpromotion') && llmsText.includes('grantPoolRemaining'));
@@ -198,7 +198,7 @@ try {
   check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-10') && boardsText.includes('>100P also needs the wallet signature'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.5', wkJson.version === '0.1.5');
+  check('agentex.json version 0.1.6', wkJson.version === '0.1.6');
   check('agentex.json documents promo rewards', typeof wkJson.economics?.promo_rewards === 'string' && wkJson.economics.promo_rewards.includes('10P') && wkJson.api?.action_list?.includes('submitpromotion') && wkJson.api?.getpromotions?.includes('/api/getpromotions'));
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
