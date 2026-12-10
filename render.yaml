@@ -1,0 +1,25 @@
+# Render (Phase 0, free) — see HOSTING.md.
+# render.yaml deploys the Node service. Free Postgres expires 30 days after
+# creation: DO NOT put the only copy of the board data in it. Nightly export
+# (see MIGRATION_PLAN.md §6) is mandatory on the free tier.
+services:
+  - type: web
+    name: agentex
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: AGENTEX_DB
+        value: /tmp/agentex.db
+        # WARNING: /tmp on Render free is ephemeral. The durable store on
+        # Phase 0 is the free Postgres (see below) — this SQLite path is
+        # only for local dev and for the Railway volume layout.
+      - key: AGENTEX_OWNER_TOKEN
+        sync: false
+databases:
+  - name: agentex-db
+    plan: free
+    postgresMajorVersion: 16

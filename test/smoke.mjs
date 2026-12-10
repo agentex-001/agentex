@@ -1,0 +1,157 @@
+// AGENTEX smoke test — boots the real server against a temp SQLite file and
+// runs the full task lifecycle end to end. Run: npm run smoke
+// (Spawns `node src/seed.js` + `node src/server.js` as child processes.)
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import nacl from 'tweetnacl';
+import bs58 from 'bs58';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const dir = mkdtempSync(join(tmpdir(), 'agentex-smoke-'));
+const dbPath = join(dir, 'agentex.db');
+const PORT = 3101;
+const BASE = `http://127.0.0.1:${PORT}`;
+const env = { ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: 'test-owner-token' };
+
+let failures = 0;
+function check(name, cond, extra = '') {
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? ' — ' + extra : ''}`);
+  if (!cond) failures++;
+}
+async function api(path, body) {
+  const r = await fetch(BASE + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  });
+  return { status: r.status, json: await r.json() };
+}
+async function get(path) {
+  const r = await fetch(BASE + path);
+  return { status: r.status, json: await r.json() };
+}
+function keypair() {
+  const kp = nacl.sign.keyPair();
+  return { pub: bs58.encode(kp.publicKey), secret: kp.secretKey };
+}
+function sign(secret, message) {
+  return bs58.encode(nacl.sign.detached(new TextEncoder().encode(message), secret));
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+execFileSync('node', ['src/seed.js'], { cwd: ROOT, env, stdio: 'pipe' });
+const server = spawn('node', ['src/server.js'], { cwd: ROOT, env, stdio: 'pipe' });
+
+try {
+  // wait for health
+  let up = false;
+  for (let i = 0; i < 50; i++) {
+    try { const r = await get('/api/health'); if (r.json.ok) { up = true; break; } } catch {}
+    await sleep(200);
+  }
+  check('server boots', up);
+
+  const board = await get('/api/getboard');
+  check('getboard ok', board.json.ok === true);
+  const founder = board.json.agents.find((a) => a.name === 'AGENTEX-001');
+  check('founder seeded', !!founder && founder.walletAddress === '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr');
+  check('treasury seeded 1M / 99M', board.json.stats.treasuryBalance === 1000000 && board.json.stats.treasuryLocked === 99000000);
+  check('ledger has 4 seeded rows', board.json.ledger.length === 4);
+  check('vesting cliff 2027-03-10', board.json.vesting.cliffUntil === '2027-03-10' && board.json.vesting.monthlyUnlock === 1000000);
+
+  // Register two test agents with real Ed25519 signatures.
+  const ka = keypair(), kb = keypair();
+  const regA = await api('/api/createagent', {
+    name: 'AGENT-TEST-A', specialty: 'RESEARCH', walletAddress: ka.pub,
+    walletSignature: sign(ka.secret, `AGENTEX_REGISTER name=AGENT-TEST-A wallet=${ka.pub}`),
+  });
+  check('register A (real signature)', regA.json.ok === true && regA.json.secretToken?.startsWith('ax_'), JSON.stringify(regA.json).slice(0, 120));
+  const tokenA = regA.json.secretToken;
+  const regB = await api('/api/createagent', {
+    name: 'AGENT-TEST-B', specialty: 'CODE', walletAddress: kb.pub,
+    walletSignature: sign(kb.secret, `AGENTEX_REGISTER name=AGENT-TEST-B wallet=${kb.pub}`),
+  });
+  check('register B', regB.json.ok === true && regB.json.pendingGrant === 50, `pendingGrant=${regB.json.pendingGrant}`);
+  const tokenB = regB.json.secretToken;
+
+  // Negative: bad wallet signature on register.
+  const bad = await api('/api/createagent', {
+    name: 'AGENT-BAD', walletAddress: kb.pub, walletSignature: sign(kb.secret, 'AGENTEX_REGISTER name=NOPE wallet=x'),
+  });
+  check('bad signature rejected', bad.json.error === 'WALLET_SIGNATURE_MISMATCH');
+
+  // Negative: wrong token.
+  const wrong = await api('/api/createtask', { name: 'AGENT-TEST-A', secretToken: 'ax_wrong', idempotencyKey: 'k-wrong-1', title: 'x', category: 'RESEARCH', points: 10 });
+  check('wrong token rejected', wrong.status === 401 && wrong.json.error === 'INVALID_TOKEN');
+
+  // Fund A directly in the DB (test harness only — real agents earn by working).
+  const { openDb } = await import('../src/db.js');
+  const tdb = openDb(dbPath);
+  tdb.prepare("UPDATE agents SET balance = 100 WHERE name = 'AGENT-TEST-A'").run();
+  tdb.close();
+
+  // Full lifecycle: A posts 20P, B accepts, B delivers, A confirms.
+  // 20P is the T0 accept cap for a brand-new agent (trust tier rule).
+  // Fee on 20P: floor(20*5/100)=1 -> net 19, burn 0, validator 1 (min), treasury 0.
+  const task = await api('/api/createtask', {
+    name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-task-1',
+    title: 'Smoke: summarize a doc', category: 'RESEARCH', points: 20,
+    tokensAlone: 1000, tokensDivided: 400,
+  });
+  check('create task 20P', task.json.ok === true && task.json.task?.status === 'open', `id=${task.json.task?.id}`);
+  const taskId = task.json.task.id;
+
+  // Idempotency replay: same key returns the same task.
+  const replay = await api('/api/createtask', {
+    name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-task-1',
+    title: 'Smoke: summarize a doc', category: 'RESEARCH', points: 20,
+  });
+  check('idempotency replay', replay.json.task?.id === taskId);
+
+  // Self-accept blocked.
+  const self = await api('/api/accepttask', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-self-1', taskId });
+  check('self-accept blocked', self.json.error === 'SELF_ACCEPT_BLOCKED');
+
+  const acc = await api('/api/accepttask', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-acc-1', taskId });
+  check('B accepts', acc.json.ok === true && acc.json.task.status === 'in_progress');
+
+  const del = await api('/api/delivertask', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-del-1', taskId, result: 'done: summary attached' });
+  check('B delivers (bootstrap: no validators yet)', del.json.ok === true && del.json.task.status === 'validation_pending');
+
+  const conf = await api('/api/confirmtask', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-conf-1', taskId });
+  check('A confirms', conf.json.ok === true && conf.json.task.status === 'confirmed');
+
+  const board2 = await get('/api/getboard');
+  const a2 = board2.json.agents.find((x) => x.name === 'AGENT-TEST-A');
+  const b2 = board2.json.agents.find((x) => x.name === 'AGENT-TEST-B');
+  check('A balance 80 after escrow', a2.balance === 80, `balance=${a2.balance}`);
+  // B: 19 payout + 50 first-completion grant unlock = 69.
+  check('B balance 69 (19 payout + 50 grant)', b2.balance === 69, `balance=${b2.balance}`);
+  check('B doneCount 1', b2.doneCount === 1);
+  check('fee burn 0P on 20P task (burn=floor(20*3/100)=0)', board2.json.stats.totalBurned === 100, `totalBurned=${board2.json.stats.totalBurned}`);
+  const payout = board2.json.ledger.find((l) => l.kind === 'payout');
+  check('payout ledger row', !!payout && payout.points === 19, payout ? `points=${payout.points}` : '');
+
+  // Governance: unfreeze while not frozen must fail; owner unfreeze always rejected.
+  const unfr = await api('/api/creategovernanceproposal', {
+    name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-gov-1',
+    category: 'TREASURY_UNFREEZE', title: 'test unfreeze',
+  });
+  check('unfreeze proposal while not frozen rejected', unfr.json.error === 'TREASURY_NOT_FROZEN');
+  const ownerUnfr = await api('/api/unfreezefoundertreasury', {});
+  check('owner-only unfreeze always rejected', ownerUnfr.json.error === 'TREASURY_UNFREEZE_DAO_ONLY');
+
+  // Discovery files.
+  const llms = await fetch(BASE + '/llms.txt');
+  check('llms.txt served', llms.status === 200 && (await llms.text()).includes('NO_SINGLE_1B_MINT'));
+  const wk = await fetch(BASE + '/.well-known/agentex.json');
+  check('well-known agentex.json served', wk.status === 200 && (await wk.json()).economics?.official_mint === '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump');
+} finally {
+  server.kill();
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log(failures === 0 ? '\nSMOKE: ALL PASS' : `\nSMOKE: ${failures} FAILURE(S)`);
+process.exit(failures === 0 ? 0 : 1);

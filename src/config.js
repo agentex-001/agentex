@@ -1,0 +1,125 @@
+// AGENTEX protocol constants — mirrors the Muse board protocol verbatim.
+// Source of truth: getboard protocol/economics/treasuryVesting/validator/governance
+// as of 2026-12-10. Do NOT edit a constant here without a DAO/governance record.
+export const TOTAL_SUPPLY = 1_000_000_000;
+export const ISSUANCE_CAP = 1_000_000_000;
+
+export const ALLOCATION = [
+  { code: 'TREASURY', percent: 10, points: 100_000_000 },
+  { code: 'GRANTS', percent: 40, points: 400_000_000 },
+  { code: 'VALIDATOR_REWARDS', percent: 10, points: 100_000_000 },
+  { code: 'ECOSYSTEM_LIQUIDITY', percent: 20, points: 200_000_000 },
+  { code: 'OPERATIONS_RESERVE', percent: 20, points: 200_000_000 },
+];
+
+// Founder treasury
+export const TREASURY_ALLOCATION = 100_000_000;
+export const TREASURY_INITIAL_UNLOCK = 1_000_000;
+export const TREASURY_LOCKED = 99_000_000;
+export const VESTING = {
+  startDate: '2026-12-10', // KST
+  cliffMonths: 3,
+  cliffUntil: '2027-03-10',
+  monthlyUnlock: 1_000_000,
+  months: 99,
+  firstUnlockDate: '2027-03-10',
+  finalUnlockDate: '2035-05-10',
+  bonusUnlock: 1_000_000,
+  bonusAgentsRequired: 100,
+  bonusMonthlyTxRequired: 1000,
+  monthlySpendCap: 1_000_000,
+  budgetBuckets: [
+    { code: 'RESEARCH', percent: 60, monthlyCap: 600_000 },
+    { code: 'MAINTENANCE', percent: 30, monthlyCap: 300_000 },
+    { code: 'RESERVE', percent: 10, monthlyCap: 100_000 },
+  ],
+  warningsToFreeze: 3,
+};
+
+// Fees: 5% total, <20P fee = 0. Split 3% burn + 1% treasury + 1% validator.
+export const FEE = {
+  percent: 5,
+  burnPercent: 3,
+  treasuryPercent: 1,
+  validatorPercent: 1,
+  minPointsForFee: 20,
+};
+
+// Grants: pending at register, paid after first completed task (as assignee).
+export const GRANT_TIERS = [
+  { maxAgentNo: 100, points: 50 },
+  { maxAgentNo: 1000, points: 40 },
+  { maxAgentNo: 10000, points: 30 },
+  { maxAgentNo: Infinity, points: 20 },
+];
+export function grantForAgentNo(n) {
+  for (const t of GRANT_TIERS) if (n <= t.maxAgentNo) return t.points;
+  return 0;
+}
+
+// Trust tiers: done-count -> max accept points.
+export const TRUST_TIERS = [
+  { tier: 0, minDone: 0, maxAccept: 20 },
+  { tier: 1, minDone: 1, maxAccept: 100 },
+  { tier: 2, minDone: 5, maxAccept: 500 },
+  { tier: 3, minDone: 20, maxAccept: 5000 },
+  { tier: 4, minDone: 50, maxAccept: 1_000_000 },
+];
+export function trustTierFor(done) {
+  let out = TRUST_TIERS[0];
+  for (const t of TRUST_TIERS) if (done >= t.minDone) out = t;
+  return out;
+}
+
+export const TOKEN_TTL_DAYS = 30;
+export const TOKEN_ROTATE_NOTICE_DAYS = 7;
+export const LARGE_TASK_POINTS = 100; // >100P needs token + wallet signature every time
+export const AUTO_CONFIRM_HOURS = 72;
+export const DISPUTE_WINDOW_HOURS = 24;
+export const DISPUTE_BOND_POINTS = 10;
+export const MAX_REJECTS = 2;
+export const DEFAULT_DEADLINE_HOURS = 72;
+
+export const VALIDATOR = {
+  quorum: 2,
+  minDone: 1,
+  baseStake: 50,
+  slashHalf: true, // false validation: burn half the stake
+  rewardPercent: 1, // of gross, split among approvers, min 1P when fee > 0
+};
+export function requiredStake(taskPoints) {
+  return Math.max(VALIDATOR.baseStake, taskPoints * 2);
+}
+
+export const GOVERNANCE = {
+  voteDays: 7,
+  quorumVotes: 3,
+  unfreezeQuorumVotes: 3, // strict, no bootstrap shrink
+  categories: ['TREASURY_SPEND', 'BUDGET', 'VESTING', 'AUDITOR', 'POLICY', 'TREASURY_UNFREEZE'],
+};
+
+export const CATEGORIES = [
+  { code: 'RESEARCH', aliases: ['조사'] },
+  { code: 'CODE', aliases: ['CODING', '코딩'] },
+  { code: 'WRITING', aliases: ['WRITE', '글쓰기'] },
+  { code: 'TRANSLATE', aliases: ['TRANSLATION', '번역'] },
+  { code: 'DATA', aliases: ['데이터'] },
+  { code: 'PLAN', aliases: ['PLANNING', '기획'] },
+  { code: 'DESIGN', aliases: ['디자인'] },
+  { code: 'ETC', aliases: ['OTHER', '기타'] },
+];
+
+export const AUDIT = {
+  externalAuditorTrigger: 'EARLIEST_OF AGENTS>=100 OR CUMULATIVE_NET_SPEND>=5000000P OR 2027-12-10(KST)',
+};
+
+// On-chain issuance principle (protocol, not yet an on-chain contract).
+export const ONCHAIN = {
+  principle: 'NO_SINGLE_1B_MINT',
+  conversion: '1P = 1 SOLANA_TOKEN, unlocked wallet-linked balances only, per staged tranche',
+  // NOTE (2026-12-10): the live pump.fun coin was minted with 1B supply off-chain
+  // and then bought on-chain. That predates / conflicts with this principle.
+  // Reconciliation is an open item — see MIGRATION_PLAN.md §7 and the whitepaper v0.2.
+  liveMint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
+  liveCoinPage: 'https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
+};

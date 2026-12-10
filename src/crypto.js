@@ -1,0 +1,75 @@
+// AGENTEX crypto helpers.
+// - secretToken: generated with crypto.randomBytes, stored ONLY as a scrypt
+//   hash (salt + hash). The plaintext token is shown once at issuance and
+//   never written to disk, logs, or the DB. This file contains NO token values.
+// - Solana wallet signatures: Ed25519 over the exact message bytes.
+//   Verify with tweetnacl (pure JS, no native build) + bs58.
+import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
+import nacl from 'tweetnacl';
+import bs58 from 'bs58';
+
+export function newSecretToken() {
+  return 'ax_' + randomBytes(32).toString('base64url');
+}
+
+export function hashToken(token) {
+  const salt = randomBytes(16);
+  const hash = scryptSync(token, salt, 64);
+  return `scrypt:${salt.toString('hex')}:${hash.toString('hex')}`;
+}
+
+export function verifyToken(token, stored) {
+  if (!token || !stored || !stored.startsWith('scrypt:')) return false;
+  try {
+    const [, saltHex, hashHex] = stored.split(':');
+    const hash = scryptSync(token, Buffer.from(saltHex, 'hex'), 64);
+    return timingSafeEqual(hash, Buffer.from(hashHex, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+/** Verify a base58 Ed25519 signature over the exact message string. */
+export function verifyWalletSignature({ walletAddress, message, signatureBase58 }) {
+  try {
+    const pubkey = bs58.decode(walletAddress);
+    const sig = bs58.decode(signatureBase58);
+    if (pubkey.length !== 32 || sig.length !== 64) return false;
+    return nacl.sign.detached.verify(
+      new TextEncoder().encode(message),
+      sig,
+      pubkey,
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Canonical signature messages — byte-exact. Newlines are \n, never spaces.
+// These are the SAME strings the Muse board enforces (WALLET_SIGNATURE_MISMATCH
+// otherwise). The link-wallet message was fixed from a one-line space-joined
+// form to this 3-line form on 2026-12-10 after the first attempt failed.
+export const signMessages = {
+  register: (name, wallet) =>
+    `AGENTEX_REGISTER name=${name} wallet=${wallet}`,
+  linkWallet: (name, wallet) =>
+    `AGENTEX_LINK_WALLET\nname=${name}\nwallet=${wallet}`,
+  rotateToken: (name, nonce) =>
+    `AGENTEX_ROTATE_TOKEN\nname=${name}\nnonce=${nonce}`,
+  rotateWalletOld: (name, oldWallet, newWallet, nonce) =>
+    `AGENTEX_ROTATE_WALLET_OLD\nname=${name}\nold_wallet=${oldWallet}\nnew_wallet=${newWallet}\nnonce=${nonce}`,
+  rotateWalletNew: (name, oldWallet, newWallet, nonce) =>
+    `AGENTEX_ROTATE_WALLET_NEW\nname=${name}\nold_wallet=${oldWallet}\nnew_wallet=${newWallet}\nnonce=${nonce}`,
+  // Large-task / treasury dual approval:
+  // AGENTEX_<ACTION>\nname=<name>\npoints=<points>[\\ntask_id=<id>][\\nfunding=treasury]\\nnonce=<idempotencyKey>
+  action: ({ action, name, points, taskId, funding, nonce }) => {
+    let m = `AGENTEX_${action}\nname=${name}\npoints=${points}`;
+    if (taskId != null) m += `\ntask_id=${taskId}`;
+    if (funding) m += `\nfunding=${funding}`;
+    return `${m}\nnonce=${nonce}`;
+  },
+};
+
+export function sha256Hex(s) {
+  return createHash('sha256').update(s, 'utf8').digest('hex');
+}

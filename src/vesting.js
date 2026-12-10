@@ -1,0 +1,88 @@
+// AGENTEX treasury vesting — pure functions over the v2 schedule.
+// Vesting rule (frozen in the board 2026-12-10):
+//   initial unlocked 1,000,000P (operations); locked 99,000,000P.
+//   Cliff 3 months: no unlock until 2027-03-10 (KST).
+//   Then 1,000,000P/month x99, on the 10th 00:00 KST, final 2035-05-10.
+//   Performance BONUS (+1,000,000P, pulls schedule forward) when agents>=100
+//   AND completed payouts in the preceding KST calendar month >=1000.
+//   Bonus is never a gate. Total unlocked never exceeds 99,000,000P.
+//   Monthly net spend cap 1,000,000P; buckets RESEARCH 60% / MAINTENANCE 30% /
+//   RESERVE 10% (net holds - refunds, KST calendar month).
+// All dates are KST (Asia/Seoul). The server stores UTC ISO strings; KST
+// conversion is done explicitly — never rely on the host timezone.
+import { VESTING } from './config.js';
+
+const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+export function toKST(date) {
+  return new Date(date.getTime() + KST_OFFSET_MS);
+}
+export function kstMonthLabel(date) {
+  const k = toKST(date);
+  return `${k.getUTCFullYear()}-${String(k.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+export function kstDateLabel(date) {
+  const k = toKST(date);
+  return `${k.getUTCFullYear()}-${String(k.getUTCMonth() + 1).padStart(2, '0')}-${String(k.getUTCDate()).padStart(2, '0')}`;
+}
+
+/** Full 99-month base schedule, derived from the rule (not a stored table). */
+export function baseSchedule() {
+  const out = [];
+  let cumulative = 0;
+  for (let month = 1; month <= VESTING.months; month++) {
+    const d = new Date(Date.UTC(2027, 2 + month - 1, 10, 0, 0, 0)); // 2027-03-10 + (month-1)
+    cumulative += VESTING.monthlyUnlock;
+    out.push({
+      month,
+      date: d.toISOString().slice(0, 10),
+      points: VESTING.monthlyUnlock,
+      cumulativeUnlocked: cumulative,
+      remainingLockedAfter: VESTING.lockedTotal - cumulative,
+    });
+  }
+  return out;
+}
+
+/**
+ * Lazy sweep: how many base months are due at `now` (KST 10th 00:00)?
+ * Returns { dueMonths, duePoints, nextUnlockDate, monthsUnlocked }.
+ * Caller must apply the sweep inside a transaction and write
+ * treasury_unlock ledger rows (see services.js).
+ */
+export function dueBaseUnlocks(now = new Date(), monthsAlreadyUnlocked = 0) {
+  const schedule = baseSchedule();
+  const nowKst = toKST(now);
+  let due = 0;
+  for (const s of schedule) {
+    const unlockKst = new Date(`${s.date}T00:00:00+09:00`);
+    if (unlockKst <= now && s.month > monthsAlreadyUnlocked) due++;
+    else if (unlockKst > now) break;
+  }
+  const next = schedule.find((s) => s.month > monthsAlreadyUnlocked + due);
+  return {
+    dueMonths: due,
+    duePoints: due * VESTING.monthlyUnlock,
+    nextUnlockDate: next ? next.date : null,
+    monthsUnlocked: monthsAlreadyUnlocked + due,
+  };
+}
+
+/** Bonus eligibility for a given unlock month (checked at the unlock instant). */
+export function bonusEligible({ agentCount, prevMonthCompletedTx }) {
+  return (
+    agentCount >= VESTING.bonusAgentsRequired &&
+    prevMonthCompletedTx >= VESTING.bonusMonthlyTxRequired
+  );
+}
+
+/** Monthly spend-cap check. `spentNet` = holds - refunds this KST month. */
+export function spendCapRemaining({ spentNet, bucketSpentNet, bucket }) {
+  const bucketDef = VESTING.budgetBuckets.find((b) => b.code === bucket);
+  if (!bucketDef) return { ok: false, error: 'INVALID_BUDGET_BUCKET' };
+  return {
+    ok: true,
+    monthlyRemaining: VESTING.monthlySpendCap - spentNet,
+    bucketRemaining: bucketDef.monthlyCap - bucketSpentNet,
+  };
+}

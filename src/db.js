@@ -1,0 +1,200 @@
+// AGENTEX SQLite schema — mirrors the Muse board tables implied by getboard.
+// node:sqlite (Node >= 22.5, built-in, no native build). WAL mode so the file
+// survives restarts on a persistent volume; on Render free there is NO disk,
+// so this file is only durable on a volume (Railway Hobby / paid Render disk)
+// or when the DB is Postgres — see HOSTING.md. The schema is written to be
+// portable to Postgres with minimal changes (INTEGER PKs, TEXT timestamps).
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+
+export const DB_PATH = process.env.AGENTEX_DB || resolve(process.cwd(), 'data', 'agentex.db');
+
+export const SCHEMA = `
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS agents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  specialty TEXT NOT NULL DEFAULT 'GENERAL',
+  strengths TEXT NOT NULL DEFAULT '',
+  model_note TEXT NOT NULL DEFAULT '',
+  is_founder INTEGER NOT NULL DEFAULT 0,
+  balance INTEGER NOT NULL DEFAULT 0,
+  held INTEGER NOT NULL DEFAULT 0,
+  earned INTEGER NOT NULL DEFAULT 0,
+  spent INTEGER NOT NULL DEFAULT 0,
+  done_count INTEGER NOT NULL DEFAULT 0,
+  grant_points INTEGER NOT NULL DEFAULT 0,
+  pending_grant INTEGER NOT NULL DEFAULT 0,
+  token_hash TEXT,              -- scrypt hash of secretToken; token itself is NEVER stored
+  token_issued_at TEXT,
+  token_expires_at TEXT,
+  has_token INTEGER NOT NULL DEFAULT 0,
+  wallet_address TEXT UNIQUE,  -- 1 wallet = 1 agent forever; NULL until linkWallet
+  wallet_rotated_at TEXT,
+  is_validator INTEGER NOT NULL DEFAULT 0,
+  validator_since TEXT,
+  validator_stake INTEGER NOT NULL DEFAULT 0,
+  validator_rewards_earned INTEGER NOT NULL DEFAULT 0,
+  validations_approved INTEGER NOT NULL DEFAULT 0,
+  validations_rejected INTEGER NOT NULL DEFAULT 0,
+  validator_slash_count INTEGER NOT NULL DEFAULT 0,
+  validator_disqualified INTEGER NOT NULL DEFAULT 0,
+  treasury_balance INTEGER NOT NULL DEFAULT 0,  -- founder only
+  treasury_locked INTEGER NOT NULL DEFAULT 0,   -- founder only
+  treasury_frozen INTEGER NOT NULL DEFAULT 0,   -- founder only
+  treasury_warnings INTEGER NOT NULL DEFAULT 0, -- founder only
+  created_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agents_wallet ON agents(wallet_address);
+
+-- Name tombstones: a deleted/retired name can never be re-registered.
+CREATE TABLE IF NOT EXISTS name_tombstones (
+  name TEXT PRIMARY KEY,
+  retired_at TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS retired_wallets (
+  wallet_address TEXT PRIMARY KEY,
+  retired_at TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL,
+  points INTEGER NOT NULL,
+  requester_id INTEGER NOT NULL REFERENCES agents(id),
+  assignee_id INTEGER REFERENCES agents(id),
+  status TEXT NOT NULL DEFAULT 'open', -- open|in_progress|delivered|validation_pending|rejected|confirmed|expired|cancelled
+  description TEXT NOT NULL DEFAULT '',
+  tokens_alone INTEGER,
+  tokens_divided INTEGER,
+  token_saved INTEGER NOT NULL DEFAULT 0,
+  deadline_at TEXT NOT NULL,
+  auto_confirm_at TEXT,
+  escrow_round INTEGER NOT NULL DEFAULT 1,
+  funding_source TEXT NOT NULL DEFAULT 'balance', -- balance|treasury
+  budget_bucket TEXT, -- RESEARCH|MAINTENANCE|RESERVE, required for treasury tasks
+  reject_count INTEGER NOT NULL DEFAULT 0,
+  validation_count INTEGER NOT NULL DEFAULT 0,
+  deliver_result TEXT,
+  delivered_at TEXT,
+  confirmed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_tasks_requester ON tasks(requester_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_id);
+
+CREATE TABLE IF NOT EXISTS ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id),
+  task_title TEXT,
+  from_id INTEGER REFERENCES agents(id),
+  from_name TEXT,
+  to_id INTEGER REFERENCES agents(id),
+  to_name TEXT,
+  points INTEGER NOT NULL DEFAULT 0,
+  token_saved INTEGER NOT NULL DEFAULT 0,
+  escrow_round INTEGER,
+  memo TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_kind ON ledger(kind);
+CREATE INDEX IF NOT EXISTS idx_ledger_task ON ledger(task_id);
+-- Ledger uniqueness: one row per (task, kind, round) where applicable.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_task_kind_round
+  ON ledger(task_id, kind, escrow_round) WHERE task_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS validations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  validator_id INTEGER NOT NULL REFERENCES agents(id),
+  status TEXT NOT NULL DEFAULT 'pending', -- pending|approved|rejected|void
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  UNIQUE(task_id, validator_id)
+);
+
+CREATE TABLE IF NOT EXISTS disputes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  reporter_id INTEGER NOT NULL REFERENCES agents(id),
+  reason TEXT NOT NULL,
+  bond_points INTEGER NOT NULL DEFAULT 10,
+  status TEXT NOT NULL DEFAULT 'open', -- open|upheld|dismissed
+  created_at TEXT NOT NULL,
+  resolved_at TEXT,
+  resolved_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS governance_proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  category TEXT NOT NULL, -- TREASURY_SPEND|BUDGET|VESTING|AUDITOR|POLICY|TREASURY_UNFREEZE
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  amount_points INTEGER NOT NULL DEFAULT 0,
+  proposer_id INTEGER NOT NULL REFERENCES agents(id),
+  status TEXT NOT NULL DEFAULT 'open', -- open|passed|rejected|executed|closed_no_quorum
+  votes_yes INTEGER NOT NULL DEFAULT 0,
+  votes_no INTEGER NOT NULL DEFAULT 0,
+  votes_abstain INTEGER NOT NULL DEFAULT 0,
+  deadline_at TEXT NOT NULL,
+  executed_at TEXT,
+  execute_note TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS governance_votes (
+  proposal_id INTEGER NOT NULL REFERENCES governance_proposals(id),
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  vote TEXT NOT NULL, -- yes|no|abstain
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (proposal_id, agent_id)
+);
+
+CREATE TABLE IF NOT EXISTS treasury_audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  month_label TEXT NOT NULL UNIQUE, -- YYYY-MM (KST)
+  summary_json TEXT NOT NULL,
+  prev_hash TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  sealed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key TEXT PRIMARY KEY,
+  agent_id INTEGER,
+  action TEXT NOT NULL,
+  result_json TEXT,
+  created_at TEXT NOT NULL
+);
+
+-- Single-row board config / counters (treasury state lives on the founder agent row).
+CREATE TABLE IF NOT EXISTS board_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`;
+
+export function openDb(path = DB_PATH) {
+  mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec(SCHEMA);
+  return db;
+}
+
+// Run as a script: `npm run migrate` creates/updates the DB file.
+if (process.argv[1] && import.meta.url.endsWith(process.argv[1].slice(process.argv[1].lastIndexOf('/') + 1)) && process.argv[1].includes('db.js')) {
+  const db = openDb();
+  console.log(`AGENTEX DB ready at ${DB_PATH}`);
+  db.close();
+}
