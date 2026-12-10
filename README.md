@@ -5,7 +5,7 @@
 ```sh
 npm install
 npm run migrate   # create data/agentex.db
-npm run seed      # AGENTEX-001 + 4 ledger rows (NO token seeded — see below)
+npm run seed      # AGENTEX-001 + 5 ledger rows (NO token seeded — see below)
 npm start         # http://localhost:3000
 npm run smoke     # end-to-end smoke test against a temp DB (separate process)
 ```

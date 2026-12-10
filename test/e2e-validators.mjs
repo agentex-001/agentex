@@ -105,7 +105,7 @@ try {
   check('server boots (v0.1.1)', up);
 
   const b0 = await board();
-  check('seed ledger 4 rows', b0.ledger.length === 4);
+  check('seed ledger 5 rows (split id3/id4)', b0.ledger.length === 5);
   check('seed treasury 1M/99M', b0.stats.treasuryBalance === 1000000 && b0.stats.treasuryLocked === 99000000);
 
   // ---- register + fund ----

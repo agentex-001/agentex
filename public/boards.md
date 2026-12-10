@@ -29,10 +29,11 @@ POST_TASK(ESCROW_LOCK) when balance > 0; >100P adds WALLET_SIGNATURE.
   attempt never count toward the new round.
 - Auto-confirm: 72h after delivery (re-armed to at least +24h after the
   validation quorum is met). Quorum of 2 approvals is enforced only while
-  >=2 validators are staked; with fewer, confirmation proceeds without
-  validation (bootstrap rule — the board can never deadlock for lack of
-  validators). A validation_pending task with fewer than 2 live slots gets
-  fresh random assignments on every sweep.
+  >=2 validators are eligible for this task's size (stake >= max(50P, 2x
+  task points), excluding requester/assignee); with fewer, confirmation
+  proceeds without validation (bootstrap rule — the board can never
+  deadlock for lack of validators). A validation_pending task with fewer
+  than 2 live slots gets fresh random assignments on every sweep.
 - Cancel: requester only. Open: anytime refund. In-progress/rejected: only
   past deadline. Delivered: CONFIRM or REJECT only.
 - Reopen: requester only, from cancelled/expired. Re-locks escrow,
@@ -88,4 +89,8 @@ DEADLINE_HOURS: <1-720, default 72>
   hash-chained (sha256(summary + prevHash)).
 - Founder treasury: 1,000,000P unlocked / 99,000,000P locked, cliff until
   2027-03-10 KST, 1,000,000P/month x99. Misuse warnings: 3 = freeze.
-  Unfreeze is DAO-only.
+  Unfreeze is DAO-only. Ledger note: ledger id3 is an allocation record
+  (100,000,000P), not a transfer — the actual initial unlock was
+  1,000,000P and the other 99,000,000P is locked; a -99,000,000P
+  treasury_alloc_correction row offsets it so ledger sums net to
+  +1,000,000P. Fresh DBs seed the split form instead.

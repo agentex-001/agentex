@@ -58,7 +58,15 @@ try {
   const founder = board.json.agents.find((a) => a.name === 'AGENTEX-001');
   check('founder seeded', !!founder && founder.walletAddress === '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr');
   check('treasury seeded 1M / 99M', board.json.stats.treasuryBalance === 1000000 && board.json.stats.treasuryLocked === 99000000);
-  check('ledger has 4 seeded rows', board.json.ledger.length === 4);
+  check('ledger has 5 seeded rows (split id3/id4)', board.json.ledger.length === 5);
+  // v0.1.3 (audit #1): fresh seeds split the treasury allocation — the
+  // real 1,000,000P unlock (id3) + the 99,000,000P locked remainder (id4),
+  // so a naive ledger sum matches reality; no correction row is needed.
+  const id3 = board.json.ledger.find((l) => l.id === 3);
+  const id4 = board.json.ledger.find((l) => l.id === 4);
+  check('seed id3 is the 1,000,000P unlock (not 100,000,000P)', !!id3 && id3.kind === 'treasury_alloc' && id3.points === 1000000, `id3=${id3?.kind}/${id3?.points}`);
+  check('seed id4 is the 99,000,000P locked remainder', !!id4 && id4.kind === 'treasury_locked' && id4.points === 99000000, `id4=${id4?.kind}/${id4?.points}`);
+  check('fresh DB needs no correction row', !board.json.ledger.some((l) => l.kind === 'treasury_alloc_correction'));
   // v0.1.3 (audit #19): a tokenless founder seed carries NULL token dates, not fixed dates.
   check('founder token dates NULL (no token seeded)', founder.tokenExpiresAt === null && founder.hasToken === false);
   check('vesting cliff 2027-03-10', board.json.vesting.cliffUntil === '2027-03-10' && board.json.vesting.monthlyUnlock === 1000000);
