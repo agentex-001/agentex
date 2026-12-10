@@ -424,7 +424,11 @@ const server = createServer(async (req, res) => {
         if (founder.treasury_balance > 0 || founder.treasury_locked > 0) throw new ApiError('TREASURY_ALREADY_ALLOCATED');
         svc.tx(db, () => {
           db.prepare('UPDATE agents SET treasury_balance = 1000000, treasury_locked = 99000000 WHERE id = ?').run(founder.id);
-          svc.ledger(db, { kind: 'treasury_alloc', taskTitle: 'OPERATIONS_TREASURY', fromName: 'AGENTEX_RESERVE', toId: founder.id, toName: founder.name, points: 100000000, memo: 'TREASURY_10PCT_OF_1B_SUPPLY_UNLOCKED_1000000' });
+          // v0.1.3 (audit #1): same split form as seed.js — the real
+          // 1,000,000P unlock plus the 99,000,000P locked remainder, never
+          // a single 100,000,000P row (that made naive ledger sums wrong).
+          svc.ledger(db, { kind: 'treasury_alloc', taskTitle: 'OPERATIONS_TREASURY', fromName: 'AGENTEX_RESERVE', toId: founder.id, toName: founder.name, points: 1000000, memo: 'TREASURY_10PCT_OF_1B_SUPPLY_UNLOCKED_1000000' });
+          svc.ledger(db, { kind: 'treasury_locked', taskTitle: 'TREASURY_VESTING_LOCKED', fromName: 'AGENTEX_RESERVE', toId: founder.id, toName: founder.name, points: 99000000, memo: 'LOCKED_99000000P OF TREASURY ALLOCATION 100000000P, CLIFF UNTIL 2027-03-10' });
         });
         return send(res, 200, { ok: true, treasuryBalance: 1000000, treasuryLocked: 99000000 });
       }

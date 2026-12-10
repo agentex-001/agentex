@@ -225,6 +225,28 @@ export function openDb(path = DB_PATH) {
   // already-deployed databases (e.g. Railway /data/agentex.db) migrate
   // in place on the next start.
   db.exec('DROP INDEX IF EXISTS idx_ledger_task_kind_round');
+  // v0.1.3 one-time migration (audit [high] #1, decided fix): ledger id3
+  // (treasury_alloc, 100,000,000P) is an ALLOCATION record, not a transfer
+  // — the real initial unlock was 1,000,000P and the other 99,000,000P is
+  // locked. The original row is NEVER rewritten; instead an offsetting row
+  // is appended once so a naive ledger sum nets to the true +1,000,000P
+  // (precedent: id1 grant 100P is offset by id2 burn 100P).
+  // Idempotency: exact kind+memo match (NOT a broad kind='correction'
+  // guard — later treasury_alloc rows must never collide with this).
+  // Same non-destructive pattern as the v0.1.1 DROP INDEX migration above:
+  // runs on every open, inserts at most once.
+  const CORRECTION_MEMO = 'CORRECTS_LEDGER_ID_3: ALLOCATION_RECORD_100000000P, ACTUAL_UNLOCKED_1000000P, LOCKED_99000000P';
+  const oldId3 = db.prepare("SELECT 1 FROM ledger WHERE id = 3 AND kind = 'treasury_alloc' AND points = 100000000").get();
+  const alreadyCorrected = db.prepare("SELECT 1 FROM ledger WHERE kind = 'treasury_alloc_correction' AND memo = ?").get(CORRECTION_MEMO);
+  if (oldId3 && !alreadyCorrected) {
+    const founder = db.prepare('SELECT id FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+    if (founder) {
+      db.prepare(
+        `INSERT INTO ledger (kind, task_id, task_title, from_id, from_name, to_id, to_name, points, token_saved, escrow_round, memo, created_at)
+         VALUES ('treasury_alloc_correction', NULL, 'TREASURY_ALLOC_CORRECTION', NULL, 'AGENTEX_RESERVE', ?, 'AGENTEX-001', -99000000, 0, NULL, ?, ?)`,
+      ).run(founder.id, CORRECTION_MEMO, new Date().toISOString());
+    }
+  }
   return db;
 }
 
