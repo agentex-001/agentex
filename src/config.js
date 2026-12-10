@@ -123,3 +123,24 @@ export const ONCHAIN = {
   liveMint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
   liveCoinPage: 'https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
 };
+
+// Point -> memecoin conversion (v0.1.2: automatic settlement).
+// The server holds a conversion treasury keypair (AGENTEX_TREASURY_KEYPAIR)
+// that pays SPL Token-2022 tokens to the agent's linked wallet, 1P = 1 token.
+// The server never holds the owner's Phantom/Pump wallet keys — only this
+// dedicated conversion wallet, funded with as much as needed (blast radius).
+export const CONVERSION = {
+  rate: '1P = 1 token',
+  minPoints: 20,
+  feePoints: 0, // v1: no fee. A DAO proposal may set one later.
+  mint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
+  decimals: 6, // 1 token = 1,000,000 raw units
+  tokenProgram: 'TokenzQdBNbLqP5VEhdkAS6EPFUvUuL1nJjQWjB8jKp', // Token-2022
+  treasuryKeypairEnv: 'AGENTEX_TREASURY_KEYPAIR',
+  rpcEnv: 'AGENTEX_SOLANA_RPC',
+  defaultRpc: 'https://api.mainnet-beta.solana.com',
+  confirmTimeoutMs: 30000,
+  // Minimum SOL the treasury wallet should hold for fees + ATA rent.
+  // One tx ~0.000005 SOL; a first-time recipient ATA costs ~0.00204 SOL rent.
+  minTreasurySolLamports: 10000,
+};

@@ -1,0 +1,400 @@
+// AGENTEX Solana client — Token-2022 transfer from the conversion treasury
+// wallet to an agent's linked wallet. Pure JS on purpose: node:crypto
+// (sha256), tweetnacl (Ed25519), bs58. No @solana/web3.js dependency, so
+// the deploy stays tiny and every byte the server signs is auditable here.
+//
+// SECURITY: the treasury secret key is NEVER stored in the DB, logs, or
+// code. It comes from the AGENTEX_TREASURY_KEYPAIR environment variable
+// (JSON array of 64 numbers — Solana CLI id.json format — or a base58
+// string of the same 64 bytes). Only the public address is ever logged.
+//
+// RPC: AGENTEX_SOLANA_RPC (default https://api.mainnet-beta.solana.com).
+// Mock mode (TESTS ONLY): AGENTEX_RPC_MODE=mock AND AGENTEX_ALLOW_MOCK=1.
+// The mock simulates the same interface in-memory; it can never move real
+// tokens. Never set AGENTEX_ALLOW_MOCK=1 on a live deployment.
+import { createHash } from 'node:crypto';
+import nacl from 'tweetnacl';
+import bs58 from 'bs58';
+import { CONVERSION } from './config.js';
+
+export const TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFUvUuL1nJjQWjB8jKp';
+export const ASSOCIATED_TOKEN_PROGRAM_ID = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
+export const SYSVAR_RENT_ID = 'SysvarRent111111111111111111111111111111111';
+
+export class SolanaError extends Error {
+  constructor(code, message) {
+    super(message || code);
+    this.code = code;
+  }
+}
+
+const sha256 = (buf) => createHash('sha256').update(buf).digest();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ------------------------------------------------------------------ */
+/* Ed25519 curve check (BigInt) — needed for PDA / ATA derivation.     */
+/* A 32-byte value is a valid PDA seed-hash only when it is OFF the     */
+/* curve. y is the little-endian field element (top bit cleared).       */
+/* ------------------------------------------------------------------ */
+const P = (1n << 255n) - 19n;
+function modPow(base, exp, mod) {
+  let r = 1n;
+  base %= mod;
+  while (exp > 0n) {
+    if (exp & 1n) r = (r * base) % mod;
+    base = (base * base) % mod;
+    exp >>= 1n;
+  }
+  return r;
+}
+function modInv(a, mod) {
+  let [oldR, r] = [((a % mod) + mod) % mod, mod];
+  let [oldS, s] = [1n, 0n];
+  while (r !== 0n) {
+    const q = oldR / r;
+    [oldR, r] = [r, oldR - q * r];
+    [oldS, s] = [s, oldS - q * s];
+  }
+  return ((oldS % mod) + mod) % mod;
+}
+const D = ((-121665n * modInv(121666n, P)) % P + P) % P;
+export function isOnCurve(bytes32) {
+  const b = Buffer.from(bytes32);
+  const yBytes = Buffer.from(b);
+  yBytes[31] &= 0x7f;
+  let y = 0n;
+  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(yBytes[i]);
+  if (y >= P) return false;
+  const y2 = (y * y) % P;
+  const u = (y2 - 1n + P) % P;
+  const v = (D * y2 + 1n) % P;
+  const x2 = (u * modInv(v, P)) % P;
+  if (x2 === 0n) return true;
+  return modPow(x2, (P - 1n) / 2n, P) === 1n;
+}
+
+export function findProgramAddress(seeds, programId) {
+  const progBytes = bs58.decode(programId);
+  for (let bump = 255; bump >= 0; bump--) {
+    const buf = Buffer.concat([
+      ...seeds.map((s) => Buffer.from(s)),
+      progBytes,
+      Buffer.from([bump]),
+      Buffer.from('ProgramDerivedAddress', 'utf8'),
+    ]);
+    const hash = sha256(buf);
+    if (!isOnCurve(hash)) return { address: bs58.encode(hash), bump };
+  }
+  throw new SolanaError('FIND_PROGRAM_ADDRESS_FAILED');
+}
+
+/** Associated token account for (owner, mint) under a token program. */
+export function deriveAta(ownerBase58, tokenProgramId, mintBase58) {
+  const { address } = findProgramAddress(
+    [bs58.decode(ownerBase58), bs58.decode(tokenProgramId), bs58.decode(mintBase58)],
+    ASSOCIATED_TOKEN_PROGRAM_ID,
+  );
+  return address;
+}
+
+/* ------------------------------------------------------------------ */
+/* Legacy transaction building (Solana message v0 without lookups).     */
+/* ------------------------------------------------------------------ */
+function shortvec(n) {
+  const out = [];
+  let v = n;
+  do {
+    let b = v & 0x7f;
+    v >>= 7;
+    if (v !== 0) b |= 0x80;
+    out.push(b);
+  } while (v !== 0);
+  return Buffer.from(out);
+}
+function u64le(n) {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(BigInt(n));
+  return b;
+}
+
+function compileMessage({ payer, instructions, blockhash }) {
+  // Collect account metas; payer first.
+  const metas = [];
+  const seen = new Map();
+  const add = (pubkey, isSigner, isWritable) => {
+    const ex = seen.get(pubkey);
+    if (ex) {
+      ex.isSigner = ex.isSigner || isSigner;
+      ex.isWritable = ex.isWritable || isWritable;
+      return ex;
+    }
+    const m = { pubkey, isSigner, isWritable };
+    seen.set(pubkey, m);
+    metas.push(m);
+    return m;
+  };
+  add(payer, true, true);
+  for (const ix of instructions) {
+    for (const k of ix.keys) add(k.pubkey, !!k.isSigner, !!k.isWritable);
+  }
+  // Program ids are readonly, non-signer accounts at the end.
+  for (const ix of instructions) add(ix.programId, false, false);
+  const signers = metas.filter((m) => m.isSigner);
+  const nonSigners = metas.filter((m) => !m.isSigner);
+  const byRW = (a, b) => (a.isWritable === b.isWritable ? 0 : a.isWritable ? -1 : 1);
+  const ordered = [...signers.sort(byRW), ...nonSigners.sort(byRW)];
+  const indexOf = new Map(ordered.map((m, i) => [m.pubkey, i]));
+  const header = Buffer.from([
+    signers.length,
+    signers.filter((m) => !m.isWritable).length,
+    nonSigners.filter((m) => !m.isWritable).length,
+  ]);
+  const keys = Buffer.concat([
+    shortvec(ordered.length),
+    ...ordered.map((m) => bs58.decode(m.pubkey)),
+  ]);
+  const bh = bs58.decode(blockhash);
+  const ixBytes = Buffer.concat([
+    shortvec(instructions.length),
+    ...instructions.map((ix) =>
+      Buffer.concat([
+        Buffer.from([indexOf.get(ix.programId)]),
+        Buffer.concat([shortvec(ix.keys.length), ...ix.keys.map((k) => Buffer.from([indexOf.get(k.pubkey)]))]),
+        Buffer.concat([shortvec(ix.data.length), ix.data]),
+      ]),
+    ),
+  ]);
+  return Buffer.concat([header, keys, bh, ixBytes]);
+}
+
+function createAtaInstruction({ payer, ata, owner, mint, tokenProgramId }) {
+  return {
+    programId: ASSOCIATED_TOKEN_PROGRAM_ID,
+    keys: [
+      { pubkey: payer, isSigner: true, isWritable: true },
+      { pubkey: ata, isSigner: false, isWritable: true },
+      { pubkey: owner, isSigner: false, isWritable: false },
+      { pubkey: mint, isSigner: false, isWritable: false },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: tokenProgramId, isSigner: false, isWritable: false },
+      { pubkey: SYSVAR_RENT_ID, isSigner: false, isWritable: false },
+    ],
+    data: Buffer.alloc(0),
+  };
+}
+
+function transferInstruction({ source, dest, authority, amountRaw }) {
+  return {
+    programId: TOKEN_2022_PROGRAM_ID,
+    keys: [
+      { pubkey: source, isSigner: false, isWritable: true },
+      { pubkey: dest, isSigner: false, isWritable: true },
+      { pubkey: authority, isSigner: true, isWritable: false },
+    ],
+    data: Buffer.concat([Buffer.from([3]), u64le(amountRaw)]),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* JSON-RPC client                                                       */
+/* ------------------------------------------------------------------ */
+async function rpc(rpcUrl, method, params = []) {
+  const r = await fetch(rpcUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const j = await r.json();
+  if (j.error) throw new SolanaError('RPC_ERROR', `${method}: ${j.error.message}`);
+  return j.result;
+}
+
+export class RealSolanaClient {
+  constructor({ rpcUrl, keypair }) {
+    this.rpcUrl = rpcUrl;
+    this.keypair = keypair; // {publicKey (base58), secretKey (Uint8Array 64)}
+  }
+  get treasuryPublicKey() {
+    return this.keypair?.publicKey ?? null;
+  }
+  async getLatestBlockhash() {
+    const res = await rpc(this.rpcUrl, 'getLatestBlockhash', [{ commitment: 'finalized' }]);
+    return res.value.blockhash;
+  }
+  async getAccountInfo(pubkey) {
+    const res = await rpc(this.rpcUrl, 'getAccountInfo', [pubkey, { encoding: 'base64', commitment: 'confirmed' }]);
+    return res.value ? { exists: true, owner: res.value.owner, lamports: res.value.lamports } : { exists: false };
+  }
+  async getTokenAccountBalance(ata) {
+    try {
+      const res = await rpc(this.rpcUrl, 'getTokenAccountBalance', [ata, { commitment: 'confirmed' }]);
+      return res.value ? { amount: res.value.amount, decimals: res.value.decimals } : null;
+    } catch (e) {
+      // Unknown account -> RPC errors; treat as "no account".
+      if (e instanceof SolanaError && /could not find account|Invalid param/i.test(e.message)) return null;
+      throw e;
+    }
+  }
+  async getSolBalance(pubkey) {
+    const res = await rpc(this.rpcUrl, 'getBalance', [pubkey, { commitment: 'confirmed' }]);
+    return res.value ?? 0;
+  }
+  async getSignatureStatus(sig) {
+    const res = await rpc(this.rpcUrl, 'getSignatureStatuses', [[sig], { searchTransactionHistory: false }]);
+    const v = res.value?.[0] ?? null;
+    if (!v) return null;
+    if (v.err) return 'failed';
+    return v.confirmationStatus; // processed | confirmed | finalized
+  }
+  /**
+   * Transfer Token-2022 tokens from the treasury wallet to a wallet.
+   * Creates the destination ATA first when it does not exist (payer pays
+   * the ~0.00204 SOL rent). Throws SolanaError with a machine code:
+   * TREASURY_ATA_NOT_FOUND / TREASURY_INSUFFICIENT / SEND_TRANSPORT_ERROR.
+   */
+  async transferTokens({ mint, toWallet, amountRaw }) {
+    const payer = this.keypair.publicKey;
+    const fromAta = deriveAta(payer, TOKEN_2022_PROGRAM_ID, mint);
+    const toAta = deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint);
+    const srcBal = await this.getTokenAccountBalance(fromAta);
+    if (!srcBal) throw new SolanaError('TREASURY_ATA_NOT_FOUND', 'treasury has no token account for the mint');
+    if (BigInt(srcBal.amount) < BigInt(amountRaw)) {
+      throw new SolanaError('TREASURY_INSUFFICIENT', `treasury holds ${srcBal.amount}, needs ${amountRaw}`);
+    }
+    const dest = await this.getAccountInfo(toAta);
+    const instructions = [];
+    let destAtaCreated = false;
+    if (!dest.exists) {
+      instructions.push(createAtaInstruction({ payer, ata: toAta, owner: toWallet, mint, tokenProgramId: TOKEN_2022_PROGRAM_ID }));
+      destAtaCreated = true;
+    }
+    instructions.push(transferInstruction({ source: fromAta, dest: toAta, authority: payer, amountRaw }));
+    const blockhash = await this.getLatestBlockhash();
+    const message = compileMessage({ payer, instructions, blockhash });
+    const signature = nacl.sign.detached(message, this.keypair.secretKey);
+    const txBytes = Buffer.concat([shortvec(1), Buffer.from(signature), message]);
+    let sig;
+    try {
+      sig = await rpc(this.rpcUrl, 'sendTransaction', [
+        txBytes.toString('base64'),
+        { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed', maxRetries: 3 },
+      ]);
+    } catch (e) {
+      // The RPC call itself failed (network/timeout): the transaction may
+      // still have landed. Callers must treat this as AMBIGUOUS and never
+      // restore points on this code alone.
+      if (e instanceof SolanaError) throw new SolanaError('SEND_TRANSPORT_ERROR', e.message);
+      throw new SolanaError('SEND_TRANSPORT_ERROR', String(e?.message || e));
+    }
+    return { signature: sig, destAtaCreated };
+  }
+  /** Poll until finalized/confirmed, 'failed' on chain error, null on timeout. */
+  async confirmSignature(sig, { timeoutMs = CONVERSION.confirmTimeoutMs } = {}) {
+    const start = Date.now();
+    for (;;) {
+      const st = await this.getSignatureStatus(sig);
+      if (st === 'finalized' || st === 'confirmed') return st;
+      if (st === 'failed') return 'failed';
+      if (Date.now() - start > timeoutMs) return null;
+      await sleep(1000);
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Mock client (tests only) — same interface, in-memory balances.       */
+/* ------------------------------------------------------------------ */
+export class MockSolanaClient {
+  constructor({ treasuryTokens = 10000, treasurySol = 1, failSend = false, failConfirm = false, failTx = false } = {}) {
+    this.keypair = nacl.sign.keyPair();
+    this.treasuryTokensRaw = BigInt(Math.round(treasuryTokens * 10 ** CONVERSION.decimals));
+    this.treasurySolLamports = Math.round(treasurySol * 1e9);
+    this.failSend = failSend;
+    this.failConfirm = failConfirm;
+    this.failTx = failTx;
+    this.ataBalances = new Map();
+    this.n = 0;
+    const tAta = deriveAta(bs58.encode(this.keypair.publicKey), TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
+    this.ataBalances.set(tAta, this.treasuryTokensRaw);
+  }
+  get treasuryPublicKey() {
+    return bs58.encode(this.keypair.publicKey);
+  }
+  async getLatestBlockhash() {
+    return bs58.encode(Buffer.alloc(32, 7));
+  }
+  async getAccountInfo(pubkey) {
+    return { exists: this.ataBalances.has(pubkey) };
+  }
+  async getTokenAccountBalance(ata) {
+    if (!this.ataBalances.has(ata)) return null;
+    return { amount: String(this.ataBalances.get(ata)), decimals: CONVERSION.decimals };
+  }
+  async getSolBalance(pubkey) {
+    return pubkey === this.treasuryPublicKey ? this.treasurySolLamports : 0;
+  }
+  async getSignatureStatus() {
+    return 'finalized';
+  }
+  async transferTokens({ mint, toWallet, amountRaw }) {
+    if (this.failSend) throw new SolanaError('SEND_TRANSPORT_ERROR', 'mock send failure');
+    const tAta = deriveAta(this.treasuryPublicKey, TOKEN_2022_PROGRAM_ID, mint);
+    const bal = this.ataBalances.get(tAta) ?? 0n;
+    if (bal < BigInt(amountRaw)) throw new SolanaError('TREASURY_INSUFFICIENT', 'mock treasury empty');
+    const dAta = deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint);
+    const destExisted = this.ataBalances.has(dAta);
+    this.ataBalances.set(tAta, bal - BigInt(amountRaw));
+    this.ataBalances.set(dAta, (this.ataBalances.get(dAta) ?? 0n) + BigInt(amountRaw));
+    this.n += 1;
+    return { signature: `mock_sig_${String(this.n).padStart(4, '0')}`, destAtaCreated: !destExisted };
+  }
+  async confirmSignature() {
+    if (this.failConfirm) return null;
+    if (this.failTx) return 'failed'; // chain rejected the tx: definitive failure
+    return 'finalized';
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Treasury keypair loading + client factory                           */
+/* ------------------------------------------------------------------ */
+
+/** Parse AGENTEX_TREASURY_KEYPAIR: JSON array of 64 numbers (Solana CLI
+ *  id.json format) or a base58 string of the same 64 bytes. Returns null
+ *  when unset (conversion endpoints then answer CONVERSION_NOT_CONFIGURED). */
+export function loadTreasuryKeypair() {
+  const raw = (process.env.AGENTEX_TREASURY_KEYPAIR || '').trim();
+  if (!raw) return null;
+  let secret;
+  if (raw.startsWith('[')) {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr) || arr.length !== 64) throw new Error('AGENTEX_TREASURY_KEYPAIR must be a JSON array of 64 numbers');
+    secret = Uint8Array.from(arr);
+  } else {
+    const decoded = bs58.decode(raw);
+    if (decoded.length !== 64) throw new Error('AGENTEX_TREASURY_KEYPAIR base58 must decode to 64 bytes');
+    secret = decoded;
+  }
+  const kp = nacl.sign.keyPair.fromSecretKey(secret);
+  return { publicKey: bs58.encode(kp.publicKey), secretKey: secret };
+}
+
+export function createSolanaClient() {
+  const rpcUrl = process.env.AGENTEX_SOLANA_RPC || CONVERSION.defaultRpc;
+  if (process.env.AGENTEX_RPC_MODE === 'mock') {
+    if (process.env.AGENTEX_ALLOW_MOCK !== '1') {
+      throw new Error('AGENTEX_RPC_MODE=mock requires AGENTEX_ALLOW_MOCK=1 (test-only, never set live)');
+    }
+    console.warn('WARNING: Solana mock mode active — no real tokens move.');
+    return new MockSolanaClient({
+      treasuryTokens: Number(process.env.AGENTEX_MOCK_TREASURY_TOKENS ?? 10000),
+      treasurySol: Number(process.env.AGENTEX_MOCK_TREASURY_SOL ?? 1),
+      failSend: process.env.AGENTEX_MOCK_FAIL_SEND === '1',
+      failConfirm: process.env.AGENTEX_MOCK_FAIL_CONFIRM === '1',
+      failTx: process.env.AGENTEX_MOCK_FAIL_TX === '1',
+    });
+  }
+  const keypair = loadTreasuryKeypair();
+  return new RealSolanaClient({ rpcUrl, keypair });
+}

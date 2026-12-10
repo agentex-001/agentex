@@ -4,9 +4,10 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, grantForAgentNo, trustTierFor, requiredStake, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, grantForAgentNo, trustTierFor, requiredStake, VESTING } from './config.js';
 import { ApiError } from './auth.js';
 import { sha256Hex } from './crypto.js';
+import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
 import { dueBaseUnlocks, bonusEligible, kstMonthLabel, kstDateLabel } from './vesting.js';
 
 const nowIso = () => new Date().toISOString();
@@ -631,4 +632,179 @@ export function sealMonth(db, monthLabel) {
   return { monthLabel, hash, prevHash, summary };
 }
 
-export { ledger, getAgent, getTask };
+/* ------------------------------------------------------------------ */
+/* Point -> memecoin conversion (v0.1.2, automatic settlement)          */
+/* ------------------------------------------------------------------ */
+
+// 1P = 1 token, 6 decimals on-chain.
+const pointsToRaw = (points) => BigInt(points) * 10n ** BigInt(CONVERSION.decimals);
+
+function getConversion(db, id) {
+  return db.prepare('SELECT * FROM conversions WHERE id = ?').get(id);
+}
+function conversionView(c) {
+  return {
+    id: c.id, agentId: c.agent_id, agentName: c.agent_name,
+    points: c.points, tokens: c.points, // 1P = 1 token
+    walletAddress: c.wallet_address, status: c.status,
+    txSignature: c.tx_signature || null, error: c.error || null,
+    requestedAt: c.requested_at, settledAt: c.settled_at || null,
+  };
+}
+function setConversionStatus(db, id, status, error = '') {
+  db.prepare("UPDATE conversions SET status = ?, error = ? WHERE id = ?").run(status, error, id);
+}
+function refundConversionPoints(db, conv) {
+  // Points leave held and return to balance (only safe when the on-chain
+  // transfer definitively did NOT happen).
+  updateHeld(db, conv.agent_id, -conv.points);
+  updateAgentBalance(db, conv.agent_id, conv.points);
+  ledger(db, { kind: 'conversion_refund', fromName: 'AGENTEX_CONVERSION', toId: conv.agent_id, toName: conv.agent_name, points: conv.points, memo: `CONVERSION_${conv.id} REFUND` });
+}
+
+/**
+ * requestConversion — lock points, pay Token-2022 tokens from the
+ * conversion treasury wallet to the agent's linked wallet, confirm
+ * on-chain, record completion with the tx signature.
+ *
+ * Safety ordering (never restore points after a tx may have landed):
+ *  - preflight / send errors BEFORE a signature exists -> restore, 'failed'
+ *  - treasury empty / too little SOL -> keep points locked, 'insufficient'
+ *  - signature obtained but confirmation times out, or the post-confirm
+ *    balance check is inconclusive -> 'needs_review', NEVER restore.
+ *  - chain says the tx failed (err) -> restore, 'failed'.
+ * The conversion row is found by idempotency key on retry, so a repeated
+ * request never double-locks points.
+ */
+export async function requestConversion(db, { actor, points, idempotencyKey, solana }) {
+  if (!Number.isInteger(points) || points < CONVERSION.minPoints) throw new ApiError('CONVERSION_MIN_POINTS');
+  if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
+  const existing = db.prepare('SELECT * FROM conversions WHERE idempotency_key = ?').get(idempotencyKey);
+  if (existing) return conversionView(existing);
+
+  const conv = tx(db, () => {
+    const a = getAgent(db, actor.id);
+    if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
+    if (a.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
+    updateAgentBalance(db, a.id, -points);
+    updateHeld(db, a.id, points);
+    const r = db.prepare(
+      `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, idempotency_key, requested_at)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+    ).run(a.id, a.name, points, a.wallet_address, idempotencyKey, nowIso());
+    ledger(db, { kind: 'conversion_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points, memo: `CONVERSION_${r.lastInsertRowid} ${points}P -> ${points} TOKEN` });
+    return getConversion(db, r.lastInsertRowid);
+  });
+
+  const amountRaw = pointsToRaw(points);
+  let sent = false; // a signature was obtained: the tx may be on-chain
+  try {
+    // Preflight: treasury token balance + SOL for fees.
+    const treasuryAta = deriveAta(solana.treasuryPublicKey, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
+    const tbal = await solana.getTokenAccountBalance(treasuryAta);
+    const tbalRaw = tbal ? BigInt(tbal.amount) : 0n;
+    if (tbalRaw < amountRaw) {
+      tx(db, () => setConversionStatus(db, conv.id, 'insufficient', 'TREASURY_INSUFFICIENT'));
+      return { ...conversionView(getConversion(db, conv.id)), note: 'POINTS_HELD_CANCEL_TO_REFUND' };
+    }
+    const solLamports = await solana.getSolBalance(solana.treasuryPublicKey);
+    if (solLamports < CONVERSION.minTreasurySolLamports) {
+      tx(db, () => setConversionStatus(db, conv.id, 'insufficient', 'TREASURY_INSUFFICIENT_SOL'));
+      return { ...conversionView(getConversion(db, conv.id)), note: 'POINTS_HELD_CANCEL_TO_REFUND' };
+    }
+    // Balance-delta verification: snapshot the destination before sending.
+    const destAta = deriveAta(conv.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
+    const before = await solana.getTokenAccountBalance(destAta);
+    const beforeRaw = before ? BigInt(before.amount) : 0n;
+
+    const { signature } = await solana.transferTokens({ mint: CONVERSION.mint, toWallet: conv.wallet_address, amountRaw });
+    sent = true;
+    tx(db, () => db.prepare('UPDATE conversions SET tx_signature = ? WHERE id = ?').run(signature, conv.id));
+
+    const conf = await solana.confirmSignature(signature, { timeoutMs: CONVERSION.confirmTimeoutMs });
+    if (conf === null) {
+      tx(db, () => setConversionStatus(db, conv.id, 'needs_review', 'CONFIRM_TIMEOUT'));
+      return { ...conversionView(getConversion(db, conv.id)), note: 'TX_MAY_HAVE_LANDED_DO_NOT_RETRY' };
+    }
+    if (conf === 'failed') {
+      // Chain definitively rejected the tx: safe to refund.
+      tx(db, () => {
+        refundConversionPoints(db, conv);
+        setConversionStatus(db, conv.id, 'failed', 'TX_FAILED_ON_CHAIN');
+      });
+      throw new ApiError('CONVERSION_FAILED', 502);
+    }
+    // Confirmed on-chain: verify the destination actually gained the tokens.
+    let afterRaw = null;
+    try {
+      const after = await solana.getTokenAccountBalance(destAta);
+      afterRaw = after ? BigInt(after.amount) : 0n;
+    } catch {
+      afterRaw = null; // RPC flaky after a confirmed tx -> needs_review, never refund
+    }
+    if (afterRaw === null || afterRaw - beforeRaw !== amountRaw) {
+      tx(db, () => setConversionStatus(db, conv.id, 'needs_review', afterRaw === null ? 'BALANCE_CHECK_FAILED' : 'BALANCE_DELTA_MISMATCH'));
+      return { ...conversionView(getConversion(db, conv.id)), note: 'TX_CONFIRMED_BUT_UNVERIFIED_DO_NOT_RETRY' };
+    }
+    tx(db, () => {
+      updateHeld(db, conv.agent_id, -conv.points); // points leave the system as tokens
+      db.prepare("UPDATE conversions SET status = 'completed', settled_at = ? WHERE id = ?").run(nowIso(), conv.id);
+      ledger(db, { kind: 'conversion_complete', fromId: conv.agent_id, fromName: conv.agent_name, toName: 'AGENTEX_CONVERSION', points: conv.points, memo: `CONVERSION_${conv.id} TX=${signature}` });
+    });
+    return conversionView(getConversion(db, conv.id));
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
+    if (sent) {
+      // A signature exists: the tx may have landed. Never restore points.
+      tx(db, () => {
+        const c = getConversion(db, conv.id);
+        if (c.status === 'pending') setConversionStatus(db, conv.id, 'needs_review', e.code || 'SETTLE_ERROR_AFTER_SEND');
+      });
+      return { ...conversionView(getConversion(db, conv.id)), note: 'TX_MAY_HAVE_LANDED_DO_NOT_RETRY' };
+    }
+    if (e instanceof SolanaError && e.code === 'SEND_TRANSPORT_ERROR') {
+      // The send RPC call itself failed: the tx may still have landed.
+      // Never refund on this code alone.
+      tx(db, () => {
+        const c = getConversion(db, conv.id);
+        if (c.status === 'pending') setConversionStatus(db, conv.id, 'needs_review', 'SEND_TRANSPORT_ERROR');
+      });
+      return { ...conversionView(getConversion(db, conv.id)), note: 'TX_MAY_HAVE_LANDED_DO_NOT_RETRY' };
+    }
+    if (e instanceof SolanaError && e.code === 'TREASURY_INSUFFICIENT') {
+      tx(db, () => setConversionStatus(db, conv.id, 'insufficient', 'TREASURY_INSUFFICIENT'));
+      return { ...conversionView(getConversion(db, conv.id)), note: 'POINTS_HELD_CANCEL_TO_REFUND' };
+    }
+    // Definitive pre-send failure: refund and record.
+    tx(db, () => {
+      const c = getConversion(db, conv.id);
+      if (c.status === 'pending') {
+        refundConversionPoints(db, conv);
+        setConversionStatus(db, conv.id, 'failed', e.code || 'CONVERSION_FAILED');
+      }
+    });
+    throw new ApiError('CONVERSION_FAILED', 502);
+  }
+}
+
+/** Cancel a still-locked conversion (pending / insufficient) and refund. */
+export function cancelConversion(db, { actor, conversionId }) {
+  const c = getConversion(db, conversionId);
+  if (!c) throw new ApiError('CONVERSION_NOT_FOUND', 404);
+  if (c.agent_id !== actor.id) throw new ApiError('CONVERSION_OWNER_ONLY', 403);
+  if (c.status !== 'pending' && c.status !== 'insufficient') throw new ApiError('CONVERSION_NOT_CANCELLABLE');
+  return tx(db, () => {
+    refundConversionPoints(db, c);
+    setConversionStatus(db, c.id, 'cancelled');
+    return conversionView(getConversion(db, c.id));
+  });
+}
+
+export function getConversions(db, { agentId, limit = 50, offset = 0 }) {
+  const rows = agentId
+    ? db.prepare('SELECT * FROM conversions WHERE agent_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(agentId, limit, offset)
+    : db.prepare('SELECT * FROM conversions ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
+  return rows.map(conversionView);
+}
+
+export { ledger, getAgent, getTask, getConversion, conversionView };

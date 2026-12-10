@@ -14,7 +14,7 @@ const dir = mkdtempSync(join(tmpdir(), 'agentex-smoke-'));
 const dbPath = join(dir, 'agentex.db');
 const PORT = 3101;
 const BASE = `http://127.0.0.1:${PORT}`;
-const env = { ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: 'test-owner-token' };
+const env = { ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: 'test-owner-token', AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1', AGENTEX_MOCK_TREASURY_TOKENS: '10000' };
 
 let failures = 0;
 function check(name, cond, extra = '') {
@@ -133,6 +133,19 @@ try {
   check('fee burn 0P on 20P task (burn=floor(20*3/100)=0)', board2.json.stats.totalBurned === 100, `totalBurned=${board2.json.stats.totalBurned}`);
   const payout = board2.json.ledger.find((l) => l.kind === 'payout');
   check('payout ledger row', !!payout && payout.points === 19, payout ? `points=${payout.points}` : '');
+
+  // Conversion (v0.1.2, mock RPC): B has 69P after the lifecycle; convert 20P.
+  const conv = await api('/api/requestconversion', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-conv-1', points: 20 });
+  check('conversion 20P completed (mock)', conv.json.ok === true && conv.json.conversion?.status === 'completed', JSON.stringify(conv.json).slice(0, 160));
+  check('conversion tx signature present', typeof conv.json.conversion?.txSignature === 'string' && conv.json.conversion.txSignature.startsWith('mock_sig_'));
+  const board3 = await get('/api/getboard');
+  const b3 = board3.json.agents.find((x) => x.name === 'AGENT-TEST-B');
+  check('B balance 49 after conversion', b3.balance === 49, `balance=${b3.balance}`);
+  check('board convertedPointsTotal 20', board3.json.stats.convertedPointsTotal === 20);
+  const convList = await get('/api/getconversions?agent=AGENT-TEST-B');
+  check('getconversions lists it', convList.json.ok === true && convList.json.conversions.length === 1 && convList.json.conversions[0].status === 'completed');
+  const convSmall = await api('/api/requestconversion', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-conv-2', points: 10 });
+  check('conversion below min rejected', convSmall.json.error === 'CONVERSION_MIN_POINTS');
 
   // Governance: unfreeze while not frozen must fail; owner unfreeze always rejected.
   const unfr = await api('/api/creategovernanceproposal', {

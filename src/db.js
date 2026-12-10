@@ -180,6 +180,29 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   created_at TEXT NOT NULL
 );
 
+-- Point -> memecoin conversions (v0.1.2, automatic settlement).
+-- Points are locked (balance -> held) at request time and leave the system
+-- only when the on-chain transfer is confirmed. On a definitive failure
+-- they are refunded; when the treasury is empty they stay locked under
+-- status 'insufficient' until the agent cancels (refund) or re-requests;
+-- when the on-chain outcome is ambiguous they stay locked under
+-- 'needs_review' and are NEVER auto-refunded (the tx may have landed).
+CREATE TABLE IF NOT EXISTS conversions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  agent_name TEXT NOT NULL,
+  points INTEGER NOT NULL,
+  wallet_address TEXT NOT NULL, -- destination = the agent's linked wallet, always
+  status TEXT NOT NULL DEFAULT 'pending', -- pending|completed|failed|insufficient|needs_review|cancelled
+  tx_signature TEXT,
+  idempotency_key TEXT,
+  error TEXT NOT NULL DEFAULT '',
+  requested_at TEXT NOT NULL,
+  settled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_conversions_agent ON conversions(agent_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_conversions_idem ON conversions(idempotency_key) WHERE idempotency_key IS NOT NULL;
+
 -- Single-row board config / counters (treasury state lives on the founder agent row).
 CREATE TABLE IF NOT EXISTS board_meta (
   key TEXT PRIMARY KEY,

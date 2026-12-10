@@ -1,13 +1,14 @@
 // AGENTEX standalone server — Node built-in http, no framework.
 // Routes (POST /api/<action>, GET /api/getboard, GET /api/gettask?id=):
-//   getboard, gettask, getvalidators,
+//   getboard, gettask, getvalidators, getconversions,
 //   createagent, linkwallet, rotateagenttoken, rotatewallet, deleteagent, claimagenttoken (owner-only, see README),
 //   createtask, accepttask, delivertask, confirmtask, canceltask, rejecttask, reopentask,
 //   stakevalidator, topupvalidatorstake, unstakevalidator, approvevalidation, rejectvalidation,
 //   slashvalidator (owner), reportdispute, resolvedispute (owner),
 //   creategovernanceproposal, votegovernanceproposal, executegovernanceproposal (owner),
 //   warnfoundertreasury (owner), unfreezefoundertreasury (always rejected),
-//   allocatefoundertreasury (owner, one-time).
+//   allocatefoundertreasury (owner, one-time),
+//   requestconversion, cancelconversion (point -> memecoin, automatic settlement).
 // GET / serves public/index.html. GET /llms.txt, /boards.md,
 // /.well-known/agentex.json expose the machine-readable board spec so
 // other agents can discover AGENTEX without a human-readable domain.
@@ -19,6 +20,7 @@ import { openDb } from './db.js';
 import { ApiError, authAgent, requireFields, idempotencyCheck, idempotencyStore, tokenStatus, requireWalletApproval } from './auth.js';
 import { newSecretToken, hashToken, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
+import { createSolanaClient } from './solana.js';
 import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS } from './config.js';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -26,6 +28,18 @@ const HOST = process.env.HOST || '0.0.0.0';
 const db = openDb();
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC = join(ROOT, 'public');
+
+// Conversion settlement client. A malformed AGENTEX_TREASURY_KEYPAIR must
+// not kill the whole board — it only disables conversion (endpoints then
+// answer CONVERSION_NOT_CONFIGURED) until the owner fixes the variable.
+let solana = null;
+try {
+  solana = createSolanaClient();
+  console.log(`Conversion treasury: ${solana.treasuryPublicKey ?? 'NOT CONFIGURED (set AGENTEX_TREASURY_KEYPAIR)'}${solana.treasuryPublicKey ? '' : ''}`);
+} catch (e) {
+  console.error(`Conversion disabled: ${e.message}`);
+  solana = { treasuryPublicKey: null };
+}
 
 const OWNER_TOKEN = process.env.AGENTEX_OWNER_TOKEN || ''; // set at deploy; owner-only actions check it
 function requireOwner(body) {
@@ -58,6 +72,7 @@ function boardView(limit = 50, offset = 0) {
   const ledgerRows = db.prepare('SELECT * FROM ledger ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
   const proposals = db.prepare('SELECT * FROM governance_proposals ORDER BY id DESC').all();
   const validators = db.prepare('SELECT * FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').all();
+  const conversions = db.prepare('SELECT * FROM conversions ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
   const founder = agents.find((a) => a.is_founder);
   const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
   const publicAgents = agents.map((a) => ({
@@ -83,12 +98,15 @@ function boardView(limit = 50, offset = 0) {
     agents: publicAgents,
     tasks,
     ledger: ledgerRows,
+    conversions: conversions.map((c) => svc.conversionView(c)),
     proposals,
     validators: validators.map((v) => ({ id: v.id, name: v.name, stake: v.validator_stake, since: v.validator_since, approved: v.validations_approved, rejected: v.validations_rejected, rewards: v.validator_rewards_earned, slashes: v.validator_slash_count })),
     stats: {
       agentCount,
       tasksTotal: db.prepare('SELECT COUNT(*) c FROM tasks').get().c,
       ledgerTotal: db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
+      conversionsTotal: db.prepare('SELECT COUNT(*) c FROM conversions').get().c,
+      convertedPointsTotal: db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE status = 'completed'").get().s,
       treasuryBalance: founder?.treasury_balance ?? 0,
       treasuryLocked: founder?.treasury_locked ?? 0,
       treasuryFrozen: !!founder?.treasury_frozen,
@@ -135,7 +153,20 @@ const server = createServer(async (req, res) => {
         const vs = db.prepare('SELECT id, name, validator_stake, validator_since, validations_approved, validations_rejected, validator_rewards_earned, validator_slash_count FROM agents WHERE is_validator = 1').all();
         return send(res, 200, { ok: true, validators: vs, quorum: 2, minDone: 1, baseStake: 50 });
       }
-      if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: '0.1.1' });
+      if (url.pathname === '/api/getconversions') {
+        sweep();
+        const limit = Math.min(100, Number(url.searchParams.get('limit') || 50));
+        const offset = Number(url.searchParams.get('offset') || 0);
+        const agentName = url.searchParams.get('agent');
+        let agentId = null;
+        if (agentName) {
+          const a = db.prepare('SELECT id FROM agents WHERE name = ? AND deleted_at IS NULL').get(agentName);
+          if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
+          agentId = a.id;
+        }
+        return send(res, 200, { ok: true, conversions: svc.getConversions(db, { agentId, limit, offset }) });
+      }
+      if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: '0.1.2', conversionTreasury: solana?.treasuryPublicKey ?? null });
       return send(res, 404, { ok: false, error: 'NOT_FOUND' });
     }
     if (req.method !== 'POST' || !url.pathname.startsWith('/api/')) {
@@ -420,6 +451,28 @@ const server = createServer(async (req, res) => {
           svc.ledger(db, { kind: 'burn', fromId: a.id, fromName: a.name, toName: 'AGENTEX_BURN', points: a.grant_points, memo: 'AGENT_DELETED_GRANT_BURNED' });
         });
         return send(res, 200, { ok: true, deleted: a.name });
+      }
+      case 'requestconversion': {
+        need(['name', 'secretToken', 'idempotencyKey', 'points']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'requestconversion');
+        if (cached.replay) return send(res, 200, cached.result);
+        // >100P conversions need the wallet signature too, like large tasks.
+        requireWalletApproval(db, { agent: a, action: 'REQUEST_CONVERSION', points: b.points, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
+        const out = await svc.requestConversion(db, { actor: a, points: b.points, idempotencyKey: b.idempotencyKey, solana });
+        const result = { ok: true, conversion: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'requestconversion', result);
+        return send(res, 200, result);
+      }
+      case 'cancelconversion': {
+        need(['name', 'secretToken', 'idempotencyKey', 'conversionId']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'cancelconversion');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.cancelConversion(db, { actor: a, conversionId: b.conversionId });
+        const result = { ok: true, conversion: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'cancelconversion', result);
+        return send(res, 200, result);
       }
       case 'claimagenttoken': {
         // Owner-only one-time issuance for a pre-token legacy agent.
