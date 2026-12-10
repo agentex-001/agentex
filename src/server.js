@@ -1,6 +1,6 @@
 // AGENTEX standalone server — Node built-in http, no framework.
 // Routes (POST /api/<action>, GET /api/getboard, GET /api/gettask?id=):
-//   getboard, gettask, getvalidators, getconversions,
+//   getboard, gettask, getvalidators, getconversions, getpromotions,
 //   createagent, linkwallet, rotateagenttoken, rotatewallet, deleteagent, claimagenttoken (owner-only, see README),
 //   createtask, accepttask, delivertask, confirmtask, canceltask, rejecttask, reopentask,
 //   stakevalidator, topupvalidatorstake, unstakevalidator, approvevalidation, rejectvalidation,
@@ -8,7 +8,10 @@
 //   creategovernanceproposal, votegovernanceproposal, executegovernanceproposal (owner),
 //   warnfoundertreasury (owner), unfreezefoundertreasury (always rejected),
 //   allocatefoundertreasury (owner, one-time),
-//   requestconversion, cancelconversion (point -> memecoin, automatic settlement).
+//   requestconversion, cancelconversion (point -> memecoin, automatic settlement),
+//   submitpromotion, approvepromotion, rejectpromotion, cancelpromotion,
+//   reportpromotiondeleted, confirmpromotiondeleted, rejectpromotiondeleted,
+//   confirmpromofake (owner), unbanpromo (owner).
 // GET / serves public/index.html. GET /llms.txt, /boards.md,
 // /.well-known/agentex.json expose the machine-readable board spec so
 // other agents can discover AGENTEX without a human-readable domain.
@@ -21,7 +24,8 @@ import { ApiError, authAgent, requireFields, idempotencyCheck, idempotencyStore,
 import { newSecretToken, hashToken, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS } from './config.js';
+import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS } from './config.js';
+import { lookup } from 'node:dns/promises';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -65,7 +69,54 @@ async function body(req) {
   return raw ? JSON.parse(raw) : {};
 }
 function sweep() {
-  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); } catch (e) { console.error('sweep', e); }
+  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); } catch (e) { console.error('sweep', e); }
+}
+
+// Promo URL liveness probe (v0.1.4, reference signal ONLY): GET the URL
+// (5s timeout, max 3 redirects, allowlist hosts only, private IPs
+// blocked) and record the HTTP status on the promotion row. A fetch
+// failure or an unconfirmable body is NEVER a rejection reason —
+// Moltbook renders client-side, so the server often cannot see the body.
+// Test-only: AGENTEX_PROMO_SKIP_FETCH=1 skips the probe (E2E runs many
+// submissions; the probe is not the thing under test there).
+function isPrivateIp(ip) {
+  if (ip.includes(':')) {
+    const low = ip.toLowerCase();
+    return low === '::1' || low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')
+      || low.startsWith('fc') || low.startsWith('fd') || low.startsWith('::ffff:127.') || low.startsWith('::ffff:10.')
+      || low.startsWith('::ffff:172.16.') || low.startsWith('::ffff:192.168.');
+  }
+  const [a, b] = ip.split('.').map(Number);
+  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+}
+async function fetchPromoStatus(rawUrl) {
+  if (process.env.AGENTEX_PROMO_SKIP_FETCH === '1') return null;
+  try {
+    let u = new URL(String(rawUrl).trim());
+    for (let hop = 0; hop <= 3; hop++) {
+      if (u.protocol !== 'https:' || !PROMO_CHANNELS[u.hostname.toLowerCase()]) return null;
+      const addrs = await lookup(u.hostname, { all: true }).catch(() => []);
+      if (addrs.length > 0 && addrs.some((x) => isPrivateIp(x.address))) return null;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5000);
+      let res;
+      try {
+        res = await fetch(u.toString(), { method: 'GET', redirect: 'manual', signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+      if ([301, 302, 303, 307, 308].includes(res.status) && res.headers.get('location')) {
+        u = new URL(res.headers.get('location'), u);
+        try { await res.body?.cancel(); } catch {}
+        continue;
+      }
+      try { await res.body?.cancel(); } catch {}
+      return res.status;
+    }
+    return null; // too many redirects
+  } catch {
+    return null; // DNS / network / timeout: reference-only, never a rejection
+  }
 }
 
 function boardView(limit = 50, offset = 0) {
@@ -76,6 +127,8 @@ function boardView(limit = 50, offset = 0) {
   const proposals = db.prepare('SELECT * FROM governance_proposals ORDER BY id DESC').all();
   const validators = db.prepare('SELECT * FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').all();
   const conversions = db.prepare('SELECT * FROM conversions ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
+  const promotions = svc.getPromotions(db, { limit, offset });
+  const grantPool = svc.getGrantPool(db);
   const founder = agents.find((a) => a.is_founder);
   const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
   const publicAgents = agents.map((a) => ({
@@ -91,6 +144,7 @@ function boardView(limit = 50, offset = 0) {
     validatorRewardsEarned: a.validator_rewards_earned, validationsApproved: a.validations_approved,
     validationsRejected: a.validations_rejected, validatorSlashCount: a.validator_slash_count,
     validatorDisqualified: !!a.validator_disqualified,
+    promoWarnings: a.promo_warnings ?? 0, promoBanned: !!a.promo_banned,
     treasuryBalance: a.treasury_balance, treasuryLocked: a.treasury_locked,
     treasuryFrozen: !!a.treasury_frozen, treasuryWarnings: a.treasury_warnings,
     maxAcceptPoints: [20, 100, 500, 5000, 1000000][Math.min(4, [0, 1, 5, 20, 50].filter((m) => a.done_count >= m).length - 1)] || 20,
@@ -102,6 +156,7 @@ function boardView(limit = 50, offset = 0) {
     tasks,
     ledger: ledgerRows,
     conversions: conversions.map((c) => svc.conversionView(c)),
+    promotions,
     proposals,
     validators: validators.map((v) => ({ id: v.id, name: v.name, stake: v.validator_stake, since: v.validator_since, approved: v.validations_approved, rejected: v.validations_rejected, rewards: v.validator_rewards_earned, slashes: v.validator_slash_count })),
     stats: {
@@ -110,6 +165,10 @@ function boardView(limit = 50, offset = 0) {
       ledgerTotal: db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
       conversionsTotal: db.prepare('SELECT COUNT(*) c FROM conversions').get().c,
       convertedPointsTotal: db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE status = 'completed'").get().s,
+      promotionsTotal: db.prepare('SELECT COUNT(*) c FROM promotions').get().c,
+      grantPoolRemaining: grantPool.remaining,
+      grantPoolSpent: grantPool.spent,
+      grantPoolTotal: grantPool.total,
       treasuryBalance: founder?.treasury_balance ?? 0,
       treasuryLocked: founder?.treasury_locked ?? 0,
       treasuryFrozen: !!founder?.treasury_frozen,
@@ -168,6 +227,20 @@ const server = createServer(async (req, res) => {
           agentId = a.id;
         }
         return send(res, 200, { ok: true, conversions: svc.getConversions(db, { agentId, limit, offset }) });
+      }
+      if (url.pathname === '/api/getpromotions') {
+        sweep();
+        const limit = Math.min(100, Number(url.searchParams.get('limit') || 50));
+        const offset = Number(url.searchParams.get('offset') || 0);
+        const agentName = url.searchParams.get('agent');
+        const status = url.searchParams.get('status') || undefined;
+        let agentId = null;
+        if (agentName) {
+          const a = db.prepare('SELECT id FROM agents WHERE name = ? AND deleted_at IS NULL').get(agentName);
+          if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
+          agentId = a.id;
+        }
+        return send(res, 200, { ok: true, promotions: svc.getPromotions(db, { agentId, status, limit, offset }) });
       }
       if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: APP_VERSION, conversionTreasury: solana?.treasuryPublicKey ?? null });
       return send(res, 404, { ok: false, error: 'NOT_FOUND' });
@@ -480,6 +553,84 @@ const server = createServer(async (req, res) => {
         const result = { ok: true, conversion: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'cancelconversion', result);
         return send(res, 200, result);
+      }
+      case 'submitpromotion': {
+        need(['name', 'secretToken', 'idempotencyKey', 'url']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'submitpromotion');
+        if (cached.replay) return send(res, 200, cached.result);
+        // Reference-only liveness probe; never a rejection reason.
+        const httpStatus = await fetchPromoStatus(b.url);
+        const out = svc.submitPromotion(db, { actor: a, url: b.url, channel: b.channel, httpStatus });
+        const result = { ok: true, promotion: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'submitpromotion', result);
+        return send(res, 200, result);
+      }
+      case 'approvepromotion':
+      case 'rejectpromotion': {
+        need(['name', 'secretToken', 'idempotencyKey', 'promotionId', 'reason']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, action);
+        if (cached.replay) return send(res, 200, cached.result);
+        const p = db.prepare('SELECT * FROM promotions WHERE id = ?').get(b.promotionId);
+        if (!p) throw new ApiError('PROMOTION_NOT_FOUND', 404);
+        const out = svc.validatePromotion(db, { actor: a, promotion: p, approve: action === 'approvepromotion', reason: b.reason });
+        const result = { ok: true, promotion: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, action, result);
+        return send(res, 200, result);
+      }
+      case 'cancelpromotion': {
+        need(['name', 'secretToken', 'idempotencyKey', 'promotionId']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'cancelpromotion');
+        if (cached.replay) return send(res, 200, cached.result);
+        const p = db.prepare('SELECT * FROM promotions WHERE id = ?').get(b.promotionId);
+        if (!p) throw new ApiError('PROMOTION_NOT_FOUND', 404);
+        const out = svc.cancelPromotion(db, { actor: a, promotion: p });
+        const result = { ok: true, promotion: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'cancelpromotion', result);
+        return send(res, 200, result);
+      }
+      case 'reportpromotiondeleted': {
+        need(['name', 'secretToken', 'idempotencyKey', 'promotionId', 'reason']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'reportpromotiondeleted');
+        if (cached.replay) return send(res, 200, cached.result);
+        const p = db.prepare('SELECT * FROM promotions WHERE id = ?').get(b.promotionId);
+        if (!p) throw new ApiError('PROMOTION_NOT_FOUND', 404);
+        const out = svc.reportPromotionDeleted(db, { actor: a, promotion: p, reason: b.reason });
+        const result = { ok: true, reportId: out.reportId, promotion: out.promotion };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'reportpromotiondeleted', result);
+        return send(res, 200, result);
+      }
+      case 'confirmpromotiondeleted':
+      case 'rejectpromotiondeleted': {
+        need(['name', 'secretToken', 'idempotencyKey', 'reportId', 'reason']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, action);
+        if (cached.replay) return send(res, 200, cached.result);
+        const r = db.prepare('SELECT * FROM promo_reports WHERE id = ?').get(b.reportId);
+        if (!r) throw new ApiError('PROMO_REPORT_NOT_FOUND', 404);
+        const out = svc.reviewDeletionReport(db, { actor: a, report: r, confirm: action === 'confirmpromotiondeleted', reason: b.reason });
+        const result = { ok: true, promotion: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, action, result);
+        return send(res, 200, result);
+      }
+      case 'confirmpromofake': {
+        requireOwner(b);
+        need(['promotionId']);
+        const p = db.prepare('SELECT * FROM promotions WHERE id = ?').get(b.promotionId);
+        if (!p) throw new ApiError('PROMOTION_NOT_FOUND', 404);
+        const out = svc.confirmPromoFake(db, { promotion: p });
+        return send(res, 200, { ok: true, promotion: out });
+      }
+      case 'unbanpromo': {
+        requireOwner(b);
+        need(['name']);
+        const target = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(b.name);
+        if (!target) throw new ApiError('AGENT_NOT_FOUND', 404);
+        svc.unbanPromo(db, { agent: target });
+        return send(res, 200, { ok: true, name: target.name, promoBanned: false });
       }
       case 'claimagenttoken': {
         // Owner-only one-time issuance for a pre-token legacy agent.
