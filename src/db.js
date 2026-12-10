@@ -109,9 +109,12 @@ CREATE TABLE IF NOT EXISTS ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_kind ON ledger(kind);
 CREATE INDEX IF NOT EXISTS idx_ledger_task ON ledger(task_id);
--- Ledger uniqueness: one row per (task, kind, round) where applicable.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_task_kind_round
-  ON ledger(task_id, kind, escrow_round) WHERE task_id IS NOT NULL;
+-- Ledger uniqueness: one row per (task, kind, round, from, to) where applicable.
+-- v0.1.1: widened from (task, kind, round) — two validator_reward rows for
+-- two approvers of the same task collided and made CONFIRM always fail (500).
+-- from_id/to_id keep the duplicate-payout guard (same recipient twice impossible).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_task_kind_round_parties
+  ON ledger(task_id, kind, escrow_round, from_id, to_id) WHERE task_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS validations (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -189,6 +192,12 @@ export function openDb(path = DB_PATH) {
   mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec(SCHEMA);
+  // v0.1.1 migration (non-destructive): drop the pre-v0.1.1 ledger index.
+  // The widened index above is a superset, so no existing row can violate
+  // it; dropping the old index cannot lose data. Runs on every open so
+  // already-deployed databases (e.g. Railway /data/agentex.db) migrate
+  // in place on the next start.
+  db.exec('DROP INDEX IF EXISTS idx_ledger_task_kind_round');
   return db;
 }
 

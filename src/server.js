@@ -94,7 +94,8 @@ function boardView(limit = 50, offset = 0) {
       treasuryFrozen: !!founder?.treasury_frozen,
       walletLinkedCount: db.prepare('SELECT COUNT(*) c FROM agents WHERE wallet_address IS NOT NULL').get().c,
       validatorCount: validators.length,
-      totalBurned: db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind='burn'").get().s,
+      // v0.1.1: slash rows burn stake too, so totalBurned counts them.
+      totalBurned: db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind IN ('burn','slash')").get().s,
     },
     vesting: {
       cliffUntil: VESTING.cliffUntil, monthlyUnlock: VESTING.monthlyUnlock, months: VESTING.months,
@@ -134,7 +135,7 @@ const server = createServer(async (req, res) => {
         const vs = db.prepare('SELECT id, name, validator_stake, validator_since, validations_approved, validations_rejected, validator_rewards_earned, validator_slash_count FROM agents WHERE is_validator = 1').all();
         return send(res, 200, { ok: true, validators: vs, quorum: 2, minDone: 1, baseStake: 50 });
       }
-      if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: '0.1.0' });
+      if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: '0.1.1' });
       return send(res, 404, { ok: false, error: 'NOT_FOUND' });
     }
     if (req.method !== 'POST' || !url.pathname.startsWith('/api/')) {

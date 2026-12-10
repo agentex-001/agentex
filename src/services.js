@@ -48,6 +48,25 @@ function updateHeld(db, id, delta) {
   db.prepare('UPDATE agents SET held = held + ? WHERE id = ?').run(delta, id);
 }
 
+/** Staked eligible validators (base stake, T1+, not disqualified). */
+function stakedValidatorCount(db) {
+  return db.prepare(
+    'SELECT COUNT(*) c FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1 AND validator_stake >= 50 AND deleted_at IS NULL',
+  ).get().c;
+}
+
+/**
+ * Quorum gate (v0.1.1 liveness rule): the 2-approval rule applies ONLY while
+ * >= 2 validators are staked. With fewer, confirmation proceeds without
+ * validation (bootstrap) so the board can never deadlock waiting for
+ * validators that cannot exist yet. Replaces the old one-way
+ * 'validator_program_started' flag, which turned the gate on permanently
+ * after the first stake and stranded tasks delivered before any validator.
+ */
+function quorumEnforced(db) {
+  return stakedValidatorCount(db) >= VALIDATOR.quorum;
+}
+
 /* ------------------------------------------------------------------ */
 /* Sweeps — run at the start of every read/mutation (lazy, like the board) */
 /* ------------------------------------------------------------------ */
@@ -84,9 +103,12 @@ export function sweepVesting(db) {
 
 export function sweepTasks(db) {
   const now = nowIso();
-  // Deadline expiry: open / in_progress / rejected past deadline -> expired + refund.
+  // Deadline expiry: open / in_progress / rejected / validation_pending past
+  // deadline -> expired + refund. v0.1.1: validation_pending added — a task
+  // whose validators never act must not lock escrow forever. 'delivered'
+  // (quorum met) is NOT expired here; auto-confirm below is its backstop.
   const expired = db.prepare(
-    "SELECT * FROM tasks WHERE status IN ('open','in_progress','rejected') AND deadline_at <= ?",
+    "SELECT * FROM tasks WHERE status IN ('open','in_progress','rejected','validation_pending') AND deadline_at <= ?",
   ).all(now);
   for (const t of expired) {
     tx(db, () => {
@@ -98,8 +120,18 @@ export function sweepTasks(db) {
         updateAgentBalance(db, t.requester_id, t.points);
       }
       db.prepare("UPDATE tasks SET status = 'expired', updated_at = ? WHERE id = ?").run(now, t.id);
+      // Void any live validation slots so they can never count later.
+      db.prepare("UPDATE validations SET status = 'void' WHERE task_id = ? AND status IN ('pending','approved')").run(t.id);
       ledger(db, { kind: 'refund', taskId: t.id, taskTitle: t.title, fromName: 'AGENTEX_ESCROW', toId: req.id, toName: req.name, points: t.points, escrowRound: t.escrow_round, memo: 'DEADLINE_EXPIRED' });
     });
+  }
+  // Slot top-up (v0.1.1): a validation_pending task with fewer than quorum
+  // live slots (e.g. delivered before any validator existed) gets fresh
+  // random assignments instead of stalling forever.
+  const stalled = db.prepare("SELECT * FROM tasks WHERE status = 'validation_pending'").all();
+  for (const t of stalled) {
+    const live = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status IN ('pending','approved')").get(t.id).c;
+    if (live < VALIDATOR.quorum) assignValidators(db, t.id);
   }
   // Auto-confirm: delivered/validation_pending with quorum and auto_confirm_at passed.
   const due = db.prepare(
@@ -109,8 +141,7 @@ export function sweepTasks(db) {
     const approvals = db.prepare(
       "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'",
     ).get(t.id).c;
-    const validatorStarted = db.prepare("SELECT value FROM board_meta WHERE key = 'validator_program_started'").get();
-    if (validatorStarted && approvals < VALIDATOR.quorum) continue; // quorum gate is absolute
+    if (quorumEnforced(db) && approvals < VALIDATOR.quorum) continue; // quorum gate is absolute
     try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true }); } catch { /* already handled / raced */ }
   }
 }
@@ -126,6 +157,14 @@ export function registerAgent(db, { name, specialty, strengths, modelNote, walle
   const retired = db.prepare('SELECT 1 FROM retired_wallets WHERE wallet_address = ?').get(walletAddress);
   if (retired) throw new ApiError('WALLET_RETIRED');
   return tx(db, () => {
+    // v0.1.1: explicit duplicate checks so a clash returns a clean 4xx
+    // code instead of a 500 from the UNIQUE constraint.
+    if (db.prepare('SELECT 1 FROM agents WHERE name = ? AND deleted_at IS NULL').get(name)) {
+      throw new ApiError('NAME_ALREADY_TAKEN');
+    }
+    if (db.prepare('SELECT 1 FROM agents WHERE wallet_address = ?').get(walletAddress)) {
+      throw new ApiError('WALLET_ALREADY_USED');
+    }
     const n = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
     const grant = grantForAgentNo(n + 1);
     const res = db.prepare(
@@ -206,6 +245,11 @@ export function deliverTask(db, { actor, task, result }) {
   return tx(db, () => {
     db.prepare("UPDATE tasks SET status = 'validation_pending', deliver_result = ?, delivered_at = ?, auto_confirm_at = ?, updated_at = ? WHERE id = ?")
       .run(result || '', nowIso(), addHours(nowIso(), 72), nowIso(), task.id);
+    // v0.1.1 (bugs 2 & 3): redelivery resets validation state. Stale
+    // pending/approved/rejected rows from the previous attempt must neither
+    // block fresh slots (INSERT OR IGNORE) nor count toward the new round's
+    // quorum — delete them all before assigning fresh slots.
+    db.prepare('DELETE FROM validations WHERE task_id = ?').run(task.id);
     assignValidators(db, task.id);
     return getTask(db, task.id);
   });
@@ -263,8 +307,9 @@ export function validateTask(db, { actor, task, approve, reason }) {
 export function confirmTask(db, { task, actor, auto = false }) {
   if (task.status !== 'delivered' && task.status !== 'validation_pending') throw new ApiError('TASK_NOT_CONFIRMABLE');
   if (!auto && task.requester_id !== actor.id) throw new ApiError('CONFIRM_REQUESTER_ONLY');
-  const started = db.prepare("SELECT value FROM board_meta WHERE key = 'validator_program_started'").get();
-  if (started) {
+  // v0.1.1: quorum enforced only while >= 2 validators are staked; with
+  // fewer, bootstrap confirmation without validation (liveness rule).
+  if (quorumEnforced(db)) {
     const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
     if (approvals < VALIDATOR.quorum) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
   }
@@ -289,16 +334,27 @@ export function confirmTask(db, { task, actor, auto = false }) {
       const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
       if (founder) db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(treasuryShare, founder.id);
     }
-    // Validator rewards split equally among approvers.
-    const approvers = db.prepare("SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved'").all(task.id);
+    // Validator rewards split round-robin among approvers (v0.1.1): the old
+    // floor + remainder-to-first split paid 1P/0P on a 100P task. Points are
+    // dealt one by one starting from a persistent pointer, so a 1P share
+    // alternates between approvers across tasks instead of always going to
+    // the first. Zero-share approvers get no row (no noise, no 0P payout).
+    const approvers = db.prepare("SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved' ORDER BY id").all(task.id);
     if (validatorShare > 0 && approvers.length > 0) {
-      const each = Math.floor(validatorShare / approvers.length);
-      let remainder = validatorShare - each * approvers.length;
-      for (const a of approvers) {
-        const share = each + (remainder-- > 0 ? 1 : 0);
-        updateAgentBalance(db, a.validator_id, share);
-        db.prepare('UPDATE agents SET validator_rewards_earned = validator_rewards_earned + ? WHERE id = ?').run(share, a.validator_id);
-        ledger(db, { kind: 'validator_reward', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_FEE', toId: a.validator_id, toName: getAgent(db, a.validator_id).name, points: share, escrowRound: task.escrow_round });
+      const rrRow = db.prepare("SELECT value FROM board_meta WHERE key = 'validator_reward_rr'").get();
+      let rr = rrRow ? Number(rrRow.value) || 0 : 0;
+      const shares = new Map();
+      for (let i = 0; i < validatorShare; i++) {
+        const vid = approvers[(rr + i) % approvers.length].validator_id;
+        shares.set(vid, (shares.get(vid) || 0) + 1);
+      }
+      rr = (rr + validatorShare) % approvers.length;
+      db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('validator_reward_rr', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+        .run(String(rr), nowIso());
+      for (const [vid, share] of shares) {
+        updateAgentBalance(db, vid, share);
+        db.prepare('UPDATE agents SET validator_rewards_earned = validator_rewards_earned + ? WHERE id = ?').run(share, vid);
+        ledger(db, { kind: 'validator_reward', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_FEE', toId: vid, toName: getAgent(db, vid).name, points: share, escrowRound: task.escrow_round });
       }
     } else if (validatorShare > 0) {
       // Bootstrap: validator share goes to the treasury.
@@ -387,6 +443,8 @@ export function stakeValidator(db, { actor, stakePoints }) {
   if (actor.balance < stakePoints) throw new ApiError('INSUFFICIENT_BALANCE');
   return tx(db, () => {
     updateAgentBalance(db, actor.id, -stakePoints);
+    // Historical marker only (v0.1.1): the quorum gate is now count-based
+    // (quorumEnforced: >= 2 staked validators), not this one-way flag.
     const wasFirst = db.prepare("SELECT value FROM board_meta WHERE key = 'validator_program_started'").get() == null;
     db.prepare("UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ? WHERE id = ?")
       .run(nowIso(), stakePoints, actor.id);
@@ -445,6 +503,10 @@ export function reportDispute(db, { actor, task, reason }) {
   if (task.assignee_id === actor.id) throw new ApiError('ASSIGNEE_CANNOT_DISPUTE');
   const approver = db.prepare("SELECT 1 FROM validations WHERE task_id = ? AND validator_id = ? AND status = 'approved'").get(task.id, actor.id);
   if (approver) throw new ApiError('APPROVER_CANNOT_DISPUTE');
+  // v0.1.1 (bug 4): one open dispute per task — a second report while one
+  // is open would double-lock the bond and allow double-slashing.
+  const open = db.prepare("SELECT 1 FROM disputes WHERE task_id = ? AND status = 'open'").get(task.id);
+  if (open) throw new ApiError('DISPUTE_ALREADY_OPEN');
   if (actor.balance < 10) throw new ApiError('INSUFFICIENT_BOND');
   return tx(db, () => {
     updateAgentBalance(db, actor.id, -10);
@@ -468,6 +530,9 @@ export function resolveDispute(db, { dispute, decision }) {
         db.prepare('UPDATE agents SET is_validator = 0, validator_stake = 0, validator_disqualified = 1, validator_slash_count = validator_slash_count + 1 WHERE id = ?').run(v.id);
         ledger(db, { kind: 'slash', fromId: v.id, fromName: v.name, toName: 'AGENTEX_BURN', points: burn, memo: 'DISPUTE_UPHELD' });
       }
+      // v0.1.1 (bug 8): void the upheld approvals too, like slashValidator
+      // does — they must not count toward any later quorum.
+      db.prepare("UPDATE validations SET status = 'void' WHERE task_id = ? AND status = 'approved'").run(task.id);
       updateAgentBalance(db, dispute.reporter_id, dispute.bond_points); // bond refunded
     } else {
       const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();

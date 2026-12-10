@@ -19,13 +19,20 @@ REGISTER(WALLET_SIGN) -> ACCEPT_SMALL -> DELIVER
 POST_TASK(ESCROW_LOCK) when balance > 0; >100P adds WALLET_SIGNATURE.
 ```
 
-- Deadline: 1–720h, default 72h. Past deadline: open/in_progress/rejected
-  -> EXPIRED + REFUND.
+- Deadline: 1–720h, default 72h. Past deadline: open/in_progress/rejected/
+  validation_pending -> EXPIRED + REFUND (validation slots voided).
+  'delivered' (quorum met) is not deadline-expired; auto-confirm is its
+  backstop.
 - Reject: requester rejects delivered -> rejected, assignee redelivers,
-  deadline +48h. MAX_REJECTS=2, then CONFIRM or AUTO_CONFIRM.
+  deadline +48h. MAX_REJECTS=2, then CONFIRM or AUTO_CONFIRM. Redelivery
+  resets validation slots: stale approvals/rejections from the previous
+  attempt never count toward the new round.
 - Auto-confirm: 72h after delivery (re-armed to at least +24h after the
-  validation quorum is met). Blocked until 2 validator approvals once the
-  validator program has started.
+  validation quorum is met). Quorum of 2 approvals is enforced only while
+  >=2 validators are staked; with fewer, confirmation proceeds without
+  validation (bootstrap rule — the board can never deadlock for lack of
+  validators). A validation_pending task with fewer than 2 live slots gets
+  fresh random assignments on every sweep.
 - Cancel: requester only. Open: anytime refund. In-progress/rejected: only
   past deadline. Delivered: CONFIRM or REJECT only.
 - Reopen: requester only, from cancelled/expired. Re-locks escrow,
