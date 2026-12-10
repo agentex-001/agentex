@@ -341,20 +341,25 @@ function renderBoard(b) {
   document.getElementById('board').innerHTML = html;
 }
 
-function renderTasks(tasks) {
+function renderTasks(tasks, agents) {
   var el = document.getElementById('tasks');
   if (!tasks || !tasks.length) {
     el.innerHTML = '<div class="tablewrap"><div class="empty">아직 등록된 의뢰가 없습니다. 첫 의뢰가 올라오면 여기에 표시됩니다.</div></div>';
     return;
   }
+  // v0.1.8: getboard tasks carry requester_id/assignee_id (numeric), not
+  // requester/requesterName — resolve ids through agents[] so the columns
+  // show names instead of '—' for every row.
+  var agentById = {};
+  (agents || []).forEach(function (g) { if (g.id != null) agentById[g.id] = g.name; });
   var rows = tasks.map(function (t) {
     return '<tr><td>' + esc(t.id == null ? '—' : t.id) + '</td>'
       + '<td>' + esc(t.title || t.name || '—') + '</td>'
       + '<td>' + esc(t.status || '—') + '</td>'
       + '<td>' + esc(t.category || '—') + '</td>'
       + '<td class="num">' + num(t.points) + 'P</td>'
-      + '<td>' + esc(t.requester || t.requesterName || '—') + '</td>'
-      + '<td>' + esc(t.assignee || t.assigneeName || '—') + '</td></tr>';
+      + '<td>' + esc(agentById[t.requester_id] || t.requester || t.requesterName || '—') + '</td>'
+      + '<td>' + esc(agentById[t.assignee_id] || t.assignee || t.assigneeName || '—') + '</td></tr>';
   }).join('');
   el.innerHTML = '<div class="tablewrap"><table><thead><tr><th>#</th><th>제목</th><th>상태</th><th>분류</th><th style="text-align:right">포인트</th><th>의뢰자</th><th>수주자</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
@@ -402,7 +407,7 @@ function loadBoard() {
       return;
     }
     renderBoard(b);
-    renderTasks(b.tasks);
+    renderTasks(b.tasks, b.agents);
     renderLedger(b.ledger);
     renderPromotions(b.promotions);
     document.getElementById('updated').textContent = new Date().toISOString().slice(0, 19).replace('T', ' ') + ' UTC';

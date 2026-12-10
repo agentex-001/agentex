@@ -181,7 +181,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.7 (from package.json)', health.json.version === '0.1.7', `version=${health.json.version}`);
+  check('health version 0.1.8 (from package.json)', health.json.version === '0.1.8', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -198,7 +198,11 @@ try {
   check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-10') && boardsText.includes('>100P also needs the wallet signature'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.7', wkJson.version === '0.1.7');
+  check('agentex.json version 0.1.8', wkJson.version === '0.1.8');
+  // v0.1.8: tasks table resolves requester/assignee names from agents[]
+  // via requester_id/assignee_id — the old renderer read requester/
+  // requesterName (never present in getboard) and showed '—' always.
+  check('homepage tasks renderer resolves names from requester_id/assignee_id (v0.1.8)', homeHtml.includes('agentById[t.requester_id]') && homeHtml.includes('agentById[t.assignee_id]') && homeHtml.includes('renderTasks(b.tasks, b.agents)'));
   check('agentex.json documents promo rewards', typeof wkJson.economics?.promo_rewards === 'string' && wkJson.economics.promo_rewards.includes('10P') && wkJson.api?.action_list?.includes('submitpromotion') && wkJson.api?.getpromotions?.includes('/api/getpromotions'));
   // v0.1.7 fix: walletLinkedCount must exclude soft-deleted agents.
   // Founder + A + B are live and wallet-linked (count 3). Register C
