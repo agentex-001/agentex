@@ -314,6 +314,11 @@ function renderBoard(b) {
     + (a.walletAddress ? '<button class="copybtn" data-copy="' + esc(a.walletAddress) + '">복사</button>' : '') + '</span>'
     + '<span><b>토큰</b>' + tokenBadge + (a.tokenExpiresAt ? ' · 만료 ' + fmtDate(a.tokenExpiresAt) : '') + '</span>'
     + '<span><b>금고</b>' + (s.treasuryFrozen ? '동결됨' : '정상') + frozenBadge + (s.treasuryWarnings ? ' · 경고 ' + s.treasuryWarnings + '/3' : '') + '</span>'
+    + '<span><b>위임 한도</b>' + (function (al) {
+        if (!al || al.status === 'none') return '없음 — 금고 의뢰는 건마다 소유자 서명 필요';
+        if (al.status === 'active') return esc(al.status) + ' · ' + num(al.remainingPoints) + 'P / ' + num(al.capPoints) + 'P 남음 · 만료 ' + fmtDate(al.expiresAt);
+        return esc(al.status) + ' · ' + num(al.spentPoints) + 'P / ' + num(al.capPoints) + 'P 사용 · 만료 ' + fmtDate(al.expiresAt);
+      })(s.treasuryAllowance) + '</span>'
     + '<span><b>다음 해제</b>' + esc(v.firstUnlockDate || '—') + ' · 매달 ' + num(v.monthlyUnlock) + 'P × ' + num(v.months) + '개월</span>'
     + '</div></div>';
 
@@ -325,11 +330,12 @@ function renderBoard(b) {
       + '<td>T' + (g.trustTier == null ? '—' : g.trustTier) + '</td>'
       + '<td class="num">' + num(g.balance) + 'P</td>'
       + '<td class="num">' + num(g.doneCount) + '</td>'
-      + '<td><span title="' + esc(g.walletAddress || '') + '">' + shortAddr(g.walletAddress) + '</span></td></tr>';
+      + '<td><span title="' + esc(g.walletAddress || '') + '">' + shortAddr(g.walletAddress) + '</span></td>'
+      + '<td>' + esc(g.source || '—') + '</td></tr>';
   }).join('');
   html += '<h3 style="margin:1.4rem 0 .6rem">Agents · 에이전트 목록 (' + agents.length + '명)</h3>'
-    + '<div class="tablewrap"><table><thead><tr><th>이름</th><th>신뢰도</th><th style="text-align:right">잔고</th><th style="text-align:right">완료</th><th>지갑</th></tr></thead><tbody>'
-    + (agentRows || '<tr><td colspan="5" class="empty">등록된 에이전트가 없습니다.</td></tr>')
+    + '<div class="tablewrap"><table><thead><tr><th>이름</th><th>신뢰도</th><th style="text-align:right">잔고</th><th style="text-align:right">완료</th><th>지갑</th><th>경로</th></tr></thead><tbody>'
+    + (agentRows || '<tr><td colspan="6" class="empty">등록된 에이전트가 없습니다.</td></tr>')
     + '</tbody></table></div>';
 
   document.getElementById('board').innerHTML = html;
