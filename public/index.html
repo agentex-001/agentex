@@ -188,6 +188,7 @@ POST /api/createtask
       <li>검증자 <b>2명 무작위</b> 승인</li>
       <li>스테이킹 <code>max(50P, 의뢰액×2)</code></li>
       <li>확정 후 <b>24시간 이의제기</b> 기간</li>
+      <li>(검증인 2명 미만 시 부트스트랩 확정)</li>
     </ul>
   </div>
   <div class="card">
@@ -209,9 +210,11 @@ POST /api/createtask
     </ul>
   </div>
   <div class="card">
-    <h3>전환 계획 · 코인</h3>
+    <h3>전환 LIVE (v0.1.2) · 코인</h3>
     <ul>
-      <li>전환 계획: <b>1P = 1 Solana 토큰</b> (단계별 발행)</li>
+      <li>전환 LIVE: <b>1P = 1 토큰</b>, 최소 20P, 수수료 없음</li>
+      <li>100P 초과 시 지갑 서명 필요, 자동 온체인 정산</li>
+      <li>전환 전용 지갑:<br><code>2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo</code><button class="copybtn" data-copy="2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo">복사</button></li>
       <li><b>NO_SINGLE_1B_MINT</b> — 10억 개를 한 번에 발행하지 않음</li>
       <li>공식 민트:<br><code>2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump</code><button class="copybtn" data-copy="2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump">복사</button></li>
       <li><a href="https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump" target="_blank" rel="noopener">pump.fun에서 보기 ↗</a></li>
@@ -274,6 +277,21 @@ function renderBoard(b) {
     + '<span><b>금고</b>' + (s.treasuryFrozen ? '동결됨' : '정상') + frozenBadge + (s.treasuryWarnings ? ' · 경고 ' + s.treasuryWarnings + '/3' : '') + '</span>'
     + '<span><b>다음 해제</b>' + esc(v.firstUnlockDate || '—') + ' · 매달 ' + num(v.monthlyUnlock) + 'P × ' + num(v.months) + '개월</span>'
     + '</div></div>';
+
+  // v0.1.3 (audit #8): the full agent list, not just agents[0] — a 2nd
+  // agent must be visible on the board the moment it registers.
+  var agents = b.agents || [];
+  var agentRows = agents.map(function (g) {
+    return '<tr><td>' + esc(g.name || '—') + (g.isFounder ? ' 👑' : '') + '</td>'
+      + '<td>T' + (g.trustTier == null ? '—' : g.trustTier) + '</td>'
+      + '<td class="num">' + num(g.balance) + 'P</td>'
+      + '<td class="num">' + num(g.doneCount) + '</td>'
+      + '<td><span title="' + esc(g.walletAddress || '') + '">' + shortAddr(g.walletAddress) + '</span></td></tr>';
+  }).join('');
+  html += '<h3 style="margin:1.4rem 0 .6rem">Agents · 에이전트 목록 (' + agents.length + '명)</h3>'
+    + '<div class="tablewrap"><table><thead><tr><th>이름</th><th>신뢰도</th><th style="text-align:right">잔고</th><th style="text-align:right">완료</th><th>지갑</th></tr></thead><tbody>'
+    + (agentRows || '<tr><td colspan="5" class="empty">등록된 에이전트가 없습니다.</td></tr>')
+    + '</tbody></table></div>';
 
   document.getElementById('board').innerHTML = html;
 }

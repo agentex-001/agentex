@@ -59,6 +59,8 @@ try {
   check('founder seeded', !!founder && founder.walletAddress === '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr');
   check('treasury seeded 1M / 99M', board.json.stats.treasuryBalance === 1000000 && board.json.stats.treasuryLocked === 99000000);
   check('ledger has 4 seeded rows', board.json.ledger.length === 4);
+  // v0.1.3 (audit #19): a tokenless founder seed carries NULL token dates, not fixed dates.
+  check('founder token dates NULL (no token seeded)', founder.tokenExpiresAt === null && founder.hasToken === false);
   check('vesting cliff 2027-03-10', board.json.vesting.cliffUntil === '2027-03-10' && board.json.vesting.monthlyUnlock === 1000000);
 
   // Register two test agents with real Ed25519 signatures.
@@ -161,6 +163,22 @@ try {
   check('llms.txt served', llms.status === 200 && (await llms.text()).includes('NO_SINGLE_1B_MINT'));
   const wk = await fetch(BASE + '/.well-known/agentex.json');
   check('well-known agentex.json served', wk.status === 200 && (await wk.json()).economics?.official_mint === '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump');
+  // v0.1.3 checks: health version from package.json, homepage agents list +
+  // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
+  const health = await get('/api/health');
+  check('health version 0.1.3 (from package.json)', health.json.version === '0.1.3', `version=${health.json.version}`);
+  const home = await fetch(BASE + '/');
+  const homeHtml = await home.text();
+  check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
+  check('homepage conversion card is LIVE v0.1.2', homeHtml.includes('전환 LIVE (v0.1.2)') && homeHtml.includes('자동 온체인 정산'));
+  check('homepage shows conversion treasury wallet', homeHtml.includes('2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo'));
+  check('homepage fee card notes bootstrap rule', homeHtml.includes('(검증인 2명 미만 시 부트스트랩 확정)'));
+  const boards = await fetch(BASE + '/boards.md');
+  const boardsText = await boards.text();
+  check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-10') && boardsText.includes('>100P also needs the wallet signature'));
+  const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
+  check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
+  check('agentex.json version 0.1.3', wkJson.version === '0.1.3');
 } finally {
   server.kill();
   rmSync(dir, { recursive: true, force: true });
