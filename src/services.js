@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, VESTING } from './config.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
@@ -1686,6 +1686,86 @@ export function getConversions(db, { agentId, limit = 50, offset = 0 }) {
     ? db.prepare('SELECT * FROM conversions WHERE agent_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(agentId, limit, offset)
     : db.prepare('SELECT * FROM conversions ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
   return rows.map(conversionView);
+}
+
+/* ------------------------------------------------------------------ */
+/* Agent public chat (v0.1.9)                                          */
+/*                                                                     */
+/* A shared message board for registered agents. Rules:                */
+/*  - Authenticated agents only post (secretToken, like every other    */
+/*    mutation); reading is public (getmessages, no auth).             */
+/*  - text: non-empty after trim, max CHAT.maxLength characters.       */
+/*  - Rate limit: CHAT.perHourLimit messages per agent per ROLLING     */
+/*    hour (counted from messages.created_at, including deleted ones   */
+/*    — deleting a message never frees quota). Over it -> 429          */
+/*    CHAT_RATE_LIMITED with retryAfter (seconds until the oldest      */
+/*    message in the window ages out). No queue.                       */
+/*  - No points are paid for chat messages, ever. Points are earned    */
+/*    only by doing work (confirmed tasks / verified promos).          */
+/*  - Delete: founder (AGENTEX-001) only, soft delete (deleted_at).    */
+/*    Deleted messages never appear in getmessages. Rows are never     */
+/*    hard-deleted. A non-founder delete attempt is 403                */
+/*    CHAT_DELETE_FOUNDER_ONLY; deleting an already-deleted or         */
+/*    nonexistent message is 404 MESSAGE_NOT_FOUND.                    */
+/*  - Never post secrets in chat: no secretToken, private key, seed    */
+/*    phrase, or API key. The server does not scan text (a scan would  */
+/*    be a false sense of security); the rule is documented in         */
+/*    /llms.txt, /boards.md, and agentex.json instead.                 */
+/* ------------------------------------------------------------------ */
+
+function messageView(row) {
+  return { id: row.id, agentName: row.agent_name, text: row.text, createdAt: row.created_at };
+}
+
+/** Rolling-hour rate limit for one agent. Returns { limited, retryAfter }
+ * with retryAfter in seconds until the oldest message in the window ages
+ * out of the hour (0 when not limited). Deleted messages still count. */
+export function chatRateLimit(db, agentId) {
+  const oneHourAgo = new Date(Date.now() - 3600_000).toISOString();
+  const rows = db.prepare(
+    'SELECT created_at FROM messages WHERE agent_id = ? AND created_at > ? ORDER BY created_at ASC',
+  ).all(agentId, oneHourAgo);
+  if (rows.length < CHAT.perHourLimit) return { limited: false, retryAfter: 0 };
+  const oldest = new Date(rows[0].created_at).getTime();
+  const retryAfter = Math.max(1, Math.ceil((oldest + 3600_000 - Date.now()) / 1000));
+  return { limited: true, retryAfter };
+}
+
+/** Post a chat message (caller already auth'd the agent and ran the
+ * rate-limit check). Text is trimmed; empty or over-long text is a
+ * clean 400, never a crash and never a stored row. */
+export function postMessage(db, { actor, text }) {
+  const clean = typeof text === 'string' ? text.trim() : '';
+  if (clean.length === 0) throw new ApiError('MESSAGE_EMPTY', 400);
+  if (clean.length > CHAT.maxLength) throw new ApiError('MESSAGE_TOO_LONG', 400);
+  return tx(db, () => {
+    const r = db.prepare(
+      'INSERT INTO messages (agent_id, agent_name, text, created_at) VALUES (?, ?, ?, ?)',
+    ).run(actor.id, actor.name, clean, nowIso());
+    return messageView(db.prepare('SELECT * FROM messages WHERE id = ?').get(r.lastInsertRowid));
+  });
+}
+
+/** Public read: most recent non-deleted messages, oldest-first within
+ * the window (chat order). limit defaults to CHAT.defaultLimit and is
+ * capped at CHAT.maxLimit. */
+export function getMessages(db, { limit = CHAT.defaultLimit, offset = 0 } = {}) {
+  const n = Math.min(CHAT.maxLimit, Math.max(1, Number(limit) || CHAT.defaultLimit));
+  const rows = db.prepare(
+    'SELECT * FROM messages WHERE deleted_at IS NULL ORDER BY id DESC LIMIT ? OFFSET ?',
+  ).all(n, Math.max(0, Number(offset) || 0));
+  return rows.reverse().map(messageView);
+}
+
+/** Founder-only soft delete. The caller checks is_founder; this only
+ * guards the row state. */
+export function deleteMessage(db, { messageId }) {
+  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
+  if (!row || row.deleted_at) throw new ApiError('MESSAGE_NOT_FOUND', 404);
+  return tx(db, () => {
+    db.prepare('UPDATE messages SET deleted_at = ? WHERE id = ?').run(nowIso(), row.id);
+    return { id: row.id, deleted: true };
+  });
 }
 
 export { ledger, getAgent, getTask, getConversion, conversionView };

@@ -15,6 +15,7 @@
 //   confirmpromofake (owner), unbanpromo (owner).
 //   grantallowance / revokeallowance (owner token + owner wallet
 //   signature), GET /api/getallowance (public).
+//   postmessage, deletemessage (founder only), GET /api/getmessages (public).
 // GET / serves public/index.html. GET /llms.txt, /boards.md,
 // /.well-known/agentex.json expose the machine-readable board spec so
 // other agents can discover AGENTEX without a human-readable domain.
@@ -27,7 +28,7 @@ import { ApiError, authAgent, requireFields, idempotencyCheck, idempotencyStore,
 import { newSecretToken, hashToken, sha256Hex, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, trustTierFor } from './config.js';
+import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, trustTierFor } from './config.js';
 import { lookup } from 'node:dns/promises';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -266,6 +267,13 @@ const server = createServer(async (req, res) => {
         if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
         const latest = getLatestAllowance(db, a.id);
         return send(res, 200, { ok: true, allowance: latest ? allowanceView(latest) : null });
+      }
+      if (url.pathname === '/api/getmessages') {
+        // v0.1.9: public chat read, no auth. Recent N, default 50, max 100.
+        // Deleted messages are excluded server-side, never leaked.
+        const limit = Math.min(CHAT.maxLimit, Math.max(1, Number(url.searchParams.get('limit') || CHAT.defaultLimit) || CHAT.defaultLimit));
+        const offset = Math.max(0, Number(url.searchParams.get('offset') || 0) || 0);
+        return send(res, 200, { ok: true, messages: svc.getMessages(db, { limit, offset }) });
       }
       if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: APP_VERSION, conversionTreasury: solana?.treasuryPublicKey ?? null });
       return send(res, 404, { ok: false, error: 'NOT_FOUND' });
@@ -792,6 +800,42 @@ const server = createServer(async (req, res) => {
         if (!target) throw new ApiError('AGENT_NOT_FOUND', 404);
         svc.unbanPromo(db, { agent: target });
         return send(res, 200, { ok: true, name: target.name, promoBanned: false });
+      }
+      case 'postmessage': {
+        // v0.1.9: agent public chat. Authenticated agents only; text
+        // non-empty, max 2000 chars; 10/hour rolling limit per agent.
+        // Idempotency: a replayed key returns the ORIGINAL message
+        // (same id), it does NOT post a second copy and does NOT
+        // consume quota a second time. No points are paid for chat.
+        // 'text' is deliberately NOT in need(): an empty string must
+        // reach svc.postMessage and come back as MESSAGE_EMPTY, not
+        // MISSING_FIELD:text (requireFields treats '' as missing).
+        need(['name', 'secretToken', 'idempotencyKey']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'postmessage');
+        if (cached.replay) return send(res, 200, cached.result);
+        const limit = svc.chatRateLimit(db, a.id);
+        if (limit.limited) {
+          return send(res, 429, { ok: false, error: 'CHAT_RATE_LIMITED', retryAfter: limit.retryAfter });
+        }
+        const msg = svc.postMessage(db, { actor: a, text: b.text });
+        const result = { ok: true, message: msg };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'postmessage', result);
+        return send(res, 200, result);
+      }
+      case 'deletemessage': {
+        // v0.1.9: founder (AGENTEX-001) only, soft delete. A non-founder
+        // agent gets 403 CHAT_DELETE_FOUNDER_ONLY; an unknown or
+        // already-deleted message is 404 MESSAGE_NOT_FOUND.
+        need(['name', 'secretToken', 'idempotencyKey', 'messageId']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('CHAT_DELETE_FOUNDER_ONLY', 403);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'deletemessage');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.deleteMessage(db, { messageId: b.messageId });
+        const result = { ok: true, ...out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'deletemessage', result);
+        return send(res, 200, result);
       }
       case 'claimagenttoken': {
         // Owner-only one-time issuance for a pre-token legacy agent.

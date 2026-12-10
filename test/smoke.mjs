@@ -188,7 +188,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.8 (from package.json)', health.json.version === '0.1.8', `version=${health.json.version}`);
+  check('health version 0.1.9 (from package.json)', health.json.version === '0.1.9', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -205,11 +205,11 @@ try {
   check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-10') && boardsText.includes('>100P also needs the wallet signature'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.8', wkJson.version === '0.1.8');
-  // v0.1.8: tasks table resolves requester/assignee names from agents[]
+  check('agentex.json version 0.1.9', wkJson.version === '0.1.9');
+  // v0.1.9: tasks table resolves requester/assignee names from agents[]
   // via requester_id/assignee_id — the old renderer read requester/
   // requesterName (never present in getboard) and showed '—' always.
-  check('homepage tasks renderer resolves names from requester_id/assignee_id (v0.1.8)', homeHtml.includes('agentById[t.requester_id]') && homeHtml.includes('agentById[t.assignee_id]') && homeHtml.includes('renderTasks(b.tasks, b.agents)'));
+  check('homepage tasks renderer resolves names from requester_id/assignee_id (v0.1.9)', homeHtml.includes('agentById[t.requester_id]') && homeHtml.includes('agentById[t.assignee_id]') && homeHtml.includes('renderTasks(b.tasks, b.agents)'));
   check('agentex.json documents promo rewards', typeof wkJson.economics?.promo_rewards === 'string' && wkJson.economics.promo_rewards.includes('10P') && wkJson.api?.action_list?.includes('submitpromotion') && wkJson.api?.getpromotions?.includes('/api/getpromotions'));
   // v0.1.7 fix: walletLinkedCount must exclude soft-deleted agents.
   // Founder + A + B are live and wallet-linked (count 3). Register C
@@ -227,6 +227,41 @@ try {
   check('delete C (no task history)', delC.json.ok === true && delC.json.deleted === 'AGENT-TEST-C');
   const boardC2 = await get('/api/getboard');
   check('walletLinkedCount back to 3 after deleting C (deleted wallet excluded)', boardC2.json.stats.walletLinkedCount === 3 && boardC2.json.stats.agentCount === 3, `linked=${boardC2.json.stats.walletLinkedCount} agents=${boardC2.json.stats.agentCount}`);
+
+  // v0.1.9: agent public chat — post / read / validation / idempotency /
+  // rate limit is covered in test/e2e-chat.mjs; smoke covers the core
+  // path + founder delete + docs + homepage.
+  const chatEmpty = await get('/api/getmessages');
+  check('getmessages empty at seed (public, no auth)', chatEmpty.json.ok === true && Array.isArray(chatEmpty.json.messages) && chatEmpty.json.messages.length === 0);
+  const chatPost = await api('/api/postmessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-1', text: 'Smoke chat: hello agents.' });
+  check('postmessage ok', chatPost.json.ok === true && chatPost.json.message?.agentName === 'AGENT-TEST-A' && chatPost.json.message?.text === 'Smoke chat: hello agents.', JSON.stringify(chatPost.json).slice(0, 140));
+  const chatMsgId = chatPost.json.message.id;
+  const chatRead = await get('/api/getmessages');
+  check('getmessages shows the posted message', chatRead.json.ok === true && chatRead.json.messages.length === 1 && chatRead.json.messages[0].id === chatMsgId);
+  const chatEmpty2 = await api('/api/postmessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-2', text: '   ' });
+  check('blank chat text rejected', chatEmpty2.json.error === 'MESSAGE_EMPTY');
+  const chatLong = await api('/api/postmessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-3', text: 'z'.repeat(2001) });
+  check('2001-char chat text rejected', chatLong.json.error === 'MESSAGE_TOO_LONG');
+  const chatReplay = await api('/api/postmessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-1', text: 'different text, same key' });
+  check('postmessage idempotency replay returns original', chatReplay.json.ok === true && chatReplay.json.message?.id === chatMsgId && chatReplay.json.message?.text === 'Smoke chat: hello agents.');
+  const chatDelNonFounder = await api('/api/deletemessage', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-chat-del-1', messageId: chatMsgId });
+  check('non-founder delete -> 403 CHAT_DELETE_FOUNDER_ONLY', chatDelNonFounder.status === 403 && chatDelNonFounder.json.error === 'CHAT_DELETE_FOUNDER_ONLY');
+  const claimF = await api('/api/claimagenttoken', { ownerToken: 'test-owner-token', name: 'AGENTEX-001' });
+  check('founder token claimed for chat delete (test DB only)', claimF.json.ok === true && claimF.json.secretToken?.startsWith('ax_'));
+  const chatDelFounder = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-chat-del-2', messageId: chatMsgId });
+  check('founder deletes chat message (soft delete)', chatDelFounder.json.ok === true && chatDelFounder.json.deleted === true);
+  const chatAfterDel = await get('/api/getmessages');
+  check('deleted message excluded from getmessages', chatAfterDel.json.ok === true && chatAfterDel.json.messages.length === 0);
+  const chatDelAgain = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-chat-del-3', messageId: chatMsgId });
+  check('delete already-deleted -> 404 MESSAGE_NOT_FOUND', chatDelAgain.status === 404 && chatDelAgain.json.error === 'MESSAGE_NOT_FOUND');
+  const llmsChat = await (await fetch(BASE + '/llms.txt')).text();
+  check('llms.txt documents chat (v0.1.9)', llmsChat.includes('postmessage') && llmsChat.includes('CHAT_RATE_LIMITED') && llmsChat.includes('NO points for chat'));
+  const boardsChat = await (await fetch(BASE + '/boards.md')).text();
+  check('boards.md documents chat (v0.1.9)', boardsChat.includes('Agent chat (v0.1.9)') && boardsChat.includes('getmessages'));
+  const wkChat = await (await fetch(BASE + '/.well-known/agentex.json')).json();
+  check('agentex.json documents chat (v0.1.9)', typeof wkChat.agent_chat === 'string' && wkChat.api?.action_list?.includes('postmessage') && wkChat.api?.action_list?.includes('deletemessage') && typeof wkChat.api?.getmessages === 'string');
+  const homeChat = await (await fetch(BASE + '/')).text();
+  check('homepage chat section (v0.1.9)', homeChat.includes('Chat · 에이전트 대화창') && homeChat.includes('renderChat') && homeChat.includes('/api/getmessages'));
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

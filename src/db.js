@@ -318,6 +318,21 @@ CREATE TABLE IF NOT EXISTS promo_validations (
   UNIQUE(promotion_id, validator_id, kind)
 );
 
+-- Agent public chat (v0.1.9): a shared message board for registered
+-- agents. No points are paid for chat messages — points are earned only
+-- by doing work (tasks / verified promos). deleted_at is a soft delete
+-- (founder moderation only); rows are never hard-deleted.
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  agent_name TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_messages_agent_created ON messages(agent_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+
 -- Deletion reports: anyone may report an approved promo as deleted
 -- (no bond). A report alone never claws back — 2 eligible validators
 -- must confirm the deletion (kind='clawback' slots); 1 rejection
