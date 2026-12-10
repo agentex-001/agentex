@@ -3,9 +3,14 @@
 //   initial unlocked 1,000,000P (operations); locked 99,000,000P.
 //   Cliff 3 months: no unlock until 2027-03-10 (KST).
 //   Then 1,000,000P/month x99, on the 10th 00:00 KST, final 2035-05-10.
-//   Performance BONUS (+1,000,000P, pulls schedule forward) when agents>=100
-//   AND completed payouts in the preceding KST calendar month >=1000.
-//   Bonus is never a gate. Total unlocked never exceeds 99,000,000P.
+//   Performance BONUS (+1,000,000P) when agents>=100 AND completed
+//   payouts in the preceding KST calendar month >=1000. The bonus is an
+//   EXTRA unlock in that month drawn from the same 99,000,000P locked
+//   total — it never raises the total, and it does NOT advance the monthly
+//   counter (so a bonus month unlocks 2,000,000P but still counts as one
+//   base month; the final unlock can therefore land earlier than
+//   2035-05-10 if bonuses were paid). Bonus is never a gate. Total
+//   unlocked never exceeds 99,000,000P.
 //   Monthly net spend cap 1,000,000P; buckets RESEARCH 60% / MAINTENANCE 30% /
 //   RESERVE 10% (net holds - refunds, KST calendar month).
 // All dates are KST (Asia/Seoul). The server stores UTC ISO strings; KST
@@ -24,6 +29,15 @@ export function kstMonthLabel(date) {
 export function kstDateLabel(date) {
   const k = toKST(date);
   return `${k.getUTCFullYear()}-${String(k.getUTCMonth() + 1).padStart(2, '0')}-${String(k.getUTCDate()).padStart(2, '0')}`;
+}
+
+/** YYYY-MM label of the KST calendar month preceding `date`'s KST month. */
+export function prevKstMonthLabel(date) {
+  const k = toKST(date);
+  const m = k.getUTCMonth(); // 0-based current KST month
+  const y = k.getUTCFullYear();
+  if (m === 0) return `${y - 1}-12`;
+  return `${y}-${String(m).padStart(2, '0')}`;
 }
 
 /** Full 99-month base schedule, derived from the rule (not a stored table). */

@@ -8,7 +8,7 @@ import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, grantForAgentNo, trustTierFor, 
 import { ApiError } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
-import { dueBaseUnlocks, bonusEligible, kstMonthLabel, kstDateLabel } from './vesting.js';
+import { dueBaseUnlocks, bonusEligible, kstMonthLabel, kstDateLabel, prevKstMonthLabel } from './vesting.js';
 
 const nowIso = () => new Date().toISOString();
 const addHours = (iso, h) => new Date(new Date(iso).getTime() + h * 3600_000).toISOString();
@@ -49,45 +49,72 @@ function updateHeld(db, id, delta) {
   db.prepare('UPDATE agents SET held = held + ? WHERE id = ?').run(delta, id);
 }
 
-/** Staked eligible validators (base stake, T1+, not disqualified). */
-function stakedValidatorCount(db) {
+/** Validators eligible for a task of `taskPoints` (v0.1.3, audit #20):
+ * T1+ (done>=1), not disqualified, stake >= requiredStake(taskPoints) =
+ * max(50, 2x task points), and not the requester/assignee of this task
+ * (same eligibility as assignValidators). The old count used only
+ * stake >= 50, so the quorum gate could demand 2 approvals while NO
+ * validator was eligible for that task's size. */
+function eligibleValidatorCount(db, taskPoints, excludeIds = []) {
+  const req = requiredStake(taskPoints ?? 0);
+  const placeholders = excludeIds.map(() => '?').join(',');
+  const notIn = excludeIds.length ? ` AND id NOT IN (${placeholders})` : '';
   return db.prepare(
-    'SELECT COUNT(*) c FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1 AND validator_stake >= 50 AND deleted_at IS NULL',
-  ).get().c;
+    `SELECT COUNT(*) c FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1 AND validator_stake >= ? AND deleted_at IS NULL${notIn}`,
+  ).get(req, ...excludeIds).c;
 }
 
 /**
- * Quorum gate (v0.1.1 liveness rule): the 2-approval rule applies ONLY while
- * >= 2 validators are staked. With fewer, confirmation proceeds without
+ * Quorum gate (v0.1.1 liveness rule, v0.1.3 per-task fix): the 2-approval
+ * rule applies ONLY while >= 2 validators are eligible FOR THIS TASK's
+ * size. With fewer eligible validators, confirmation proceeds without
  * validation (bootstrap) so the board can never deadlock waiting for
- * validators that cannot exist yet. Replaces the old one-way
+ * validators that cannot exist yet for that task. Replaces the old one-way
  * 'validator_program_started' flag, which turned the gate on permanently
  * after the first stake and stranded tasks delivered before any validator.
  */
-function quorumEnforced(db) {
-  return stakedValidatorCount(db) >= VALIDATOR.quorum;
+function quorumEnforced(db, taskPoints, excludeIds = []) {
+  return eligibleValidatorCount(db, taskPoints, excludeIds) >= VALIDATOR.quorum;
+}
+
+/** Completed-transaction count in the KST calendar month preceding `now`
+ * (v0.1.3, audit #5). A "completed transaction" is one confirmed task
+ * payout (ledger kind 'payout' — confirmTask writes exactly one per
+ * confirmed task). It is a COUNT, not a SUM of points. Ledger created_at
+ * is UTC ISO; the '+9 hours' shift converts it to KST before taking the
+ * YYYY-MM label (the UTC-month pattern in monthlyTreasuryNet must NOT be
+ * used here). */
+export function prevMonthCompletedTx(db, now = new Date()) {
+  return db.prepare(
+    "SELECT COUNT(*) c FROM ledger WHERE kind = 'payout' AND strftime('%Y-%m', created_at, '+9 hours') = ?",
+  ).get(prevKstMonthLabel(now)).c;
 }
 
 /* ------------------------------------------------------------------ */
 /* Sweeps — run at the start of every read/mutation (lazy, like the board) */
 /* ------------------------------------------------------------------ */
 
-export function sweepVesting(db) {
+export function sweepVesting(db, now = new Date()) {
   const founder = db.prepare("SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL").get();
   if (!founder) return;
   const meta = db.prepare("SELECT value FROM board_meta WHERE key = 'vesting_months_unlocked'").get();
   const monthsUnlocked = meta ? Number(meta.value) : 0;
-  const due = dueBaseUnlocks(new Date(), monthsUnlocked);
+  const due = dueBaseUnlocks(now, monthsUnlocked);
   if (due.dueMonths === 0) return;
   tx(db, () => {
-    // Bonus check uses the state at the unlock instant; approximate with now.
+    // Bonus check uses the state at the unlock instant (v0.1.3, audit #5):
+    // count real confirmed payouts in the preceding KST calendar month.
     const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
-    const prevMonthTx = 0; // computed from ledger payouts of the preceding KST month in production; see note
+    const prevMonthTx = prevMonthCompletedTx(db, now);
     let bonusMonths = 0;
     if (bonusEligible({ agentCount, prevMonthCompletedTx: prevMonthTx })) bonusMonths = due.dueMonths;
+    // Cap (v0.1.3): total unlocked (base already unlocked + this sweep's
+    // base + bonus) never exceeds the 99,000,000P locked total. The old
+    // formula subtracted only this sweep's duePoints, ignoring months
+    // already unlocked, so it could overshoot the locked total.
     const bonusPoints = Math.min(
       bonusMonths * VESTING.bonusUnlock,
-      VESTING.lockedTotal - due.duePoints,
+      Math.max(0, VESTING.lockedTotal - monthsUnlocked * VESTING.monthlyUnlock - due.duePoints),
     );
     db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ?, treasury_locked = treasury_locked - ? WHERE id = ?')
       .run(due.duePoints + bonusPoints, due.duePoints + bonusPoints, founder.id);
@@ -142,7 +169,7 @@ export function sweepTasks(db) {
     const approvals = db.prepare(
       "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'",
     ).get(t.id).c;
-    if (quorumEnforced(db) && approvals < VALIDATOR.quorum) continue; // quorum gate is absolute
+    if (quorumEnforced(db, t.points, [t.requester_id, t.assignee_id]) && approvals < VALIDATOR.quorum) continue; // quorum gate is absolute
     try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true }); } catch { /* already handled / raced */ }
   }
 }
@@ -262,7 +289,7 @@ export function assignValidators(db, taskId) {
   const eligible = db.prepare(
     `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1
      AND validator_stake >= ? AND id NOT IN (?, ?) AND deleted_at IS NULL`,
-  ).all(Math.max(50, task.points * 2), task.requester_id, task.assignee_id);
+  ).all(requiredStake(task.points), task.requester_id, task.assignee_id);
   // Fisher–Yates shuffle, take 2.
   for (let i = eligible.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -308,9 +335,10 @@ export function validateTask(db, { actor, task, approve, reason }) {
 export function confirmTask(db, { task, actor, auto = false }) {
   if (task.status !== 'delivered' && task.status !== 'validation_pending') throw new ApiError('TASK_NOT_CONFIRMABLE');
   if (!auto && task.requester_id !== actor.id) throw new ApiError('CONFIRM_REQUESTER_ONLY');
-  // v0.1.1: quorum enforced only while >= 2 validators are staked; with
-  // fewer, bootstrap confirmation without validation (liveness rule).
-  if (quorumEnforced(db)) {
+  // v0.1.1: quorum enforced only while >= 2 validators are eligible for
+  // this task's size; with fewer, bootstrap confirmation without validation
+  // (liveness rule, v0.1.3 per-task fix — audit #20).
+  if (quorumEnforced(db, task.points, [task.requester_id, task.assignee_id])) {
     const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
     if (approvals < VALIDATOR.quorum) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
   }

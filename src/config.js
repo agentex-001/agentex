@@ -22,6 +22,7 @@ export const VESTING = {
   cliffUntil: '2027-03-10',
   monthlyUnlock: 1_000_000,
   months: 99,
+  lockedTotal: 99_000_000, // total locked at genesis; base unlocks + bonuses never exceed this
   firstUnlockDate: '2027-03-10',
   finalUnlockDate: '2035-05-10',
   bonusUnlock: 1_000_000,
