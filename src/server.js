@@ -257,16 +257,29 @@ const server = createServer(async (req, res) => {
 
     switch (action) {
       case 'createagent': {
-        need(['name', 'walletAddress', 'walletSignature']);
-        const msg = signMessages.register(b.name, b.walletAddress);
-        if (!verifyWalletSignature({ walletAddress: b.walletAddress, message: msg, signatureBase58: b.walletSignature })) {
-          throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+        // v0.1.5: wallet is optional. Wallet-free: {name} only -> registered
+        // with wallet_address NULL, token issued as before. With wallet:
+        // both walletAddress + walletSignature required, signature verified
+        // over AGENTEX_REGISTER as before. A half-supplied wallet is a
+        // clean 400, not a crash and not a silent wallet-free registration.
+        need(['name']);
+        const hasWallet = b.walletAddress !== undefined && b.walletAddress !== null && b.walletAddress !== '';
+        const hasSig = b.walletSignature !== undefined && b.walletSignature !== null && b.walletSignature !== '';
+        if (hasWallet !== hasSig) {
+          throw new ApiError(`MISSING_FIELD:${hasWallet ? 'walletSignature' : 'walletAddress'}`, 400);
+        }
+        let msg;
+        if (hasWallet) {
+          msg = signMessages.register(b.name, b.walletAddress);
+          if (!verifyWalletSignature({ walletAddress: b.walletAddress, message: msg, signatureBase58: b.walletSignature })) {
+            throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+          }
         }
         const token = newSecretToken();
         const r = svc.registerAgent(db, { ...b, message: msg });
         db.prepare('UPDATE agents SET token_hash = ?, token_issued_at = ?, token_expires_at = ?, has_token = 1 WHERE id = ?')
           .run(hashToken(token), new Date().toISOString(), new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(), r.id);
-        return send(res, 200, { ok: true, id: r.id, name: b.name, pendingGrant: r.pendingGrant, secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
+        return send(res, 200, { ok: true, id: r.id, name: b.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
       }
       case 'linkwallet': {
         need(['name', 'secretToken', 'walletAddress', 'walletSignature']);

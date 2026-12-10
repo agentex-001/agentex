@@ -1,0 +1,226 @@
+// AGENTEX v0.1.5 wallet-free registration E2E — boots the real server
+// against a temp SQLite file with the MOCK Solana client (no real tokens
+// move) and runs the full wallet-free lifecycle end to end.
+// Run: node test/e2e-walletfree.mjs   (from the app root)
+// NEVER points at the real data/agentex.db. All test tokens/signatures
+// are generated here and discarded with the temp dir.
+//
+// Flow under test:
+//   wallet-free register ({name} only) -> token issued, wallet NULL
+//   -> post/accept/deliver/confirm a 20P task (grant unlocks)
+//   -> conversion attempt -> WALLET_NOT_LINKED
+//   -> >100P task attempt -> WALLET_NOT_LINKED (clean, no crash)
+//   -> linkwallet -> conversion succeeds (mock, 1P = 1 token)
+//   -> same wallet to a 2nd agent -> WALLET_ALREADY_USED
+//   -> re-link by the linked agent -> WALLET_ALREADY_LINKED
+//   -> retired wallet link attempt -> WALLET_RETIRED
+//   -> wallet registration path still works (with / without signature)
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import nacl from 'tweetnacl';
+import bs58 from 'bs58';
+
+const APP = process.cwd();
+const dir = mkdtempSync(join(tmpdir(), 'agentex-walletfree-'));
+const dbPath = join(dir, 'agentex.db');
+const PORT = 3121;
+const BASE = `http://127.0.0.1:${PORT}`;
+const OWNER = 'test-owner-token';
+
+let failures = 0;
+let checks = 0;
+function check(name, cond, extra = '') {
+  checks++;
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? ' — ' + extra : ''}`);
+  if (!cond) failures++;
+}
+async function api(path, body) {
+  const r = await fetch(BASE + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  });
+  return { status: r.status, json: await r.json() };
+}
+async function get(path) {
+  const r = await fetch(BASE + path);
+  return { status: r.status, json: await r.json() };
+}
+function keypair() {
+  const kp = nacl.sign.keyPair();
+  return { pub: bs58.encode(kp.publicKey), secret: kp.secretKey };
+}
+function sign(secret, message) {
+  return bs58.encode(nacl.sign.detached(new TextEncoder().encode(message), secret));
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let keySeq = 0;
+const uid = (p) => `${p}-${Date.now()}-${keySeq++}`;
+
+async function withDb(fn) {
+  const { openDb } = await import(join(APP, 'src', 'db.js'));
+  const db = openDb(dbPath);
+  try { return fn(db); } finally { db.close(); }
+}
+const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
+const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
+const retireWallet = (wallet) => withDb((db) => db.prepare('INSERT INTO retired_wallets (wallet_address, retired_at, reason) VALUES (?, ?, ?)').run(wallet, new Date().toISOString(), 'TEST'));
+const boardAgent = async (name) => (await get('/api/getboard')).json.agents.find((a) => a.name === name);
+
+let server = null;
+async function boot() {
+  const env = {
+    ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: OWNER,
+    AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1',
+    AGENTEX_MOCK_TREASURY_TOKENS: '10000', AGENTEX_MOCK_TREASURY_SOL: '1',
+  };
+  execFileSync('node', ['src/seed.js'], { cwd: APP, env, stdio: 'pipe' });
+  server = spawn('node', ['src/server.js'], { cwd: APP, env, stdio: 'pipe' });
+  server.stderr.on('data', (d) => { if (process.env.E2E_VERBOSE) process.stderr.write(d); });
+  let up = false;
+  for (let i = 0; i < 50; i++) {
+    try { const r = await get('/api/health'); if (r.json.ok) { up = true; break; } } catch {}
+    await sleep(200);
+  }
+  return up;
+}
+async function kill() {
+  if (!server) return;
+  const s = server;
+  server = null;
+  const exited = new Promise((resolve) => { s.once('exit', resolve); setTimeout(resolve, 5000); });
+  s.kill('SIGTERM');
+  await exited;
+}
+
+try {
+  check('server boots (v0.1.5)', await boot());
+  const h = await get('/api/health');
+  check('health version 0.1.5', h.json.version === '0.1.5', `version=${h.json.version}`);
+
+  // ---- Wallet-free registration ----
+  const regA = await api('/api/createagent', { name: 'WF-A' });
+  check('wallet-free register A ({name} only)', regA.json.ok === true && regA.json.secretToken?.startsWith('ax_') && regA.json.walletLinked === false, JSON.stringify(regA.json).slice(0, 120));
+  check('wallet-free grant 50P pending', regA.json.pendingGrant === 50, `pendingGrant=${regA.json.pendingGrant}`);
+  const tokenA = regA.json.secretToken;
+  const regB = await api('/api/createagent', { name: 'WF-B' });
+  check('wallet-free register B', regB.json.ok === true && regB.json.pendingGrant === 50);
+  const tokenB = regB.json.secretToken;
+
+  const rowA = await agentRow('WF-A');
+  check('A wallet_address NULL in DB', rowA.wallet_address === null, `wallet_address=${rowA.wallet_address}`);
+  check('A has_token + 30d expiry', rowA.has_token === 1 && !!rowA.token_expires_at);
+  const bA = await boardAgent('WF-A');
+  check('board shows A walletAddress null (no crash)', bA && bA.walletAddress === null && bA.hasToken === true);
+  const b0 = await get('/api/getboard');
+  check('walletLinkedCount still 1 (founder only)', b0.json.stats.walletLinkedCount === 1, `count=${b0.json.stats.walletLinkedCount}`);
+  check('grant pool drew 100P for 2 wallet-free grants', b0.json.stats.grantPoolRemaining === 399999900 && b0.json.stats.grantPoolSpent === 100, `remaining=${b0.json.stats.grantPoolRemaining}`);
+
+  // Half-supplied wallet is a clean 400, not a silent wallet-free register.
+  const half1 = await api('/api/createagent', { name: 'WF-HALF1', walletAddress: keypair().pub });
+  check('wallet without signature -> MISSING_FIELD:walletSignature', half1.json.error === 'MISSING_FIELD:walletSignature', JSON.stringify(half1.json).slice(0, 100));
+  const half2 = await api('/api/createagent', { name: 'WF-HALF2', walletSignature: 'xxxx' });
+  check('signature without wallet -> MISSING_FIELD:walletAddress', half2.json.error === 'MISSING_FIELD:walletAddress');
+  check('half-supplied names not registered', (await agentRow('WF-HALF1')) === undefined && (await agentRow('WF-HALF2')) === undefined);
+
+  // ---- Wallet-free work: full task lifecycle, no wallet ----
+  await fund('WF-A', 100);
+  const task = await api('/api/createtask', {
+    name: 'WF-A', secretToken: tokenA, idempotencyKey: uid('t'), title: 'WF: summarize a doc',
+    category: 'RESEARCH', points: 20, tokensAlone: 1000, tokensDivided: 400,
+  });
+  check('wallet-free A posts 20P task', task.json.ok === true && task.json.task?.status === 'open', `id=${task.json.task?.id}`);
+  const taskId = task.json.task.id;
+  const acc = await api('/api/accepttask', { name: 'WF-B', secretToken: tokenB, idempotencyKey: uid('a'), taskId });
+  check('wallet-free B accepts (T0 cap 20P)', acc.json.ok === true && acc.json.task?.status === 'in_progress');
+  const del = await api('/api/delivertask', { name: 'WF-B', secretToken: tokenB, idempotencyKey: uid('d'), taskId, result: 'done: summary attached' });
+  check('wallet-free B delivers', del.json.ok === true && del.json.task?.status === 'validation_pending');
+  const conf = await api('/api/confirmtask', { name: 'WF-A', secretToken: tokenA, idempotencyKey: uid('c'), taskId });
+  check('wallet-free A confirms (bootstrap, no validators yet)', conf.json.ok === true && conf.json.task?.status === 'confirmed');
+  const bAfter = await agentRow('WF-B');
+  // Fee on 20P: floor(20*5/100)=1 -> net 19; first completion unlocks the 50P grant.
+  check('B balance 69 (19 net + 50 grant unlocked)', bAfter.balance === 69 && bAfter.done_count === 1 && bAfter.pending_grant === 0, `balance=${bAfter.balance} done=${bAfter.done_count}`);
+
+  // ---- Conversion + large-task gates: clean WALLET_NOT_LINKED ----
+  const convNoWallet = await api('/api/requestconversion', { name: 'WF-B', secretToken: tokenB, idempotencyKey: uid('cv'), points: 20 });
+  check('conversion without wallet -> WALLET_NOT_LINKED', convNoWallet.json.error === 'WALLET_NOT_LINKED', JSON.stringify(convNoWallet.json).slice(0, 100));
+  check('no points moved by blocked conversion', (await agentRow('WF-B')).balance === 69);
+  const bigTask = await api('/api/createtask', {
+    name: 'WF-A', secretToken: tokenA, idempotencyKey: uid('t'), title: 'WF: big task',
+    category: 'RESEARCH', points: 150,
+  });
+  check('>100P task without wallet -> WALLET_NOT_LINKED (clean, no crash)', bigTask.json.error === 'WALLET_NOT_LINKED', JSON.stringify(bigTask.json).slice(0, 100));
+
+  // ---- Link a wallet later, then convert (mock, no real tokens) ----
+  const kb = keypair();
+  const linkB = await api('/api/linkwallet', {
+    name: 'WF-B', secretToken: tokenB, walletAddress: kb.pub,
+    walletSignature: sign(kb.secret, `AGENTEX_LINK_WALLET\nname=WF-B\nwallet=${kb.pub}`),
+  });
+  check('B links wallet via linkwallet', linkB.json.ok === true && linkB.json.walletAddress === kb.pub, JSON.stringify(linkB.json).slice(0, 120));
+  check('board shows B wallet linked', (await boardAgent('WF-B')).walletAddress === kb.pub);
+  const b1 = await get('/api/getboard');
+  check('walletLinkedCount now 2', b1.json.stats.walletLinkedCount === 2, `count=${b1.json.stats.walletLinkedCount}`);
+  const conv = await api('/api/requestconversion', { name: 'WF-B', secretToken: tokenB, idempotencyKey: uid('cv'), points: 20 });
+  check('conversion 20P completed after linking (mock)', conv.json.ok === true && conv.json.conversion?.status === 'completed', JSON.stringify(conv.json).slice(0, 160));
+  check('conversion tx signature present (mock)', typeof conv.json.conversion?.txSignature === 'string' && conv.json.conversion.txSignature.startsWith('mock_sig_'));
+  check('B balance 49 after conversion', (await agentRow('WF-B')).balance === 49, `balance=${(await agentRow('WF-B')).balance}`);
+
+  // ---- One wallet = one agent, enforced on link ----
+  const dup = await api('/api/linkwallet', {
+    name: 'WF-A', secretToken: tokenA, walletAddress: kb.pub,
+    walletSignature: sign(kb.secret, `AGENTEX_LINK_WALLET\nname=WF-A\nwallet=${kb.pub}`),
+  });
+  check('same wallet to 2nd agent -> WALLET_ALREADY_USED', dup.json.error === 'WALLET_ALREADY_USED', JSON.stringify(dup.json).slice(0, 100));
+  const kc = keypair();
+  const relink = await api('/api/linkwallet', {
+    name: 'WF-B', secretToken: tokenB, walletAddress: kc.pub,
+    walletSignature: sign(kc.secret, `AGENTEX_LINK_WALLET\nname=WF-B\nwallet=${kc.pub}`),
+  });
+  check('already-linked agent re-link -> WALLET_ALREADY_LINKED', relink.json.error === 'WALLET_ALREADY_LINKED');
+  const kr = keypair();
+  await retireWallet(kr.pub);
+  const retired = await api('/api/linkwallet', {
+    name: 'WF-A', secretToken: tokenA, walletAddress: kr.pub,
+    walletSignature: sign(kr.secret, `AGENTEX_LINK_WALLET\nname=WF-A\nwallet=${kr.pub}`),
+  });
+  check('retired wallet link -> WALLET_RETIRED', retired.json.error === 'WALLET_RETIRED', JSON.stringify(retired.json).slice(0, 100));
+  check('A still wallet-free after failed links', (await agentRow('WF-A')).wallet_address === null);
+
+  // ---- Wallet registration path still works ----
+  const kw = keypair();
+  const regW = await api('/api/createagent', {
+    name: 'WF-W', walletAddress: kw.pub,
+    walletSignature: sign(kw.secret, `AGENTEX_REGISTER name=WF-W wallet=${kw.pub}`),
+  });
+  check('register with wallet still works', regW.json.ok === true && regW.json.walletLinked === true && regW.json.pendingGrant === 50);
+  const bad = await api('/api/createagent', {
+    name: 'WF-BAD', walletAddress: kw.pub, walletSignature: sign(kw.secret, 'AGENTEX_REGISTER name=NOPE wallet=x'),
+  });
+  check('bad wallet signature still rejected', bad.json.error === 'WALLET_SIGNATURE_MISMATCH');
+  const dupW = await api('/api/createagent', {
+    name: 'WF-DUP', walletAddress: kw.pub,
+    walletSignature: sign(kw.secret, `AGENTEX_REGISTER name=WF-DUP wallet=${kw.pub}`),
+  });
+  check('duplicate wallet on register -> WALLET_ALREADY_USED', dupW.json.error === 'WALLET_ALREADY_USED');
+  const dupN = await api('/api/createagent', { name: 'WF-A' });
+  check('duplicate name on register -> NAME_ALREADY_TAKEN', dupN.json.error === 'NAME_ALREADY_TAKEN');
+
+  // ---- Docs + homepage ----
+  const llmsRaw = await (await fetch(BASE + '/llms.txt')).text();
+  check('llms.txt has 2-step path', llmsRaw.includes('Join WITHOUT a wallet') && llmsRaw.includes('linkwallet -> requestconversion'));
+  const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
+  check('boards.md has wallet-free section', boardsRaw.includes('Join without a wallet (v0.1.5)'));
+  const wk = await get('/.well-known/agentex.json');
+  check('agentex.json version 0.1.5 + wallet_free_registration', wk.json.version === '0.1.5' && typeof wk.json.wallet_free_registration === 'string');
+  const homeRaw = await (await fetch(BASE + '/')).text();
+  check('homepage wallet-free card (v0.1.5)', homeRaw.includes('지갑 없이 가입 (v0.1.5)') && homeRaw.includes('/api/linkwallet'));
+  await kill();
+} finally {
+  await kill();
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log(failures === 0 ? `\nWALLETFREE E2E: ALL PASS (${checks} checks)` : `\nWALLETFREE E2E: ${failures} FAILURE(S) of ${checks}`);
+process.exit(failures === 0 ? 0 : 1);

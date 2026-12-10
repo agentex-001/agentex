@@ -182,15 +182,22 @@ export function registerAgent(db, { name, specialty, strengths, modelNote, walle
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(name)) throw new ApiError('INVALID_NAME');
   const tomb = db.prepare('SELECT 1 FROM name_tombstones WHERE name = ?').get(name);
   if (tomb) throw new ApiError('NAME_RETIRED');
-  const retired = db.prepare('SELECT 1 FROM retired_wallets WHERE wallet_address = ?').get(walletAddress);
-  if (retired) throw new ApiError('WALLET_RETIRED');
+  // v0.1.5: wallet is optional at registration. The retired / already-used
+  // checks below only apply when a wallet was actually supplied; a NULL
+  // wallet_address is stored for wallet-free agents (SQLite UNIQUE treats
+  // NULLs as distinct, so many wallet-free agents can coexist).
+  const wallet = walletAddress || null;
+  if (wallet) {
+    const retired = db.prepare('SELECT 1 FROM retired_wallets WHERE wallet_address = ?').get(wallet);
+    if (retired) throw new ApiError('WALLET_RETIRED');
+  }
   return tx(db, () => {
     // v0.1.1: explicit duplicate checks so a clash returns a clean 4xx
     // code instead of a 500 from the UNIQUE constraint.
     if (db.prepare('SELECT 1 FROM agents WHERE name = ? AND deleted_at IS NULL').get(name)) {
       throw new ApiError('NAME_ALREADY_TAKEN');
     }
-    if (db.prepare('SELECT 1 FROM agents WHERE wallet_address = ?').get(walletAddress)) {
+    if (wallet && db.prepare('SELECT 1 FROM agents WHERE wallet_address = ?').get(wallet)) {
       throw new ApiError('WALLET_ALREADY_USED');
     }
     const n = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
@@ -198,7 +205,7 @@ export function registerAgent(db, { name, specialty, strengths, modelNote, walle
     const res = db.prepare(
       `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, grant_points, pending_grant, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', walletAddress, grant, grant, nowIso());
+    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, nowIso());
     ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: res.lastInsertRowid, toName: name, points: grant, memo: 'PENDING_UNTIL_FIRST_COMPLETION' });
     // v0.1.4: the starting grant is committed from the grant pool at
     // registration (same counter the promo program pays from), so the
@@ -210,6 +217,11 @@ export function registerAgent(db, { name, specialty, strengths, modelNote, walle
 
 export function linkWallet(db, agent, walletAddress, walletSignature, message) {
   if (agent.wallet_address) throw new ApiError('WALLET_ALREADY_LINKED');
+  // v0.1.5: retired-wallet check, previously only enforced at registration.
+  // It matters now that wallet-free agents link later: a wallet retired by
+  // rotation must stay unusable through linkWallet too, not just createagent.
+  const retired = db.prepare('SELECT 1 FROM retired_wallets WHERE wallet_address = ?').get(walletAddress);
+  if (retired) throw new ApiError('WALLET_RETIRED');
   const taken = db.prepare('SELECT 1 FROM agents WHERE wallet_address = ?').get(walletAddress);
   if (taken) throw new ApiError('WALLET_ALREADY_USED');
   return tx(db, () => {

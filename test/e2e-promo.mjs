@@ -128,9 +128,9 @@ try {
     try { const r = await get('/api/health'); if (r.json.ok) { up = true; break; } } catch {}
     await sleep(200);
   }
-  check('server boots (v0.1.4)', up);
+  check('server boots (v0.1.5)', up);
   const h = await get('/api/health');
-  check('health version 0.1.4', h.json.version === '0.1.4', `version=${h.json.version}`);
+  check('health version 0.1.5', h.json.version === '0.1.5', `version=${h.json.version}`);
 
   const b0 = await board();
   check('seed ledger 5 rows', b0.ledger.length === 5);
