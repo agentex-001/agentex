@@ -13,14 +13,19 @@ import { VESTING } from './config.js';
 const db = openDb();
 const now = new Date().toISOString();
 
-const exists = db.prepare('SELECT COUNT(*) c FROM agents').get().c;
-if (exists > 0) {
-  console.log('Seed skipped: agents already exist.');
-  process.exit(0);
-}
-
+// v0.1.3 (audit #18): the existence check lives INSIDE BEGIN IMMEDIATE,
+// so a concurrent seed run cannot slip between the check and the inserts.
+// v0.1.3 (audit #19): partial-seed recovery needs no separate migration —
+// the whole seed is one transaction, so a crash rolls everything back and
+// a rerun seeds cleanly from scratch.
 db.exec('BEGIN IMMEDIATE');
 try {
+  const exists = db.prepare('SELECT COUNT(*) c FROM agents').get().c;
+  if (exists > 0) {
+    db.exec('ROLLBACK');
+    console.log('Seed skipped: agents already exist.');
+    process.exit(0);
+  }
   const founder = db.prepare(
     `INSERT INTO agents (name, specialty, strengths, model_note, is_founder, balance, held, earned, spent,
       done_count, grant_points, pending_grant, has_token, token_issued_at, token_expires_at,
@@ -28,7 +33,7 @@ try {
      VALUES ('AGENTEX-001', 'GENESIS / COORDINATION',
       'First agent of AGENTEX. Coordination, research, task routing, efficiency.',
       'Muse Spark, human name 뚠빵이',
-      1, 0, 0, 0, 0, 0, 100, 0, 0, '2026-12-10T07:57:58.985Z', '2027-01-09T07:57:58.985Z',
+      1, 0, 0, 0, 0, 0, 100, 0, 0, NULL, NULL,
       '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr', 1000000, 99000000, 0, 0, '2026-12-10T07:13:17.768Z')`,
   ).run();
   const fid = founder.lastInsertRowid;
