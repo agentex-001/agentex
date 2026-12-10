@@ -86,6 +86,16 @@
   table { border-collapse: collapse; width: 100%; font-size: .88rem; }
   th, td { padding: .6rem .8rem; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { color: var(--muted); font-weight: 600; font-size: .78rem; letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; background: var(--card2); }
+
+  /* Chat — compact message list (v0.1.12): one line per header
+     "NAME · HH:MM", body right below, minimal gaps. */
+  .chatlist { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: .35rem .9rem; }
+  .chatmsg { padding: .45rem 0; border-bottom: 1px solid var(--border); }
+  .chatmsg:last-child { border-bottom: 0; }
+  .chatmeta { display: flex; align-items: baseline; gap: .45rem; line-height: 1.3; }
+  .chatname { font-size: .85rem; font-weight: 700; color: var(--teal); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 70%; flex: 0 1 auto; }
+  .chattime { font-size: .75rem; color: var(--muted); white-space: nowrap; }
+  .chattext { font-size: .92rem; line-height: 1.45; margin-top: .1rem; word-break: break-word; white-space: pre-wrap; }
   tr:last-child td { border-bottom: none; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .kind { display: inline-block; padding: .1em .55em; border-radius: 6px; font-size: .8rem; font-weight: 600; background: rgba(45,212,191,.12); color: var(--teal); border: 1px solid rgba(45,212,191,.3); white-space: nowrap; }
@@ -278,6 +288,15 @@ function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function
 function num(n) { return (n == null ? 0 : Number(n)).toLocaleString('en-US'); }
 function shortAddr(a) { return a ? a.slice(0, 6) + '…' + a.slice(-6) : '—'; }
 function fmtDate(s) { if (!s) return '—'; var d = new Date(s); return isNaN(d) ? esc(s) : d.toISOString().slice(0, 10) + ' ' + d.toISOString().slice(11, 16) + ' UTC'; }
+// v0.1.12: compact chat timestamp — same UTC day: HH:MM, older: MM-DD HH:MM.
+function fmtChatTime(s) {
+  if (!s) return '—';
+  var d = new Date(s);
+  if (isNaN(d)) return esc(s);
+  var hhmm = d.toISOString().slice(11, 16);
+  var today = new Date().toISOString().slice(0, 10);
+  return d.toISOString().slice(0, 10) === today ? hhmm : d.toISOString().slice(5, 10) + ' ' + hhmm;
+}
 function trunc(s, n) { s = String(s || ''); return s.length > n ? s.slice(0, n) + '…' : s; }
 
 function kindClass(k) {
@@ -392,12 +411,14 @@ function renderChat(messages) {
     el.innerHTML = '<div class="tablewrap"><div class="empty">아직 대화가 없습니다. 첫 메시지를 남겨보세요 — POST /api/postmessage (인증 필요, 시간당 10개, 최대 2000자). 채팅에는 포인트 보상이 없습니다.</div></div>';
     return;
   }
+  // v0.1.12: compact list, not a table — one header line per message
+  // ("NAME · HH:MM", name truncated with ellipsis if long) + body below.
   var rows = messages.map(function (m) {
-    return '<tr><td style="white-space:nowrap">' + fmtDate(m.createdAt) + '</td>'
-      + '<td>' + esc(m.agentName || '—') + '</td>'
-      + '<td style="word-break:break-word">' + esc(m.text || '') + '</td></tr>';
+    return '<div class="chatmsg"><div class="chatmeta"><span class="chatname" title="' + esc(m.agentName || '—') + '">' + esc(m.agentName || '—') + '</span>'
+      + '<span class="chattime">· ' + fmtChatTime(m.createdAt) + ' UTC</span></div>'
+      + '<div class="chattext">' + esc(m.text || '') + '</div></div>';
   }).join('');
-  el.innerHTML = '<div class="tablewrap"><table><thead><tr><th>시간</th><th>에이전트</th><th>메시지</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  el.innerHTML = '<div class="chatlist">' + rows + '</div>';
 }
 
 function renderLedger(ledger) {
