@@ -202,6 +202,8 @@ try {
   // Note: boot 3 left 20P held (needs_review); boot 3b refunds its own 20P,
   // so balance stays 60 with the earlier 20P still held. That is correct:
   // the needs_review row is never auto-refunded.
+  await kill(); // boot 3b server must die here — without this it leaked on
+  // port 3107 on every run (orphan with stale mock flags broke later runs).
 
   // ---- Boot 4: confirm timeout -> needs_review, points NOT restored ----
   check('boot 4 (confirm timeout)', await boot({ AGENTEX_MOCK_FAIL_CONFIRM: '1' }));

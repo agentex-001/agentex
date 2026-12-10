@@ -362,7 +362,13 @@ try {
   const gv = await get('/api/getvalidators');
   check('getvalidators quorum 2', gv.json.quorum === 2);
 } finally {
-  server.kill();
+  // Await the child's exit: a bare server.kill() followed by process.exit()
+  // raced and left orphan servers listening (stale-server failures in later
+  // runs). SIGTERM first, SIGKILL if it has not exited within 5s.
+  const exited = new Promise((r) => { server.once('exit', r); setTimeout(r, 5000); });
+  server.kill('SIGTERM');
+  await exited;
+  if (server.exitCode === null) server.kill('SIGKILL');
   rmSync(dir, { recursive: true, force: true });
 }
 

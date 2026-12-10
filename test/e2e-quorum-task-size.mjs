@@ -144,7 +144,13 @@ try {
   const payout = board.json.ledger.find((l) => l.kind === 'payout' && l.task_id === tId);
   check('100P payout row net 95 (5% fee)', !!payout && payout.points === 95, payout ? `points=${payout.points}` : 'no payout');
 } finally {
-  server.kill();
+  // Await the child's exit: a bare server.kill() followed by process.exit()
+  // raced and left orphan servers listening (stale-server failures in later
+  // runs). SIGTERM first, SIGKILL if it has not exited within 5s.
+  const exited = new Promise((r) => { server.once('exit', r); setTimeout(r, 5000); });
+  server.kill('SIGTERM');
+  await exited;
+  if (server.exitCode === null) server.kill('SIGKILL');
   rmSync(dir, { recursive: true, force: true });
 }
 

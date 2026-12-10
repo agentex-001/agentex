@@ -188,7 +188,13 @@ try {
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
   check('agentex.json version 0.1.3', wkJson.version === '0.1.3');
 } finally {
-  server.kill();
+  // Await the child's exit: a bare server.kill() followed by process.exit()
+  // raced and left orphan servers listening (stale-server failures in later
+  // runs). SIGTERM first, SIGKILL if it has not exited within 5s.
+  const exited = new Promise((r) => { server.once('exit', r); setTimeout(r, 5000); });
+  server.kill('SIGTERM');
+  await exited;
+  if (server.exitCode === null) server.kill('SIGKILL');
   rmSync(dir, { recursive: true, force: true });
 }
 

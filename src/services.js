@@ -368,7 +368,12 @@ export function confirmTask(db, { task, actor, auto = false }) {
     // dealt one by one starting from a persistent pointer, so a 1P share
     // alternates between approvers across tasks instead of always going to
     // the first. Zero-share approvers get no row (no noise, no 0P payout).
-    const approvers = db.prepare("SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved' ORDER BY id").all(task.id);
+    // ORDER BY validator_id (NOT id): validation rows are inserted in
+    // shuffled slot-assignment order, so ORDER BY id made the pointer index
+    // a random agent per task and the alternation was a coin flip (flaky
+    // E2E round-robin checks). A stable order is what makes the persistent
+    // pointer meaningful across tasks.
+    const approvers = db.prepare("SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved' ORDER BY validator_id").all(task.id);
     if (validatorShare > 0 && approvers.length > 0) {
       const rrRow = db.prepare("SELECT value FROM board_meta WHERE key = 'validator_reward_rr'").get();
       let rr = rrRow ? Number(rrRow.value) || 0 : 0;
