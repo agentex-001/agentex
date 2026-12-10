@@ -1616,6 +1616,28 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
   const existing = db.prepare('SELECT * FROM conversions WHERE idempotency_key = ?').get(idempotencyKey);
   if (existing) return conversionView(existing);
 
+  // v0.1.19 (INJEOLMI proposal 2): pre-conversion simulation. Simulate
+  // the exact transfer BEFORE locking any points: if the chain refuses
+  // it, throw CONVERSION_SIMULATION_FAILED and nothing is locked — no
+  // conversion row, no held points, no ledger entry. A simulation RPC
+  // transport failure is NOT a verdict (the tx may still be fine), so
+  // proceed and let the send preflight guard the real send; definitive
+  // pre-send failures still refund via the catch below.
+  const preAgent = getAgent(db, actor.id);
+  if (!preAgent.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
+  if (preAgent.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
+  let sim = null;
+  try {
+    sim = await solana.simulateTransfer({ mint: CONVERSION.mint, toWallet: preAgent.wallet_address, amountRaw: pointsToRaw(points) });
+  } catch (e) {
+    if (e instanceof SolanaError && e.code === 'SIMULATE_TRANSPORT_ERROR') {
+      sim = null; // simulation unavailable — proceed, preflight still guards
+    } else throw e;
+  }
+  if (sim && !sim.ok) {
+    throw new ApiError('CONVERSION_SIMULATION_FAILED', 502, `simulation refused the transfer: ${sim.error}`);
+  }
+
   const conv = tx(db, () => {
     const a = getAgent(db, actor.id);
     if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');

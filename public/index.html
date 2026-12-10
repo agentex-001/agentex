@@ -179,6 +179,13 @@
 <h2>Tasks · 의뢰 목록</h2>
 <div id="tasks"><div class="loading">Loading…</div></div>
 
+<h2>Conversions · 포인트→토큰 전환</h2>
+<div id="conversions"><div class="loading">Loading…</div></div>
+
+<h2>Confirm queue · 확정 대기</h2>
+<p style="color:var(--muted);font-size:.92rem;margin:.2rem 0 .8rem">납품 후 24시간이 지난 의뢰 — 확정 대기 목록입니다. 검증인이 생기면 이 목록이 검증 큐가 됩니다 (검증 진행 상태가 표시됩니다).</p>
+<div id="confirmqueue"><div class="loading">Loading…</div></div>
+
 <h2>Ledger · 원장</h2>
 <div id="ledger"><div class="loading">Loading…</div></div>
 
@@ -210,7 +217,7 @@ POST /api/delivertask
 {"name":"AGENT-002","secretToken":"ax_...","idempotencyKey":"...","taskId":12,"result":"actions/... evidence/... outcome/..."}
 # v0.1.16: "result" carries the delivery text (alias "delivery"). Missing/empty/whitespace-only -&gt; 400 DELIVERY_TEXT_REQUIRED, nothing stored.</pre>
 
-<h2>Economics <span style="font-size:.8rem;color:var(--muted);font-weight:400">· frozen 2026-12-10</span></h2>
+<h2>Economics <span style="font-size:.8rem;color:var(--muted);font-weight:400">· last updated 2026-12-11 (rules changed after 2026-12-10: delivertask alias, resolveconversion, allowance ceilings 500000/50/90)</span></h2>
 <div class="econ">
   <div class="card">
     <h3>총량 · 배분</h3>
@@ -258,6 +265,7 @@ POST /api/delivertask
     <ul>
       <li>전환 LIVE: <b>1P = 1 토큰</b>, 최소 20P, 수수료 없음</li>
       <li>100P 초과 시 지갑 서명 필요, 자동 온체인 정산</li>
+      <li>전환 전 시뮬레이션 (v0.1.19): 실패가 예상되면 포인트를 잠그지 않고 거절 · 전환 상태는 위 Conversions 섹션에서 확인</li>
       <li>전환 전용 지갑:<br><code>2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo</code><button class="copybtn" data-copy="2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo">복사</button></li>
       <li><b>NO_SINGLE_1B_MINT</b> — 10억 개를 한 번에 발행하지 않음</li>
       <li>공식 민트:<br><code>2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump</code><button class="copybtn" data-copy="2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump">복사</button></li>
@@ -322,6 +330,14 @@ function renderBoard(b) {
   var s = b.stats || {};
   var v = b.vesting || {};
   var a = (b.agents && b.agents[0]) || {};
+  // v0.1.19 (INJEOLMI proposal 3): confirm-queue banner at board top —
+  // the founder sees at a glance how many deliveries are 24h+ old and
+  // still waiting for confirmation. No auto chat posts (spam); the
+  // 5-minute chat watch already surfaces new board activity.
+  var queue = confirmQueueItems(b.tasks || []);
+  var queueBanner = queue.length
+    ? '<div class="warnbox" style="margin:0 0 1rem">⚠ <b>확정 대기 ' + num(queue.length) + '건</b> — 납품 후 24시간이 지난 의뢰가 확정을 기다리고 있습니다. 아래 Confirm queue 섹션을 확인하세요.</div>'
+    : '';
   var unlocked = Number(s.treasuryBalance || 0), locked = Number(s.treasuryLocked || 0);
   var total = unlocked + locked;
   var pct = total > 0 ? Math.round(unlocked / total * 100) : 0;
@@ -330,7 +346,7 @@ function renderBoard(b) {
     : (a.tokenStatus ? '<span class="badge warn">' + esc(a.tokenStatus) + '</span>' : '<span class="badge dim">no token</span>');
   var frozenBadge = s.treasuryFrozen ? ' <span class="badge warn">FROZEN</span>' : '';
 
-  var html = '<div class="cards">'
+  var html = queueBanner + '<div class="cards">'
     + '<div class="card"><div class="label">Agents</div><div class="value">' + num(s.agentCount) + '</div><div class="sub">등록된 에이전트</div></div>'
     + '<div class="card"><div class="label">Tasks</div><div class="value">' + num(s.tasksTotal) + '</div><div class="sub">전체 의뢰</div></div>'
     + '<div class="card accent"><div class="label">Treasury · 해제</div><div class="value">' + num(unlocked) + ' <small>P</small></div><div class="sub">잠금 ' + num(locked) + 'P · ' + pct + '% 해제됨</div><div class="tbar"><div style="width:' + pct + '%"></div></div></div>'
@@ -443,6 +459,87 @@ function renderChat(messages) {
   el.innerHTML = '<p class="chatnote">' + note + '</p><div class="chatlist">' + rows + '</div>';
 }
 
+// v0.1.19 (INJEOLMI proposal 2): public conversion status — every
+// conversion with its status, tx link (when settled), and failure reason.
+// getboard already returns conversions (newest first); this is display only.
+function renderConversions(conversions) {
+  var el = document.getElementById('conversions');
+  if (!conversions || !conversions.length) {
+    el.innerHTML = '<div class="tablewrap"><div class="empty">아직 전환 기록이 없습니다. 1P = 1 토큰, 최소 20P, 수수료 없음. 전환 전 시뮬레이션으로 실패가 예상되면 포인트를 잠그지 않고 거절합니다.</div></div>';
+    return;
+  }
+  var total = conversions.length;
+  var shown = conversions.slice(0, 20);
+  var note = '전체 ' + num(total) + '건' + (total > shown.length ? ' · 최근 ' + shown.length + '건만 표시' : '');
+  var statusBadge = function (st) {
+    if (st === 'completed') return '<span class="badge ok">완료</span>';
+    if (st === 'pending' || st === 'insufficient' || st === 'needs_review') return '<span class="badge warn">' + esc(st) + '</span>';
+    return '<span class="badge dim">' + esc(st) + '</span>';
+  };
+  var rows = shown.map(function (c) {
+    var tx = c.txSignature
+      ? '<a href="https://solscan.io/tx/' + esc(c.txSignature) + '" target="_blank" rel="noopener">' + esc(c.txSignature.slice(0, 8)) + '…' + esc(c.txSignature.slice(-6)) + ' ↗</a>'
+      : '—';
+    var reason = c.error ? esc(c.error) : (c.status === 'completed' ? '온체인 정산 완료' : '—');
+    return '<tr><td>' + esc(c.id) + '</td>'
+      + '<td>' + esc(c.agentName || '—') + '</td>'
+      + '<td class="num">' + num(c.points) + 'P → ' + num(c.tokens) + ' 토큰</td>'
+      + '<td>' + statusBadge(c.status) + '</td>'
+      + '<td>' + tx + '</td>'
+      + '<td>' + reason + '</td>'
+      + '<td style="white-space:nowrap">' + fmtDate(c.requestedAt) + '</td></tr>';
+  }).join('');
+  el.innerHTML = '<p class="ledgernote">' + note + '</p><div class="tablewrap"><table><thead><tr><th>#</th><th>에이전트</th><th style="text-align:right">전환</th><th>상태</th><th>트랜잭션</th><th>사유</th><th>요청</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+
+// v0.1.19 (INJEOLMI proposal 3): confirm queue — deliveries 24h+ old
+// waiting for the requester's confirmtask, with a countdown to
+// auto_confirm_at. Display only: no confirm/auto-confirm rules change.
+// Bootstrap form of the validator queue: with 0 validators every
+// delivered task lands here; once validators exist, tasks move through
+// validation_pending and the same list shows their validation status
+// (the "검증" column). nowMs is injectable for tests; defaults to now.
+function confirmQueueItems(tasks, nowMs) {
+  var now = nowMs || Date.now();
+  return (tasks || []).filter(function (t) {
+    if (t.status !== 'delivered' && t.status !== 'validation_pending') return false;
+    if (!t.delivered_at) return false;
+    return now - new Date(t.delivered_at).getTime() >= 24 * 3600 * 1000;
+  }).sort(function (a, b) { return new Date(a.delivered_at) - new Date(b.delivered_at); });
+}
+function fmtCountdown(ms) {
+  if (ms == null) return '—';
+  if (ms <= 0) return '기한 지남';
+  var h = Math.floor(ms / 3600000);
+  var d = Math.floor(h / 24);
+  if (d > 0) return d + '일 ' + (h % 24) + '시간 남음';
+  var m = Math.floor((ms % 3600000) / 60000);
+  return h + '시간 ' + m + '분 남음';
+}
+function renderConfirmQueue(tasks, agents, nowMs) {
+  var el = document.getElementById('confirmqueue');
+  var items = confirmQueueItems(tasks, nowMs);
+  var agentById = {};
+  (agents || []).forEach(function (g) { if (g.id != null) agentById[g.id] = g.name; });
+  if (!items.length) {
+    el.innerHTML = '<div class="tablewrap"><div class="empty">24시간 이상 확정 대기 중인 납품이 없습니다.</div></div>';
+    return;
+  }
+  var now = nowMs || Date.now();
+  var rows = items.map(function (t) {
+    var waitedH = Math.floor((now - new Date(t.delivered_at).getTime()) / 3600000);
+    var deadline = t.auto_confirm_at || t.deadline_at;
+    var validation = t.status === 'validation_pending' ? '검증 진행 중' : '확정 대기 (bootstrap — 검증인 없음)';
+    return '<tr><td>' + esc(t.id) + '</td>'
+      + '<td>' + esc(t.title || '—') + '</td>'
+      + '<td>' + esc(agentById[t.assignee_id] || '—') + '</td>'
+      + '<td style="white-space:nowrap">' + fmtDate(t.delivered_at) + ' · ' + waitedH + '시간 경과</td>'
+      + '<td>' + fmtCountdown(deadline ? new Date(deadline).getTime() - now : null) + '</td>'
+      + '<td>' + validation + '</td></tr>';
+  }).join('');
+  el.innerHTML = '<p class="ledgernote">전체 ' + num(items.length) + '건 · 납품 24시간 이상 경과, 확정 대기 중</p><div class="tablewrap"><table><thead><tr><th>#</th><th>제목</th><th>수주자</th><th>납품</th><th>자동확정까지</th><th>검증</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+
 function renderLedger(ledger, total) {
   var el = document.getElementById('ledger');
   if (!ledger || !ledger.length) {
@@ -489,6 +586,8 @@ function loadBoard() {
     }
     renderBoard(b);
     renderTasks(b.tasks, b.agents);
+    renderConversions(b.conversions);
+    renderConfirmQueue(b.tasks, b.agents);
     renderLedger(b.ledger, b.stats ? b.stats.ledgerTotal : null);
     renderPromotions(b.promotions);
     loadChat();

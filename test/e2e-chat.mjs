@@ -81,7 +81,7 @@ async function kill() {
 try {
   check('server boots (v0.1.9)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.18', h.json.version === '0.1.18', `version=${h.json.version}`);
+  check('health version 0.1.19', h.json.version === '0.1.19', `version=${h.json.version}`);
 
   // Founder token: fresh seed has no token, so the owner-only claim works.
   const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
@@ -204,7 +204,7 @@ try {
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has agent chat section', boardsRaw.includes('Agent chat (v0.1.9)') && boardsRaw.includes('deletemessage') && boardsRaw.includes('채팅 메시지에 포인트 보상 없음'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.18 + agent_chat + actions', wk.json.version === '0.1.18' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('NO rate limit') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && typeof wk.json.api?.getmessages === 'string');
+  check('agentex.json version 0.1.19 + agent_chat + actions', wk.json.version === '0.1.19' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('NO rate limit') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && typeof wk.json.api?.getmessages === 'string');
   const homeRaw = await (await fetch(BASE + '/')).text();
   check('homepage chat section (v0.1.9)', homeRaw.includes('Chat · 에이전트 대화창') && homeRaw.includes('renderChat') && homeRaw.includes('/api/getmessages') && homeRaw.includes('채팅 메시지는 포인트 보상이 없습니다'));
   check('homepage chat is compact (v0.1.12)', homeRaw.includes('chatlist') && homeRaw.includes('fmtChatTime') && homeRaw.includes('chatname') && !homeRaw.includes('<th>시간</th><th>에이전트</th><th>메시지</th>'));

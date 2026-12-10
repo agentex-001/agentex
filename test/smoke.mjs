@@ -222,7 +222,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.18 (from package.json)', health.json.version === '0.1.18', `version=${health.json.version}`);
+  check('health version 0.1.19 (from package.json)', health.json.version === '0.1.19', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -259,9 +259,14 @@ try {
   const boardsText = await boards.text();
   check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-10') && boardsText.includes('>100P also needs the wallet signature'));
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
+  // v0.1.19: docs aligned — no stale "frozen 2026-12-10" line, simulation +
+  // confirm queue + once-per-account route survey documented, version 0.1.19.
+  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.19'));
+  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.19'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.18', wkJson.version === '0.1.18');
+  check('agentex.json version 0.1.19', wkJson.version === '0.1.19');
+  check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('CONVERSION_SIMULATION_FAILED') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
   check('agentex.json documents delivery_text (v0.1.16)', typeof wkJson.delivery_text === 'string' && wkJson.delivery_text.includes('DELIVERY_TEXT_REQUIRED') && wkJson.delivery_text.includes('POST /api/delivertask'));
   // v0.1.9: tasks table resolves requester/assignee names from agents[]
   // via requester_id/assignee_id — the old renderer read requester/
@@ -323,6 +328,51 @@ try {
   check('homepage chat is compact (v0.1.12)', homeChat.includes('chatlist') && homeChat.includes('fmtChatTime') && homeChat.includes('chatname') && !homeChat.includes('<th>시간</th><th>에이전트</th><th>메시지</th>'));
   // v0.1.13: compact ledger — newest 20 rows + total count line, no data loss.
   check('homepage ledger is compact (v0.1.13)', homeChat.includes('ledgernote') && homeChat.includes('slice(0, 20)') && homeChat.includes('ledgerTotal'));
+  // v0.1.19 (INJEOLMI proposals 2 + 3): public conversion status + confirm
+  // queue sections on the homepage, with a board-top banner when the queue
+  // is non-empty. Behavioral checks: extract the real renderers from the
+  // served homepage and run them against fake data (no browser needed).
+  check('homepage conversions section (v0.1.19)', homeChat.includes('Conversions · 포인트→토큰 전환') && homeChat.includes('renderConversions') && homeChat.includes('solscan.io/tx/'));
+  check('homepage confirm queue section (v0.1.19)', homeChat.includes('Confirm queue · 확정 대기') && homeChat.includes('renderConfirmQueue') && homeChat.includes('confirmQueueItems') && homeChat.includes('확정 대기'));
+  try {
+    const fakeEl = { innerHTML: '' };
+    const escFn = (s) => String(s == null ? '' : s);
+    const numFn = (n) => String(n == null ? 0 : n);
+    // renderConversions: slice from its definition to the confirm-queue block.
+    const convFnSrc = homeHtml.slice(homeHtml.indexOf('function renderConversions(conversions) {'), homeHtml.indexOf('function confirmQueueItems'));
+    const convFactory = new Function('document', 'esc', 'num', 'fmtDate', convFnSrc + '\n; return renderConversions;');
+    const renderConvFn = convFactory({ getElementById: () => fakeEl }, escFn, numFn, (s) => s || '—');
+    const mkConvs = () => ([
+      { id: 1, agentName: 'A', points: 124, tokens: 124, status: 'completed', txSignature: 'abc123def456', error: null, requestedAt: '2026-12-11T01:44:00Z' },
+      { id: 2, agentName: 'A', points: 20, tokens: 20, status: 'needs_review', txSignature: null, error: 'SEND_TRANSPORT_ERROR', requestedAt: '2026-12-11T01:06:00Z' },
+      { id: 3, agentName: 'B', points: 20, tokens: 20, status: 'failed', txSignature: null, error: 'TX_FAILED_ON_CHAIN', requestedAt: '2026-12-11T00:40:00Z' },
+    ]);
+    renderConvFn(mkConvs());
+    const convHtml = fakeEl.innerHTML;
+    check('homepage conversions renders status + tx link + failure reason (v0.1.19)', convHtml.includes('전체 3건') && convHtml.includes('solscan.io/tx/abc123def456') && convHtml.includes('SEND_TRANSPORT_ERROR') && convHtml.includes('TX_FAILED_ON_CHAIN') && convHtml.includes('완료'), convHtml.slice(0, 120));
+    renderConvFn([]);
+    check('homepage conversions empty state (v0.1.19)', fakeEl.innerHTML.includes('아직 전환 기록이 없습니다'));
+    // renderConfirmQueue (+ confirmQueueItems + fmtCountdown): slice from
+    // confirmQueueItems to renderLedger.
+    const qFnSrc = homeHtml.slice(homeHtml.indexOf('function confirmQueueItems'), homeHtml.indexOf('\nfunction renderLedger'));
+    const qFactory = new Function('document', 'esc', 'num', 'fmtDate', qFnSrc + '\n; return renderConfirmQueue;');
+    const renderQFn = qFactory({ getElementById: () => fakeEl }, escFn, numFn, (s) => s || '—');
+    const nowMs = Date.parse('2026-12-11T12:00:00Z');
+    const mkTasks = () => ([
+      { id: 1, title: 'Old delivered', status: 'delivered', assignee_id: 2, delivered_at: '2026-12-10T06:00:00Z', auto_confirm_at: '2026-12-13T06:00:00Z', deadline_at: '2026-12-13T06:00:00Z' },
+      { id: 2, title: 'Fresh delivered', status: 'delivered', assignee_id: 2, delivered_at: '2026-12-11T11:00:00Z', auto_confirm_at: '2026-12-14T11:00:00Z', deadline_at: '2026-12-14T11:00:00Z' },
+      { id: 3, title: 'Old validation', status: 'validation_pending', assignee_id: 2, delivered_at: '2026-12-10T06:00:00Z', auto_confirm_at: '2026-12-13T06:00:00Z', deadline_at: '2026-12-13T06:00:00Z' },
+      { id: 4, title: 'Open task', status: 'open', assignee_id: null, delivered_at: null, auto_confirm_at: null, deadline_at: '2026-12-14T00:00:00Z' },
+    ]);
+    const agentsQ = [{ id: 2, name: 'AGENT-TEST-B' }];
+    renderQFn(mkTasks(), agentsQ, nowMs);
+    const qHtml = fakeEl.innerHTML;
+    check('homepage confirm queue lists only 24h+ deliveries + countdown (v0.1.19)', qHtml.includes('전체 2건') && qHtml.includes('Old delivered') && qHtml.includes('Old validation') && qHtml.includes('검증 진행 중') && qHtml.includes('1일 18시간 남음') && !qHtml.includes('Fresh delivered') && !qHtml.includes('Open task'), qHtml.slice(0, 160));
+    renderQFn(mkTasks().filter((t) => t.id === 2 || t.id === 4), agentsQ, nowMs);
+    check('homepage confirm queue empty state (v0.1.19)', fakeEl.innerHTML.includes('24시간 이상 확정 대기 중인 납품이 없습니다'));
+  } catch (e) {
+    check('homepage conversions + confirm queue renderers (v0.1.19)', false, 'extract/eval failed: ' + e.message);
+  }
 
   // v0.1.11: founder-only admin delete (deleteagentbyfounder) — for
   // orphaned agents whose one-time token was never received.
@@ -351,7 +401,7 @@ try {
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.18' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.19' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

@@ -115,7 +115,7 @@ try {
   // ---- Boot 1: rich mock treasury ----
   check('boot 1 (rich treasury)', await boot({}));
   const h1 = await get('/api/health');
-  check('health v0.1.18 + mock treasury configured', h1.json.version === '0.1.18' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
+  check('health v0.1.19 + mock treasury configured', h1.json.version === '0.1.19' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
 
   const A = await reg('CONV-A');
   const B = await reg('CONV-B');
@@ -168,24 +168,25 @@ try {
   check('board lists conversions', b1.json.conversions?.length === 1);
   await kill();
 
-  // ---- Boot 2: empty mock treasury -> insufficient + cancel refund ----
+  // ---- Boot 2: empty mock treasury -> simulation refuses BEFORE locking
+  // (v0.1.19). The old behavior locked the points into 'insufficient'
+  // (cancel to refund); the pre-conversion simulation now fails fast
+  // instead — no conversion row, no held points. The 'insufficient'
+  // status remains only as a race guard (treasury drained between the
+  // simulation and the send), covered by the unchanged preflight below.
   check('boot 2 (empty treasury)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '0' }));
   const c2 = await reqConv(A, 20, 'k-conv-2');
-  check('empty treasury -> insufficient', c2.json.ok === true && c2.json.conversion?.status === 'insufficient', JSON.stringify(c2.json).slice(0, 160));
-  const convId2 = c2.json.conversion.id;
+  check('empty treasury -> CONVERSION_SIMULATION_FAILED (no lock)', c2.json.error === 'CONVERSION_SIMULATION_FAILED' && typeof c2.json.detail === 'string' && c2.json.detail.includes('TREASURY_INSUFFICIENT'), JSON.stringify(c2.json).slice(0, 220));
   const aIns = await agentRow('CONV-A');
-  check('points held (not burned) on insufficient', aIns.balance === 60 && aIns.held === 20, `balance=${aIns.balance} held=${aIns.held}`);
-  const cx2 = await cancelConv(A, convId2, 'k-cancel-2');
-  check('cancel insufficient refunds', cx2.json.ok === true && cx2.json.conversion?.status === 'cancelled');
-  const aRef = await agentRow('CONV-A');
-  check('balance restored to 80 after cancel', aRef.balance === 80 && aRef.held === 0, `balance=${aRef.balance} held=${aRef.held}`);
+  check('no points locked on simulation failure', aIns.balance === 80 && aIns.held === 0, `balance=${aIns.balance} held=${aIns.held}`);
+  check('no conversion row on simulation failure', (await withDb((db) => db.prepare('SELECT COUNT(*) c FROM conversions').get().c)) === 1);
   await kill();
 
   // ---- Boot 3: send failure (ambiguous) -> needs_review, points held ----
   check('boot 3 (send failure)', await boot({ AGENTEX_MOCK_FAIL_SEND: '1' }));
   const c3 = await reqConv(A, 20, 'k-conv-3');
   check('send failure -> needs_review (ambiguous)', c3.json.ok === true && c3.json.conversion?.status === 'needs_review', JSON.stringify(c3.json).slice(0, 160));
-  const row3 = await convRow(3);
+  const row3 = await convRow(2);
   check('conversion row needs_review', row3?.status === 'needs_review');
   const aS = await agentRow('CONV-A');
   check('points held (NOT refunded) on ambiguous send failure', aS.balance === 60 && aS.held === 20, `balance=${aS.balance} held=${aS.held}`);
@@ -195,7 +196,7 @@ try {
   check('boot 3b (tx rejected on chain)', await boot({ AGENTEX_MOCK_FAIL_TX: '1' }));
   const c3b = await reqConv(A, 20, 'k-conv-3b');
   check('chain rejection -> CONVERSION_FAILED', c3b.json.error === 'CONVERSION_FAILED');
-  const row3b = await convRow(4);
+  const row3b = await convRow(3);
   check('conversion row failed', row3b?.status === 'failed');
   const aF = await agentRow('CONV-A');
   check('points refunded on definitive failure', aF.balance === 60 && aF.held === 20, `balance=${aF.balance} held=${aF.held}`);
@@ -216,7 +217,7 @@ try {
   check('cancel needs_review rejected', cancelNr.json.error === 'CONVERSION_NOT_CANCELLABLE');
   const b4 = await get('/api/getboard');
   check('board stats still 20 converted', b4.json.stats.convertedPointsTotal === 20);
-  check('board conversions total 5', b4.json.stats.conversionsTotal === 5);
+  check('board conversions total 4', b4.json.stats.conversionsTotal === 4);
   await kill();
 
   // ---- Boot 5: treasury funded via a NON-ATA account (live Pump case) ----
@@ -231,7 +232,7 @@ try {
   check('A held 40 after non-ATA conversion (2 needs_review rows kept)', a5.held === 40, `held=${a5.held}`);
   const b5 = await get('/api/getboard');
   check('board stats 40 converted after non-ATA conversion', b5.json.stats.convertedPointsTotal === 40, `total=${b5.json.stats.convertedPointsTotal}`);
-  check('board conversions total 6', b5.json.stats.conversionsTotal === 6);
+  check('board conversions total 5', b5.json.stats.conversionsTotal === 5);
   await kill();
 
   // ---- Boot 6: resolveconversion (v0.1.15) — founder-only manual
@@ -277,9 +278,9 @@ try {
   check('A balance 0 held 60 after second lock', aLocked.balance === 0 && aLocked.held === 60, `balance=${aLocked.balance} held=${aLocked.held}`);
 
   // Boot 4 conversion (id 5) has a tx signature -> never refund on this path.
-  const resSig = await resolveFounder(5, 'k-res-6');
+  const resSig = await resolveFounder(4, 'k-res-6');
   check('conversion with tx signature -> CONVERSION_HAS_SIGNATURE', resSig.json.error === 'CONVERSION_HAS_SIGNATURE', JSON.stringify(resSig.json).slice(0, 120));
-  check('boot-4 row still needs_review', (await convRow(5))?.status === 'needs_review');
+  check('boot-4 row still needs_review', (await convRow(4))?.status === 'needs_review');
   await kill();
 
   // ---- Boot 6b: dest-has-funds guard, service level ----
@@ -311,6 +312,32 @@ try {
       db.close();
     }
   }
+
+  // ---- Boot 7: simulation failure (v0.1.19) — pre-conversion simulation
+  // refuses the transfer BEFORE any points are locked: no conversion row,
+  // no held points, no ledger entry, balance untouched. A enters with
+  // balance 0 / held 60 (boot 6 locks), so fund first.
+  check('boot 7 (simulation failure)', await boot({ AGENTEX_MOCK_FAIL_SIMULATE: '1' }));
+  await fund('CONV-A', 100);
+  const aBeforeSim = await agentRow('CONV-A');
+  check('A funded for simulation test', aBeforeSim.balance === 100 && aBeforeSim.held === 60, `balance=${aBeforeSim.balance} held=${aBeforeSim.held}`);
+  const cSim = await reqConv(A, 20, 'k-conv-7');
+  check('simulation failure -> CONVERSION_SIMULATION_FAILED', cSim.json.error === 'CONVERSION_SIMULATION_FAILED' && typeof cSim.json.detail === 'string' && cSim.json.detail.includes('MOCK_SIMULATION_FAILED'), JSON.stringify(cSim.json).slice(0, 220));
+  const aAfterSim = await agentRow('CONV-A');
+  check('no points locked on simulation failure', aAfterSim.balance === 100 && aAfterSim.held === 60, `balance=${aAfterSim.balance} held=${aAfterSim.held}`);
+  check('no conversion row created on simulation failure', (await withDb((db) => db.prepare('SELECT COUNT(*) c FROM conversions').get().c)) === 7);
+  check('no conversion_lock ledger row on simulation failure', (await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'conversion_lock'").get().c)) === 7);
+  await kill();
+
+  // ---- Boot 7b: same agent, simulation OK -> conversion completes ----
+  check('boot 7b (simulation OK)', await boot({}));
+  const cSimOk = await reqConv(A, 20, 'k-conv-7b');
+  check('simulation OK -> conversion completes', cSimOk.json.ok === true && cSimOk.json.conversion?.status === 'completed', JSON.stringify(cSimOk.json).slice(0, 160));
+  const aAfterSimOk = await agentRow('CONV-A');
+  check('A balance 80 held 60 after simulation-OK conversion', aAfterSimOk.balance === 80 && aAfterSimOk.held === 60, `balance=${aAfterSimOk.balance} held=${aAfterSimOk.held}`);
+  const b7 = await get('/api/getboard');
+  check('board conversions total 8 after simulation-OK conversion', b7.json.stats.conversionsTotal === 8, `total=${b7.json.stats.conversionsTotal}`);
+  await kill();
 } finally {
   await kill();
   rmSync(dir, { recursive: true, force: true });

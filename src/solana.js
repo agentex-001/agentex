@@ -307,6 +307,51 @@ export class RealSolanaClient {
     return v.confirmationStatus; // processed | confirmed | finalized
   }
   /**
+   * Simulate the exact transfer transferTokens would send — same source
+   * account resolution, same ATA-create + transfer instructions, same
+   * signing — but through simulateTransaction instead of sendTransaction,
+   * so nothing is broadcast and no points move. v0.1.19 (INJEOLMI
+   * proposal 2): requestConversion runs this BEFORE locking points; if
+   * the chain refuses the transfer (bad ATA derivation, insufficient
+   * funds, bad program id...), the request is refused with
+   * CONVERSION_SIMULATION_FAILED and nothing is locked.
+   * Returns { ok: true, logs } or { ok: false, error, logs }.
+   * Throws SolanaError('SIMULATE_TRANSPORT_ERROR') when the RPC call
+   * itself fails (network/timeout) — that is NOT a verdict on the tx,
+   * so callers proceed and let the send preflight guard the real send.
+   */
+  async simulateTransfer({ mint, toWallet, amountRaw }) {
+    const payer = this.keypair.publicKey;
+    const src = await this.resolveTreasuryTokenAccount(mint);
+    if (src.amount < BigInt(amountRaw)) return { ok: false, error: 'TREASURY_INSUFFICIENT', logs: [] };
+    const fromAta = src.pubkey;
+    const toAta = deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint);
+    const dest = await this.getAccountInfo(toAta);
+    const instructions = [];
+    if (!dest.exists) {
+      instructions.push(createAtaInstruction({ payer, ata: toAta, owner: toWallet, mint, tokenProgramId: TOKEN_2022_PROGRAM_ID }));
+    }
+    instructions.push(transferInstruction({ source: fromAta, dest: toAta, authority: payer, amountRaw }));
+    const blockhash = await this.getLatestBlockhash();
+    const message = compileMessage({ payer, instructions, blockhash });
+    const signature = nacl.sign.detached(message, this.keypair.secretKey);
+    const txBytes = Buffer.concat([shortvec(1), Buffer.from(signature), message]);
+    let res;
+    try {
+      res = await rpc(this.rpcUrl, 'simulateTransaction', [
+        txBytes.toString('base64'),
+        { encoding: 'base64', sigVerify: true, commitment: 'confirmed' },
+      ]);
+    } catch (e) {
+      throw new SolanaError('SIMULATE_TRANSPORT_ERROR', String(e?.message || e));
+    }
+    if (res?.value?.err) {
+      const err = res.value.err;
+      return { ok: false, error: typeof err === 'string' ? err : JSON.stringify(err), logs: res.value.logs ?? [] };
+    }
+    return { ok: true, logs: res?.value?.logs ?? [] };
+  }
+  /**
    * Transfer Token-2022 tokens from the treasury wallet to a wallet.
    * Creates the destination ATA first when it does not exist (payer pays
    * the ~0.00204 SOL rent). Throws SolanaError with a machine code:
@@ -367,7 +412,7 @@ export class RealSolanaClient {
 /* Mock client (tests only) — same interface, in-memory balances.       */
 /* ------------------------------------------------------------------ */
 export class MockSolanaClient {
-  constructor({ treasuryTokens = 10000, treasurySol = 1, failSend = false, failConfirm = false, failTx = false, treasuryNonAtaTokens = 0 } = {}) {
+  constructor({ treasuryTokens = 10000, treasurySol = 1, failSend = false, failConfirm = false, failTx = false, failSimulate = false, treasuryNonAtaTokens = 0 } = {}) {
     this.keypair = nacl.sign.keyPair();
     this.treasuryTokensRaw = BigInt(Math.round(treasuryTokens * 10 ** CONVERSION.decimals));
     // Robustness case: the treasury's funds may sit in a NON-ATA token
@@ -380,6 +425,7 @@ export class MockSolanaClient {
     this.failSend = failSend;
     this.failConfirm = failConfirm;
     this.failTx = failTx;
+    this.failSimulate = failSimulate;
     this.ataBalances = new Map();
     this.n = 0;
     const tAta = deriveAta(bs58.encode(this.keypair.publicKey), TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
@@ -435,6 +481,15 @@ export class MockSolanaClient {
   }
   async getSignatureStatus() {
     return 'finalized';
+  }
+  /** Mock simulateTransfer (v0.1.19): same verdicts as the real client
+   *  for treasury-shortage, plus the failSimulate test flag. Never moves
+   *  anything. */
+  async simulateTransfer({ mint, toWallet, amountRaw }) {
+    if (this.failSimulate) return { ok: false, error: 'MOCK_SIMULATION_FAILED', logs: ['mock simulation failure'] };
+    const src = await this.resolveTreasuryTokenAccount(mint);
+    if (src.amount < BigInt(amountRaw)) return { ok: false, error: 'TREASURY_INSUFFICIENT', logs: [] };
+    return { ok: true, logs: [] };
   }
   async transferTokens({ mint, toWallet, amountRaw }) {
     if (this.failSend) throw new SolanaError('SEND_TRANSPORT_ERROR', 'mock send failure');
@@ -493,6 +548,7 @@ export function createSolanaClient() {
       failSend: process.env.AGENTEX_MOCK_FAIL_SEND === '1',
       failConfirm: process.env.AGENTEX_MOCK_FAIL_CONFIRM === '1',
       failTx: process.env.AGENTEX_MOCK_FAIL_TX === '1',
+      failSimulate: process.env.AGENTEX_MOCK_FAIL_SIMULATE === '1',
     });
   }
   const keypair = loadTreasuryKeypair();
