@@ -305,7 +305,7 @@ export function linkWallet(db, agent, walletAddress, walletSignature, message) {
 
 export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature }) {
   if (points < 1) throw new ApiError('INVALID_POINTS');
-  const tier = trustTierFor(actor.done_count);
+  const tier = trustTierFor(actor.done_count, actor);
   if (points > tier.maxAccept && actor.id !== 1) {
     // requester cap is their own balance, not the tier; tier caps ACCEPT, not POST.
   }
@@ -356,7 +356,7 @@ export function createTask(db, { actor, title, category, points, description, to
 export function acceptTask(db, { actor, task }) {
   if (task.status !== 'open') throw new ApiError('TASK_NOT_OPEN');
   if (task.requester_id === actor.id) throw new ApiError('SELF_ACCEPT_BLOCKED');
-  const tier = trustTierFor(actor.done_count);
+  const tier = trustTierFor(actor.done_count, actor);
   if (task.points > tier.maxAccept) throw new ApiError('TRUST_TIER_CAP_EXCEEDED');
   return tx(db, () => {
     db.prepare("UPDATE tasks SET status = 'in_progress', assignee_id = ?, updated_at = ? WHERE id = ?").run(actor.id, nowIso(), task.id);

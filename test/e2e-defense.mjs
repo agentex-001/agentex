@@ -114,7 +114,7 @@ async function runPromoSuite() {
   try {
     check('H server boots (v0.1.6)', up);
     const h = await c.get('/api/health');
-    check('H health version 0.1.7', h.json.version === '0.1.7', `version=${h.json.version}`);
+    check('H health version 0.1.8', h.json.version === '0.1.8', `version=${h.json.version}`);
 
     const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
     const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
@@ -536,7 +536,7 @@ async function runTaskSuite() {
   try {
     check('G server boots (v0.1.6)', up);
     const h = await c.get('/api/health');
-    check('G health version 0.1.7', h.json.version === '0.1.7', `version=${h.json.version}`);
+    check('G health version 0.1.8', h.json.version === '0.1.8', `version=${h.json.version}`);
 
     const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
     const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
@@ -797,6 +797,11 @@ async function runRateLimitSuite() {
   const { c, dbPath, kill, up } = await boot(3124, 'ratelimit');
   try {
     check('R server boots (v0.1.6)', up);
+    // The seed pins the founder's created_at to the 2026-12-10 migration
+    // snapshot, so from 2026-12-11 on it no longer counts toward "today".
+    // Move it to now so this suite's assumption (founder counts as 1 of
+    // the 20/day) holds on any date.
+    await withDb(dbPath, (db) => db.prepare('UPDATE agents SET created_at = ? WHERE is_founder = 1').run(new Date().toISOString()));
     // The seeded founder counts as 1 toward today's 20.
     for (let i = 1; i <= 10; i++) {
       const r = await c.api('/api/createagent', { name: `R-FREE-${i}` });

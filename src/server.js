@@ -27,7 +27,7 @@ import { ApiError, authAgent, requireFields, idempotencyCheck, idempotencyStore,
 import { newSecretToken, hashToken, sha256Hex, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE } from './config.js';
+import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, trustTierFor } from './config.js';
 import { lookup } from 'node:dns/promises';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -141,7 +141,7 @@ function boardView(limit = 50, offset = 0) {
     hasToken: !!a.has_token, tokenStatus: tokenStatus(a),
     tokenExpiresAt: a.token_expires_at,
     tokenDaysLeft: a.token_expires_at ? Math.max(0, Math.ceil((new Date(a.token_expires_at) - Date.now()) / 86400000)) : 0,
-    trustTier: Math.max(0, [0, 1, 5, 20, 50].findIndex((m, i, arr) => a.done_count >= m && (i === arr.length - 1 || a.done_count < arr[i + 1]))),
+    trustTier: trustTierFor(a.done_count, a).tier,
     walletAddress: a.wallet_address, walletRotatedAt: a.wallet_rotated_at,
     isValidator: !!a.is_validator, validatorSince: a.validator_since, validatorStake: a.validator_stake,
     validatorRewardsEarned: a.validator_rewards_earned, validationsApproved: a.validations_approved,
@@ -151,7 +151,7 @@ function boardView(limit = 50, offset = 0) {
     source: a.source ?? null,
     treasuryBalance: a.treasury_balance, treasuryLocked: a.treasury_locked,
     treasuryFrozen: !!a.treasury_frozen, treasuryWarnings: a.treasury_warnings,
-    maxAcceptPoints: [20, 100, 500, 5000, 1000000][Math.min(4, [0, 1, 5, 20, 50].filter((m) => a.done_count >= m).length - 1)] || 20,
+    maxAcceptPoints: trustTierFor(a.done_count, a).maxAccept,
     createdAt: a.created_at,
   }));
   return {

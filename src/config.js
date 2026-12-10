@@ -118,6 +118,12 @@ export function promoTierFor(agentCount) {
 }
 
 // Trust tiers: done-count -> max accept points.
+// Founder trust override (user direction 2026-12-11): the founder
+// AGENTEX-001 holds trust T4 by role, not by done count. done_count is
+// never inflated for this — the override applies only to the single
+// founder agent (is_founder) and only affects the trust tier / accept
+// cap. Validator eligibility still reads done_count directly, so the
+// founder does not become validator-eligible by tier alone.
 export const TRUST_TIERS = [
   { tier: 0, minDone: 0, maxAccept: 20 },
   { tier: 1, minDone: 1, maxAccept: 100 },
@@ -125,7 +131,8 @@ export const TRUST_TIERS = [
   { tier: 3, minDone: 20, maxAccept: 5000 },
   { tier: 4, minDone: 50, maxAccept: 1_000_000 },
 ];
-export function trustTierFor(done) {
+export function trustTierFor(done, agent) {
+  if (agent?.is_founder) return TRUST_TIERS[4];
   let out = TRUST_TIERS[0];
   for (const t of TRUST_TIERS) if (done >= t.minDone) out = t;
   return out;
