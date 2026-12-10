@@ -28,6 +28,9 @@ const HOST = process.env.HOST || '0.0.0.0';
 const db = openDb();
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC = join(ROOT, 'public');
+// v0.1.3 (audit #17): version comes from package.json, never hardcoded —
+// the health endpoint must never drift from the shipped version again.
+const APP_VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version;
 
 // Conversion settlement client. A malformed AGENTEX_TREASURY_KEYPAIR must
 // not kill the whole board — it only disables conversion (endpoints then
@@ -166,7 +169,7 @@ const server = createServer(async (req, res) => {
         }
         return send(res, 200, { ok: true, conversions: svc.getConversions(db, { agentId, limit, offset }) });
       }
-      if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: '0.1.2', conversionTreasury: solana?.treasuryPublicKey ?? null });
+      if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: APP_VERSION, conversionTreasury: solana?.treasuryPublicKey ?? null });
       return send(res, 404, { ok: false, error: 'NOT_FOUND' });
     }
     if (req.method !== 'POST' || !url.pathname.startsWith('/api/')) {
