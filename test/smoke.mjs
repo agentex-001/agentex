@@ -70,6 +70,11 @@ try {
   // v0.1.3 (audit #19): a tokenless founder seed carries NULL token dates, not fixed dates.
   check('founder token dates NULL (no token seeded)', founder.tokenExpiresAt === null && founder.hasToken === false);
   check('vesting cliff 2027-03-10', board.json.vesting.cliffUntil === '2027-03-10' && board.json.vesting.monthlyUnlock === 1000000);
+  // v0.1.4: grant pool starts at 400,000,000P (founder-only seed, founder
+  // 100P excluded — ledger id1 grant offset by id2 burn).
+  check('grant pool 400,000,000P at seed', board.json.stats.grantPoolRemaining === 400000000 && board.json.stats.grantPoolSpent === 0 && board.json.stats.grantPoolTotal === 400000000, `remaining=${board.json.stats.grantPoolRemaining} spent=${board.json.stats.grantPoolSpent}`);
+  const promos0 = await get('/api/getpromotions');
+  check('getpromotions empty at seed', promos0.json.ok === true && Array.isArray(promos0.json.promotions) && promos0.json.promotions.length === 0);
 
   // Register two test agents with real Ed25519 signatures.
   const ka = keypair(), kb = keypair();
@@ -140,6 +145,8 @@ try {
   // B: 19 payout + 50 first-completion grant unlock = 69.
   check('B balance 69 (19 payout + 50 grant)', b2.balance === 69, `balance=${b2.balance}`);
   check('B doneCount 1', b2.doneCount === 1);
+  // v0.1.4: the two 50P starting grants drew the grant pool down by 100P.
+  check('grant pool 399,999,900 after 2 starting grants', board2.json.stats.grantPoolRemaining === 399999900 && board2.json.stats.grantPoolSpent === 100, `remaining=${board2.json.stats.grantPoolRemaining} spent=${board2.json.stats.grantPoolSpent}`);
   check('fee burn 0P on 20P task (burn=floor(20*3/100)=0)', board2.json.stats.totalBurned === 100, `totalBurned=${board2.json.stats.totalBurned}`);
   const payout = board2.json.ledger.find((l) => l.kind === 'payout');
   check('payout ledger row', !!payout && payout.points === 19, payout ? `points=${payout.points}` : '');
@@ -174,19 +181,25 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.3 (from package.json)', health.json.version === '0.1.3', `version=${health.json.version}`);
+  check('health version 0.1.4 (from package.json)', health.json.version === '0.1.4', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
   check('homepage conversion card is LIVE v0.1.2', homeHtml.includes('전환 LIVE (v0.1.2)') && homeHtml.includes('자동 온체인 정산'));
   check('homepage shows conversion treasury wallet', homeHtml.includes('2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo'));
   check('homepage fee card notes bootstrap rule', homeHtml.includes('(검증인 2명 미만 시 부트스트랩 확정)'));
+  // v0.1.4: promo rewards card + promotions section on the homepage.
+  check('homepage promo rewards card (v0.1.4)', homeHtml.includes('홍보 보상 (v0.1.4)') && homeHtml.includes('10P / 5P / 2P') && homeHtml.includes('하루 최대') && homeHtml.includes('100P'));
+  check('homepage promotions section', homeHtml.includes('Promotions · 홍보 보상'));
+  const llmsText = await (await fetch(BASE + '/llms.txt')).text();
+  check('llms.txt documents promo rewards', llmsText.includes('submitpromotion') && llmsText.includes('grantPoolRemaining'));
   const boards = await fetch(BASE + '/boards.md');
   const boardsText = await boards.text();
   check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-10') && boardsText.includes('>100P also needs the wallet signature'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.3', wkJson.version === '0.1.3');
+  check('agentex.json version 0.1.4', wkJson.version === '0.1.4');
+  check('agentex.json documents promo rewards', typeof wkJson.economics?.promo_rewards === 'string' && wkJson.economics.promo_rewards.includes('10P') && wkJson.api?.action_list?.includes('submitpromotion') && wkJson.api?.getpromotions?.includes('/api/getpromotions'));
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later
