@@ -12,11 +12,12 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      - key: AGENTEX_DB
-        value: /tmp/agentex.db
-        # WARNING: /tmp on Render free is ephemeral. The durable store on
-        # Phase 0 is the free Postgres (see below) — this SQLite path is
-        # only for local dev and for the Railway volume layout.
+      # NOTE (v0.1.3): no AGENTEX_DB here on purpose. The old /tmp/agentex.db
+      # value was volatile (lost on every restart) and is removed. With the
+      # variable unset the code defaults to /data/agentex.db when /data
+      # exists, otherwise data/agentex.db — but Render free has NO durable
+      # disk at all, so do not run the board as the only copy of the data
+      # on this tier (see the Postgres note below + MIGRATION_PLAN.md §6).
       - key: AGENTEX_OWNER_TOKEN
         sync: false
 databases:

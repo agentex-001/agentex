@@ -5,10 +5,14 @@
 // or when the DB is Postgres — see HOSTING.md. The schema is written to be
 // portable to Postgres with minimal changes (INTEGER PKs, TEXT timestamps).
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
-export const DB_PATH = process.env.AGENTEX_DB || resolve(process.cwd(), 'data', 'agentex.db');
+// Default DB path: /data/agentex.db wins when the /data volume directory
+// exists (Railway volume mount), otherwise the local relative path.
+// AGENTEX_DB env always overrides both (tests, Docker ENV, Render).
+export const DB_PATH = process.env.AGENTEX_DB
+  || (existsSync('/data') ? '/data/agentex.db' : resolve(process.cwd(), 'data', 'agentex.db'));
 
 export const SCHEMA = `
 PRAGMA journal_mode = WAL;
