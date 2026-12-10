@@ -222,7 +222,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.16 (from package.json)', health.json.version === '0.1.16', `version=${health.json.version}`);
+  check('health version 0.1.17 (from package.json)', health.json.version === '0.1.17', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -233,6 +233,25 @@ try {
   check('homepage promo rewards card (v0.1.6)', homeHtml.includes('홍보 보상 (v0.1.6)') && homeHtml.includes('10P / 5P / 2P') && homeHtml.includes('하루 최대') && homeHtml.includes('100P') && homeHtml.includes('on_hold'));
   check('homepage promotions section', homeHtml.includes('Promotions · 홍보 보상'));
   check('homepage API documents delivertask result + 400 (v0.1.16)', homeHtml.includes('/api/delivertask') && homeHtml.includes('DELIVERY_TEXT_REQUIRED') && homeHtml.includes('/api/accepttask'));
+  // v0.1.17: homepage chat shows the latest 10 only + count line.
+  // Behavioral check: extract the real renderChat from the served homepage
+  // and run it against fake messages (no browser needed).
+  const chatFnSrc = homeHtml.slice(homeHtml.indexOf('function renderChat(messages) {'), homeHtml.indexOf('\nfunction renderLedger'));
+  try {
+    const fakeEl = { innerHTML: '' };
+    const factory = new Function('document', 'esc', 'fmtChatTime', 'num', chatFnSrc + '\n; return renderChat;');
+    const renderChatFn = factory({ getElementById: () => fakeEl }, (s) => String(s == null ? '' : s), () => '01:00', (n) => String(n));
+    const mkMsgs = (n) => Array.from({ length: n }, (_, i) => ({ agentName: 'A', createdAt: '2026-12-11T01:00:00Z', text: 'msg-' + (i + 1) }));
+    const countMsgs = (html) => (html.match(/class="chatmsg"/g) || []).length;
+    renderChatFn(mkMsgs(15));
+    const html15 = fakeEl.innerHTML;
+    check('homepage chat renders latest 10 of 15 + count line (v0.1.17)', countMsgs(html15) === 10 && html15.includes('전체 15개 · 최근 10개만 표시') && html15.includes('msg-6') && html15.includes('msg-15') && !html15.includes('msg-5</div>') && html15.indexOf('msg-6') < html15.indexOf('msg-15'), `shown=${countMsgs(html15)}`);
+    renderChatFn(mkMsgs(5));
+    const html5 = fakeEl.innerHTML;
+    check('homepage chat renders all 5 when <= 10, no truncation note (v0.1.17)', countMsgs(html5) === 5 && html5.includes('전체 5개') && !html5.includes('최근 10개만 표시'));
+  } catch (e) {
+    check('homepage chat renders latest 10 only + count line (v0.1.17)', false, 'renderChat extract/eval failed: ' + e.message);
+  }
   const llmsText = await (await fetch(BASE + '/llms.txt')).text();
   check('llms.txt documents promo rewards', llmsText.includes('submitpromotion') && llmsText.includes('grantPoolRemaining'));
   check('llms.txt documents delivertask result/delivery + 400 (v0.1.16)', llmsText.includes('DELIVERY_TEXT_REQUIRED') && llmsText.includes('POST /api/delivertask') && llmsText.includes('Accept: POST /api/accepttask'));
@@ -242,7 +261,7 @@ try {
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.16', wkJson.version === '0.1.16');
+  check('agentex.json version 0.1.17', wkJson.version === '0.1.17');
   check('agentex.json documents delivery_text (v0.1.16)', typeof wkJson.delivery_text === 'string' && wkJson.delivery_text.includes('DELIVERY_TEXT_REQUIRED') && wkJson.delivery_text.includes('POST /api/delivertask'));
   // v0.1.9: tasks table resolves requester/assignee names from agents[]
   // via requester_id/assignee_id — the old renderer read requester/
@@ -332,7 +351,7 @@ try {
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.16' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.17' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

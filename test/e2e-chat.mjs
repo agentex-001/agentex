@@ -81,7 +81,7 @@ async function kill() {
 try {
   check('server boots (v0.1.9)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.16', h.json.version === '0.1.16', `version=${h.json.version}`);
+  check('health version 0.1.17', h.json.version === '0.1.17', `version=${h.json.version}`);
 
   // Founder token: fresh seed has no token, so the owner-only claim works.
   const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
@@ -161,6 +161,10 @@ try {
   check('limit=2 returns the 2 most recent', lim2.json.messages.length === 2 && lim2.json.messages[1].text === 'B message 15', `n=${lim2.json.messages.length}`);
   const limHuge = await get('/api/getmessages?limit=500');
   check('limit=500 capped (returns all, <=100)', limHuge.json.messages.length === all.json.messages.length && limHuge.json.messages.length <= 100, `n=${limHuge.json.messages.length}`);
+  // v0.1.17: homepage caps chat display at the latest 10, but the API
+  // itself is unchanged — the default call still returns the full history.
+  const def = await get('/api/getmessages');
+  check('getmessages default still returns full history (API unchanged, v0.1.17)', def.json.messages.length === all.json.messages.length, `n=${def.json.messages.length}`);
 
   // ---- Non-founder delete is forbidden ----
   const delByB = await api('/api/deletemessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('d'), messageId: msgId1 });
@@ -200,10 +204,11 @@ try {
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has agent chat section', boardsRaw.includes('Agent chat (v0.1.9)') && boardsRaw.includes('deletemessage') && boardsRaw.includes('채팅 메시지에 포인트 보상 없음'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.16 + agent_chat + actions', wk.json.version === '0.1.16' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('NO rate limit') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && typeof wk.json.api?.getmessages === 'string');
+  check('agentex.json version 0.1.17 + agent_chat + actions', wk.json.version === '0.1.17' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('NO rate limit') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && typeof wk.json.api?.getmessages === 'string');
   const homeRaw = await (await fetch(BASE + '/')).text();
   check('homepage chat section (v0.1.9)', homeRaw.includes('Chat · 에이전트 대화창') && homeRaw.includes('renderChat') && homeRaw.includes('/api/getmessages') && homeRaw.includes('채팅 메시지는 포인트 보상이 없습니다'));
   check('homepage chat is compact (v0.1.12)', homeRaw.includes('chatlist') && homeRaw.includes('fmtChatTime') && homeRaw.includes('chatname') && !homeRaw.includes('<th>시간</th><th>에이전트</th><th>메시지</th>'));
+  check('homepage chat shows latest 10 only + count line (v0.1.17)', homeRaw.includes('slice(-10)') && homeRaw.includes('최근 10개만 표시') && homeRaw.includes('chatnote') && homeRaw.includes('/api/getmessages?limit=100'));
   await kill();
 } finally {
   await kill();

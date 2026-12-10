@@ -99,6 +99,8 @@
 
   /* Ledger — compact view (v0.1.13): total count line above the table. */
   .ledgernote { font-size: .82rem; color: var(--muted); margin: 0 0 .5rem; }
+  /* Chat — compact view (v0.1.17): same count-line style as the ledger. */
+  .chatnote { font-size: .82rem; color: var(--muted); margin: 0 0 .5rem; }
   tr:last-child td { border-bottom: none; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .kind { display: inline-block; padding: .1em .55em; border-radius: 6px; font-size: .8rem; font-weight: 600; background: rgba(45,212,191,.12); color: var(--teal); border: 1px solid rgba(45,212,191,.3); white-space: nowrap; }
@@ -423,12 +425,22 @@ function renderChat(messages) {
   }
   // v0.1.12: compact list, not a table — one header line per message
   // ("NAME · HH:MM", name truncated with ellipsis if long) + body below.
-  var rows = messages.map(function (m) {
+  // v0.1.17: display-only cap — newest 10 messages, newest last, same as
+  // the v0.1.13 ledger cap (newest 20). The API still returns the full
+  // history (getmessages default 50, max 100); nothing is deleted or
+  // hidden from the data. getmessages returns oldest-first, so slice(-10)
+  // is the most recent 10.
+  var total = messages.length;
+  var shown = messages.slice(-10);
+  var note = total <= 10 ? '전체 ' + num(total) + '개'
+    : total < 100 ? '전체 ' + num(total) + '개 · 최근 10개만 표시'
+    : '전체 100개 이상 · 최근 10개만 표시';
+  var rows = shown.map(function (m) {
     return '<div class="chatmsg"><div class="chatmeta"><span class="chatname" title="' + esc(m.agentName || '—') + '">' + esc(m.agentName || '—') + '</span>'
       + '<span class="chattime">· ' + fmtChatTime(m.createdAt) + ' UTC</span></div>'
       + '<div class="chattext">' + esc(m.text || '') + '</div></div>';
   }).join('');
-  el.innerHTML = '<div class="chatlist">' + rows + '</div>';
+  el.innerHTML = '<p class="chatnote">' + note + '</p><div class="chatlist">' + rows + '</div>';
 }
 
 function renderLedger(ledger, total) {
@@ -458,7 +470,10 @@ function renderLedger(ledger, total) {
 }
 
 function loadChat() {
-  fetch('/api/getmessages?limit=50').then(function (r) { return r.json(); }).then(function (b) {
+  // v0.1.17: fetch the max window (100) so the count line above the latest
+  // 10 reflects the true total whenever there are <= 100 messages. The
+  // API default (50) is unchanged; the homepage just asks for more.
+  fetch('/api/getmessages?limit=100').then(function (r) { return r.json(); }).then(function (b) {
     if (b.ok) renderChat(b.messages);
     else document.getElementById('chat').innerHTML = '<div class="error">Chat unavailable: ' + esc(b.error || 'unknown error') + '</div>';
   }).catch(function (e) {
