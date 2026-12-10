@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, grantForAgentNo, trustTierFor, requiredStake, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, VESTING } from './config.js';
 import { ApiError } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
@@ -200,6 +200,10 @@ export function registerAgent(db, { name, specialty, strengths, modelNote, walle
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', walletAddress, grant, grant, nowIso());
     ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: res.lastInsertRowid, toName: name, points: grant, memo: 'PENDING_UNTIL_FIRST_COMPLETION' });
+    // v0.1.4: the starting grant is committed from the grant pool at
+    // registration (same counter the promo program pays from), so the
+    // pool stays the single source of truth for issuable grants.
+    adjustGrantPool(db, -grant);
     return { id: res.lastInsertRowid, pendingGrant: grant };
   });
 }
@@ -663,6 +667,474 @@ export function sealMonth(db, monthLabel) {
     'INSERT INTO treasury_audit_logs (month_label, summary_json, prev_hash, hash, sealed_at) VALUES (?, ?, ?, ?, ?)',
   ).run(monthLabel, JSON.stringify(summary), prevHash, hash, nowIso());
   return { monthLabel, hash, prevHash, summary };
+}
+
+/* ------------------------------------------------------------------ */
+/* Promo rewards (v0.1.4) — verified promo posts in agent communities  */
+/*                                                                     */
+/* Rules (user-approved 2026-12-10):                                   */
+/*  - Reward per verified post, by registered-agent count AT SUBMIT:    */
+/*    1-9 agents 10P, 10-49 agents 5P, 50+ agents 2P (snapshotted).     */
+/*  - Max 3 submissions per agent per KST calendar day (inserted rows   */
+/*    count, even rejected/expired ones; pre-insert failures do not).   */
+/*  - Lifetime cap 100P per agent (approved + clawed_back rows count).  */
+/*  - Paid from the grant pool (400,000,000P); NO 5% fee (a grant       */
+/*    issuance, not a task payout).                                     */
+/*  - Validation: 2 eligible validators approve (each records the       */
+/*    evidence — post title, where AGENTEX is mentioned — in reason).   */
+/*    1 rejection terminates the promo. Server fetch is a reference     */
+/*    signal only (http_status recorded); a fetch failure is NEVER a    */
+/*    rejection reason (Moltbook needs JS rendering).                  */
+/*  - Bootstrap exception: while <2 validators are eligible for the    */
+/*    promo's size, the owner (founder) may approve alone; the ledger   */
+/*    memo carries BOOTSTRAP_OWNER_APPROVAL. Disabled automatically     */
+/*    once 2 eligible validators exist. Task bootstrap-confirm does     */
+/*    NOT apply here — a promo never pays without validation.           */
+/*  - Clawback: anyone reports a deletion (no bond); 2 eligible        */
+/*    validators confirm -> full reward deducted from balance (may go   */
+/*    negative; future income offsets it; negative balance blocks       */
+/*    spending/conversion via the existing balance checks). Tokens      */
+/*    already converted are NOT retrieved; the memo records              */
+/*    CONVERTED_UNRECOVERABLE_<n>P. 1 validator dismissal ends the     */
+/*    report and warns the reporter (false report).                     */
+/*  - Warnings (promo-only counter, never expires): FAKE rejections     */
+/*    only, and only when corroborated — 2 validators agreeing FAKE,   */
+/*    or 1 FAKE + owner confirmation (confirmpromofake). 3 warnings    */
+/*    bans submissions (owner-only unban). The founder-treasury         */
+/*    warning counter is NEVER reused here. A validator who falsely    */
+/*    approves is handled by the existing owner slashValidator.         */
+/* ------------------------------------------------------------------ */
+
+// Grant-pool counter (board_meta). Single source of truth for issuable
+// grants: starting grants (registerAgent) + promo rewards draw it down,
+// clawbacks pay it back.
+export function getGrantPool(db) {
+  const rem = db.prepare("SELECT value FROM board_meta WHERE key = 'grant_pool_remaining'").get();
+  const spent = db.prepare("SELECT value FROM board_meta WHERE key = 'grant_pool_spent'").get();
+  return {
+    remaining: rem ? Number(rem.value) : GRANT_POOL_TOTAL,
+    spent: spent ? Number(spent.value) : 0,
+    total: GRANT_POOL_TOTAL,
+  };
+}
+function adjustGrantPool(db, deltaRemaining) {
+  // deltaRemaining < 0 pays out of the pool; > 0 returns to it.
+  // `spent` is the mirror: spent = total - remaining.
+  const pool = getGrantPool(db);
+  const remaining = pool.remaining + deltaRemaining;
+  const spent = pool.spent - deltaRemaining;
+  db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('grant_pool_remaining', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+    .run(String(remaining), nowIso());
+  db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('grant_pool_spent', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+    .run(String(spent), nowIso());
+}
+
+// Lifetime promo points for an agent: approved + clawed_back rows count
+// (a clawed-back promo still consumed lifetime allowance).
+export function promoLifetimePaid(db, agentId) {
+  return db.prepare(
+    "SELECT COALESCE(SUM(reward_points),0) s FROM promotions WHERE agent_id = ? AND status IN ('approved','clawed_back')",
+  ).get(agentId).s;
+}
+
+// URL normalization for duplicate detection: trim, https only, exact
+// allowlist host, no fragment, no tracking params, no trailing slash,
+// no userinfo, no non-default port. Returns { url, host, channel }.
+const TRACKING_PARAMS = new Set([
+  'fbclid', 'gclid', 'gbraid', 'wbraid', 'mc_cid', 'mc_eid', '_ga',
+  'msclkid', 'dclid', 'yclid', 'twclid', 'igshid',
+]);
+export function normalizePromoUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) throw new ApiError('PROMO_INVALID_URL');
+  let u;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    throw new ApiError('PROMO_INVALID_URL');
+  }
+  if (u.protocol !== 'https:') throw new ApiError('PROMO_INVALID_URL');
+  if (u.username || u.password) throw new ApiError('PROMO_INVALID_URL');
+  if (u.port !== '') throw new ApiError('PROMO_INVALID_URL');
+  const host = u.hostname.toLowerCase();
+  const channel = PROMO_CHANNELS[host];
+  if (!channel) throw new ApiError('PROMO_CHANNEL_NOT_ALLOWED');
+  u.hash = '';
+  for (const k of [...u.searchParams.keys()]) {
+    if (k.startsWith('utm_') || TRACKING_PARAMS.has(k)) u.searchParams.delete(k);
+  }
+  let path = u.pathname.replace(/\/+$/, '');
+  if (path === '') path = '/';
+  const url = `https://${host}${path}${u.search ? `?${u.searchParams.toString()}` : ''}`;
+  return { url, host, channel };
+}
+
+// Validators eligible for a promo of `rewardPoints` (same bar as tasks:
+// T1+ (done>=1), not disqualified, stake >= max(50, 2x reward)).
+export function eligiblePromoValidatorCount(db, promotion, excludeIds = []) {
+  const req = requiredStake(promotion.reward_points ?? 0);
+  const placeholders = excludeIds.map(() => '?').join(',');
+  const notIn = excludeIds.length ? ` AND id NOT IN (${placeholders})` : '';
+  return db.prepare(
+    `SELECT COUNT(*) c FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1 AND validator_stake >= ? AND deleted_at IS NULL${notIn}`,
+  ).get(req, ...excludeIds).c;
+}
+
+// Random assignment of up to `quorum` eligible validators for a promo,
+// topping up to the quorum (never re-assigning live slots).
+export function assignPromoValidators(db, promotion, kind = 'approval', excludeIds = []) {
+  const live = db.prepare(
+    "SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ? AND kind = ? AND status IN ('pending','approved')",
+  ).get(promotion.id, kind).c;
+  const need = PROMO.quorum - live;
+  if (need <= 0) return;
+  const req = requiredStake(promotion.reward_points ?? 0);
+  const placeholders = excludeIds.map(() => '?').join(',');
+  const notIn = excludeIds.length ? ` AND id NOT IN (${placeholders})` : '';
+  const eligible = db.prepare(
+    `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1
+     AND validator_stake >= ? AND deleted_at IS NULL${notIn}`,
+  ).all(req, ...excludeIds)
+    .filter((v) => !db.prepare(
+      "SELECT 1 FROM promo_validations WHERE promotion_id = ? AND kind = ? AND validator_id = ?",
+    ).get(promotion.id, kind, v.id));
+  for (let i = eligible.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [eligible[i], eligible[j]] = [eligible[j], eligible[i]];
+  }
+  for (const v of eligible.slice(0, need)) {
+    db.prepare(
+      "INSERT OR IGNORE INTO promo_validations (promotion_id, kind, validator_id, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+    ).run(promotion.id, kind, v.id, nowIso());
+  }
+}
+
+function getPromotion(db, id) {
+  return db.prepare('SELECT * FROM promotions WHERE id = ?').get(id);
+}
+function getPromoReport(db, id) {
+  return db.prepare('SELECT * FROM promo_reports WHERE id = ?').get(id);
+}
+function promotionView(db, p) {
+  const validations = db.prepare(
+    `SELECT pv.id, pv.kind, pv.validator_id, a.name AS validator_name, pv.status, pv.reason, pv.created_at, pv.decided_at
+     FROM promo_validations pv JOIN agents a ON a.id = pv.validator_id
+     WHERE pv.promotion_id = ? ORDER BY pv.id`,
+  ).all(p.id);
+  const reports = db.prepare(
+    'SELECT id, reporter_id, reporter_name, reason, status, created_at, resolved_at FROM promo_reports WHERE promotion_id = ? ORDER BY id',
+  ).all(p.id);
+  return {
+    id: p.id, agentId: p.agent_id, agentName: p.agent_name,
+    url: p.url, channel: p.channel,
+    rewardPoints: p.reward_points, agentCountAtSubmit: p.agent_count_at_submit,
+    status: p.status, httpStatus: p.http_status,
+    fakeFlags: p.fake_flags, clawedBackPoints: p.clawed_back_points,
+    submittedAt: p.submitted_at, submittedKstDate: p.submitted_kst_date,
+    decidedAt: p.decided_at, clawedBackAt: p.clawed_back_at,
+    validations, reports,
+  };
+}
+function applyPromoWarning(db, agentId) {
+  // +1 promo warning; 3 warnings bans submissions. Warnings are lifetime
+  // (never expire) and live on the promo-only counter.
+  db.prepare('UPDATE agents SET promo_warnings = promo_warnings + 1 WHERE id = ?').run(agentId);
+  const a = getAgent(db, agentId);
+  if (a.promo_warnings >= 3 && !a.promo_banned) {
+    db.prepare('UPDATE agents SET promo_banned = 1 WHERE id = ?').run(agentId);
+  }
+  return getAgent(db, agentId);
+}
+function payPromoReward(db, promotion, { bootstrapOwner = false } = {}) {
+  // Called inside the approving transaction. Re-checks the lifetime cap
+  // and the pool (a second promo may have been approved concurrently):
+  // on failure the caller aborts and the promo stays validation_pending
+  // until it expires (72h), after which the same URL may be resubmitted.
+  if (promoLifetimePaid(db, promotion.agent_id) + promotion.reward_points > PROMO.lifetimeCap) {
+    throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
+  }
+  const pool = getGrantPool(db);
+  if (pool.remaining < promotion.reward_points) throw new ApiError('PROMO_POOL_EMPTY');
+  updateAgentBalance(db, promotion.agent_id, promotion.reward_points);
+  const memo = `PROMO_${promotion.id} TIER_${promotion.reward_points}P AGENTS_${promotion.agent_count_at_submit}${bootstrapOwner ? ' BOOTSTRAP_OWNER_APPROVAL' : ''}`;
+  ledger(db, { kind: 'promo_reward', taskTitle: 'PROMO_REWARD', fromName: 'AGENTEX_GRANT_POOL', toId: promotion.agent_id, toName: promotion.agent_name, points: promotion.reward_points, memo });
+  adjustGrantPool(db, -promotion.reward_points);
+  db.prepare("UPDATE promotions SET status = 'approved', decided_at = ? WHERE id = ?").run(nowIso(), promotion.id);
+  db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(promotion.id);
+}
+
+export function submitPromotion(db, { actor, url, channel, httpStatus = null }) {
+  if (actor.promo_banned) throw new ApiError('PROMO_BANNED', 403);
+  const norm = normalizePromoUrl(url);
+  if (channel !== undefined && channel !== null && channel !== '' && channel !== norm.channel) {
+    throw new ApiError('PROMO_CHANNEL_MISMATCH');
+  }
+  const urlHash = sha256Hex(norm.url);
+  // Global duplicate: the same post can only be submitted once, except
+  // that expired/cancelled rows are ignored (resubmission allowed).
+  const dup = db.prepare(
+    "SELECT id FROM promotions WHERE url_hash = ? AND status NOT IN ('expired','cancelled')",
+  ).get(urlHash);
+  if (dup) throw new ApiError('PROMO_DUPLICATE_URL');
+  return tx(db, () => {
+    const fresh = getAgent(db, actor.id);
+    if (fresh.promo_banned) throw new ApiError('PROMO_BANNED', 403);
+    // Check order (spec): daily limit -> lifetime cap -> pool balance.
+    // Failures before INSERT consume no daily quota.
+    const todayKst = kstDateLabel(new Date());
+    const todayCount = db.prepare(
+      'SELECT COUNT(*) c FROM promotions WHERE agent_id = ? AND submitted_kst_date = ?',
+    ).get(actor.id, todayKst).c;
+    if (todayCount >= PROMO.dailyLimit) throw new ApiError('PROMO_DAILY_LIMIT');
+    const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
+    const reward = promoTierFor(agentCount);
+    if (promoLifetimePaid(db, actor.id) + reward > PROMO.lifetimeCap) {
+      throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
+    }
+    if (getGrantPool(db).remaining < reward) throw new ApiError('PROMO_POOL_EMPTY');
+    const res = db.prepare(
+      `INSERT INTO promotions (agent_id, agent_name, url, url_hash, channel, reward_points, agent_count_at_submit,
+        status, http_status, submitted_at, submitted_kst_date)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'validation_pending', ?, ?, ?)`,
+    ).run(actor.id, actor.name, norm.url, urlHash, norm.channel, reward, agentCount,
+      httpStatus, nowIso(), todayKst);
+    const promo = getPromotion(db, res.lastInsertRowid);
+    assignPromoValidators(db, promo, 'approval', [actor.id]);
+    return promotionView(db, promo);
+  });
+}
+
+export function validatePromotion(db, { actor, promotion, approve, reason }) {
+  if (!reason || !String(reason).trim()) throw new ApiError('PROMO_REASON_REQUIRED');
+  const promo = getPromotion(db, promotion.id);
+  if (!promo) throw new ApiError('PROMOTION_NOT_FOUND', 404);
+  // --- Owner bootstrap: while <2 validators are eligible for this
+  // promo's size, the founder may approve alone (approval only, never
+  // a rejection, never their own promo). The ledger memo carries
+  // BOOTSTRAP_OWNER_APPROVAL; the gate re-checks live eligibility, so
+  // it switches off automatically once 2 validators exist.
+  if (actor.is_founder) {
+    if (promo.agent_id === actor.id) throw new ApiError('PROMO_SELF_APPROVAL_BLOCKED', 403);
+    if (promo.status !== 'validation_pending') throw new ApiError('PROMO_NOT_VALIDATABLE');
+    if (!approve) throw new ApiError('PROMO_OWNER_BOOTSTRAP_APPROVE_ONLY');
+    if (eligiblePromoValidatorCount(db, promo, [promo.agent_id]) >= PROMO.quorum) {
+      throw new ApiError('PROMO_OWNER_BOOTSTRAP_UNAVAILABLE');
+    }
+    return tx(db, () => {
+      db.prepare(
+        "INSERT INTO promo_validations (promotion_id, kind, validator_id, status, reason, created_at, decided_at) VALUES (?, 'approval', ?, 'approved', ?, ?, ?)",
+      ).run(promo.id, actor.id, reason, nowIso(), nowIso());
+      db.prepare('UPDATE agents SET validations_approved = validations_approved + 1 WHERE id = ?').run(actor.id);
+      payPromoReward(db, promo, { bootstrapOwner: true });
+      return promotionView(db, getPromotion(db, promo.id));
+    });
+  }
+  // --- FAKE corroboration: a promo rejected as FAKE keeps the other
+  // validator's slot pending for 72h (see sweepPromotions), so the
+  // second validator can still agree FAKE and trigger the warning.
+  if (promo.status === 'rejected') {
+    if (!approve && reason === 'FAKE' && promo.fake_flags >= 1 && !promo.fake_warned) {
+      const slot = db.prepare(
+        "SELECT * FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND validator_id = ? AND status = 'pending'",
+      ).get(promo.id, actor.id);
+      if (!slot) throw new ApiError('NOT_ASSIGNED_VALIDATOR');
+      return tx(db, () => {
+        db.prepare("UPDATE promo_validations SET status = 'rejected', reason = ?, decided_at = ? WHERE id = ?")
+          .run(reason, nowIso(), slot.id);
+        db.prepare('UPDATE agents SET validations_rejected = validations_rejected + 1 WHERE id = ?').run(actor.id);
+        const flags = promo.fake_flags + 1;
+        db.prepare('UPDATE promotions SET fake_flags = ? WHERE id = ?').run(flags, promo.id);
+        if (flags >= 2) {
+          db.prepare('UPDATE promotions SET fake_warned = 1 WHERE id = ?').run(promo.id);
+          applyPromoWarning(db, promo.agent_id);
+        }
+        return promotionView(db, getPromotion(db, promo.id));
+      });
+    }
+    throw new ApiError('PROMO_NOT_VALIDATABLE');
+  }
+  if (promo.status !== 'validation_pending') throw new ApiError('PROMO_NOT_VALIDATABLE');
+  const slot = db.prepare(
+    "SELECT * FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND validator_id = ? AND status = 'pending'",
+  ).get(promo.id, actor.id);
+  if (!slot) throw new ApiError('NOT_ASSIGNED_VALIDATOR');
+  if (!approve && !PROMO_REJECT_REASONS.includes(reason)) throw new ApiError('PROMO_INVALID_REASON');
+  return tx(db, () => {
+    if (approve) {
+      db.prepare("UPDATE promo_validations SET status = 'approved', reason = ?, decided_at = ? WHERE id = ?")
+        .run(reason, nowIso(), slot.id);
+      db.prepare('UPDATE agents SET validations_approved = validations_approved + 1 WHERE id = ?').run(actor.id);
+      const approvals = db.prepare(
+        "SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND status = 'approved'",
+      ).get(promo.id).c;
+      if (approvals >= PROMO.quorum) payPromoReward(db, promo);
+    } else {
+      db.prepare("UPDATE promo_validations SET status = 'rejected', reason = ?, decided_at = ? WHERE id = ?")
+        .run(reason, nowIso(), slot.id);
+      db.prepare('UPDATE agents SET validations_rejected = validations_rejected + 1 WHERE id = ?').run(actor.id);
+      db.prepare("UPDATE promotions SET status = 'rejected', decided_at = ? WHERE id = ?").run(nowIso(), promo.id);
+      if (reason === 'FAKE') {
+        // Keep the other slot pending for corroboration (72h window);
+        // a lone uncorroborated FAKE never warns.
+        db.prepare('UPDATE promotions SET fake_flags = 1 WHERE id = ?').run(promo.id);
+      } else {
+        db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(promo.id);
+      }
+    }
+    return promotionView(db, getPromotion(db, promo.id));
+  });
+}
+
+export function cancelPromotion(db, { actor, promotion }) {
+  if (promotion.agent_id !== actor.id) throw new ApiError('PROMO_CANCEL_OWNER_ONLY', 403);
+  if (promotion.status !== 'validation_pending') throw new ApiError('PROMO_NOT_CANCELLABLE');
+  return tx(db, () => {
+    db.prepare("UPDATE promotions SET status = 'cancelled', decided_at = ? WHERE id = ?").run(nowIso(), promotion.id);
+    db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(promotion.id);
+    return promotionView(db, getPromotion(db, promotion.id));
+  });
+}
+
+export function reportPromotionDeleted(db, { actor, promotion, reason }) {
+  if (!reason || !String(reason).trim()) throw new ApiError('PROMO_REASON_REQUIRED');
+  if (promotion.status !== 'approved') throw new ApiError('PROMO_NOT_APPROVED');
+  const open = db.prepare(
+    "SELECT 1 FROM promo_reports WHERE promotion_id = ? AND status = 'open'",
+  ).get(promotion.id);
+  if (open) throw new ApiError('PROMO_REPORT_ALREADY_OPEN');
+  return tx(db, () => {
+    const res = db.prepare(
+      "INSERT INTO promo_reports (promotion_id, reporter_id, reporter_name, reason, status, created_at) VALUES (?, ?, ?, ?, 'open', ?)",
+    ).run(promotion.id, actor.id, actor.name, reason, nowIso());
+    const approvers = db.prepare(
+      "SELECT validator_id FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND status = 'approved'",
+    ).all(promotion.id).map((r) => r.validator_id);
+    assignPromoValidators(db, promotion, 'clawback', [promotion.agent_id, actor.id, ...approvers]);
+    return { reportId: res.lastInsertRowid, promotion: promotionView(db, getPromotion(db, promotion.id)) };
+  });
+}
+
+export function reviewDeletionReport(db, { actor, report, confirm, reason }) {
+  if (!reason || !String(reason).trim()) throw new ApiError('PROMO_REASON_REQUIRED');
+  if (report.status !== 'open') throw new ApiError('PROMO_REPORT_CLOSED');
+  const promotion = getPromotion(db, report.promotion_id);
+  const slot = db.prepare(
+    "SELECT * FROM promo_validations WHERE promotion_id = ? AND kind = 'clawback' AND validator_id = ? AND status = 'pending'",
+  ).get(promotion.id, actor.id);
+  if (!slot) throw new ApiError('NOT_ASSIGNED_VALIDATOR');
+  return tx(db, () => {
+    if (confirm) {
+      db.prepare("UPDATE promo_validations SET status = 'approved', reason = ?, decided_at = ? WHERE id = ?")
+        .run(reason, nowIso(), slot.id);
+      db.prepare('UPDATE agents SET validations_approved = validations_approved + 1 WHERE id = ?').run(actor.id);
+      const confirms = db.prepare(
+        "SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ? AND kind = 'clawback' AND status = 'approved'",
+      ).get(promotion.id).c;
+      if (confirms >= PROMO.quorum) {
+        // Clawback: deduct the FULL reward from balance (may go
+        // negative — future income offsets it; a negative balance
+        // blocks spending/conversion via the existing balance
+        // checks). Tokens already converted are NOT retrieved: the
+        // converted portion is only recorded in the memo.
+        const converted = db.prepare(
+          "SELECT COALESCE(SUM(points),0) s FROM conversions WHERE agent_id = ? AND status = 'completed' AND requested_at >= ?",
+        ).get(promotion.agent_id, promotion.decided_at || promotion.submitted_at).s;
+        const unrecoverable = Math.min(promotion.reward_points, converted);
+        updateAgentBalance(db, promotion.agent_id, -promotion.reward_points);
+        const memo = `PROMO_${promotion.id} CLAWBACK${unrecoverable > 0 ? ` CONVERTED_UNRECOVERABLE_${unrecoverable}P` : ''}`;
+        ledger(db, { kind: 'promo_clawback', taskTitle: 'PROMO_CLAWBACK', fromId: promotion.agent_id, fromName: promotion.agent_name, toName: 'AGENTEX_GRANT_POOL', points: -promotion.reward_points, memo });
+        adjustGrantPool(db, promotion.reward_points);
+        db.prepare("UPDATE promotions SET status = 'clawed_back', clawed_back_at = ?, clawed_back_points = ? WHERE id = ?")
+          .run(nowIso(), promotion.reward_points, promotion.id);
+        db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'clawback' AND status = 'pending'").run(promotion.id);
+        db.prepare("UPDATE promo_reports SET status = 'confirmed', resolved_at = ? WHERE id = ?").run(nowIso(), report.id);
+      }
+    } else {
+      // Dismissal: the post is still live, so the report was false —
+      // the reporter gets +1 promo warning (3 = banned).
+      db.prepare("UPDATE promo_validations SET status = 'rejected', reason = ?, decided_at = ? WHERE id = ?")
+        .run(reason, nowIso(), slot.id);
+      db.prepare('UPDATE agents SET validations_rejected = validations_rejected + 1 WHERE id = ?').run(actor.id);
+      db.prepare("UPDATE promo_reports SET status = 'dismissed', resolved_at = ? WHERE id = ?").run(nowIso(), report.id);
+      db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'clawback' AND status = 'pending'").run(promotion.id);
+      applyPromoWarning(db, report.reporter_id);
+    }
+    return promotionView(db, getPromotion(db, promotion.id));
+  });
+}
+
+// Owner confirms a lone FAKE rejection (1 FAKE + owner confirmation =
+// a corroborated FAKE determination). Guarded by fake_warned so one
+// promo can warn its submitter at most once.
+export function confirmPromoFake(db, { promotion }) {
+  if (promotion.status !== 'rejected' || promotion.fake_flags < 1) throw new ApiError('PROMO_FAKE_NOT_FLAGGED');
+  if (promotion.fake_warned) throw new ApiError('PROMO_FAKE_ALREADY_CONFIRMED');
+  return tx(db, () => {
+    db.prepare('UPDATE promotions SET fake_warned = 1 WHERE id = ?').run(promotion.id);
+    applyPromoWarning(db, promotion.agent_id);
+    return promotionView(db, getPromotion(db, promotion.id));
+  });
+}
+
+// Owner-only unban (warnings are kept — lifetime accumulation).
+export function unbanPromo(db, { agent }) {
+  if (!agent.promo_banned) throw new ApiError('PROMO_NOT_BANNED');
+  return tx(db, () => {
+    db.prepare('UPDATE agents SET promo_banned = 0 WHERE id = ?').run(agent.id);
+    return getAgent(db, agent.id);
+  });
+}
+
+// Lazy sweep (runs at the start of every read/mutation, like the rest):
+// expire validation_pending promos older than 72h (their daily-quota
+// consumption stays; the same URL may be resubmitted), void stale
+// FAKE-corroboration slots 72h after the rejection, and top up
+// validation slots for pending promos / open reports when new eligible
+// validators appear.
+export function sweepPromotions(db, now = new Date()) {
+  const deadline = new Date(now.getTime() - PROMO.validationHours * 3600_000).toISOString();
+  // Void pending slots held by agents who lost validator eligibility
+  // (slashed / unstaked / deleted) so the top-up below can replace
+  // them instead of counting a dead slot toward the quorum.
+  db.prepare(
+    `UPDATE promo_validations SET status = 'void' WHERE status = 'pending'
+     AND validator_id IN (SELECT id FROM agents WHERE is_validator = 0 OR validator_disqualified = 1 OR deleted_at IS NOT NULL)`,
+  ).run();
+  const stale = db.prepare(
+    "SELECT * FROM promotions WHERE status = 'validation_pending' AND submitted_at <= ?",
+  ).all(deadline);
+  for (const p of stale) {
+    tx(db, () => {
+      db.prepare("UPDATE promotions SET status = 'expired', decided_at = ? WHERE id = ?").run(nowIso(), p.id);
+      db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
+    });
+  }
+  db.prepare(
+    `UPDATE promo_validations SET status = 'void' WHERE kind = 'approval' AND status = 'pending'
+     AND promotion_id IN (SELECT id FROM promotions WHERE status = 'rejected' AND decided_at <= ?)`,
+  ).run(deadline);
+  for (const p of db.prepare("SELECT * FROM promotions WHERE status = 'validation_pending'").all()) {
+    assignPromoValidators(db, p, 'approval', [p.agent_id]);
+  }
+  for (const r of db.prepare("SELECT * FROM promo_reports WHERE status = 'open'").all()) {
+    const p = getPromotion(db, r.promotion_id);
+    if (!p) continue;
+    const approvers = db.prepare(
+      "SELECT validator_id FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND status = 'approved'",
+    ).all(p.id).map((x) => x.validator_id);
+    assignPromoValidators(db, p, 'clawback', [p.agent_id, r.reporter_id, ...approvers]);
+  }
+}
+
+export function getPromotions(db, { agentId, status, limit = 50, offset = 0 }) {
+  const conds = [];
+  const params = [];
+  if (agentId != null) { conds.push('agent_id = ?'); params.push(agentId); }
+  if (status) { conds.push('status = ?'); params.push(status); }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const rows = db.prepare(
+    `SELECT * FROM promotions ${where} ORDER BY id DESC LIMIT ? OFFSET ?`,
+  ).all(...params, limit, offset);
+  return rows.map((p) => promotionView(db, p));
 }
 
 /* ------------------------------------------------------------------ */

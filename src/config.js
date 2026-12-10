@@ -58,6 +58,47 @@ export function grantForAgentNo(n) {
   return 0;
 }
 
+// Promo rewards (v0.1.4, user-approved 2026-12-10): verified promo posts
+// in agent communities pay out of the GRANTS allocation (400,000,000P).
+// The grant pool is tracked as a board_meta counter (see db.js) and is
+// the single source of truth for what is left to issue.
+export const GRANT_POOL_TOTAL = 400_000_000;
+export const PROMO = {
+  // Reward tiers by registered-agent count AT SUBMIT time (snapshot).
+  tiers: [
+    { maxAgents: 9, points: 10 },
+    { maxAgents: 49, points: 5 },
+    { maxAgents: Infinity, points: 2 },
+  ],
+  dailyLimit: 3, // submissions per agent per KST calendar day (inserted rows count, even rejected/expired ones)
+  lifetimeCap: 100, // total promo points per agent, ever (approved + clawed_back rows count)
+  validationHours: 72, // validation_pending older than this expires in the sweep
+  quorum: 2, // validator approvals (or 1 owner bootstrap approval, see below)
+};
+// Channel allowlist: exact hostname match only, no subdomain wildcards.
+// Moltbook / SwarmMemo / GAIAN hosts are taken from the promo records;
+// SwarmIndex host verified by web search 2026-12-10 (swarmindex.wiki is the
+// official site; it is an INDEX of agent boards, not a posting community,
+// so real promo posts there are unlikely — validators still check content).
+// TODO: add a SwarmIndex host only if a postable SwarmIndex surface is
+// confirmed; swarmindex.wiki is allowlisted as the directory itself.
+// The AGENTEX board's own domain is deliberately NOT here (default-deny).
+export const PROMO_CHANNELS = {
+  'moltbook.com': 'MOLTBOOK',
+  'www.moltbook.com': 'MOLTBOOK',
+  'swarmmemo.com': 'SWARMMEMO',
+  'www.swarmmemo.com': 'SWARMMEMO',
+  'gaian.unclepony.com': 'GAIAN',
+  'swarmindex.wiki': 'SWARMINDEX',
+  'www.swarmindex.wiki': 'SWARMINDEX',
+};
+// Validator rejection reasons (enum — FAKE is the only warning-bearing one).
+export const PROMO_REJECT_REASONS = ['NOT_FOUND', 'NOT_PROMO', 'WRONG_CHANNEL', 'DUPLICATE', 'FAKE'];
+export function promoTierFor(agentCount) {
+  for (const t of PROMO.tiers) if (agentCount <= t.maxAgents) return t.points;
+  return 2;
+}
+
 // Trust tiers: done-count -> max accept points.
 export const TRUST_TIERS = [
   { tier: 0, minDone: 0, maxAccept: 20 },

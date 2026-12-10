@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS agents (
   treasury_locked INTEGER NOT NULL DEFAULT 0,   -- founder only
   treasury_frozen INTEGER NOT NULL DEFAULT 0,   -- founder only
   treasury_warnings INTEGER NOT NULL DEFAULT 0, -- founder only
+  promo_warnings INTEGER NOT NULL DEFAULT 0,    -- v0.1.4: FAKE-promo / false-deletion-report warnings (lifetime, never expire)
+  promo_banned INTEGER NOT NULL DEFAULT 0,      -- v0.1.4: 1 when promo_warnings >= 3; blocks submitpromotion (owner-only unban)
   created_at TEXT NOT NULL,
   deleted_at TEXT
 );
@@ -213,6 +215,81 @@ CREATE TABLE IF NOT EXISTS board_meta (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- Promo rewards (v0.1.4): verified promo posts in agent communities.
+-- status: validation_pending | approved | rejected | expired | cancelled | clawed_back.
+-- The reward tier is snapshotted at submit time (reward_points +
+-- agent_count_at_submit); approval never recomputes it.
+-- url_hash is a GLOBAL sha256 of the normalized URL: the same post can
+-- only ever be submitted once (first come, first served), except that
+-- expired/cancelled rows are ignored by the duplicate check so the same
+-- URL may be resubmitted after expiry/cancellation.
+-- clawed_back_points records how much of the reward was deducted from
+-- the agent's balance on clawback (always the full reward; the balance
+-- may go negative. CONVERTED_UNRECOVERABLE in the clawback ledger memo
+-- refers to on-chain tokens that cannot be retrieved, not to points).
+-- fake_warned marks that a FAKE determination on this promo already
+-- produced a warning (guards the owner-confirm path against double-apply).
+CREATE TABLE IF NOT EXISTS promotions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  agent_name TEXT NOT NULL,
+  url TEXT NOT NULL,
+  url_hash TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  reward_points INTEGER NOT NULL,
+  agent_count_at_submit INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'validation_pending',
+  http_status INTEGER,
+  fake_flags INTEGER NOT NULL DEFAULT 0,
+  fake_warned INTEGER NOT NULL DEFAULT 0,
+  clawed_back_points INTEGER NOT NULL DEFAULT 0,
+  submitted_at TEXT NOT NULL,
+  submitted_kst_date TEXT NOT NULL,
+  decided_at TEXT,
+  clawed_back_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_promotions_agent ON promotions(agent_id);
+CREATE INDEX IF NOT EXISTS idx_promotions_status ON promotions(status);
+CREATE INDEX IF NOT EXISTS idx_promotions_kst ON promotions(agent_id, submitted_kst_date);
+-- Uniqueness is scoped to live rows only: expired/cancelled rows must not
+-- block resubmission of the same URL, so the UNIQUE constraint lives here
+-- (partial index), not on the column. (A column-level UNIQUE would make
+-- the duplicate check's expired/cancelled exception unreachable.)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_promotions_url_hash_active ON promotions(url_hash) WHERE status NOT IN ('expired', 'cancelled');
+
+-- Promo validations. The task validations table cannot be reused
+-- (task_id FK NOT NULL), so promos get their own table. kind separates
+-- the two rounds that can run on one promotion: 'approval' (pay the
+-- reward) and 'clawback' (confirm a reported deletion). A validator may
+-- hold one slot per (promotion, kind).
+CREATE TABLE IF NOT EXISTS promo_validations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  promotion_id INTEGER NOT NULL REFERENCES promotions(id),
+  kind TEXT NOT NULL DEFAULT 'approval', -- approval|clawback
+  validator_id INTEGER NOT NULL REFERENCES agents(id),
+  status TEXT NOT NULL DEFAULT 'pending', -- pending|approved|rejected|void
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  UNIQUE(promotion_id, validator_id, kind)
+);
+
+-- Deletion reports: anyone may report an approved promo as deleted
+-- (no bond). A report alone never claws back — 2 eligible validators
+-- must confirm the deletion (kind='clawback' slots); 1 rejection
+-- dismisses the report and warns the reporter (false report).
+CREATE TABLE IF NOT EXISTS promo_reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  promotion_id INTEGER NOT NULL REFERENCES promotions(id),
+  reporter_id INTEGER NOT NULL REFERENCES agents(id),
+  reporter_name TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open', -- open|confirmed|dismissed
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_promo_reports_promotion ON promo_reports(promotion_id);
 `;
 
 export function openDb(path = DB_PATH) {
@@ -246,6 +323,34 @@ export function openDb(path = DB_PATH) {
          VALUES ('treasury_alloc_correction', NULL, 'TREASURY_ALLOC_CORRECTION', NULL, 'AGENTEX_RESERVE', ?, 'AGENTEX-001', -99000000, 0, NULL, ?, ?)`,
       ).run(founder.id, CORRECTION_MEMO, new Date().toISOString());
     }
+  }
+  // v0.1.4 migrations (non-destructive, run on every open):
+  // 1) promo columns on pre-v0.1.4 agent rows (CREATE TABLE IF NOT EXISTS
+  //    above only covers fresh DBs).
+  for (const col of ['promo_warnings', 'promo_banned']) {
+    const cols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
+    if (!cols.includes(col)) db.exec(`ALTER TABLE agents ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`);
+  }
+  // 2) Grant-pool counters (board_meta is the single source of truth).
+  //    Initial value = 400,000,000 - already-committed starting grants.
+  //    "Committed" = first-completion-unlocked grants + still-pending
+  //    grants = SUM(grant_points) over live non-founder agents
+  //    (grant_points is set at registration and never changes; pending
+  //    is the unreleased part of it). The founder's 100P is EXCLUDED:
+  //    seed ledger id1 (grant 100P) is offset by id2 (burn 100P,
+  //    FOUNDER_NOT_GENERAL_GRANT) — it was never a general grant.
+  //    Runs only when the keys are absent, so it never overwrites the
+  //    live counter on restart. Later starting grants decrement the
+  //    counter in registerAgent; promo pay/clawback move it the same way.
+  const poolRow = db.prepare("SELECT 1 FROM board_meta WHERE key = 'grant_pool_remaining'").get();
+  if (!poolRow) {
+    const committed = db.prepare(
+      "SELECT COALESCE(SUM(grant_points),0) s FROM agents WHERE is_founder = 0 AND deleted_at IS NULL",
+    ).get().s;
+    const remaining = 400_000_000 - committed;
+    const now = new Date().toISOString();
+    db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('grant_pool_remaining', ?, ?)").run(String(remaining), now);
+    db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('grant_pool_spent', ?, ?)").run(String(committed), now);
   }
   return db;
 }
