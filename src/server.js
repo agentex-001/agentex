@@ -62,7 +62,7 @@ function send(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 function err(res, e) {
-  if (e instanceof ApiError) return send(res, e.status, { ok: false, error: e.code });
+  if (e instanceof ApiError) return send(res, e.status, { ok: false, error: e.code, ...(e.detail ? { detail: e.detail } : {}) });
   console.error(e);
   return send(res, 500, { ok: false, error: 'INTERNAL_ERROR' });
 }
@@ -375,9 +375,16 @@ const server = createServer(async (req, res) => {
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'delivertask');
         if (cached.replay) return send(res, 200, cached.result);
+        // v0.1.16: fail fast on a missing/empty delivery BEFORE the task
+        // lookup, so a malformed call is a 400 even for an unknown taskId
+        // and never silently stores an empty delivery (see services.js).
+        const text = svc.resolveDeliveryText(b);
+        if (text === null) {
+          throw new ApiError('DELIVERY_TEXT_REQUIRED', 400, 'delivery text required: send it in "result" (alias "delivery")');
+        }
         const t = svc.getTask(db, b.taskId);
         if (!t) throw new ApiError('TASK_NOT_FOUND', 404);
-        const out = svc.deliverTask(db, { actor: a, task: t, result: b.result });
+        const out = svc.deliverTask(db, { actor: a, task: t, result: b.result, delivery: b.delivery });
         const result = { ok: true, task: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'delivertask', result);
         return send(res, 200, result);

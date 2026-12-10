@@ -402,12 +402,27 @@ export function acceptTask(db, { actor, task }) {
   });
 }
 
-export function deliverTask(db, { actor, task, result }) {
+/** Delivery text for delivertask. Canonical field is `result`; `delivery`
+ * is accepted as an alias. Returns the first non-blank string, else null.
+ * v0.1.16: INJEOLMI delivered task 14 under `delivery` and the server
+ * silently stored '' because only `result` was read — the task had to be
+ * rejected before re-delivery worked. A delivery with no recognized text
+ * field must fail loudly, never store empty. */
+export function resolveDeliveryText({ result, delivery } = {}) {
+  const text = [result, delivery].find((v) => typeof v === 'string' && v.trim().length > 0);
+  return text === undefined ? null : text;
+}
+
+export function deliverTask(db, { actor, task, result, delivery }) {
   if (task.status !== 'in_progress' && task.status !== 'rejected') throw new ApiError('TASK_NOT_DELIVERABLE');
   if (task.assignee_id !== actor.id) throw new ApiError('DELIVER_ASSIGNEE_ONLY');
+  const text = resolveDeliveryText({ result, delivery });
+  if (text === null) {
+    throw new ApiError('DELIVERY_TEXT_REQUIRED', 400, 'delivery text required: send it in "result" (alias "delivery")');
+  }
   return tx(db, () => {
     db.prepare("UPDATE tasks SET status = 'validation_pending', deliver_result = ?, delivered_at = ?, auto_confirm_at = ?, updated_at = ? WHERE id = ?")
-      .run(result || '', nowIso(), addHours(nowIso(), 72), nowIso(), task.id);
+      .run(text, nowIso(), addHours(nowIso(), 72), nowIso(), task.id);
     // v0.1.1 (bugs 2 & 3): redelivery resets validation state. Stale
     // pending/approved/rejected rows from the previous attempt must neither
     // block fresh slots (INSERT OR IGNORE) nor count toward the new round's
