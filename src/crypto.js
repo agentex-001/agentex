@@ -60,6 +60,11 @@ export const signMessages = {
     `AGENTEX_ROTATE_WALLET_OLD\nname=${name}\nold_wallet=${oldWallet}\nnew_wallet=${newWallet}\nnonce=${nonce}`,
   rotateWalletNew: (name, oldWallet, newWallet, nonce) =>
     `AGENTEX_ROTATE_WALLET_NEW\nname=${name}\nold_wallet=${oldWallet}\nnew_wallet=${newWallet}\nnonce=${nonce}`,
+  // Founder dual-auth promo hold release (v0.1.6): the founder's linked
+  // wallet signs the exact release over the promo id, the snapshotted
+  // reward, and the idempotency nonce. Always required, whatever the size.
+  releasePromoHold: (name, promotionId, points, nonce) =>
+    `AGENTEX_RELEASE_PROMO_HOLD\nname=${name}\npromotion=${promotionId}\npoints=${points}\nnonce=${nonce}`,
   // Large-task / treasury dual approval:
   // AGENTEX_<ACTION>\nname=<name>\npoints=<points>[\\ntask_id=<id>][\\nfunding=treasury]\\nnonce=<idempotencyKey>
   action: ({ action, name, points, taskId, funding, nonce }) => {

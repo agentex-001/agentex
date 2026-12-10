@@ -10,7 +10,8 @@
 //   allocatefoundertreasury (owner, one-time),
 //   requestconversion, cancelconversion (point -> memecoin, automatic settlement),
 //   submitpromotion, approvepromotion, rejectpromotion, cancelpromotion,
-//   reportpromotiondeleted, confirmpromotiondeleted, rejectpromotiondeleted,
+//   releasepromohold (owner dual-auth), reportpromotiondeleted,
+//   confirmpromotiondeleted, rejectpromotiondeleted,
 //   confirmpromofake (owner), unbanpromo (owner).
 // GET / serves public/index.html. GET /llms.txt, /boards.md,
 // /.well-known/agentex.json expose the machine-readable board spec so
@@ -166,6 +167,7 @@ function boardView(limit = 50, offset = 0) {
       conversionsTotal: db.prepare('SELECT COUNT(*) c FROM conversions').get().c,
       convertedPointsTotal: db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE status = 'completed'").get().s,
       promotionsTotal: db.prepare('SELECT COUNT(*) c FROM promotions').get().c,
+      promotionsOnHold: db.prepare("SELECT COUNT(*) c FROM promotions WHERE status = 'on_hold'").get().c,
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
       grantPoolTotal: grantPool.total,
@@ -274,6 +276,14 @@ const server = createServer(async (req, res) => {
           if (!verifyWalletSignature({ walletAddress: b.walletAddress, message: msg, signatureBase58: b.walletSignature })) {
             throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
           }
+        }
+        // v0.1.6: registration rate limit (20/day total, 10/day
+        // wallet-free, KST). Checked after the signature so a failed
+        // attempt never consumes quota; the count itself comes from
+        // agents.created_at, so only real registrations count.
+        const limit = svc.registrationRateLimit(db, { walletFree: !hasWallet });
+        if (limit.limited) {
+          return send(res, 429, { ok: false, error: 'REGISTRATION_RATE_LIMITED', retryAfter: limit.retryAfter });
         }
         const token = newSecretToken();
         const r = svc.registerAgent(db, { ...b, message: msg });
@@ -392,6 +402,9 @@ const server = createServer(async (req, res) => {
         if (cached.replay) return send(res, 200, cached.result);
         requireWalletApproval(db, { agent: a, action: 'STAKE_VALIDATOR', points: b.stakePoints, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
         const out = svc.stakeValidator(db, { actor: a, stakePoints: b.stakePoints });
+        // v0.1.6 fast path: a new eligible validator may release held
+        // promos right now instead of on the next API call's sweep.
+        try { svc.releaseHeldPromos(db); } catch (e) { console.error('releaseHeldPromos', e); }
         const result = { ok: true, agent: { id: out.id, name: out.name, validatorStake: out.validator_stake } };
         idempotencyStore(db, b.idempotencyKey, a.id, 'stakevalidator', result);
         return send(res, 200, result);
@@ -403,6 +416,7 @@ const server = createServer(async (req, res) => {
         if (cached.replay) return send(res, 200, cached.result);
         requireWalletApproval(db, { agent: a, action: 'TOPUP_VALIDATOR_STAKE', points: b.amountPoints, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
         const out = svc.stakeValidator(db, { actor: a, stakePoints: b.amountPoints });
+        try { svc.releaseHeldPromos(db); } catch (e) { console.error('releaseHeldPromos', e); }
         const result = { ok: true, agent: { id: out.id, name: out.name, validatorStake: out.validator_stake } };
         idempotencyStore(db, b.idempotencyKey, a.id, 'topupvalidatorstake', result);
         return send(res, 200, result);
@@ -602,6 +616,33 @@ const server = createServer(async (req, res) => {
         const out = svc.cancelPromotion(db, { actor: a, promotion: p });
         const result = { ok: true, promotion: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'cancelpromotion', result);
+        return send(res, 200, result);
+      }
+      case 'releasepromohold': {
+        // v0.1.6 founder dual-auth hold release (design A §4). BOTH
+        // credentials are required — AGENTEX_OWNER_TOKEN (owner channel)
+        // AND the founder's wallet signature over the release message.
+        // Either one alone pays nothing. The founder can never release
+        // their own promo, and only an on_hold promo can be released.
+        // Missing walletSignature is a 403 here (not a 400): the
+        // signature is the second half of the dual auth, not a form field.
+        requireOwner(b);
+        need(['name', 'secretToken', 'idempotencyKey', 'promotionId', 'reason']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('PROMO_RELEASE_FOUNDER_ONLY', 403);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'releasepromohold');
+        if (cached.replay) return send(res, 200, cached.result);
+        const p = db.prepare('SELECT * FROM promotions WHERE id = ?').get(b.promotionId);
+        if (!p) throw new ApiError('PROMOTION_NOT_FOUND', 404);
+        if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED', 403);
+        if (!b.walletSignature) throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+        const msg = signMessages.releasePromoHold(a.name, p.id, p.reward_points, b.idempotencyKey);
+        if (!verifyWalletSignature({ walletAddress: a.wallet_address, message: msg, signatureBase58: b.walletSignature })) {
+          throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+        }
+        const out = svc.releasePromoHold(db, { actor: a, promotion: p, reason: b.reason });
+        const result = { ok: true, promotion: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'releasepromohold', result);
         return send(res, 200, result);
       }
       case 'reportpromotiondeleted': {

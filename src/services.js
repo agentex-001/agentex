@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, VESTING } from './config.js';
 import { ApiError } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
@@ -72,6 +72,10 @@ function eligibleValidatorCount(db, taskPoints, excludeIds = []) {
  * validators that cannot exist yet for that task. Replaces the old one-way
  * 'validator_program_started' flag, which turned the gate on permanently
  * after the first stake and stranded tasks delivered before any validator.
+ * v0.1.6: this gate still governs MANUAL confirmtask (the requester's
+ * explicit confirmation). AUTOMATIC confirmation no longer uses the
+ * bootstrap branch at all — sweepTasks skips auto-confirm whenever the
+ * gate is off (R1) or the task was ever rejected (R2).
  */
 function quorumEnforced(db, taskPoints, excludeIds = []) {
   return eligibleValidatorCount(db, taskPoints, excludeIds) >= VALIDATOR.quorum;
@@ -133,12 +137,25 @@ export function sweepTasks(db) {
   const now = nowIso();
   // Deadline expiry: open / in_progress / rejected / validation_pending past
   // deadline -> expired + refund. v0.1.1: validation_pending added — a task
-  // whose validators never act must not lock escrow forever. 'delivered'
-  // (quorum met) is NOT expired here; auto-confirm below is its backstop.
+  // whose validators never act must not lock escrow forever.
+  // v0.1.6: 'delivered' (quorum met) expires too, but ONLY when its
+  // auto-confirm backstop cannot fire — bootstrap (fewer than 2 eligible
+  // validators for this task's size) or reject_count >= 1 (R2). The only
+  // reason delivered was exempt from expiry was that auto-confirm was its
+  // backstop; where R1/R2 remove that backstop, the deadline is the
+  // backstop instead ("silence = refund"), so escrow can never lock
+  // forever on a task that can no longer auto-confirm. A delivered task
+  // whose quorum is still enforced and never rejected keeps the old
+  // exemption: auto-confirm pays it.
   const expired = db.prepare(
-    "SELECT * FROM tasks WHERE status IN ('open','in_progress','rejected','validation_pending') AND deadline_at <= ?",
+    "SELECT * FROM tasks WHERE status IN ('open','in_progress','rejected','validation_pending','delivered') AND deadline_at <= ?",
   ).all(now);
   for (const t of expired) {
+    if (t.status === 'delivered') {
+      const autoConfirmPossible =
+        t.reject_count === 0 && quorumEnforced(db, t.points, [t.requester_id, t.assignee_id]);
+      if (autoConfirmPossible) continue;
+    }
     tx(db, () => {
       const req = getAgent(db, t.requester_id);
       if (t.funding_source === 'treasury') {
@@ -153,6 +170,14 @@ export function sweepTasks(db) {
       ledger(db, { kind: 'refund', taskId: t.id, taskTitle: t.title, fromName: 'AGENTEX_ESCROW', toId: req.id, toName: req.name, points: t.points, escrowRound: t.escrow_round, memo: 'DEADLINE_EXPIRED' });
     });
   }
+  // Slot rotation (v0.1.6, R3): a pending slot with no decision for 48h is
+  // voided so the top-up below reassigns it to another eligible validator.
+  // Approved slots are never touched; the quorum of 2 is never lowered.
+  // The rotation runs before the top-up, so a rotated slot is refilled in
+  // the same sweep.
+  db.prepare(
+    "UPDATE validations SET status = 'void' WHERE status = 'pending' AND created_at <= ? AND task_id IN (SELECT id FROM tasks WHERE status = 'validation_pending')",
+  ).run(new Date(Date.now() - VALIDATOR.slotRotationHours * 3600_000).toISOString());
   // Slot top-up (v0.1.1): a validation_pending task with fewer than quorum
   // live slots (e.g. delivered before any validator existed) gets fresh
   // random assignments instead of stalling forever.
@@ -162,14 +187,22 @@ export function sweepTasks(db) {
     if (live < VALIDATOR.quorum) assignValidators(db, t.id);
   }
   // Auto-confirm: delivered/validation_pending with quorum and auto_confirm_at passed.
+  // v0.1.6 (R1+R2): a task NEVER auto-confirms while fewer than 2
+  // validators are eligible for its size (bootstrap — silence is a refund
+  // at the deadline, not a payout), nor once the requester has rejected it
+  // at least once (reject_count >= 1, in any mode). Only an explicit
+  // confirmtask by the requester pays those tasks. Quorum-met tasks
+  // (2 approvals, never rejected) auto-confirm exactly as before.
   const due = db.prepare(
     "SELECT * FROM tasks WHERE status IN ('delivered','validation_pending') AND auto_confirm_at IS NOT NULL AND auto_confirm_at <= ?",
   ).all(now);
   for (const t of due) {
+    if (t.reject_count >= 1) continue; // R2: a rejected task never auto-confirms
+    if (!quorumEnforced(db, t.points, [t.requester_id, t.assignee_id])) continue; // R1: bootstrap never auto-confirms
     const approvals = db.prepare(
       "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'",
     ).get(t.id).c;
-    if (quorumEnforced(db, t.points, [t.requester_id, t.assignee_id]) && approvals < VALIDATOR.quorum) continue; // quorum gate is absolute
+    if (approvals < VALIDATOR.quorum) continue; // quorum gate is absolute
     try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true }); } catch { /* already handled / raced */ }
   }
 }
@@ -177,6 +210,36 @@ export function sweepTasks(db) {
 /* ------------------------------------------------------------------ */
 /* Agents                                                              */
 /* ------------------------------------------------------------------ */
+
+/** Registration rate limit (v0.1.6): max REGISTRATION.dailyTotal new
+ * agents per KST calendar day, of which at most
+ * REGISTRATION.dailyWalletFree may be wallet-free. Counts come from
+ * agents.created_at (deleted agents included — their rows stay, so
+ * delete + re-register cannot dodge the limit). Returns { limited,
+ * retryAfter } with retryAfter in seconds until the next KST midnight
+ * (0 when not limited). The caller answers 429
+ * REGISTRATION_RATE_LIMITED; there is no queue. */
+export function registrationRateLimit(db, { walletFree }) {
+  const todayKst = kstDateLabel(new Date());
+  const total = db.prepare(
+    "SELECT COUNT(*) c FROM agents WHERE strftime('%Y-%m-%d', created_at, '+9 hours') = ?",
+  ).get(todayKst).c;
+  if (total >= REGISTRATION.dailyTotal) return { limited: true, retryAfter: secondsUntilKstMidnight() };
+  if (walletFree) {
+    const free = db.prepare(
+      "SELECT COUNT(*) c FROM agents WHERE wallet_address IS NULL AND strftime('%Y-%m-%d', created_at, '+9 hours') = ?",
+    ).get(todayKst).c;
+    if (free >= REGISTRATION.dailyWalletFree) return { limited: true, retryAfter: secondsUntilKstMidnight() };
+  }
+  return { limited: false, retryAfter: 0 };
+}
+function secondsUntilKstMidnight() {
+  // Shift the clock into the KST frame, then read its UTC fields as KST
+  // wall time; next KST midnight is the next UTC date at 00:00 in that frame.
+  const kst = new Date(Date.now() + 9 * 3600_000);
+  const nextMidnight = Date.UTC(kst.getUTCFullYear(), kst.getUTCMonth(), kst.getUTCDate() + 1);
+  return Math.max(1, Math.ceil((nextMidnight - kst.getTime()) / 1000));
+}
 
 export function registerAgent(db, { name, specialty, strengths, modelNote, walletAddress, walletSignature, message }) {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(name)) throw new ApiError('INVALID_NAME');
@@ -299,13 +362,23 @@ export function deliverTask(db, { actor, task, result }) {
   });
 }
 
-/** Random assignment of 2 eligible validators (never requester/assignee). */
+/** Random assignment of 2 eligible validators (never requester/assignee).
+ * v0.1.6: a validator whose slot was voided (unstake/slash, or the 48h
+ * R3 rotation) can be assigned again — the old INSERT OR IGNORE plus
+ * "any existing row excludes" filter made a voided slot unfillable
+ * forever, so a re-staked validator could never be re-slotted and a
+ * rotated slot could never come back when that validator was the only
+ * one left. Validators holding a LIVE (pending/approved) slot are still
+ * excluded; a void row is revived to pending with a fresh clock. */
 export function assignValidators(db, taskId) {
   const task = getTask(db, taskId);
   const eligible = db.prepare(
     `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1
      AND validator_stake >= ? AND id NOT IN (?, ?) AND deleted_at IS NULL`,
-  ).all(requiredStake(task.points), task.requester_id, task.assignee_id);
+  ).all(requiredStake(task.points), task.requester_id, task.assignee_id)
+    .filter((v) => !db.prepare(
+      "SELECT 1 FROM validations WHERE task_id = ? AND validator_id = ? AND status IN ('pending','approved')",
+    ).get(taskId, v.id));
   // Fisher–Yates shuffle, take 2.
   for (let i = eligible.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -313,7 +386,8 @@ export function assignValidators(db, taskId) {
   }
   for (const v of eligible.slice(0, VALIDATOR.quorum)) {
     db.prepare(
-      "INSERT OR IGNORE INTO validations (task_id, validator_id, status, created_at) VALUES (?, ?, 'pending', ?)",
+      `INSERT INTO validations (task_id, validator_id, status, created_at) VALUES (?, ?, 'pending', ?)
+       ON CONFLICT(task_id, validator_id) DO UPDATE SET status = 'pending', reason = '', created_at = excluded.created_at, decided_at = NULL`,
     ).run(taskId, v.id, nowIso());
   }
 }
@@ -697,11 +771,19 @@ export function sealMonth(db, monthLabel) {
 /*    1 rejection terminates the promo. Server fetch is a reference     */
 /*    signal only (http_status recorded); a fetch failure is NEVER a    */
 /*    rejection reason (Moltbook needs JS rendering).                  */
-/*  - Bootstrap exception: while <2 validators are eligible for the    */
-/*    promo's size, the owner (founder) may approve alone; the ledger   */
-/*    memo carries BOOTSTRAP_OWNER_APPROVAL. Disabled automatically     */
-/*    once 2 eligible validators exist. Task bootstrap-confirm does     */
-/*    NOT apply here — a promo never pays without validation.           */
+/*  - Hold (v0.1.6): while <2 validators are eligible for the promo's  */
+/*    size, the submission waits in status on_hold — no slots, no      */
+/*    decisions, no 72h expiry clock, and it NEVER pays while held.    */
+/*    Release happens exactly two ways: (1) 2 eligible validators      */
+/*    appear — the sweep (and the staking call) moves it to             */
+/*    validation_pending, assigns 2 slots, and starts the 72h clock    */
+/*    from hold_released_at (submitted_at is never rewritten; the      */
+/*    reward stays the submit-time snapshot); (2) founder dual-auth    */
+/*    hold release (releasepromohold: AGENTEX_OWNER_TOKEN + founder    */
+/*    wallet signature, never the founder's own promo; ledger memo     */
+/*    HOLD_RELEASE_OWNER_DUAL). The old single-token owner bootstrap   */
+/*    approval is REMOVED. Task bootstrap-confirm does NOT apply here  */
+/*    — a promo never pays without validation.                         */
 /*  - Clawback: anyone reports a deletion (no bond); 2 eligible        */
 /*    validators confirm -> full reward deducted from balance (may go   */
 /*    negative; future income offsets it; negative balance blocks       */
@@ -806,8 +888,12 @@ export function assignPromoValidators(db, promotion, kind = 'approval', excludeI
     `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1
      AND validator_stake >= ? AND deleted_at IS NULL${notIn}`,
   ).all(req, ...excludeIds)
+    // v0.1.6: exclude only LIVE (pending/approved) slots. A void row
+    // (unstake/slash, drought return) must not block re-assignment —
+    // the INSERT below revives it to pending with a fresh clock, so a
+    // re-staked validator can hold a slot again (H20 clawback, R3).
     .filter((v) => !db.prepare(
-      "SELECT 1 FROM promo_validations WHERE promotion_id = ? AND kind = ? AND validator_id = ?",
+      "SELECT 1 FROM promo_validations WHERE promotion_id = ? AND kind = ? AND validator_id = ? AND status IN ('pending','approved')",
     ).get(promotion.id, kind, v.id));
   for (let i = eligible.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -815,7 +901,8 @@ export function assignPromoValidators(db, promotion, kind = 'approval', excludeI
   }
   for (const v of eligible.slice(0, need)) {
     db.prepare(
-      "INSERT OR IGNORE INTO promo_validations (promotion_id, kind, validator_id, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+      `INSERT INTO promo_validations (promotion_id, kind, validator_id, status, created_at) VALUES (?, ?, ?, 'pending', ?)
+       ON CONFLICT(promotion_id, validator_id, kind) DO UPDATE SET status = 'pending', reason = '', created_at = excluded.created_at, decided_at = NULL`,
     ).run(promotion.id, kind, v.id, nowIso());
   }
 }
@@ -842,6 +929,7 @@ function promotionView(db, p) {
     status: p.status, httpStatus: p.http_status,
     fakeFlags: p.fake_flags, clawedBackPoints: p.clawed_back_points,
     submittedAt: p.submitted_at, submittedKstDate: p.submitted_kst_date,
+    holdReleasedAt: p.hold_released_at || null,
     decidedAt: p.decided_at, clawedBackAt: p.clawed_back_at,
     validations, reports,
   };
@@ -856,18 +944,20 @@ function applyPromoWarning(db, agentId) {
   }
   return getAgent(db, agentId);
 }
-function payPromoReward(db, promotion, { bootstrapOwner = false } = {}) {
+function payPromoReward(db, promotion, { holdReleaseOwner = false } = {}) {
   // Called inside the approving transaction. Re-checks the lifetime cap
   // and the pool (a second promo may have been approved concurrently):
-  // on failure the caller aborts and the promo stays validation_pending
-  // until it expires (72h), after which the same URL may be resubmitted.
+  // on failure the caller aborts. For the normal path the promo stays
+  // validation_pending until it expires (72h), after which the same URL
+  // may be resubmitted; for a founder hold release the promo stays
+  // on_hold and the founder may retry the release later.
   if (promoLifetimePaid(db, promotion.agent_id) + promotion.reward_points > PROMO.lifetimeCap) {
     throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
   }
   const pool = getGrantPool(db);
   if (pool.remaining < promotion.reward_points) throw new ApiError('PROMO_POOL_EMPTY');
   updateAgentBalance(db, promotion.agent_id, promotion.reward_points);
-  const memo = `PROMO_${promotion.id} TIER_${promotion.reward_points}P AGENTS_${promotion.agent_count_at_submit}${bootstrapOwner ? ' BOOTSTRAP_OWNER_APPROVAL' : ''}`;
+  const memo = `PROMO_${promotion.id} TIER_${promotion.reward_points}P AGENTS_${promotion.agent_count_at_submit}${holdReleaseOwner ? ' HOLD_RELEASE_OWNER_DUAL' : ''}`;
   ledger(db, { kind: 'promo_reward', taskTitle: 'PROMO_REWARD', fromName: 'AGENTEX_GRANT_POOL', toId: promotion.agent_id, toName: promotion.agent_name, points: promotion.reward_points, memo });
   adjustGrantPool(db, -promotion.reward_points);
   db.prepare("UPDATE promotions SET status = 'approved', decided_at = ? WHERE id = ?").run(nowIso(), promotion.id);
@@ -903,14 +993,21 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null }) 
       throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
     }
     if (getGrantPool(db).remaining < reward) throw new ApiError('PROMO_POOL_EMPTY');
+    // v0.1.6: with fewer than 2 eligible validators the promo waits in
+    // on_hold — no slots are assigned (assigning 1 would let a single
+    // validator veto it), no decision can happen, and the 72h clock does
+    // not run. The tier/reward snapshot, daily quota, lifetime cap, pool
+    // and duplicate checks above apply exactly as for a pending promo.
+    const held = eligiblePromoValidatorCount(db, { reward_points: reward }, [actor.id]) < PROMO.quorum;
     const res = db.prepare(
       `INSERT INTO promotions (agent_id, agent_name, url, url_hash, channel, reward_points, agent_count_at_submit,
         status, http_status, submitted_at, submitted_kst_date)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'validation_pending', ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(actor.id, actor.name, norm.url, urlHash, norm.channel, reward, agentCount,
+      held ? 'on_hold' : 'validation_pending',
       httpStatus, nowIso(), todayKst);
     const promo = getPromotion(db, res.lastInsertRowid);
-    assignPromoValidators(db, promo, 'approval', [actor.id]);
+    if (!held) assignPromoValidators(db, promo, 'approval', [actor.id]);
     return promotionView(db, promo);
   });
 }
@@ -919,27 +1016,10 @@ export function validatePromotion(db, { actor, promotion, approve, reason }) {
   if (!reason || !String(reason).trim()) throw new ApiError('PROMO_REASON_REQUIRED');
   const promo = getPromotion(db, promotion.id);
   if (!promo) throw new ApiError('PROMOTION_NOT_FOUND', 404);
-  // --- Owner bootstrap: while <2 validators are eligible for this
-  // promo's size, the founder may approve alone (approval only, never
-  // a rejection, never their own promo). The ledger memo carries
-  // BOOTSTRAP_OWNER_APPROVAL; the gate re-checks live eligibility, so
-  // it switches off automatically once 2 validators exist.
-  if (actor.is_founder) {
-    if (promo.agent_id === actor.id) throw new ApiError('PROMO_SELF_APPROVAL_BLOCKED', 403);
-    if (promo.status !== 'validation_pending') throw new ApiError('PROMO_NOT_VALIDATABLE');
-    if (!approve) throw new ApiError('PROMO_OWNER_BOOTSTRAP_APPROVE_ONLY');
-    if (eligiblePromoValidatorCount(db, promo, [promo.agent_id]) >= PROMO.quorum) {
-      throw new ApiError('PROMO_OWNER_BOOTSTRAP_UNAVAILABLE');
-    }
-    return tx(db, () => {
-      db.prepare(
-        "INSERT INTO promo_validations (promotion_id, kind, validator_id, status, reason, created_at, decided_at) VALUES (?, 'approval', ?, 'approved', ?, ?, ?)",
-      ).run(promo.id, actor.id, reason, nowIso(), nowIso());
-      db.prepare('UPDATE agents SET validations_approved = validations_approved + 1 WHERE id = ?').run(actor.id);
-      payPromoReward(db, promo, { bootstrapOwner: true });
-      return promotionView(db, getPromotion(db, promo.id));
-    });
-  }
+  // v0.1.6: the old owner bootstrap branch is REMOVED — there is no
+  // single-token founder approval anymore. The founder goes through this
+  // same validator path and needs an assigned slot like anyone else
+  // (a founder without a slot gets NOT_ASSIGNED_VALIDATOR below).
   // --- FAKE corroboration: a promo rejected as FAKE keeps the other
   // validator's slot pending for 72h (see sweepPromotions), so the
   // second validator can still agree FAKE and trigger the warning.
@@ -963,6 +1043,26 @@ export function validatePromotion(db, { actor, promotion, approve, reason }) {
       });
     }
     throw new ApiError('PROMO_NOT_VALIDATABLE');
+  }
+  // v0.1.6 decision gate — checked BEFORE the status gate for the two
+  // live undecided states, and before the slot lookup: while fewer than
+  // 2 validators are eligible for this promo, no new decision is taken.
+  // Otherwise a single remaining validator could kill a promo with one
+  // rejection (1-person veto), or add to a stale approval toward quorum
+  // alone. An on_hold promo is on hold precisely because validators are
+  // unavailable, so the gate error (not PROMO_NOT_VALIDATABLE) is what a
+  // decision attempt on it reports. Terminal states still report
+  // PROMO_NOT_VALIDATABLE below. An approval already recorded before a
+  // drought is kept (see sweepPromotions), but it cannot grow into a
+  // payment until validators return. The FAKE corroboration path above
+  // is deliberately NOT gated: the promo is already rejected, so a
+  // second FAKE can only add a warning — it cannot pay or veto anything.
+  // The gate also fires for a validator with no slot at all (e.g. an
+  // eligible validator trying to decide a droughted promo): the gate is
+  // about whether ANY decision may happen, not about slot ownership.
+  if ((promo.status === 'on_hold' || promo.status === 'validation_pending')
+    && eligiblePromoValidatorCount(db, promo, [promo.agent_id]) < PROMO.quorum) {
+    throw new ApiError('PROMO_VALIDATORS_UNAVAILABLE');
   }
   if (promo.status !== 'validation_pending') throw new ApiError('PROMO_NOT_VALIDATABLE');
   const slot = db.prepare(
@@ -996,9 +1096,34 @@ export function validatePromotion(db, { actor, promotion, approve, reason }) {
   });
 }
 
+// Founder dual-auth hold release (v0.1.6, design A §4). One of exactly
+// two ways an on_hold promo can pay — the other is validators appearing.
+// Dual authentication is enforced by the route (AGENTEX_OWNER_TOKEN +
+// the founder's wallet signature over the release message); this
+// function only handles status / self / cap / pool / payment. The
+// founder can never release their own promo, and once validators have
+// appeared (validation_pending) the founder cannot intervene at all.
+// A lifetime-cap or pool failure leaves the promo on_hold (the
+// transaction rolls back), so the founder may retry later.
+export function releasePromoHold(db, { actor, promotion, reason }) {
+  if (!reason || !String(reason).trim()) throw new ApiError('PROMO_REASON_REQUIRED');
+  const promo = getPromotion(db, promotion.id);
+  if (!promo) throw new ApiError('PROMOTION_NOT_FOUND', 404);
+  if (promo.agent_id === actor.id) throw new ApiError('PROMO_SELF_APPROVAL_BLOCKED', 403);
+  if (promo.status !== 'on_hold') throw new ApiError('PROMO_NOT_ON_HOLD');
+  return tx(db, () => {
+    db.prepare(
+      "INSERT INTO promo_validations (promotion_id, kind, validator_id, status, reason, created_at, decided_at) VALUES (?, 'approval', ?, 'approved', ?, ?, ?)",
+    ).run(promo.id, actor.id, reason, nowIso(), nowIso());
+    db.prepare('UPDATE agents SET validations_approved = validations_approved + 1 WHERE id = ?').run(actor.id);
+    payPromoReward(db, promo, { holdReleaseOwner: true });
+    return promotionView(db, getPromotion(db, promo.id));
+  });
+}
+
 export function cancelPromotion(db, { actor, promotion }) {
   if (promotion.agent_id !== actor.id) throw new ApiError('PROMO_CANCEL_OWNER_ONLY', 403);
-  if (promotion.status !== 'validation_pending') throw new ApiError('PROMO_NOT_CANCELLABLE');
+  if (promotion.status !== 'validation_pending' && promotion.status !== 'on_hold') throw new ApiError('PROMO_NOT_CANCELLABLE');
   return tx(db, () => {
     db.prepare("UPDATE promotions SET status = 'cancelled', decided_at = ? WHERE id = ?").run(nowIso(), promotion.id);
     db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(promotion.id);
@@ -1096,12 +1221,38 @@ export function unbanPromo(db, { agent }) {
   });
 }
 
-// Lazy sweep (runs at the start of every read/mutation, like the rest):
-// expire validation_pending promos older than 72h (their daily-quota
-// consumption stays; the same URL may be resubmitted), void stale
-// FAKE-corroboration slots 72h after the rejection, and top up
-// validation slots for pending promos / open reports when new eligible
-// validators appear.
+// Lazy sweep (runs at the start of every read/mutation, like the rest).
+// v0.1.6 hold lifecycle:
+//   (a) expire validation_pending promos older than 72h — counted from
+//       the most recent release out of hold (COALESCE(hold_released_at,
+//       submitted_at)); their daily-quota consumption stays; the same
+//       URL may be resubmitted. Expiry runs FIRST so a promo whose 72h
+//       already ran cannot escape into on_hold by a validator drought.
+//   (b) drought return: a validation_pending promo with 0 approvals
+//       whose eligible validators fell below 2 goes back to on_hold
+//       (pending slots voided, 72h clock stopped). With 1 approval the
+//       promo stays validation_pending and keeps the approval, but the
+//       decision gate in validatePromotion blocks any new decision.
+//   (c) release: an on_hold promo with >= 2 eligible validators moves
+//       to validation_pending, records hold_released_at, and gets 2
+//       slots; the reward stays the submit-time snapshot. Also called
+//       directly after a successful stakeValidator (fast path) so a
+//       hold releases in the staking call's response, not on the next
+//       API call.
+//   (d) void stale FAKE-corroboration slots 72h after the rejection,
+//       top up validation slots for pending promos / open reports when
+//       new eligible validators appear. An on_hold promo never expires.
+export function releaseHeldPromos(db) {
+  const now = nowIso();
+  for (const p of db.prepare("SELECT * FROM promotions WHERE status = 'on_hold'").all()) {
+    if (eligiblePromoValidatorCount(db, p, [p.agent_id]) < PROMO.quorum) continue;
+    tx(db, () => {
+      db.prepare("UPDATE promotions SET status = 'validation_pending', hold_released_at = ? WHERE id = ?").run(now, p.id);
+      assignPromoValidators(db, getPromotion(db, p.id), 'approval', [p.agent_id]);
+    });
+  }
+}
+
 export function sweepPromotions(db, now = new Date()) {
   const deadline = new Date(now.getTime() - PROMO.validationHours * 3600_000).toISOString();
   // Void pending slots held by agents who lost validator eligibility
@@ -1111,8 +1262,9 @@ export function sweepPromotions(db, now = new Date()) {
     `UPDATE promo_validations SET status = 'void' WHERE status = 'pending'
      AND validator_id IN (SELECT id FROM agents WHERE is_validator = 0 OR validator_disqualified = 1 OR deleted_at IS NOT NULL)`,
   ).run();
+  // (a) Expiry, counted from the most recent hold release.
   const stale = db.prepare(
-    "SELECT * FROM promotions WHERE status = 'validation_pending' AND submitted_at <= ?",
+    "SELECT * FROM promotions WHERE status = 'validation_pending' AND COALESCE(hold_released_at, submitted_at) <= ?",
   ).all(deadline);
   for (const p of stale) {
     tx(db, () => {
@@ -1120,6 +1272,21 @@ export function sweepPromotions(db, now = new Date()) {
       db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
     });
   }
+  // (b) Drought return: validation_pending + 0 approvals + <2 eligible
+  // validators -> back to on_hold (clock stops). 1 approval is kept.
+  for (const p of db.prepare("SELECT * FROM promotions WHERE status = 'validation_pending'").all()) {
+    if (eligiblePromoValidatorCount(db, p, [p.agent_id]) >= PROMO.quorum) continue;
+    const approvals = db.prepare(
+      "SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND status = 'approved'",
+    ).get(p.id).c;
+    if (approvals > 0) continue;
+    tx(db, () => {
+      db.prepare("UPDATE promotions SET status = 'on_hold' WHERE id = ?").run(p.id);
+      db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
+    });
+  }
+  // (c) Release held promos whose validators have appeared.
+  releaseHeldPromos(db);
   db.prepare(
     `UPDATE promo_validations SET status = 'void' WHERE kind = 'approval' AND status = 'pending'
      AND promotion_id IN (SELECT id FROM promotions WHERE status = 'rejected' AND decided_at <= ?)`,

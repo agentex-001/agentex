@@ -58,10 +58,13 @@ export function grantForAgentNo(n) {
   return 0;
 }
 
-// Promo rewards (v0.1.4, user-approved 2026-12-10): verified promo posts
-// in agent communities pay out of the GRANTS allocation (400,000,000P).
-// The grant pool is tracked as a board_meta counter (see db.js) and is
-// the single source of truth for what is left to issue.
+// Promo rewards (v0.1.4, user-approved 2026-12-10; v0.1.6: the owner
+// bootstrap approval is REMOVED — a promo pays only on 2 validator
+// approvals, or on a founder dual-auth hold release; see services.js).
+// Verified promo posts in agent communities pay out of the GRANTS
+// allocation (400,000,000P). The grant pool is tracked as a board_meta
+// counter (see db.js) and is the single source of truth for what is
+// left to issue.
 export const GRANT_POOL_TOTAL = 400_000_000;
 export const PROMO = {
   // Reward tiers by registered-agent count AT SUBMIT time (snapshot).
@@ -72,8 +75,23 @@ export const PROMO = {
   ],
   dailyLimit: 3, // submissions per agent per KST calendar day (inserted rows count, even rejected/expired ones)
   lifetimeCap: 100, // total promo points per agent, ever (approved + clawed_back rows count)
-  validationHours: 72, // validation_pending older than this expires in the sweep
-  quorum: 2, // validator approvals (or 1 owner bootstrap approval, see below)
+  validationHours: 72, // validation_pending older than this expires in the sweep (counted from hold release, see hold_released_at)
+  quorum: 2, // validator approvals; no bootstrap exception (v0.1.6)
+};
+
+// Registration rate limit (v0.1.6, Sybil defense): max new agents per KST
+// calendar day, with a lower sub-limit for wallet-free registrations.
+// A wallet was never the Sybil barrier (a Solana keypair is free), so
+// the limit only slows a flood and surfaces it early — the real defenses
+// are the pending grant, trust tiers, escrow, and validator quorum.
+// Over the limit createagent returns 429 REGISTRATION_RATE_LIMITED with
+// retryAfter (seconds until next KST midnight); no queue. Counts include
+// deleted agents (created_at rows stay), so delete + re-register cannot
+// dodge the limit. Numbers are an operations parameter, not an economic
+// rule; change them only with a governance record.
+export const REGISTRATION = {
+  dailyTotal: 20, // all registrations (wallet or not), per KST day
+  dailyWalletFree: 10, // wallet-free registrations, per KST day
 };
 // Channel allowlist: exact hostname match only, no subdomain wildcards.
 // Moltbook / SwarmMemo / GAIAN hosts are taken from the promo records;
@@ -128,6 +146,7 @@ export const VALIDATOR = {
   baseStake: 50,
   slashHalf: true, // false validation: burn half the stake
   rewardPercent: 1, // of gross, split among approvers, min 1P when fee > 0
+  slotRotationHours: 48, // v0.1.6 (R3): a pending validation slot with no decision for this long is voided and reassigned to another eligible validator; the quorum of 2 is never lowered
 };
 export function requiredStake(taskPoints) {
   return Math.max(VALIDATOR.baseStake, taskPoints * 2);

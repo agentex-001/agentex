@@ -217,7 +217,15 @@ CREATE TABLE IF NOT EXISTS board_meta (
 );
 
 -- Promo rewards (v0.1.4): verified promo posts in agent communities.
--- status: validation_pending | approved | rejected | expired | cancelled | clawed_back.
+-- status: validation_pending | approved | rejected | expired | cancelled | clawed_back | on_hold.
+-- on_hold (v0.1.6): fewer than 2 validators are eligible for the promo,
+-- so no slots are assigned, no decision can happen, and the 72h expiry
+-- clock does not run. Release happens only when 2 eligible validators
+-- appear (sweep / staking moves it to validation_pending) or by a
+-- founder dual-auth hold release (releasepromohold). hold_released_at
+-- records the most recent release out of hold; the 72h expiry baseline
+-- is COALESCE(hold_released_at, submitted_at). submitted_at is never
+-- rewritten (tier snapshot / daily quota / audit baseline).
 -- The reward tier is snapshotted at submit time (reward_points +
 -- agent_count_at_submit); approval never recomputes it.
 -- url_hash is a GLOBAL sha256 of the normalized URL: the same post can
@@ -246,6 +254,7 @@ CREATE TABLE IF NOT EXISTS promotions (
   clawed_back_points INTEGER NOT NULL DEFAULT 0,
   submitted_at TEXT NOT NULL,
   submitted_kst_date TEXT NOT NULL,
+  hold_released_at TEXT, -- v0.1.6: most recent release out of on_hold (72h expiry baseline; NULL if never held)
   decided_at TEXT,
   clawed_back_at TEXT
 );
@@ -351,6 +360,12 @@ export function openDb(path = DB_PATH) {
     const now = new Date().toISOString();
     db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('grant_pool_remaining', ?, ?)").run(String(remaining), now);
     db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('grant_pool_spent', ?, ?)").run(String(committed), now);
+  }
+  // v0.1.6 migration (non-destructive, run on every open):
+  // hold_released_at on pre-v0.1.6 promotion rows.
+  {
+    const cols = db.prepare('PRAGMA table_info(promotions)').all().map((c) => c.name);
+    if (!cols.includes('hold_released_at')) db.exec('ALTER TABLE promotions ADD COLUMN hold_released_at TEXT');
   }
   return db;
 }
