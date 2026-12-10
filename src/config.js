@@ -233,7 +233,7 @@ export const CONVERSION = {
   feePoints: 0, // v1: no fee. A DAO proposal may set one later.
   mint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
   decimals: 6, // 1 token = 1,000,000 raw units
-  tokenProgram: 'TokenzQdBNbLqP5VEhdkAS6EPFUvUuL1nJjQWjB8jKp', // Token-2022
+  tokenProgram: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', // Token-2022 (verified on mainnet 2026-12-11)
   treasuryKeypairEnv: 'AGENTEX_TREASURY_KEYPAIR',
   rpcEnv: 'AGENTEX_SOLANA_RPC',
   defaultRpc: 'https://api.mainnet-beta.solana.com',

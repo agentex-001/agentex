@@ -1580,10 +1580,11 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
   const amountRaw = pointsToRaw(points);
   let sent = false; // a signature was obtained: the tx may be on-chain
   try {
-    // Preflight: treasury token balance + SOL for fees.
-    const treasuryAta = deriveAta(solana.treasuryPublicKey, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
-    const tbal = await solana.getTokenAccountBalance(treasuryAta);
-    const tbalRaw = tbal ? BigInt(tbal.amount) : 0n;
+    // Preflight: treasury token balance + SOL for fees. The treasury's
+    // funds may sit in a non-ATA account (Pump funding): resolve the real
+    // holding account by owner+mint instead of assuming the ATA.
+    const resolved = await solana.resolveTreasuryTokenAccount(CONVERSION.mint);
+    const tbalRaw = resolved ? resolved.amount : 0n;
     if (tbalRaw < amountRaw) {
       tx(db, () => setConversionStatus(db, conv.id, 'insufficient', 'TREASURY_INSUFFICIENT'));
       return { ...conversionView(getConversion(db, conv.id)), note: 'POINTS_HELD_CANCEL_TO_REFUND' };

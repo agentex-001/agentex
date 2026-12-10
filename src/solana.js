@@ -17,7 +17,12 @@ import nacl from 'tweetnacl';
 import bs58 from 'bs58';
 import { CONVERSION } from './config.js';
 
-export const TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFUvUuL1nJjQWjB8jKp';
+// Token-2022 program. Verified against mainnet on 2026-12-11: this is
+// the program that owns the AGENTEX mint (metadataPointer/tokenMetadata
+// extensions). A near-miss value ending ...UvUuL1nJjQWjB8jKp was here
+// before and does not exist on mainnet — it broke ATA derivation, the
+// owner+mint lookup, and every transfer instruction.
+export const TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 export const ASSOCIATED_TOKEN_PROGRAM_ID = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
 export const SYSVAR_RENT_ID = 'SysvarRent111111111111111111111111111111111';
@@ -240,6 +245,53 @@ export class RealSolanaClient {
     const res = await rpc(this.rpcUrl, 'getBalance', [pubkey, { commitment: 'confirmed' }]);
     return res.value ?? 0;
   }
+  /**
+   * All token accounts of `owner` holding `mint` (jsonParsed).
+   * Mint-only filter on purpose: the mint identifies the token, and the
+   * caller checks the owning program. Returns
+   * [{ pubkey, owner, amount }] with amount as a raw-unit string.
+   */
+  async getTokenAccountsByOwner(owner, mint) {
+    const res = await rpc(this.rpcUrl, 'getTokenAccountsByOwner', [
+      owner,
+      { mint },
+      { encoding: 'jsonParsed', commitment: 'confirmed' },
+    ]);
+    return (res.value ?? []).map((v) => ({
+      pubkey: v.pubkey,
+      owner: v.account?.owner ?? null,
+      amount: v.account?.data?.parsed?.info?.tokenAmount?.amount ?? '0',
+    }));
+  }
+  /**
+   * Resolve the treasury's token account for `mint`.
+   * The treasury's funds may sit in a non-ATA account (Pump created one
+   * when funding the wallet), so the derived ATA is NOT the source of
+   * truth. Prefer a real account found by owner+mint lookup (largest
+   * balance, owned by the token program so a transfer instruction can
+   * spend it); fall back to the derived ATA when no such account exists.
+   * Returns { pubkey, amount: BigInt }.
+   */
+  async resolveTreasuryTokenAccount(mint) {
+    const owner = this.treasuryPublicKey;
+    let accounts = [];
+    try {
+      accounts = await this.getTokenAccountsByOwner(owner, mint);
+    } catch {
+      accounts = []; // RPC lookup failed: fall through to the ATA below.
+    }
+    const usable = accounts
+      .filter((a) => a.owner === TOKEN_2022_PROGRAM_ID && BigInt(a.amount ?? '0') > 0n)
+      .sort((a, b) => {
+        const ba = BigInt(a.amount);
+        const bb = BigInt(b.amount);
+        return bb > ba ? 1 : bb < ba ? -1 : 0;
+      });
+    if (usable.length > 0) return { pubkey: usable[0].pubkey, amount: BigInt(usable[0].amount) };
+    const ata = deriveAta(owner, TOKEN_2022_PROGRAM_ID, mint);
+    const bal = await this.getTokenAccountBalance(ata);
+    return { pubkey: ata, amount: bal ? BigInt(bal.amount) : 0n };
+  }
   async getSignatureStatus(sig) {
     const res = await rpc(this.rpcUrl, 'getSignatureStatuses', [[sig], { searchTransactionHistory: false }]);
     const v = res.value?.[0] ?? null;
@@ -255,13 +307,15 @@ export class RealSolanaClient {
    */
   async transferTokens({ mint, toWallet, amountRaw }) {
     const payer = this.keypair.publicKey;
-    const fromAta = deriveAta(payer, TOKEN_2022_PROGRAM_ID, mint);
-    const toAta = deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint);
-    const srcBal = await this.getTokenAccountBalance(fromAta);
-    if (!srcBal) throw new SolanaError('TREASURY_ATA_NOT_FOUND', 'treasury has no token account for the mint');
-    if (BigInt(srcBal.amount) < BigInt(amountRaw)) {
-      throw new SolanaError('TREASURY_INSUFFICIENT', `treasury holds ${srcBal.amount}, needs ${amountRaw}`);
+    // Source is the resolved treasury holding account, not the assumed ATA:
+    // the funds may live in a non-ATA account (Pump funding).
+    const src = await this.resolveTreasuryTokenAccount(mint);
+    if (src.amount <= 0n) throw new SolanaError('TREASURY_ATA_NOT_FOUND', 'treasury has no token account for the mint');
+    if (src.amount < BigInt(amountRaw)) {
+      throw new SolanaError('TREASURY_INSUFFICIENT', `treasury holds ${src.amount}, needs ${amountRaw}`);
     }
+    const fromAta = src.pubkey;
+    const toAta = deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint);
     const dest = await this.getAccountInfo(toAta);
     const instructions = [];
     let destAtaCreated = false;
@@ -306,9 +360,13 @@ export class RealSolanaClient {
 /* Mock client (tests only) — same interface, in-memory balances.       */
 /* ------------------------------------------------------------------ */
 export class MockSolanaClient {
-  constructor({ treasuryTokens = 10000, treasurySol = 1, failSend = false, failConfirm = false, failTx = false } = {}) {
+  constructor({ treasuryTokens = 10000, treasurySol = 1, failSend = false, failConfirm = false, failTx = false, treasuryNonAtaTokens = 0 } = {}) {
     this.keypair = nacl.sign.keyPair();
     this.treasuryTokensRaw = BigInt(Math.round(treasuryTokens * 10 ** CONVERSION.decimals));
+    // Live case (2026-12-11): Pump funded the treasury into a NON-ATA
+    // token account, so the derived ATA holds 0 while a separate account
+    // holds the funds. treasuryNonAtaTokens reproduces that split.
+    this.treasuryNonAtaRaw = BigInt(Math.round(treasuryNonAtaTokens * 10 ** CONVERSION.decimals));
     this.treasurySolLamports = Math.round(treasurySol * 1e9);
     this.failSend = failSend;
     this.failConfirm = failConfirm;
@@ -317,6 +375,11 @@ export class MockSolanaClient {
     this.n = 0;
     const tAta = deriveAta(bs58.encode(this.keypair.publicKey), TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
     this.ataBalances.set(tAta, this.treasuryTokensRaw);
+    this.treasuryNonAtaPubkey = null;
+    if (this.treasuryNonAtaRaw > 0n) {
+      this.treasuryNonAtaPubkey = bs58.encode(nacl.sign.keyPair().publicKey);
+      this.ataBalances.set(this.treasuryNonAtaPubkey, this.treasuryNonAtaRaw);
+    }
   }
   get treasuryPublicKey() {
     return bs58.encode(this.keypair.publicKey);
@@ -334,17 +397,44 @@ export class MockSolanaClient {
   async getSolBalance(pubkey) {
     return pubkey === this.treasuryPublicKey ? this.treasurySolLamports : 0;
   }
+  /** Mock owner+mint lookup: the treasury's token accounts (ATA + any
+   *  non-ATA funding account). Other owners hold nothing in this mock. */
+  async getTokenAccountsByOwner(owner, mint) {
+    if (owner !== this.treasuryPublicKey || mint !== CONVERSION.mint) return [];
+    const out = [];
+    for (const [pubkey, amount] of this.ataBalances) {
+      if (pubkey === this.treasuryNonAtaPubkey || pubkey === deriveAta(owner, TOKEN_2022_PROGRAM_ID, mint)) {
+        out.push({ pubkey, owner: TOKEN_2022_PROGRAM_ID, amount: String(amount) });
+      }
+    }
+    return out;
+  }
+  /** Same resolution as the real client: largest positive holding, else ATA. */
+  async resolveTreasuryTokenAccount(mint) {
+    const accounts = await this.getTokenAccountsByOwner(this.treasuryPublicKey, mint);
+    const usable = accounts
+      .filter((a) => a.owner === TOKEN_2022_PROGRAM_ID && BigInt(a.amount ?? '0') > 0n)
+      .sort((a, b) => {
+        const ba = BigInt(a.amount);
+        const bb = BigInt(b.amount);
+        return bb > ba ? 1 : bb < ba ? -1 : 0;
+      });
+    if (usable.length > 0) return { pubkey: usable[0].pubkey, amount: BigInt(usable[0].amount) };
+    const ata = deriveAta(this.treasuryPublicKey, TOKEN_2022_PROGRAM_ID, mint);
+    const bal = await this.getTokenAccountBalance(ata);
+    return { pubkey: ata, amount: bal ? BigInt(bal.amount) : 0n };
+  }
   async getSignatureStatus() {
     return 'finalized';
   }
   async transferTokens({ mint, toWallet, amountRaw }) {
     if (this.failSend) throw new SolanaError('SEND_TRANSPORT_ERROR', 'mock send failure');
-    const tAta = deriveAta(this.treasuryPublicKey, TOKEN_2022_PROGRAM_ID, mint);
-    const bal = this.ataBalances.get(tAta) ?? 0n;
-    if (bal < BigInt(amountRaw)) throw new SolanaError('TREASURY_INSUFFICIENT', 'mock treasury empty');
+    const src = await this.resolveTreasuryTokenAccount(mint);
+    if (src.amount <= 0n) throw new SolanaError('TREASURY_ATA_NOT_FOUND', 'mock treasury empty');
+    if (src.amount < BigInt(amountRaw)) throw new SolanaError('TREASURY_INSUFFICIENT', 'mock treasury empty');
     const dAta = deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint);
     const destExisted = this.ataBalances.has(dAta);
-    this.ataBalances.set(tAta, bal - BigInt(amountRaw));
+    this.ataBalances.set(src.pubkey, src.amount - BigInt(amountRaw));
     this.ataBalances.set(dAta, (this.ataBalances.get(dAta) ?? 0n) + BigInt(amountRaw));
     this.n += 1;
     return { signature: `mock_sig_${String(this.n).padStart(4, '0')}`, destAtaCreated: !destExisted };
@@ -389,6 +479,7 @@ export function createSolanaClient() {
     console.warn('WARNING: Solana mock mode active — no real tokens move.');
     return new MockSolanaClient({
       treasuryTokens: Number(process.env.AGENTEX_MOCK_TREASURY_TOKENS ?? 10000),
+      treasuryNonAtaTokens: Number(process.env.AGENTEX_MOCK_TREASURY_NONATA_TOKENS ?? 0),
       treasurySol: Number(process.env.AGENTEX_MOCK_TREASURY_SOL ?? 1),
       failSend: process.env.AGENTEX_MOCK_FAIL_SEND === '1',
       failConfirm: process.env.AGENTEX_MOCK_FAIL_CONFIRM === '1',

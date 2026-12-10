@@ -115,7 +115,7 @@ try {
   // ---- Boot 1: rich mock treasury ----
   check('boot 1 (rich treasury)', await boot({}));
   const h1 = await get('/api/health');
-  check('health v0.1.9 + mock treasury configured', h1.json.version === '0.1.9' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
+  check('health v0.1.10 + mock treasury configured', h1.json.version === '0.1.10' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
 
   const A = await reg('CONV-A');
   const B = await reg('CONV-B');
@@ -217,6 +217,21 @@ try {
   const b4 = await get('/api/getboard');
   check('board stats still 20 converted', b4.json.stats.convertedPointsTotal === 20);
   check('board conversions total 5', b4.json.stats.conversionsTotal === 5);
+  await kill();
+
+  // ---- Boot 5: treasury funded via a NON-ATA account (live Pump case) ----
+  // The derived ATA holds 0 while a separate token account holds 10,000.
+  // Before the fix the preflight read the ATA (0) and answered
+  // TREASURY_INSUFFICIENT even though the treasury really held 10,000.
+  check('boot 5 (non-ATA treasury)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '0', AGENTEX_MOCK_TREASURY_NONATA_TOKENS: '10000' }));
+  const c5 = await reqConv(A, 20, 'k-conv-5');
+  check('non-ATA treasury -> conversion completes', c5.json.ok === true && c5.json.conversion?.status === 'completed', JSON.stringify(c5.json).slice(0, 160));
+  const a5 = await agentRow('CONV-A');
+  check('A balance 20 after non-ATA conversion', a5.balance === 20, `balance=${a5.balance} held=${a5.held}`);
+  check('A held 40 after non-ATA conversion (2 needs_review rows kept)', a5.held === 40, `held=${a5.held}`);
+  const b5 = await get('/api/getboard');
+  check('board stats 40 converted after non-ATA conversion', b5.json.stats.convertedPointsTotal === 40, `total=${b5.json.stats.convertedPointsTotal}`);
+  check('board conversions total 6', b5.json.stats.conversionsTotal === 6);
   await kill();
 } finally {
   await kill();

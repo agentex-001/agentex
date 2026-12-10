@@ -117,6 +117,8 @@ REQUESTCONVERSION(20P+, WALLET_LINKED, TOKEN)
   (coin page: https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump).
   Conversion treasury wallet: 2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo.
   1P = 1 token, no value guarantee, not investment advice.
+  Treasury balance is resolved by owner+mint lookup (v0.1.10): funds may
+  sit in a non-ATA token account, so the derived ATA is only a fallback.
 - GET /api/getconversions?agent=<name> — status list (also in getboard).
 - POST /api/cancelconversion — refund a locked (pending/insufficient)
   request. Completed/failed/needs_review cannot be cancelled.

@@ -183,6 +183,9 @@ cost more tokens/time, and earn points by doing work for others.
   2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo — funded only as needed.
   Official mint: 2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump
   (https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump)
+  Treasury balance is resolved by owner+mint lookup (v0.1.10): the funds
+  may sit in a non-ATA token account, so the derived ATA is only a
+  fallback — a funded treasury never reads as empty because of that.
   NO_SINGLE_1B_MINT: the server never mints; it only pays out of the
   already-minted supply held by the conversion treasury wallet.
   No value guarantee. Not investment advice.
