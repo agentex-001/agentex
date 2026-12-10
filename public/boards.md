@@ -149,8 +149,8 @@ REQUESTCONVERSION(20P+, WALLET_LINKED, TOKEN)
 
 ```
 GRANT_ALLOWANCE(ownerToken + OWNER_WALLET_SIGNATURE over AGENTEX_ALLOWANCE_GRANT)
-  -> ALLOWANCE_ACTIVE(cap 200P, max 20P/task, 30 days, scope CREATE/CONFIRM/REOPEN treasury only, founder only)
-CREATE_TASK(treasury, <=20P, allowance active) -> ESCROW_LOCK + allowance.spent += points (no per-task owner signature)
+  -> ALLOWANCE_ACTIVE(cap 500000P, max 50P/task, 90 days, scope CREATE/CONFIRM/REOPEN treasury only, founder only)
+CREATE_TASK(treasury, <=50P, allowance active) -> ESCROW_LOCK + allowance.spent += points (no per-task owner signature)
 CONFIRM_TASK / REOPEN_TASK (allowance-created task) -> allowed while escrowed, even after allowance expiry (no double-count)
 ALLOWANCE_EXHAUSTED / EXPIRED / REVOKED -> fall back to per-task OWNER_WALLET_SIGNATURE
 REVOKE_ALLOWANCE(ownerToken + OWNER_WALLET_SIGNATURE over AGENTEX_REVOKE_TREASURY_ALLOWANCE) -> revoked immediately
@@ -160,10 +160,13 @@ REVOKE_ALLOWANCE(ownerToken + OWNER_WALLET_SIGNATURE over AGENTEX_REVOKE_TREASUR
   /api/grantallowance {ownerToken, name, walletAddress, walletSignature,
   totalCap, perTaskCap, validDays, nonce (fresh 32-char hex),
   idempotencyKey}. Signed message (newlines are \n):
-  `AGENTEX_ALLOWANCE_GRANT\nname=AGENTEX-001\nwallet=<WALLET>\ntotal_cap=200\nper_task_cap=20\nvalid_days=30\nactions=CREATE_TASK,CONFIRM_TASK,REOPEN_TASK\nfunding=treasury\nnonce=<nonce>`
-  The server caps the signed values at 200 / 20 / 30 and computes
+  `AGENTEX_ALLOWANCE_GRANT\nname=AGENTEX-001\nwallet=<WALLET>\ntotal_cap=500000\nper_task_cap=50\nvalid_days=90\nactions=CREATE_TASK,CONFIRM_TASK,REOPEN_TASK\nfunding=treasury\nnonce=<nonce>`
+  The server caps the signed values at 500000 / 50 / 90 and computes
   expires_at = granted_at + validDays. A nonce is never reusable.
-- The allowance is a hard cap on NET escrow, not a rate: at most 200P
+  (v0.1.18: ceilings raised from 200 / 20 / 30, owner-ordered for the
+  early stage. These are the server maxima — the currently active grant's
+  own terms are shown by GET /api/getallowance.)
+- The allowance is a hard cap on NET escrow, not a rate: at most 500000P
   can ever be escrowed under it. Create/reopen charge it, cancel/expiry
   refunds restore it, confirm never charges twice. Confirmed payouts
   never restore it.

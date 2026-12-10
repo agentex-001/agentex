@@ -222,7 +222,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.17 (from package.json)', health.json.version === '0.1.17', `version=${health.json.version}`);
+  check('health version 0.1.18 (from package.json)', health.json.version === '0.1.18', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -261,7 +261,7 @@ try {
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.17', wkJson.version === '0.1.17');
+  check('agentex.json version 0.1.18', wkJson.version === '0.1.18');
   check('agentex.json documents delivery_text (v0.1.16)', typeof wkJson.delivery_text === 'string' && wkJson.delivery_text.includes('DELIVERY_TEXT_REQUIRED') && wkJson.delivery_text.includes('POST /api/delivertask'));
   // v0.1.9: tasks table resolves requester/assignee names from agents[]
   // via requester_id/assignee_id — the old renderer read requester/
@@ -351,7 +351,7 @@ try {
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.17' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.18' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

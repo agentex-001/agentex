@@ -164,10 +164,12 @@ export const LARGE_TASK_POINTS = 100; // >100P needs token + wallet signature ev
 // refunds); confirming never counts twice. Exhausted/expired/revoked ->
 // per-task signature again. These are the server-side ceilings: a grant
 // asking for more is rejected even if the owner signed it.
+// v0.1.18 (2026-12-11, owner-ordered, early stage — many tasks): ceilings
+// raised from 200 / 20 / 30 to 500000 / 50 / 90.
 export const ALLOWANCE = {
-  capPoints: 200,
-  maxPerTaskPoints: 20,
-  validityDays: 30,
+  capPoints: 500000,
+  maxPerTaskPoints: 50,
+  validityDays: 90,
   scope: ['CREATE_TASK', 'CONFIRM_TASK', 'REOPEN_TASK'],
   funding: 'treasury',
 };

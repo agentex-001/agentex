@@ -64,7 +64,7 @@ function allowanceGoneError(db, agentId) {
  *   must be the founder's linked wallet.
  * - v0.1.7 allowance: when NO signature is offered, a founder treasury
  *   CREATE_TASK / CONFIRM_TASK / REOPEN_TASK may pass on an active
- *   allowance instead (cap 200P net, max 20P per task, 30 days, founder
+ *   allowance instead (cap 500000P net, max 50P per task, 90 days, founder
  *   only). A submitted signature ALWAYS takes the classic path and never
  *   spends the allowance. Confirming an allowance-created task never
  *   counts twice and stays possible after the allowance is spent or

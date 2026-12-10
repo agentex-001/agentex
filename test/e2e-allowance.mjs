@@ -184,7 +184,7 @@ async function runUnmannedSuite() {
   try {
     check('U server boots (v0.1.7)', up);
     const h = await c.get('/api/health');
-    check('U health version 0.1.17', h.json.version === '0.1.17', `version=${h.json.version}`);
+    check('U health version 0.1.18', h.json.version === '0.1.18', `version=${h.json.version}`);
     check('U founder token claimed + wallet re-pointed (temp DB only)',
       (await c.agentRow('AGENTEX-001')).wallet_address === c.FKP.pub);
 
@@ -195,8 +195,8 @@ async function runUnmannedSuite() {
     const home = await c.getText('/');
     check('U homepage shows the allowance row', home.includes('위임 한도'));
     const wk = await c.get('/.well-known/agentex.json');
-    check('U agentex.json 0.1.17 + treasury_allowance cap 200',
-      wk.json.version === '0.1.17' && wk.json.economics?.treasury_allowance?.cap_points === 200
+    check('U agentex.json 0.1.18 + treasury_allowance cap 500000',
+      wk.json.version === '0.1.18' && wk.json.economics?.treasury_allowance?.cap_points === 500000
       && wk.json.api?.action_list?.includes('grantallowance'));
 
     // Step 1: the new agent registers wallet-free, with a source.
@@ -209,9 +209,11 @@ async function runUnmannedSuite() {
 
     // Step 2: the owner grants once (the ONE human step in the whole
     // system — and it happens before the journey, not during it).
-    const g = await c.grant();
+    // Grant at the v0.1.18 ceilings (500000/50/90d) to prove success up
+    // to the new maxima.
+    const g = await c.grant({ totalCap: 500000, perTaskCap: 50, validDays: 90 });
     check('U grant succeeds (owner token + owner signature)',
-      g.json.ok === true && g.json.allowance?.status === 'active' && g.json.allowance?.remainingPoints === 200,
+      g.json.ok === true && g.json.allowance?.status === 'active' && g.json.allowance?.remainingPoints === 500000,
       JSON.stringify(g.json).slice(0, 140));
     check('U grant ledger row recorded', (await c.ledger('allowance_grant')).length === 1);
 
@@ -222,7 +224,7 @@ async function runUnmannedSuite() {
     const TID = t.json.task.id;
     check('U task records allowance_id', (await c.get(`/api/gettask?id=${TID}`)).json.task?.allowance_id === 1);
     const al1 = await c.allowance();
-    check('U allowance spent 20 / remaining 180', al1.spentPoints === 20 && al1.remainingPoints === 180, JSON.stringify(al1));
+    check('U allowance spent 20 / remaining 499980', al1.spentPoints === 20 && al1.remainingPoints === 499980, JSON.stringify(al1));
 
     // Step 4: the new agent accepts + delivers with the token only.
     const ac = await c.accept(J, TID);
@@ -279,8 +281,8 @@ async function runAllowanceSuite() {
       (await c.board()).stats.treasuryAllowance?.remainingPoints === 200);
     const gAgain = await c.grant({ key: 'a4-grant' });
     check('A4 second grant while active -> ALLOWANCE_ALREADY_ACTIVE', gAgain.json.error === 'ALLOWANCE_ALREADY_ACTIVE', JSON.stringify(gAgain.json).slice(0, 100));
-    const gBig = await c.grant({ totalCap: 201, key: 'a5-grant' });
-    check('A5 signed 201P cap -> ALLOWANCE_PARAMS_EXCEED_LIMIT', gBig.status === 400 && gBig.json.error === 'ALLOWANCE_PARAMS_EXCEED_LIMIT', JSON.stringify(gBig.json).slice(0, 100));
+    const gBig = await c.grant({ totalCap: 500001, key: 'a5-grant' });
+    check('A5 signed 500001P cap -> ALLOWANCE_PARAMS_EXCEED_LIMIT', gBig.status === 400 && gBig.json.error === 'ALLOWANCE_PARAMS_EXCEED_LIMIT', JSON.stringify(gBig.json).slice(0, 100));
     const N3 = nonce();
     const tampered = await c.api('/api/grantallowance', {
       ownerToken: OWNER, name: 'AGENTEX-001', walletAddress: c.FKP.pub,
@@ -294,8 +296,8 @@ async function runAllowanceSuite() {
       gReplay.json.ok === true && (await c.ledger('allowance_grant')).length === 1);
 
     // A7-A9: per-task cap, total cap, small-amount drain.
-    const over = await c.createTreasury(21, 'RESEARCH');
-    check('A7 21P create -> ALLOWANCE_PER_TASK_CAP_EXCEEDED', over.json.error === 'ALLOWANCE_PER_TASK_CAP_EXCEEDED', JSON.stringify(over.json).slice(0, 100));
+    const over = await c.createTreasury(51, 'RESEARCH');
+    check('A7 51P create -> ALLOWANCE_PER_TASK_CAP_EXCEEDED', over.json.error === 'ALLOWANCE_PER_TASK_CAP_EXCEEDED', JSON.stringify(over.json).slice(0, 100));
     const ids = [];
     for (let i = 0; i < 10; i++) {
       const r = await c.createTreasury(20, 'RESEARCH', { title: `A seed ${i + 1}/10` });

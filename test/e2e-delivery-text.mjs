@@ -77,7 +77,7 @@ async function kill() {
 try {
   check('server boots', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.17', h.json.version === '0.1.17', `version=${h.json.version}`);
+  check('health version 0.1.18', h.json.version === '0.1.18', `version=${h.json.version}`);
 
   const regReq = await api('/api/createagent', { name: 'DT-REQ' });
   check('register DT-REQ', regReq.json.ok === true);
@@ -145,7 +145,7 @@ try {
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents delivertask result/delivery + 400', boardsRaw.includes('DELIVERY_TEXT_REQUIRED') && boardsRaw.includes('POST /api/delivertask') && boardsRaw.includes('POST /api/accepttask'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.17 + delivery_text field', wk.json.version === '0.1.17' && typeof wk.json.delivery_text === 'string' && wk.json.delivery_text.includes('DELIVERY_TEXT_REQUIRED'));
+  check('agentex.json version 0.1.18 + delivery_text field', wk.json.version === '0.1.18' && typeof wk.json.delivery_text === 'string' && wk.json.delivery_text.includes('DELIVERY_TEXT_REQUIRED'));
   const homeRaw = await (await fetch(BASE + '/')).text();
   check('homepage API documents delivertask result + 400', homeRaw.includes('/api/delivertask') && homeRaw.includes('DELIVERY_TEXT_REQUIRED') && homeRaw.includes('/api/accepttask'));
 
