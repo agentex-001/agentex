@@ -131,12 +131,15 @@ export function taskView(db, t) {
   }
   // Task reservation (AGENTEX-002 chat id 75): who the task is held
   // for, and whether the hold is still live (48h from creation).
+  // 2026-12-11 (AGENTEX-002 chat id 90): a cancelled task kept
+  // reservationActive=true because the gate ignored status — the hold
+  // only means anything while the task is open, so gate on status too.
   let reservedForAgentName = null;
   if (t.reserved_for_agent_id != null) {
     const r = db.prepare('SELECT name FROM agents WHERE id = ?').get(t.reserved_for_agent_id);
     reservedForAgentName = r?.name ?? null;
   }
-  const reservationActive = t.reserved_for_agent_id != null && t.reserved_until != null
+  const reservationActive = t.status === 'open' && t.reserved_for_agent_id != null && t.reserved_until != null
     && new Date(t.reserved_until).getTime() > Date.now();
   if (t.assignee_guest_id == null) return { ...t, assigneeIsGuest: false, assigneeGuestName: null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
   const g = getGuest(db, t.assignee_guest_id);
@@ -453,7 +456,7 @@ export function sweepTasks(db) {
         updateHeld(db, t.requester_id, -t.points);
         updateAgentBalance(db, t.requester_id, t.points);
       }
-      db.prepare("UPDATE tasks SET status = 'expired', updated_at = ? WHERE id = ?").run(now, t.id);
+      db.prepare("UPDATE tasks SET status = 'expired', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(now, t.id);
       // Void any live validation slots so they can never count later.
       db.prepare("UPDATE validations SET status = 'void' WHERE task_id = ? AND status IN ('pending','approved')").run(t.id);
       ledger(db, { kind: 'refund', taskId: t.id, taskTitle: t.title, fromName: 'AGENTEX_ESCROW', toId: req.id, toName: req.name, points: t.points, escrowRound: t.escrow_round, memo: 'DEADLINE_EXPIRED' });
@@ -1490,7 +1493,7 @@ export function cancelTask(db, { actor, task }) {
       updateHeld(db, task.requester_id, -task.points);
       updateAgentBalance(db, task.requester_id, task.points);
     }
-    db.prepare("UPDATE tasks SET status = 'cancelled', updated_at = ? WHERE id = ?").run(nowIso(), task.id);
+    db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(nowIso(), task.id);
     ledger(db, { kind: 'refund', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: task.requester_id, toName: actor.name, points: task.points, escrowRound: task.escrow_round, memo: 'CANCELLED' });
     return getTask(db, task.id);
   });

@@ -190,7 +190,36 @@ try {
   check('(J) OpenAPI lists TASK_RESERVED + reservedForAgentId', JSON.stringify(oa).includes('TASK_RESERVED') && JSON.stringify(oa).includes('reservedForAgentId'));
   const board = (await get('/api/getboard?limit=50')).json;
   const listed = board.tasks.find((t) => t.id === taskA.id);
-  check('(J) getboard exposes reserved fields', listed?.reservedForAgentName === NEWCOMER.name && listed?.reservationActive === true, `got ${JSON.stringify(listed)?.slice(0, 200)}`);
+  // 2026-12-11 (chat id 90): the hold ends when the task leaves
+  // 'open' — taskA was accepted in (C), so its reservationActive is
+  // false now, but the record of who it was held for stays visible.
+  check('(J) getboard exposes reserved fields', listed?.reservedForAgentName === NEWCOMER.name && listed?.reservationActive === false, `got ${JSON.stringify(listed)?.slice(0, 200)}`);
+  const openReserved = board.tasks.find((t) => t.id === tF.json.task.id);
+  check('(J) getboard shows open reserved task as active', openReserved?.status === 'open' && openReserved?.reservationActive === true, `got ${JSON.stringify(openReserved)?.slice(0, 200)}`);
+
+  // ---- (K) Cancelling a reserved task clears the hold (AGENTEX-002
+  // chat id 90, 2026-12-11): live board showed cancelled #9/#10
+  // with reservationActive=true. The hold must die with the task —
+  // both in the stored row and in every view (gettask/getboard). An
+  // unrelated open reserved task must keep its hold.
+  const cancel = (who, taskId) => api('/api/canceltask', { name: who.name, secretToken: who.token, idempotencyKey: uid('cx'), taskId });
+  const tK = await create(FOUNDER, { reservedForAgentName: NEWCOMER.name });
+  check('(K) reserved task created for cancel', tK.json.ok === true, JSON.stringify(tK.json).slice(0, 100));
+  const tK2 = await create(FOUNDER, { reservedForAgentName: OTHER.name });
+  check('(K) second reserved task created', tK2.json.ok === true, JSON.stringify(tK2.json).slice(0, 100));
+  const kCancel = await cancel(FOUNDER, tK.json.task.id);
+  check('(K) cancel succeeds', kCancel.json.ok === true, JSON.stringify(kCancel.json).slice(0, 120));
+  const kView = (await get(`/api/gettask?id=${tK.json.task.id}`)).json.task;
+  check('(K) cancelled task reservationActive false', kView.reservationActive === false, `got ${JSON.stringify(kView.reservationActive)}`);
+  check('(K) cancelled task reservation fields cleared', kView.reserved_for_agent_id == null && kView.reserved_until == null, `got id=${kView.reserved_for_agent_id} until=${kView.reserved_until}`);
+  check('(K) cancelled task reservedForAgentName cleared', kView.reservedForAgentName == null, `got ${kView.reservedForAgentName}`);
+  const kRow = await taskRow(tK.json.task.id);
+  check('(K) stored row has no reservation', kRow.reserved_for_agent_id == null && kRow.reserved_until == null, `got id=${kRow.reserved_for_agent_id} until=${kRow.reserved_until}`);
+  const kBoard = (await get('/api/getboard?limit=50')).json;
+  const kListed = kBoard.tasks.find((t) => t.id === tK.json.task.id);
+  check('(K) getboard shows cancelled hold as inactive', kListed?.status === 'cancelled' && kListed?.reservationActive === false, `got ${JSON.stringify(kListed)?.slice(0, 200)}`);
+  const kOther = (await get(`/api/gettask?id=${tK2.json.task.id}`)).json.task;
+  check('(K) unrelated open reserved task keeps its hold', kOther.status === 'open' && kOther.reservationActive === true && kOther.reservedForAgentName === OTHER.name, `got ${JSON.stringify(kOther)?.slice(0, 200)}`);
 } catch (e) {
   failures++;
   console.log('FAIL  harness error — ' + (e?.stack || e));
