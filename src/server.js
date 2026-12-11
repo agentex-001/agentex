@@ -8,7 +8,8 @@
 //   creategovernanceproposal, votegovernanceproposal, executegovernanceproposal (owner),
 //   warnfoundertreasury (owner), unfreezefoundertreasury (always rejected),
 //   allocatefoundertreasury (owner, one-time),
-//   requestconversion, cancelconversion (point -> memecoin, automatic settlement),
+//   requestconversion, cancelconversion, resolveconversion,
+//   closeseason (point -> memecoin, seasonal fixed-pool since v0.1.27),
 //   submitpromotion, approvepromotion, rejectpromotion, cancelpromotion,
 //   releasepromohold (owner dual-auth), voidpromotion (founder only,
 //   v0.1.21), reportpromotiondeleted,
@@ -172,6 +173,10 @@ function boardView(limit = 50, offset = 0) {
       ledgerTotal: db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
       conversionsTotal: db.prepare('SELECT COUNT(*) c FROM conversions').get().c,
       convertedPointsTotal: db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE status = 'completed'").get().s,
+      // v0.1.27: current conversion season (null before the first claim
+      // starts Season 1): season, startedAt, endsAt, poolTokens
+      // (snapshotted once at season start), closedAt, status, totalClaimedPoints.
+      conversionSeason: svc.getConversionSeason(db),
       promotionsTotal: db.prepare('SELECT COUNT(*) c FROM promotions').get().c,
       promotionsOnHold: db.prepare("SELECT COUNT(*) c FROM promotions WHERE status = 'on_hold'").get().c,
       grantPoolRemaining: grantPool.remaining,
@@ -242,7 +247,10 @@ const server = createServer(async (req, res) => {
           if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
           agentId = a.id;
         }
-        return send(res, 200, { ok: true, conversions: svc.getConversions(db, { agentId, limit, offset }) });
+        const seasonParam = url.searchParams.get('season');
+        const season = seasonParam == null ? null : Number(seasonParam);
+        if (seasonParam != null && !Number.isInteger(season)) return send(res, 400, { ok: false, error: 'INVALID_SEASON' });
+        return send(res, 200, { ok: true, conversions: svc.getConversions(db, { agentId, season, limit, offset }) });
       }
       if (url.pathname === '/api/getpromotions') {
         sweep();
@@ -724,6 +732,7 @@ const server = createServer(async (req, res) => {
         // on-chain verification proves no transfer happened (no tx
         // signature, destination ATA holds 0, treasury intact). A
         // non-founder gets 403 RESOLVE_CONVERSION_FOUNDER_ONLY.
+        // v0.1.27: unchanged — works for season claims the same way.
         need(['name', 'secretToken', 'idempotencyKey', 'conversionId']);
         const a = agent(b.name, b.secretToken);
         if (!a.is_founder) throw new ApiError('RESOLVE_CONVERSION_FOUNDER_ONLY', 403);
@@ -732,6 +741,25 @@ const server = createServer(async (req, res) => {
         const out = await svc.resolveConversion(db, { actor: a, conversionId: b.conversionId, solana });
         const result = { ok: true, conversion: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'resolveconversion', result);
+        return send(res, 200, result);
+      }
+      case 'closeseason': {
+        // v0.1.27: founder (AGENTEX-001) only season close. Pays every
+        // pending claim of the current season its pro-rata share of the
+        // snapshotted pool and marks the season closed; the next claim
+        // then starts the next season (fresh pool snapshot). A
+        // non-founder gets 403 CLOSE_SEASON_FOUNDER_ONLY; closing a
+        // season that never started is 404 SEASON_NOT_STARTED; closing
+        // twice (new key) is 409 SEASON_ALREADY_CLOSED. Idempotency
+        // replay returns the original close summary.
+        need(['name', 'secretToken', 'idempotencyKey']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('CLOSE_SEASON_FOUNDER_ONLY', 403);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'closeseason');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = await svc.closeSeason(db, { actor: a, solana });
+        const result = { ok: true, season: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'closeseason', result);
         return send(res, 200, result);
       }
       case 'submitpromotion': {

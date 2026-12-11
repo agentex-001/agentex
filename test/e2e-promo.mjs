@@ -366,7 +366,12 @@ try {
 
   // ---- Converted portion is unrecoverable (memo), points still clawed back ----
   const conv = await api('/api/requestconversion', { name: 'P-CAP', secretToken: CAP.token, idempotencyKey: uid('cv'), points: 20 });
-  check('CAP converts 20P (mock)', conv.json.ok === true && conv.json.conversion?.status === 'completed', JSON.stringify(conv.json).slice(0, 120));
+  check('CAP converts 20P (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season != null, JSON.stringify(conv.json).slice(0, 120));
+  // v0.1.27: the claim pays only at season close — close it now so the
+  // conversion counts as completed for the clawback memo below (the
+  // memo's CONVERTED_UNRECOVERABLE counts completed conversions only).
+  const closeCap = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: FOUNDER.token, idempotencyKey: uid('cl') });
+  check('closeseason completes CAP claim', closeCap.json.ok === true && closeCap.json.season?.claims[0]?.status === 'completed', JSON.stringify(closeCap.json.season).slice(0, 160));
   check('CAP balance 75 after conversion', agentIn(await board(), 'P-CAP').balance === 75);
   const L3 = loopIds[2];
   const rep3 = await api('/api/reportpromotiondeleted', { name: 'P-REP', secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: L3, reason: 'post deleted' });

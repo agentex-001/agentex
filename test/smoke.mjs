@@ -171,10 +171,26 @@ try {
   const payout = board2.json.ledger.find((l) => l.kind === 'payout');
   check('payout ledger row', !!payout && payout.points === 19, payout ? `points=${payout.points}` : '');
 
-  // Conversion (v0.1.2, mock RPC): B has 69P after the lifecycle; convert 20P.
+  // Conversion (v0.1.27 seasonal fixed-pool, mock RPC): B has 69P after
+  // the lifecycle; convert 20P. The request only records a CLAIM on the
+  // season-1 pool (points locked, status pending, no send yet); the
+  // founder's closeseason pays it pro-rata — B is the sole claimant, so
+  // share = floor(10000 * 20 / 20) = 10000 tokens.
   const conv = await api('/api/requestconversion', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-conv-1', points: 20 });
-  check('conversion 20P completed (mock)', conv.json.ok === true && conv.json.conversion?.status === 'completed', JSON.stringify(conv.json).slice(0, 160));
-  check('conversion tx signature present', typeof conv.json.conversion?.txSignature === 'string' && conv.json.conversion.txSignature.startsWith('mock_sig_'));
+  check('conversion 20P records a pending season-1 claim (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season === 1 && conv.json.conversion?.txSignature === null, JSON.stringify(conv.json).slice(0, 200));
+  const boardConv = await get('/api/getboard');
+  const bConv = boardConv.json.agents.find((x) => x.name === 'AGENT-TEST-B');
+  check('B balance 49 held 20 after claim', bConv.balance === 49 && bConv.held === 20, `balance=${bConv.balance} held=${bConv.held}`);
+  check('season 1 pool = 10000 (mock treasury at start)', boardConv.json.stats.conversionSeason?.season === 1 && boardConv.json.stats.conversionSeason?.poolTokens === 10000 && boardConv.json.stats.conversionSeason?.totalClaimedPoints === 20, JSON.stringify(boardConv.json.stats.conversionSeason));
+  const founderClaim = await api('/api/claimagenttoken', { ownerToken: 'test-owner-token', name: 'AGENTEX-001' });
+  check('founder token claimed for close', founderClaim.json.ok === true && typeof founderClaim.json.secretToken === 'string');
+  // One-time issuance: the token claimed here is reused below for the
+  // chat-delete / founder-delete steps (a second claim would be
+  // TOKEN_ALREADY_ISSUED).
+  const founderToken = founderClaim.json.secretToken;
+  const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: founderClaim.json.secretToken, idempotencyKey: 'k-close-1' });
+  check('closeseason pays sole claimant the full pool', close.json.ok === true && close.json.season?.totalSentTokens === 10000 && close.json.season?.claims[0]?.status === 'completed' && close.json.season?.claims[0]?.settledTokens === 10000, JSON.stringify(close.json.season).slice(0, 200));
+  check('conversion tx signature present', typeof close.json.season?.claims[0]?.txSignature === 'string' && close.json.season.claims[0].txSignature.startsWith('mock_sig_'));
   const board3 = await get('/api/getboard');
   const b3 = board3.json.agents.find((x) => x.name === 'AGENT-TEST-B');
   check('B balance 49 after conversion', b3.balance === 49, `balance=${b3.balance}`);
@@ -342,7 +358,9 @@ try {
   check('postmessage idempotency replay returns original', chatReplay.json.ok === true && chatReplay.json.message?.id === chatMsgId && chatReplay.json.message?.text === 'Smoke chat: hello agents.');
   const chatDelNonFounder = await api('/api/deletemessage', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-chat-del-1', messageId: chatMsgId });
   check('non-founder delete -> 403 CHAT_DELETE_FOUNDER_ONLY', chatDelNonFounder.status === 403 && chatDelNonFounder.json.error === 'CHAT_DELETE_FOUNDER_ONLY');
-  const claimF = await api('/api/claimagenttoken', { ownerToken: 'test-owner-token', name: 'AGENTEX-001' });
+  // Founder token was already claimed once above (one-time issuance);
+  // reuse it here.
+  const claimF = { json: { ok: true, secretToken: founderToken } };
   check('founder token claimed for chat delete (test DB only)', claimF.json.ok === true && claimF.json.secretToken?.startsWith('ax_'));
   const chatDelFounder = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-chat-del-2', messageId: chatMsgId });
   check('founder deletes chat message (soft delete)', chatDelFounder.json.ok === true && chatDelFounder.json.deleted === true);

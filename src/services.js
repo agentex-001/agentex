@@ -1631,11 +1631,142 @@ export function getPromotions(db, { agentId, status, limit = 50, offset = 0 }) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Point -> memecoin conversion (v0.1.2, automatic settlement)          */
+/* Point -> memecoin conversion (v0.1.2; seasonal fixed-pool v0.1.27)   */
+/*                                                                     */
+/* Owner decision 2026-12-11: seasonal fixed-pool conversion. Seasons */
+/* are 90 days; Season 1 starts at the v0.1.27 deploy. A request       */
+/* records a CLAIM on the current season's pool (points locked, status */
+/* 'pending', NO token send at request time). At season close the      */
+/* founder runs closeseason and each claim is paid pro-rata:           */
+/*   share_i = floor(pool_tokens * points_i / totalClaimedPoints)      */
+/* Remainder dust is never sent — it stays in the conversion treasury  */
+/* wallet and is therefore included when the next season snapshots    */
+/* its pool. That is what "unclaimed returns to treasury" means here: */
+/* there is no separate return transaction. No vesting in v1.          */
+/*                                                                     */
+/* Season state lives in board_meta (NOT a seasons table — there is    */
+/* exactly one current season at a time and only four values to keep;  */
+/* past seasons are reconstructible from conversions.season rows):     */
+/*   conversion_season (int, 1-based), conversion_season_started_at    */
+/*   (ISO), conversion_season_pool_tokens (whole tokens, snapshotted   */
+/*   ONCE at season start from the live on-chain treasury balance),    */
+/*   conversion_season_closed_at (ISO, '' while open).                 */
+/* The pool is snapshotted once and never re-read during the season:   */
+/* refills landing after season start go to the NEXT season's pool.    */
+/* Rollover is LAZY: the next conversion request after the season      */
+/* ended (now >= start + 90d) — or after the founder closed it —      */
+/* starts the next season and snapshots the new pool from the live     */
+/* treasury balance. A rollover is REFUSED while the old season still  */
+/* has unsettled 'pending' claims (SEASON_CLOSE_REQUIRED): the founder */
+/* must close the old season first, so claims are never orphaned into */
+/* a season that will never pay them. 'needs_review' claims do not     */
+/* block rollover — they stay in their season for resolveConversion.   */
+/*                                                                     */
+/* The v0.1.19 request-time pre-send simulation is REMOVED in v0.1.27: */
+/* it simulated a transfer that no longer happens at request time.     */
+/* simulateTransfer is still used — now before EACH close-out send    */
+/* in settleSeasonClaim below — so a refused simulation still blocks   */
+/* a send, but at close time, where the send actually happens. A      */
+/* simulation refusal at close is a DEFINITIVE pre-send failure (no   */
+/* signature exists), so the claim is refunded and marked 'failed'    */
+/* and the agent may re-claim next season.                             */
+/*                                                                     */
+/* Past conversions (pre-season rows, season NULL) are historical and  */
+/* untouched; the new flow applies to new requests only.               */
 /* ------------------------------------------------------------------ */
 
 // 1P = 1 token, 6 decimals on-chain.
 const pointsToRaw = (points) => BigInt(points) * 10n ** BigInt(CONVERSION.decimals);
+const SEASON_MS = CONVERSION.seasonDays * 86400000;
+
+function getMeta(db, key) {
+  const row = db.prepare('SELECT value FROM board_meta WHERE key = ?').get(key);
+  return row ? row.value : null;
+}
+function setMeta(db, key, value) {
+  const now = nowIso();
+  db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(key, String(value), now);
+}
+
+/** Total claimed points of a season: pending + completed + needs_review
+ *  claims (cancelled / failed claims refunded their points, so they do
+ *  not dilute the pool). Derived from conversions rows, never a counter,
+ *  so it cannot drift. */
+export function seasonTotalClaimedPoints(db, season) {
+  return db.prepare(
+    "SELECT COALESCE(SUM(points),0) s FROM conversions WHERE season = ? AND status IN ('pending','completed','needs_review')",
+  ).get(season).s;
+}
+
+/** Current season state from board_meta (read-only, no RPC, no
+ *  rollover). Returns null when no season has ever started (pre-v0.1.27
+ *  DB / before the first conversion request). */
+export function getConversionSeason(db) {
+  const num = getMeta(db, 'conversion_season');
+  if (num === null) return null;
+  const season = Number(num);
+  const startedAt = getMeta(db, 'conversion_season_started_at');
+  const poolTokens = Number(getMeta(db, 'conversion_season_pool_tokens') ?? 0);
+  const closedAt = getMeta(db, 'conversion_season_closed_at') || null;
+  const endsAt = startedAt ? new Date(Date.parse(startedAt) + SEASON_MS).toISOString() : null;
+  return {
+    season, startedAt, endsAt, poolTokens, closedAt,
+    status: closedAt ? 'closed' : (Date.now() >= Date.parse(startedAt) + SEASON_MS ? 'ended' : 'open'),
+    totalClaimedPoints: seasonTotalClaimedPoints(db, season),
+  };
+}
+
+async function snapshotSeasonPool(solana) {
+  const resolved = await solana.resolveTreasuryTokenAccount(CONVERSION.mint);
+  const raw = resolved ? resolved.amount : 0n;
+  return Number(raw / 10n ** BigInt(CONVERSION.decimals)); // whole tokens, floor
+}
+
+/**
+ * ensureConversionSeason — return the season a new claim belongs to,
+ * starting / rolling over as needed. Snapshots the pool from the live
+ * on-chain treasury balance ONLY at season start (never mid-season).
+ * Throws SEASON_CLOSE_REQUIRED (409) when the old season ended but
+ * still has unsettled 'pending' claims — the founder must closeseason
+ * first. Throws CONVERSION_NOT_CONFIGURED when no Solana client is
+ * available and a snapshot is needed (an already-open season needs no
+ * RPC and returns without touching Solana).
+ */
+export async function ensureConversionSeason(db, { solana }) {
+  const cur = getConversionSeason(db);
+  if (!cur) {
+    if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
+    const poolTokens = await snapshotSeasonPool(solana);
+    const startedAt = nowIso();
+    tx(db, () => {
+      setMeta(db, 'conversion_season', 1);
+      setMeta(db, 'conversion_season_started_at', startedAt);
+      setMeta(db, 'conversion_season_pool_tokens', poolTokens);
+      setMeta(db, 'conversion_season_closed_at', '');
+    });
+    return getConversionSeason(db);
+  }
+  const ended = Date.now() >= Date.parse(cur.startedAt) + SEASON_MS;
+  if (!cur.closedAt && !ended) return cur;
+  // Rollover (season ended, or founder closed it early): never orphan
+  // unsettled claims into a season that will never pay them.
+  const pending = db.prepare(
+    "SELECT COUNT(*) c FROM conversions WHERE season = ? AND status = 'pending'",
+  ).get(cur.season).c;
+  if (pending > 0) throw new ApiError('SEASON_CLOSE_REQUIRED', 409, `season ${cur.season} has ${pending} unsettled claim(s); founder must closeseason first`);
+  if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
+  const poolTokens = await snapshotSeasonPool(solana);
+  const startedAt = nowIso();
+  const next = cur.season + 1;
+  tx(db, () => {
+    setMeta(db, 'conversion_season', next);
+    setMeta(db, 'conversion_season_started_at', startedAt);
+    setMeta(db, 'conversion_season_pool_tokens', poolTokens);
+    setMeta(db, 'conversion_season_closed_at', '');
+  });
+  return getConversionSeason(db);
+}
 
 function getConversion(db, id) {
   return db.prepare('SELECT * FROM conversions WHERE id = ?').get(id);
@@ -1643,7 +1774,13 @@ function getConversion(db, id) {
 function conversionView(c) {
   return {
     id: c.id, agentId: c.agent_id, agentName: c.agent_name,
-    points: c.points, tokens: c.points, // 1P = 1 token
+    points: c.points,
+    // 1P = 1 token is the RATE. A pending claim's tokens field is its
+    // claim (points); once settled it is the pro-rata tokens actually
+    // paid (settled_tokens). settledTokens is null until settled.
+    tokens: c.settled_tokens ?? c.points,
+    settledTokens: c.settled_tokens ?? null,
+    season: c.season ?? null,
     walletAddress: c.wallet_address, status: c.status,
     txSignature: c.tx_signature || null, error: c.error || null,
     requestedAt: c.requested_at, settledAt: c.settled_at || null,
@@ -1661,18 +1798,20 @@ function refundConversionPoints(db, conv) {
 }
 
 /**
- * requestConversion — lock points, pay Token-2022 tokens from the
- * conversion treasury wallet to the agent's linked wallet, confirm
- * on-chain, record completion with the tx signature.
+ * requestConversion (v0.1.27 seasonal fixed-pool) — lock points and
+ * record a CLAIM on the current season's pool. NO token send happens
+ * here and NO pre-send simulation runs here anymore (v0.1.19's
+ * request-time simulation simulated a transfer that no longer happens
+ * at request time; simulation now guards each close-out send in
+ * settleSeasonClaim). The claim pays out only at season close
+ * (closeseason), pro-rata against the snapshotted pool.
  *
- * Safety ordering (never restore points after a tx may have landed):
- *  - preflight / send errors BEFORE a signature exists -> restore, 'failed'
- *  - treasury empty / too little SOL -> keep points locked, 'insufficient'
- *  - signature obtained but confirmation times out, or the post-confirm
- *    balance check is inconclusive -> 'needs_review', NEVER restore.
- *  - chain says the tx failed (err) -> restore, 'failed'.
- * The conversion row is found by idempotency key on retry, so a repeated
- * request never double-locks points.
+ * Safety ordering: the points move balance -> held in the same
+ * transaction as the claim row, so a claim can never exist without
+ * locked points. The >100P wallet-signature rule still applies — it
+ * is enforced in server.js (requireWalletApproval) before this runs.
+ * Idempotency: a repeated request with the same key returns the
+ * original claim, never double-locks.
  */
 export async function requestConversion(db, { actor, points, idempotencyKey, solana }) {
   if (!Number.isInteger(points) || points < CONVERSION.minPoints) throw new ApiError('CONVERSION_MIN_POINTS');
@@ -1680,27 +1819,16 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
   const existing = db.prepare('SELECT * FROM conversions WHERE idempotency_key = ?').get(idempotencyKey);
   if (existing) return conversionView(existing);
 
-  // v0.1.19 (INJEOLMI proposal 2): pre-conversion simulation. Simulate
-  // the exact transfer BEFORE locking any points: if the chain refuses
-  // it, throw CONVERSION_SIMULATION_FAILED and nothing is locked — no
-  // conversion row, no held points, no ledger entry. A simulation RPC
-  // transport failure is NOT a verdict (the tx may still be fine), so
-  // proceed and let the send preflight guard the real send; definitive
-  // pre-send failures still refund via the catch below.
   const preAgent = getAgent(db, actor.id);
   if (!preAgent.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
   if (preAgent.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
-  let sim = null;
-  try {
-    sim = await solana.simulateTransfer({ mint: CONVERSION.mint, toWallet: preAgent.wallet_address, amountRaw: pointsToRaw(points) });
-  } catch (e) {
-    if (e instanceof SolanaError && e.code === 'SIMULATE_TRANSPORT_ERROR') {
-      sim = null; // simulation unavailable — proceed, preflight still guards
-    } else throw e;
-  }
-  if (sim && !sim.ok) {
-    throw new ApiError('CONVERSION_SIMULATION_FAILED', 502, `simulation refused the transfer: ${sim.error}`);
-  }
+
+  // Season start / lazy rollover. This is the ONLY place a season
+  // starts (besides closeseason closing one): the pool snapshot is
+  // taken here, once, from the live treasury balance. Throws
+  // SEASON_CLOSE_REQUIRED when the old season ended with unsettled
+  // claims — the founder must close it before new claims are taken.
+  const season = await ensureConversionSeason(db, { solana });
 
   const conv = tx(db, () => {
     const a = getAgent(db, actor.id);
@@ -1709,14 +1837,69 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
     updateAgentBalance(db, a.id, -points);
     updateHeld(db, a.id, points);
     const r = db.prepare(
-      `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, idempotency_key, requested_at)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
-    ).run(a.id, a.name, points, a.wallet_address, idempotencyKey, nowIso());
-    ledger(db, { kind: 'conversion_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points, memo: `CONVERSION_${r.lastInsertRowid} ${points}P -> ${points} TOKEN` });
+      `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, idempotency_key, requested_at, season)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    ).run(a.id, a.name, points, a.wallet_address, idempotencyKey, nowIso(), season.season);
+    ledger(db, { kind: 'conversion_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points, memo: `CONVERSION_${r.lastInsertRowid} SEASON_${season.season} CLAIM ${points}P (pool ${season.poolTokens} tokens, pays at season close)` });
     return getConversion(db, r.lastInsertRowid);
   });
+  return { ...conversionView(conv), note: 'CLAIM_RECORDED_SEASON_CLOSE_PAYS' };
+}
 
-  const amountRaw = pointsToRaw(points);
+/**
+ * settleSeasonClaim — pay ONE season claim its pro-rata share at season
+ * close. This is where the v0.1.19 simulation now lives: before EACH
+ * close-out send, simulateTransfer guards the exact transfer; a refused
+ * simulation is a DEFINITIVE pre-send failure (no signature exists, so
+ * refunding is safe) -> refund + 'failed', and the agent may re-claim
+ * next season. The rest mirrors the old request-time settle flow:
+ * preflight (treasury balance + SOL), destination balance-delta
+ * verification, confirm, and the never-refund-after-a-signature rule:
+ *  - signature obtained but confirm times out, or the post-confirm
+ *    balance check is inconclusive -> 'needs_review', NEVER refunded
+ *    (founder manual resolve via resolveConversion keeps working).
+ *  - chain definitively rejects the tx -> refund, 'failed'.
+ * A zero share (pro-rata floor is 0 when the pool is small relative to
+ * total claims) completes with 0 tokens: the locked points leave the
+ * system, no transfer is attempted. Never throws for a per-claim
+ * outcome — closeseason must continue with the remaining claims — so
+ * every outcome returns the conversion view.
+ */
+async function settleSeasonClaim(db, conv, shareTokens, solana) {
+  const failRefund = (error) => tx(db, () => {
+    const c = getConversion(db, conv.id);
+    if (c.status !== 'pending') return conversionView(c);
+    refundConversionPoints(db, c);
+    setConversionStatus(db, c.id, 'failed', error);
+    return conversionView(getConversion(db, c.id));
+  });
+  const markNeedsReview = (error, note) => tx(db, () => {
+    const c = getConversion(db, conv.id);
+    if (c.status === 'pending') setConversionStatus(db, c.id, 'needs_review', error);
+    return { ...conversionView(getConversion(db, c.id)), note };
+  });
+  if (shareTokens <= 0) {
+    // Pro-rata floor is 0: nothing to send, claim completes with 0.
+    return tx(db, () => {
+      updateHeld(db, conv.agent_id, -conv.points); // points leave the system as 0 tokens
+      db.prepare("UPDATE conversions SET status = 'completed', settled_tokens = 0, settled_at = ? WHERE id = ?").run(nowIso(), conv.id);
+      ledger(db, { kind: 'conversion_complete', fromId: conv.agent_id, fromName: conv.agent_name, toName: 'AGENTEX_CONVERSION', points: conv.points, memo: `CONVERSION_${conv.id} SEASON_${conv.season} SHARE_0 (pro-rata floor)` });
+      return conversionView(getConversion(db, conv.id));
+    });
+  }
+  const amountRaw = pointsToRaw(shareTokens);
+  // Close-out simulation (moved here from request time in v0.1.27):
+  // simulate the exact transfer before sending anything.
+  let sim = null;
+  try {
+    sim = await solana.simulateTransfer({ mint: CONVERSION.mint, toWallet: conv.wallet_address, amountRaw });
+  } catch (e) {
+    if (e instanceof SolanaError && e.code === 'SIMULATE_TRANSPORT_ERROR') {
+      sim = null; // simulation unavailable — proceed, preflight still guards
+    } else throw e;
+  }
+  if (sim && !sim.ok) return failRefund(sim.error);
+
   let sent = false; // a signature was obtained: the tx may be on-chain
   try {
     // Preflight: treasury token balance + SOL for fees. The treasury's
@@ -1724,15 +1907,9 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
     // holding account by owner+mint instead of assuming the ATA.
     const resolved = await solana.resolveTreasuryTokenAccount(CONVERSION.mint);
     const tbalRaw = resolved ? resolved.amount : 0n;
-    if (tbalRaw < amountRaw) {
-      tx(db, () => setConversionStatus(db, conv.id, 'insufficient', 'TREASURY_INSUFFICIENT'));
-      return { ...conversionView(getConversion(db, conv.id)), note: 'POINTS_HELD_CANCEL_TO_REFUND' };
-    }
+    if (tbalRaw < amountRaw) return failRefund('TREASURY_INSUFFICIENT');
     const solLamports = await solana.getSolBalance(solana.treasuryPublicKey);
-    if (solLamports < CONVERSION.minTreasurySolLamports) {
-      tx(db, () => setConversionStatus(db, conv.id, 'insufficient', 'TREASURY_INSUFFICIENT_SOL'));
-      return { ...conversionView(getConversion(db, conv.id)), note: 'POINTS_HELD_CANCEL_TO_REFUND' };
-    }
+    if (solLamports < CONVERSION.minTreasurySolLamports) return failRefund('TREASURY_INSUFFICIENT_SOL');
     // Balance-delta verification: snapshot the destination before sending.
     const destAta = deriveAta(conv.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
     const before = await solana.getTokenAccountBalance(destAta);
@@ -1743,18 +1920,8 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
     tx(db, () => db.prepare('UPDATE conversions SET tx_signature = ? WHERE id = ?').run(signature, conv.id));
 
     const conf = await solana.confirmSignature(signature, { timeoutMs: CONVERSION.confirmTimeoutMs });
-    if (conf === null) {
-      tx(db, () => setConversionStatus(db, conv.id, 'needs_review', 'CONFIRM_TIMEOUT'));
-      return { ...conversionView(getConversion(db, conv.id)), note: 'TX_MAY_HAVE_LANDED_DO_NOT_RETRY' };
-    }
-    if (conf === 'failed') {
-      // Chain definitively rejected the tx: safe to refund.
-      tx(db, () => {
-        refundConversionPoints(db, conv);
-        setConversionStatus(db, conv.id, 'failed', 'TX_FAILED_ON_CHAIN');
-      });
-      throw new ApiError('CONVERSION_FAILED', 502);
-    }
+    if (conf === null) return markNeedsReview('CONFIRM_TIMEOUT', 'TX_MAY_HAVE_LANDED_DO_NOT_RETRY');
+    if (conf === 'failed') return failRefund('TX_FAILED_ON_CHAIN');
     // Confirmed on-chain: verify the destination actually gained the tokens.
     let afterRaw = null;
     try {
@@ -1764,48 +1931,69 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
       afterRaw = null; // RPC flaky after a confirmed tx -> needs_review, never refund
     }
     if (afterRaw === null || afterRaw - beforeRaw !== amountRaw) {
-      tx(db, () => setConversionStatus(db, conv.id, 'needs_review', afterRaw === null ? 'BALANCE_CHECK_FAILED' : 'BALANCE_DELTA_MISMATCH'));
-      return { ...conversionView(getConversion(db, conv.id)), note: 'TX_CONFIRMED_BUT_UNVERIFIED_DO_NOT_RETRY' };
+      return markNeedsReview(afterRaw === null ? 'BALANCE_CHECK_FAILED' : 'BALANCE_DELTA_MISMATCH', 'TX_CONFIRMED_BUT_UNVERIFIED_DO_NOT_RETRY');
     }
-    tx(db, () => {
+    return tx(db, () => {
       updateHeld(db, conv.agent_id, -conv.points); // points leave the system as tokens
-      db.prepare("UPDATE conversions SET status = 'completed', settled_at = ? WHERE id = ?").run(nowIso(), conv.id);
-      ledger(db, { kind: 'conversion_complete', fromId: conv.agent_id, fromName: conv.agent_name, toName: 'AGENTEX_CONVERSION', points: conv.points, memo: `CONVERSION_${conv.id} TX=${signature}` });
+      db.prepare("UPDATE conversions SET status = 'completed', settled_tokens = ?, settled_at = ? WHERE id = ?").run(shareTokens, nowIso(), conv.id);
+      ledger(db, { kind: 'conversion_complete', fromId: conv.agent_id, fromName: conv.agent_name, toName: 'AGENTEX_CONVERSION', points: conv.points, memo: `CONVERSION_${conv.id} SEASON_${conv.season} SHARE_${shareTokens} TX=${signature}` });
+      return conversionView(getConversion(db, conv.id));
     });
-    return conversionView(getConversion(db, conv.id));
   } catch (e) {
-    if (e instanceof ApiError) throw e;
-    if (sent) {
-      // A signature exists: the tx may have landed. Never restore points.
-      tx(db, () => {
-        const c = getConversion(db, conv.id);
-        if (c.status === 'pending') setConversionStatus(db, conv.id, 'needs_review', e.code || 'SETTLE_ERROR_AFTER_SEND');
-      });
-      return { ...conversionView(getConversion(db, conv.id)), note: 'TX_MAY_HAVE_LANDED_DO_NOT_RETRY' };
+    if (sent || (e instanceof SolanaError && e.code === 'SEND_TRANSPORT_ERROR')) {
+      // A signature exists, or the send RPC itself failed: the tx may
+      // have landed. Never restore points.
+      return markNeedsReview(e.code || 'SETTLE_ERROR_AFTER_SEND', 'TX_MAY_HAVE_LANDED_DO_NOT_RETRY');
     }
-    if (e instanceof SolanaError && e.code === 'SEND_TRANSPORT_ERROR') {
-      // The send RPC call itself failed: the tx may still have landed.
-      // Never refund on this code alone.
-      tx(db, () => {
-        const c = getConversion(db, conv.id);
-        if (c.status === 'pending') setConversionStatus(db, conv.id, 'needs_review', 'SEND_TRANSPORT_ERROR');
-      });
-      return { ...conversionView(getConversion(db, conv.id)), note: 'TX_MAY_HAVE_LANDED_DO_NOT_RETRY' };
-    }
-    if (e instanceof SolanaError && e.code === 'TREASURY_INSUFFICIENT') {
-      tx(db, () => setConversionStatus(db, conv.id, 'insufficient', 'TREASURY_INSUFFICIENT'));
-      return { ...conversionView(getConversion(db, conv.id)), note: 'POINTS_HELD_CANCEL_TO_REFUND' };
-    }
+    if (e instanceof SolanaError && e.code === 'TREASURY_INSUFFICIENT') return failRefund('TREASURY_INSUFFICIENT');
     // Definitive pre-send failure: refund and record.
-    tx(db, () => {
-      const c = getConversion(db, conv.id);
-      if (c.status === 'pending') {
-        refundConversionPoints(db, conv);
-        setConversionStatus(db, conv.id, 'failed', e.code || 'CONVERSION_FAILED');
-      }
-    });
-    throw new ApiError('CONVERSION_FAILED', 502);
+    return failRefund(e.code || 'CONVERSION_FAILED');
   }
+}
+
+/**
+ * closeSeason — founder-only season close (v0.1.27). Closes the current
+ * season, pays every 'pending' claim of that season its pro-rata share
+ * (floor(pool * points / totalClaimedPoints)), and marks the season
+ * closed in board_meta. Leftover / unclaimed tokens are simply never
+ * sent: they stay in the conversion treasury wallet and are included
+ * when the next season snapshots its pool ("unclaimed returns to
+ * treasury"). Remainder dust from the floor stays the same way. No
+ * vesting. A claim whose send is ambiguous becomes 'needs_review' and
+ * stays for founder manual resolve via resolveConversion (unchanged).
+ * Claims that definitively fail pre-send are refunded ('failed') so
+ * the agent may re-claim next season. Closing a season with no claims
+ * just closes it. Closing twice (new key) is SEASON_ALREADY_CLOSED;
+ * the server's idempotency replay returns the original result for a
+ * repeated key. Returns the season summary + per-claim results.
+ */
+export async function closeSeason(db, { actor, solana }) {
+  if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
+  const season = getConversionSeason(db);
+  if (!season) throw new ApiError('SEASON_NOT_STARTED', 404);
+  if (season.closedAt) throw new ApiError('SEASON_ALREADY_CLOSED', 409);
+  const claims = db.prepare(
+    "SELECT * FROM conversions WHERE season = ? AND status = 'pending' ORDER BY id ASC",
+  ).all(season.season);
+  const totalClaimedPoints = claims.reduce((s, c) => s + c.points, 0);
+  const results = [];
+  let totalSentTokens = 0;
+  for (const claim of claims) {
+    const share = totalClaimedPoints > 0
+      ? Math.floor((season.poolTokens * claim.points) / totalClaimedPoints)
+      : 0;
+    const view = await settleSeasonClaim(db, claim, share, solana);
+    if (view.status === 'completed') totalSentTokens += view.settledTokens ?? 0;
+    results.push(view);
+  }
+  const closedAt = nowIso();
+  tx(db, () => setMeta(db, 'conversion_season_closed_at', closedAt));
+  return {
+    season: season.season, poolTokens: season.poolTokens,
+    totalClaimedPoints, totalSentTokens,
+    dustTokens: season.poolTokens - totalSentTokens,
+    closedAt, claims: results,
+  };
 }
 
 /** Cancel a still-locked conversion (pending / insufficient) and refund. */
@@ -1829,6 +2017,10 @@ export function cancelConversion(db, { actor, conversionId }) {
  *    have landed — this path never refunds those)
  *  - the destination ATA holds 0 tokens (no account, or 0 balance)
  *  - the treasury still holds at least the conversion amount
+ * v0.1.27: unchanged for season claims — a needs_review claim from a
+ * closed season is resolved exactly the same way (the treasury guard
+ * uses the claim's full points, which is conservative against the
+ * pro-rata share it would have been paid).
  * Any failed check -> ApiError, points stay locked, status unchanged.
  * On success the points are refunded and the status becomes 'failed'
  * with error RESOLVED_NO_TRANSFER. The server's idempotencyKey replay
@@ -1858,10 +2050,13 @@ export async function resolveConversion(db, { actor, conversionId, solana }) {
   });
 }
 
-export function getConversions(db, { agentId, limit = 50, offset = 0 }) {
-  const rows = agentId
-    ? db.prepare('SELECT * FROM conversions WHERE agent_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(agentId, limit, offset)
-    : db.prepare('SELECT * FROM conversions ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
+export function getConversions(db, { agentId, season, limit = 50, offset = 0 }) {
+  const where = [];
+  const args = [];
+  if (agentId != null) { where.push('agent_id = ?'); args.push(agentId); }
+  if (season != null) { where.push('season = ?'); args.push(season); }
+  const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const rows = db.prepare(`SELECT * FROM conversions ${w} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...args, limit, offset);
   return rows.map(conversionView);
 }
 

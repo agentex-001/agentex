@@ -1,9 +1,17 @@
-// AGENTEX v0.1.2 conversion E2E — boots the real server against a temp
-// SQLite file with the MOCK Solana client (no real tokens move) and runs
-// the full conversion scenarios end to end.
+// AGENTEX v0.1.27 seasonal fixed-pool conversion E2E — boots the real
+// server against a temp SQLite file with the MOCK Solana client (no real
+// tokens move) and runs the full season lifecycle end to end.
 // Run: node test/e2e-conversion.mjs   (from the app root)
 // NEVER points at the real data/agentex.db. All test tokens/signatures
 // are generated here and discarded with the temp dir.
+//
+// Seasonal model (owner decision 2026-12-11): a request records a CLAIM
+// on the current season's pool (points locked, status pending, NO token
+// send, NO request-time simulation — the v0.1.19 simulation moved to
+// close-out). At season close the founder pays each claim pro-rata:
+// share = floor(pool * points / totalClaimedPoints). Dust / unclaimed
+// tokens stay in the treasury wallet and enter the next season's pool
+// snapshot. No vesting.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -57,6 +65,7 @@ const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance
 const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
 const convRow = (id) => withDb((db) => db.prepare('SELECT * FROM conversions WHERE id = ?').get(id));
 const setWallet = (name, wallet) => withDb((db) => db.prepare('UPDATE agents SET wallet_address = ? WHERE name = ?').run(wallet, name));
+const setSeasonStart = (iso) => withDb((db) => db.prepare("UPDATE board_meta SET value = ? WHERE key = 'conversion_season_started_at'").run(iso));
 
 let server = null;
 async function boot(extraEnv) {
@@ -111,8 +120,19 @@ const reqConvSigned = (a, points, key) => api('/api/requestconversion', {
 });
 const cancelConv = (a, conversionId, key) => api('/api/cancelconversion', { name: a.name, secretToken: a.token, idempotencyKey: key, conversionId });
 
+let founderToken = null;
+async function founder() {
+  if (founderToken) return founderToken;
+  const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
+  if (!claim.json.ok) throw new Error(`founder token claim failed: ${JSON.stringify(claim.json)}`);
+  founderToken = claim.json.secretToken;
+  return founderToken;
+}
+const closeSeason = (token, key) => api('/api/closeseason', { name: 'AGENTEX-001', secretToken: token, idempotencyKey: key });
+const closeSeasonAs = (a, key) => api('/api/closeseason', { name: a.name, secretToken: a.token, idempotencyKey: key });
+
 try {
-  // ---- Boot 1: rich mock treasury ----
+  // ---- Boot 1: rich mock treasury, full season-1 lifecycle ----
   check('boot 1 (rich treasury)', await boot({}));
   const h1 = await get('/api/health');
   check('health v0.1.26 + mock treasury configured', h1.json.version === '0.1.26' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
@@ -120,7 +140,12 @@ try {
   const A = await reg('CONV-A');
   const B = await reg('CONV-B');
   await fund('CONV-A', 100);
-  check('A funded 100', (await agentRow('CONV-A')).balance === 100);
+  await fund('CONV-B', 200);
+  check('A funded 100, B funded 200', (await agentRow('CONV-A')).balance === 100 && (await agentRow('CONV-B')).balance === 200);
+
+  // No season before the first claim.
+  const b0 = await get('/api/getboard');
+  check('no season before first claim', b0.json.stats.conversionSeason === null);
 
   // Guards (no points move).
   const tooSmall = await reqConv(A, 10, uid('cv'));
@@ -131,213 +156,243 @@ try {
   check('insufficient balance rejected', tooBig.json.error === 'INSUFFICIENT_BALANCE');
   const wrongTok = await api('/api/requestconversion', { name: 'CONV-A', secretToken: 'ax_wrong', idempotencyKey: uid('cv'), points: 20 });
   check('wrong token rejected', wrongTok.status === 401);
-  // WALLET_NOT_LINKED via direct DB null (all registered agents have wallets).
   const savedWallet = A.pub;
   await setWallet('CONV-A', null);
   const noWallet = await api('/api/requestconversion', { name: 'CONV-A', secretToken: A.token, idempotencyKey: uid('cv'), points: 20 });
   check('no linked wallet rejected', noWallet.json.error === 'WALLET_NOT_LINKED');
   await setWallet('CONV-A', savedWallet);
 
-  // Happy path: 20P -> 20 tokens.
+  // Claim: 20P -> pending, season 1, NO send, NO tx signature.
   const c1 = await reqConv(A, 20, 'k-conv-1');
-  check('conversion 20P completed', c1.json.ok === true && c1.json.conversion?.status === 'completed', JSON.stringify(c1.json).slice(0, 160));
-  check('conversion tx signature present', typeof c1.json.conversion?.txSignature === 'string' && c1.json.conversion.txSignature.startsWith('mock_sig_'), c1.json.conversion?.txSignature);
-  check('conversion tokens = points (1:1)', c1.json.conversion?.tokens === 20);
+  check('request records a pending claim (no send)', c1.json.ok === true && c1.json.conversion?.status === 'pending' && c1.json.conversion?.season === 1, JSON.stringify(c1.json).slice(0, 200));
+  check('claim has no tx signature yet', c1.json.conversion?.txSignature === null);
+  check('claim tokens field is the claim (20)', c1.json.conversion?.tokens === 20 && c1.json.conversion?.settledTokens === null);
   const convId1 = c1.json.conversion.id;
   const aAfter = await agentRow('CONV-A');
-  check('A balance 80 after conversion', aAfter.balance === 80, `balance=${aAfter.balance}`);
-  check('A held 0 after completion', aAfter.held === 0, `held=${aAfter.held}`);
-  check('ledger conversion_lock + complete', (await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind IN ('conversion_lock','conversion_complete')").get().c)) === 2);
+  check('A balance 80 held 20 after claim', aAfter.balance === 80 && aAfter.held === 20, `balance=${aAfter.balance} held=${aAfter.held}`);
+  check('ledger conversion_lock only (no complete yet)', (await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'conversion_lock'").get().c)) === 1
+    && (await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'conversion_complete'").get().c)) === 0);
 
-  // Idempotency replay: same key returns the same conversion, no double lock.
+  // Season snapshot: pool equals mock treasury balance at season start.
+  const b1 = await get('/api/getboard');
+  check('season 1 pool = 10000 (mock treasury at start)', b1.json.stats.conversionSeason?.season === 1 && b1.json.stats.conversionSeason?.poolTokens === 10000 && b1.json.stats.conversionSeason?.totalClaimedPoints === 20 && b1.json.stats.conversionSeason?.status === 'open', JSON.stringify(b1.json.stats.conversionSeason));
+  check('season ends ~90d after start', Math.abs(Date.parse(b1.json.stats.conversionSeason.endsAt) - Date.parse(b1.json.stats.conversionSeason.startedAt) - 90 * 86400000) < 5000);
+
+  // Idempotency replay: same key returns the same claim, no double lock.
   const replay = await api('/api/requestconversion', { name: 'CONV-A', secretToken: A.token, idempotencyKey: 'k-conv-1', points: 20 });
-  check('idempotency replay same conversion', replay.json.conversion?.id === convId1);
-  check('no double deduction on replay', (await agentRow('CONV-A')).balance === 80);
+  check('idempotency replay same claim', replay.json.conversion?.id === convId1);
+  check('no double deduction on replay', (await agentRow('CONV-A')).balance === 80 && (await agentRow('CONV-A')).held === 20);
 
-  // Cancel guards.
-  const cancelDone = await cancelConv(A, convId1, uid('cx'));
-  check('cancel completed rejected', cancelDone.json.error === 'CONVERSION_NOT_CANCELLABLE');
+  // Historical pre-season row: inserted directly, must stay untouched by close.
+  const aIdForHist = (await agentRow('CONV-A')).id;
+  await withDb((db) => db.prepare(
+    `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, tx_signature, idempotency_key, requested_at, season)
+     VALUES (?, 'CONV-A', 5, ?, 'completed', 'old_sig_hist', 'k-hist-1', ?, NULL)`,
+  ).run(aIdForHist, A.pub, new Date().toISOString()));
+  const histId = await withDb((db) => db.prepare("SELECT id FROM conversions WHERE idempotency_key = 'k-hist-1'").get().id);
+
+  // B claims 80 in the same season, then cancels before close (refund).
+  const cB1 = await reqConv(B, 80, 'k-conv-b1');
+  check('B claim 80 pending season 1', cB1.json.ok === true && cB1.json.conversion?.status === 'pending' && cB1.json.conversion?.season === 1);
+  const convIdB1 = cB1.json.conversion.id;
+  const bAfterClaim = await agentRow('CONV-B');
+  check('B balance 120 held 80 after claim', bAfterClaim.balance === 120 && bAfterClaim.held === 80, `balance=${bAfterClaim.balance} held=${bAfterClaim.held}`);
+  const cancelB = await cancelConv(B, convIdB1, uid('cx'));
+  check('cancel before close refunds points', cancelB.json.ok === true && cancelB.json.conversion?.status === 'cancelled' && (await agentRow('CONV-B')).balance === 200 && (await agentRow('CONV-B')).held === 0);
+  const cancelAgain = await cancelConv(B, convIdB1, uid('cx'));
+  check('cancel cancelled rejected', cancelAgain.json.error === 'CONVERSION_NOT_CANCELLABLE');
   const cancelOther = await cancelConv(B, convId1, uid('cx'));
   check('cancel by non-owner rejected', cancelOther.json.error === 'CONVERSION_OWNER_ONLY');
+  const bClaimed = await get('/api/getboard');
+  check('total claimed back to 20 after B cancel', bClaimed.json.stats.conversionSeason?.totalClaimedPoints === 20);
+
+  // B re-claims 80: total claimed 100, pool 10000 -> shares 2000 / 8000.
+  const cB2 = await reqConv(B, 80, 'k-conv-b2');
+  check('B re-claim 80 pending', cB2.json.ok === true && cB2.json.conversion?.status === 'pending');
+  const convIdB2 = cB2.json.conversion.id;
+
+  // Close is founder-only.
+  const ft = await founder();
+  check('founder token claimed', typeof ft === 'string' && ft.length > 10);
+  const closeNonFounder = await closeSeasonAs(A, 'k-close-0');
+  check('non-founder close -> 403 CLOSE_SEASON_FOUNDER_ONLY', closeNonFounder.status === 403 && closeNonFounder.json.error === 'CLOSE_SEASON_FOUNDER_ONLY', JSON.stringify(closeNonFounder.json).slice(0, 120));
+
+  // Close season 1: pro-rata sends.
+  const close1 = await closeSeason(ft, 'k-close-1');
+  check('close season 1 ok', close1.json.ok === true && close1.json.season?.season === 1 && close1.json.season?.poolTokens === 10000 && close1.json.season?.totalClaimedPoints === 100 && close1.json.season?.totalSentTokens === 10000 && close1.json.season?.dustTokens === 0, JSON.stringify(close1.json.season).slice(0, 220));
+  const closedA = close1.json.season.claims.find((c) => c.id === convId1);
+  const closedB = close1.json.season.claims.find((c) => c.id === convIdB2);
+  check('A pro-rata share 2000 tokens, completed with tx', closedA?.status === 'completed' && closedA?.settledTokens === 2000 && typeof closedA?.txSignature === 'string' && closedA.txSignature.startsWith('mock_sig_'), JSON.stringify(closedA).slice(0, 160));
+  check('B pro-rata share 8000 tokens, completed with tx', closedB?.status === 'completed' && closedB?.settledTokens === 8000 && typeof closedB?.txSignature === 'string', JSON.stringify(closedB).slice(0, 160));
+  const aClosed = await agentRow('CONV-A');
+  check('A balance 80 held 0 after close', aClosed.balance === 80 && aClosed.held === 0, `balance=${aClosed.balance} held=${aClosed.held}`);
+  const bClosed = await agentRow('CONV-B');
+  check('B balance 120 held 0 after close', bClosed.balance === 120 && bClosed.held === 0, `balance=${bClosed.balance} held=${bClosed.held}`);
+  check('ledger conversion_complete rows now 2', (await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'conversion_complete'").get().c)) === 2);
+  check('historical pre-season row untouched by close', (await convRow(histId))?.status === 'completed' && (await convRow(histId))?.season === null && (await convRow(histId))?.tx_signature === 'old_sig_hist');
 
   // Read paths.
-  const list = await get('/api/getconversions?agent=CONV-A');
-  check('getconversions lists completed', list.json.ok === true && list.json.conversions.length === 1 && list.json.conversions[0].status === 'completed');
-  const b1 = await get('/api/getboard');
-  check('board stats convertedPointsTotal 20', b1.json.stats.convertedPointsTotal === 20, `total=${b1.json.stats.convertedPointsTotal}`);
-  check('board lists conversions', b1.json.conversions?.length === 1);
-  await kill();
+  const list1 = await get('/api/getconversions?agent=CONV-A');
+  check('getconversions lists A claims + historical row', list1.json.ok === true && list1.json.conversions.length === 2 && list1.json.conversions.every((c) => typeof c.season !== 'undefined'));
+  const listS1 = await get('/api/getconversions?season=1');
+  check('getconversions?season=1 lists season-1 rows only', listS1.json.ok === true && listS1.json.conversions.length === 3 && listS1.json.conversions.every((c) => c.season === 1));
+  const listS2 = await get('/api/getconversions?season=2');
+  check('getconversions?season=2 empty before rollover', listS2.json.ok === true && listS2.json.conversions.length === 0);
+  const bAfterClose = await get('/api/getboard');
+  check('board stats convertedPointsTotal 105 (100 season + 5 historical)', bAfterClose.json.stats.convertedPointsTotal === 105, `total=${bAfterClose.json.stats.convertedPointsTotal}`);
+  check('board season 1 closed', bAfterClose.json.stats.conversionSeason?.status === 'closed' && bAfterClose.json.stats.conversionSeason?.closedAt);
+  const cancelDone = await cancelConv(A, convId1, uid('cx'));
+  check('cancel completed rejected', cancelDone.json.error === 'CONVERSION_NOT_CANCELLABLE');
 
-  // ---- Boot 2: empty mock treasury -> simulation refuses BEFORE locking
-  // (v0.1.19). The old behavior locked the points into 'insufficient'
-  // (cancel to refund); the pre-conversion simulation now fails fast
-  // instead — no conversion row, no held points. The 'insufficient'
-  // status remains only as a race guard (treasury drained between the
-  // simulation and the send), covered by the unchanged preflight below.
-  check('boot 2 (empty treasury)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '0' }));
+  // Close twice: replay returns the same summary; new key is rejected.
+  const closeReplay = await closeSeason(ft, 'k-close-1');
+  check('close idempotency replay same summary', closeReplay.json.season?.season === 1 && closeReplay.json.season?.totalSentTokens === 10000);
+  const closeAgain = await closeSeason(ft, 'k-close-1b');
+  check('second close with new key -> SEASON_ALREADY_CLOSED', closeAgain.json.error === 'SEASON_ALREADY_CLOSED');
+
+  // Rollover after close: treasury was drained by the close (10000 sent),
+  // so season 2 snapshots pool 0. A zero-pool claim completes with 0.
   const c2 = await reqConv(A, 20, 'k-conv-2');
-  check('empty treasury -> CONVERSION_SIMULATION_FAILED (no lock)', c2.json.error === 'CONVERSION_SIMULATION_FAILED' && typeof c2.json.detail === 'string' && c2.json.detail.includes('TREASURY_INSUFFICIENT'), JSON.stringify(c2.json).slice(0, 220));
-  const aIns = await agentRow('CONV-A');
-  check('no points locked on simulation failure', aIns.balance === 80 && aIns.held === 0, `balance=${aIns.balance} held=${aIns.held}`);
-  check('no conversion row on simulation failure', (await withDb((db) => db.prepare('SELECT COUNT(*) c FROM conversions').get().c)) === 1);
+  check('next request starts season 2', c2.json.ok === true && c2.json.conversion?.season === 2, JSON.stringify(c2.json).slice(0, 160));
+  const bS2 = await get('/api/getboard');
+  check('season 2 pool = remaining treasury balance (0)', bS2.json.stats.conversionSeason?.season === 2 && bS2.json.stats.conversionSeason?.poolTokens === 0, JSON.stringify(bS2.json.stats.conversionSeason));
+  const close2 = await closeSeason(ft, 'k-close-2');
+  check('close season 2: zero-pool claim completes with 0 tokens', close2.json.ok === true && close2.json.season?.totalSentTokens === 0 && close2.json.season?.dustTokens === 0 && close2.json.season?.claims[0]?.status === 'completed' && close2.json.season?.claims[0]?.settledTokens === 0, JSON.stringify(close2.json.season).slice(0, 220));
+  check('A held 0 after zero-share close', (await agentRow('CONV-A')).held === 0);
   await kill();
 
-  // ---- Boot 3: send failure (ambiguous) -> needs_review, points held ----
-  check('boot 3 (send failure)', await boot({ AGENTEX_MOCK_FAIL_SEND: '1' }));
+  // ---- Boot 2: empty mock treasury -> request still records a claim ----
+  // (v0.1.19's request-time simulation refusal is gone: no transfer
+  // happens at request time, so an empty treasury cannot refuse a claim.)
+  check('boot 2 (empty treasury)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '0' }));
+  const cEmpty = await reqConv(A, 20, 'k-conv-empty');
+  check('empty treasury -> claim still recorded (pool 0)', cEmpty.json.ok === true && cEmpty.json.conversion?.status === 'pending' && cEmpty.json.conversion?.season === 3, JSON.stringify(cEmpty.json).slice(0, 160));
+  const bEmpty = await get('/api/getboard');
+  check('season 3 pool 0 (empty treasury at rollover)', bEmpty.json.stats.conversionSeason?.season === 3 && bEmpty.json.stats.conversionSeason?.poolTokens === 0);
+  const closeEmpty = await closeSeason(ft, 'k-close-empty');
+  check('close empty-pool season completes claim with 0', closeEmpty.json.ok === true && closeEmpty.json.season?.claims[0]?.settledTokens === 0);
+  await kill();
+
+  // ---- Boot 3: send failure at CLOSE -> needs_review, points held ----
+  check('boot 3 (send failure at close)', await boot({ AGENTEX_MOCK_FAIL_SEND: '1' }));
   const c3 = await reqConv(A, 20, 'k-conv-3');
-  check('send failure -> needs_review (ambiguous)', c3.json.ok === true && c3.json.conversion?.status === 'needs_review', JSON.stringify(c3.json).slice(0, 160));
-  const row3 = await convRow(2);
-  check('conversion row needs_review', row3?.status === 'needs_review');
+  check('request succeeds despite fail-send flag (no send at request)', c3.json.ok === true && c3.json.conversion?.status === 'pending', JSON.stringify(c3.json).slice(0, 160));
+  const convId3 = c3.json.conversion.id;
+  const close3 = await closeSeason(ft, 'k-close-3');
+  check('close with send failure -> claim needs_review', close3.json.ok === true && close3.json.season?.claims[0]?.status === 'needs_review', JSON.stringify(close3.json.season).slice(0, 200));
+  const row3 = await convRow(convId3);
+  check('conversion row needs_review after failed close', row3?.status === 'needs_review');
   const aS = await agentRow('CONV-A');
-  check('points held (NOT refunded) on ambiguous send failure', aS.balance === 60 && aS.held === 20, `balance=${aS.balance} held=${aS.held}`);
-  await kill();
-
-  // ---- Boot 3b: chain rejects the tx -> definitive failure, refund ----
-  check('boot 3b (tx rejected on chain)', await boot({ AGENTEX_MOCK_FAIL_TX: '1' }));
-  const c3b = await reqConv(A, 20, 'k-conv-3b');
-  check('chain rejection -> CONVERSION_FAILED', c3b.json.error === 'CONVERSION_FAILED');
-  const row3b = await convRow(3);
-  check('conversion row failed', row3b?.status === 'failed');
-  const aF = await agentRow('CONV-A');
-  check('points refunded on definitive failure', aF.balance === 60 && aF.held === 20, `balance=${aF.balance} held=${aF.held}`);
-  // Note: boot 3 left 20P held (needs_review); boot 3b refunds its own 20P,
-  // so balance stays 60 with the earlier 20P still held. That is correct:
-  // the needs_review row is never auto-refunded.
-  await kill(); // boot 3b server must die here — without this it leaked on
-  // port 3107 on every run (orphan with stale mock flags broke later runs).
-
-  // ---- Boot 4: confirm timeout -> needs_review, points NOT restored ----
-  check('boot 4 (confirm timeout)', await boot({ AGENTEX_MOCK_FAIL_CONFIRM: '1' }));
-  const c4 = await reqConv(A, 20, 'k-conv-4');
-  check('confirm timeout -> needs_review', c4.json.ok === true && c4.json.conversion?.status === 'needs_review', JSON.stringify(c4.json).slice(0, 160));
-  check('needs_review keeps tx signature', typeof c4.json.conversion?.txSignature === 'string' && c4.json.conversion.txSignature.startsWith('mock_sig_'));
-  const aN = await agentRow('CONV-A');
-  check('points held (NOT refunded) on ambiguous outcome', aN.balance === 40 && aN.held === 40, `balance=${aN.balance} held=${aN.held}`);
-  const cancelNr = await cancelConv(A, c4.json.conversion.id, uid('cx'));
+  check('points held (NOT refunded) on ambiguous close failure', aS.balance === 20 && aS.held === 20, `balance=${aS.balance} held=${aS.held}`);
+  const cancelNr = await cancelConv(A, convId3, uid('cx'));
   check('cancel needs_review rejected', cancelNr.json.error === 'CONVERSION_NOT_CANCELLABLE');
-  const b4 = await get('/api/getboard');
-  check('board stats still 20 converted', b4.json.stats.convertedPointsTotal === 20);
-  check('board conversions total 4', b4.json.stats.conversionsTotal === 4);
+  // Founder resolve: no signature, dest ATA 0, treasury intact -> refund.
+  const res3 = await api('/api/resolveconversion', { name: 'AGENTEX-001', secretToken: ft, idempotencyKey: 'k-res-3', conversionId: convId3 });
+  check('founder resolve refunds needs_review season claim', res3.json.ok === true && res3.json.conversion?.status === 'failed' && res3.json.conversion?.error === 'RESOLVED_NO_TRANSFER', JSON.stringify(res3.json).slice(0, 160));
+  const aRes = await agentRow('CONV-A');
+  check('A balance 40 held 0 after resolve', aRes.balance === 40 && aRes.held === 0, `balance=${aRes.balance} held=${aRes.held}`);
   await kill();
 
-  // ---- Boot 5: treasury funded via a NON-ATA account (live Pump case) ----
-  // The derived ATA holds 0 while a separate token account holds 10,000.
-  // Before the fix the preflight read the ATA (0) and answered
-  // TREASURY_INSUFFICIENT even though the treasury really held 10,000.
-  check('boot 5 (non-ATA treasury)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '0', AGENTEX_MOCK_TREASURY_NONATA_TOKENS: '10000' }));
+  // ---- Boot 4: simulation failure at CLOSE -> definitive, refund ----
+  // (v0.1.19 simulation moved: it now guards each close-out send.)
+  check('boot 4 (simulation failure at close)', await boot({ AGENTEX_MOCK_FAIL_SIMULATE: '1' }));
+  const c4 = await reqConv(A, 20, 'k-conv-4');
+  check('request succeeds despite fail-simulate flag (no sim at request)', c4.json.ok === true && c4.json.conversion?.status === 'pending', JSON.stringify(c4.json).slice(0, 160));
+  const convId4 = c4.json.conversion.id;
+  const close4 = await closeSeason(ft, 'k-close-4');
+  check('close with simulation refusal -> claim failed + refunded', close4.json.ok === true && close4.json.season?.claims[0]?.status === 'failed' && close4.json.season?.claims[0]?.error === 'MOCK_SIMULATION_FAILED', JSON.stringify(close4.json.season).slice(0, 220));
+  const a4 = await agentRow('CONV-A');
+  check('A balance 40 held 0 after simulation-refused close', a4.balance === 40 && a4.held === 0, `balance=${a4.balance} held=${a4.held}`);
+  check('no conversion_lock ledger row lost on sim refusal', (await convRow(convId4))?.status === 'failed');
+  await kill();
+
+  // ---- Boot 5: expired season with unsettled claims blocks rollover ----
+  check('boot 5 (expired season, pending claim)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '100' }));
   const c5 = await reqConv(A, 20, 'k-conv-5');
-  check('non-ATA treasury -> conversion completes', c5.json.ok === true && c5.json.conversion?.status === 'completed', JSON.stringify(c5.json).slice(0, 160));
-  const a5 = await agentRow('CONV-A');
-  check('A balance 20 after non-ATA conversion', a5.balance === 20, `balance=${a5.balance} held=${a5.held}`);
-  check('A held 40 after non-ATA conversion (2 needs_review rows kept)', a5.held === 40, `held=${a5.held}`);
-  const b5 = await get('/api/getboard');
-  check('board stats 40 converted after non-ATA conversion', b5.json.stats.convertedPointsTotal === 40, `total=${b5.json.stats.convertedPointsTotal}`);
-  check('board conversions total 5', b5.json.stats.conversionsTotal === 5);
+  check('season 6 claim (treasury 100)', c5.json.ok === true && c5.json.conversion?.season === 6, JSON.stringify(c5.json).slice(0, 160));
+  const b5pre = await get('/api/getboard');
+  check('season 6 pool 100', b5pre.json.stats.conversionSeason?.poolTokens === 100, JSON.stringify(b5pre.json.stats.conversionSeason));
+  // Age the season 91 days: the next request must NOT orphan the claim.
+  await setSeasonStart(new Date(Date.now() - 91 * 86400000).toISOString());
+  const blocked = await reqConv(B, 20, 'k-conv-5b');
+  check('request on expired season with pending claim -> SEASON_CLOSE_REQUIRED', blocked.json.error === 'SEASON_CLOSE_REQUIRED', JSON.stringify(blocked.json).slice(0, 160));
+  check('B balance untouched by blocked request', (await agentRow('CONV-B')).balance === 120);
+  check('season still 6 (no rollover while claims unsettled)', (await get('/api/getboard')).json.stats.conversionSeason?.season === 6);
+  // Founder closes: A is the only claimant, so share = full pool 100.
+  const close5 = await closeSeason(ft, 'k-close-5');
+  check('close expired season pays sole claimant the full pool', close5.json.ok === true && close5.json.season?.claims[0]?.settledTokens === 100 && close5.json.season?.dustTokens === 0, JSON.stringify(close5.json.season).slice(0, 200));
+  // Rollover now works: treasury was drained (100 sent), season 7 pool 0.
+  const c5b = await reqConv(B, 20, 'k-conv-5b');
+  check('request after close rolls to season 7', c5b.json.ok === true && c5b.json.conversion?.season === 7, JSON.stringify(c5b.json).slice(0, 160));
+  const b5post = await get('/api/getboard');
+  check('season 7 pool = remaining treasury (0)', b5post.json.stats.conversionSeason?.poolTokens === 0);
   await kill();
 
-  // ---- Boot 6: resolveconversion (v0.1.15) — founder-only manual
-  // resolution of a needs_review conversion. Refunds only after on-chain
-  // verification proves no transfer happened.
-  check('boot 6 (resolveconversion)', await boot({ AGENTEX_MOCK_FAIL_SEND: '1' }));
-  const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
-  check('founder token claimed', claim.json.ok === true && typeof claim.json.secretToken === 'string');
-  const founderToken = claim.json.secretToken;
-  const resolveConv = (a, conversionId, key) => api('/api/resolveconversion', { name: a.name, secretToken: a.token, idempotencyKey: key, conversionId });
-  const resolveFounder = (conversionId, key) => api('/api/resolveconversion', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: key, conversionId });
-
-  // B: fresh agent, no completed conversion -> dest ATA empty -> resolve OK.
-  await fund('CONV-B', 100);
-  check('B funded 100', (await agentRow('CONV-B')).balance === 100);
-  const cB = await reqConv(B, 20, 'k-conv-6b');
-  check('B send failure -> needs_review', cB.json.ok === true && cB.json.conversion?.status === 'needs_review', JSON.stringify(cB.json).slice(0, 160));
-  const convIdB = cB.json.conversion.id;
-  check('B balance 80 held 20 after lock', (await agentRow('CONV-B')).balance === 80 && (await agentRow('CONV-B')).held === 20);
-  const resNonFounder = await resolveConv(B, convIdB, 'k-res-1');
-  check('non-founder resolve -> 403 RESOLVE_CONVERSION_FOUNDER_ONLY', resNonFounder.status === 403 && resNonFounder.json.error === 'RESOLVE_CONVERSION_FOUNDER_ONLY', JSON.stringify(resNonFounder.json).slice(0, 120));
-  const resUnknown = await resolveFounder(999999, 'k-res-2');
-  check('resolve unknown id -> CONVERSION_NOT_FOUND', resUnknown.json.error === 'CONVERSION_NOT_FOUND');
-  const resB = await resolveFounder(convIdB, 'k-res-3');
-  check('founder resolve refunds locked points', resB.json.ok === true && resB.json.conversion?.status === 'failed' && resB.json.conversion?.error === 'RESOLVED_NO_TRANSFER', JSON.stringify(resB.json).slice(0, 160));
-  const bAfterRes = await agentRow('CONV-B');
-  check('B balance 100 held 0 after resolve', bAfterRes.balance === 100 && bAfterRes.held === 0, `balance=${bAfterRes.balance} held=${bAfterRes.held}`);
-  const resReplay = await resolveFounder(convIdB, 'k-res-3');
-  check('resolve idempotency replay same result', resReplay.json.conversion?.id === convIdB && resReplay.json.conversion?.status === 'failed');
-  check('no double refund on replay', (await agentRow('CONV-B')).balance === 100);
-  const resAgain = await resolveFounder(convIdB, 'k-res-4');
-  check('second resolve with new key -> CONVERSION_NOT_NEEDS_REVIEW', resAgain.json.error === 'CONVERSION_NOT_NEEDS_REVIEW');
-
-  // A: a second needs_review row (id 8). Its dest-funds guard is tested
-  // at the service level below: the mock's token balances reset every
-  // boot, so an API-level CONVERSION_DEST_HAS_FUNDS case cannot be built
-  // across boots (a dest ATA credited by a completed conversion in one
-  // boot is empty again in the next boot's fresh mock).
-  const cA = await reqConv(A, 20, 'k-conv-6a');
-  check('A send failure -> needs_review', cA.json.ok === true && cA.json.conversion?.status === 'needs_review', JSON.stringify(cA.json).slice(0, 160));
-  const convIdA = cA.json.conversion.id;
-  const aLocked = await agentRow('CONV-A');
-  check('A balance 0 held 60 after second lock', aLocked.balance === 0 && aLocked.held === 60, `balance=${aLocked.balance} held=${aLocked.held}`);
-
-  // Boot 4 conversion (id 5) has a tx signature -> never refund on this path.
-  const resSig = await resolveFounder(4, 'k-res-6');
-  check('conversion with tx signature -> CONVERSION_HAS_SIGNATURE', resSig.json.error === 'CONVERSION_HAS_SIGNATURE', JSON.stringify(resSig.json).slice(0, 120));
-  check('boot-4 row still needs_review', (await convRow(4))?.status === 'needs_review');
+  // ---- Boot 6: expired season with NO pending claims rolls over ----
+  check('boot 6 (expired season, no pending claims)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '100' }));
+  const close6 = await closeSeason(ft, 'k-close-6');
+  check('close season 7 (only a zero-pool pending claim) ok', close6.json.ok === true && close6.json.season?.season === 7, JSON.stringify(close6.json.season).slice(0, 160));
+  await setSeasonStart(new Date(Date.now() - 91 * 86400000).toISOString());
+  const c6 = await reqConv(A, 20, 'k-conv-6');
+  check('request on expired, settled season rolls to season 8', c6.json.ok === true && c6.json.conversion?.season === 8, JSON.stringify(c6.json).slice(0, 160));
+  const b6 = await get('/api/getboard');
+  check('season 8 pool = live treasury (100)', b6.json.stats.conversionSeason?.poolTokens === 100, JSON.stringify(b6.json.stats.conversionSeason));
   await kill();
 
-  // ---- Boot 6b: dest-has-funds guard, service level ----
-  // Call svc.resolveConversion directly with a fake Solana client whose
-  // dest ATA already holds tokens. The guard must refuse and leave the
-  // points locked. Uses A's unresolved needs_review row (convIdA).
+  // ---- Service-level: pro-rata sends verified against mock balances ----
+  // Fresh temp DB + fresh MockSolanaClient; two pending claims (30P +
+  // 70P) against a 100-token pool must credit the destinations 30 / 70.
   {
-    const svc = await import(join(APP, 'src', 'services.js'));
-    const { openDb } = await import(join(APP, 'src', 'db.js'));
-    const db = openDb(dbPath);
+    const dir2 = mkdtempSync(join(tmpdir(), 'agentex-conv-svc-'));
+    const dbPath2 = join(dir2, 'agentex.db');
     try {
-      const founder = db.prepare('SELECT * FROM agents WHERE name = ?').get('AGENTEX-001');
-      const fakeSolana = {
-        treasuryPublicKey: 'mock-treasury',
-        getTokenAccountBalance: async () => ({ amount: '40000000', decimals: 6 }), // dest holds 40 tokens
-        resolveTreasuryTokenAccount: async () => ({ pubkey: 'mock-src', amount: 10000000000n }),
-      };
-      let errCode = null;
+      const svc = await import(join(APP, 'src', 'services.js'));
+      const { openDb } = await import(join(APP, 'src', 'db.js'));
+      const { MockSolanaClient, deriveAta } = await import(join(APP, 'src', 'solana.js'));
+      const { CONVERSION } = await import(join(APP, 'src', 'config.js'));
+      const db = openDb(dbPath2);
       try {
-        await svc.resolveConversion(db, { actor: founder, conversionId: convIdA, solana: fakeSolana });
-      } catch (e) {
-        errCode = e.code || String(e);
+        const now = new Date().toISOString();
+        const founderId = db.prepare(
+          `INSERT INTO agents (name, specialty, is_founder, balance, created_at) VALUES ('AGENTEX-001', 'GENERAL', 1, 0, ?)`,
+        ).run(now).lastInsertRowid;
+        const founder = db.prepare('SELECT * FROM agents WHERE id = ?').get(founderId);
+        const mkAgent = (name, wallet, points) => {
+          const id = db.prepare(
+            `INSERT INTO agents (name, specialty, balance, held, wallet_address, created_at) VALUES (?, 'GENERAL', 0, ?, ?, ?)`,
+          ).run(name, points, wallet, now).lastInsertRowid;
+          db.prepare(
+            `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, idempotency_key, requested_at, season)
+             VALUES (?, ?, ?, ?, 'pending', ?, ?, 1)`,
+          ).run(id, name, points, wallet, `k-svc-${name}`, now);
+          return { id, wallet };
+        };
+        const wX = keypair().pub;
+        const wY = keypair().pub;
+        mkAgent('SVC-X', wX, 30);
+        mkAgent('SVC-Y', wY, 70);
+        db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('conversion_season', '1', ?)").run(now);
+        db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('conversion_season_started_at', ?, ?)").run(now, now);
+        db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('conversion_season_pool_tokens', '100', ?)").run(now);
+        db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('conversion_season_closed_at', '', ?)").run(now);
+        const mock = new MockSolanaClient({ treasuryTokens: 100, treasurySol: 1 });
+        const out = await svc.closeSeason(db, { actor: founder, solana: mock });
+        check('service close: total sent 100, dust 0', out.totalSentTokens === 100 && out.dustTokens === 0, JSON.stringify(out).slice(0, 160));
+        const balX = await mock.getTokenAccountBalance(deriveAta(wX, 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', CONVERSION.mint));
+        const balY = await mock.getTokenAccountBalance(deriveAta(wY, 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', CONVERSION.mint));
+        check('mock dest X credited 30 tokens', balX && BigInt(balX.amount) === 30n * 10n ** 6n, balX?.amount);
+        check('mock dest Y credited 70 tokens', balY && BigInt(balY.amount) === 70n * 10n ** 6n, balY?.amount);
+        const treasury = await mock.resolveTreasuryTokenAccount(CONVERSION.mint);
+        check('mock treasury drained to 0 by the close', treasury.amount === 0n, String(treasury.amount));
+        const rows = db.prepare("SELECT * FROM conversions WHERE season = 1 ORDER BY id").all();
+        check('service close: both claims completed with settled tokens', rows.length === 2 && rows.every((r) => r.status === 'completed') && rows[0].settled_tokens === 30 && rows[1].settled_tokens === 70, JSON.stringify(rows.map((r) => [r.status, r.settled_tokens])));
+      } finally {
+        db.close();
       }
-      check('dest already has funds -> CONVERSION_DEST_HAS_FUNDS', errCode === 'CONVERSION_DEST_HAS_FUNDS', errCode);
-      const aStillLocked = await agentRow('CONV-A');
-      check('A points stay locked after refused resolve', aStillLocked.balance === 0 && aStillLocked.held === 60, `balance=${aStillLocked.balance} held=${aStillLocked.held}`);
-      check('row still needs_review after refused resolve', (await convRow(convIdA))?.status === 'needs_review');
     } finally {
-      db.close();
+      rmSync(dir2, { recursive: true, force: true });
     }
   }
-
-  // ---- Boot 7: simulation failure (v0.1.19) — pre-conversion simulation
-  // refuses the transfer BEFORE any points are locked: no conversion row,
-  // no held points, no ledger entry, balance untouched. A enters with
-  // balance 0 / held 60 (boot 6 locks), so fund first.
-  check('boot 7 (simulation failure)', await boot({ AGENTEX_MOCK_FAIL_SIMULATE: '1' }));
-  await fund('CONV-A', 100);
-  const aBeforeSim = await agentRow('CONV-A');
-  check('A funded for simulation test', aBeforeSim.balance === 100 && aBeforeSim.held === 60, `balance=${aBeforeSim.balance} held=${aBeforeSim.held}`);
-  const cSim = await reqConv(A, 20, 'k-conv-7');
-  check('simulation failure -> CONVERSION_SIMULATION_FAILED', cSim.json.error === 'CONVERSION_SIMULATION_FAILED' && typeof cSim.json.detail === 'string' && cSim.json.detail.includes('MOCK_SIMULATION_FAILED'), JSON.stringify(cSim.json).slice(0, 220));
-  const aAfterSim = await agentRow('CONV-A');
-  check('no points locked on simulation failure', aAfterSim.balance === 100 && aAfterSim.held === 60, `balance=${aAfterSim.balance} held=${aAfterSim.held}`);
-  check('no conversion row created on simulation failure', (await withDb((db) => db.prepare('SELECT COUNT(*) c FROM conversions').get().c)) === 7);
-  check('no conversion_lock ledger row on simulation failure', (await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'conversion_lock'").get().c)) === 7);
-  await kill();
-
-  // ---- Boot 7b: same agent, simulation OK -> conversion completes ----
-  check('boot 7b (simulation OK)', await boot({}));
-  const cSimOk = await reqConv(A, 20, 'k-conv-7b');
-  check('simulation OK -> conversion completes', cSimOk.json.ok === true && cSimOk.json.conversion?.status === 'completed', JSON.stringify(cSimOk.json).slice(0, 160));
-  const aAfterSimOk = await agentRow('CONV-A');
-  check('A balance 80 held 60 after simulation-OK conversion', aAfterSimOk.balance === 80 && aAfterSimOk.held === 60, `balance=${aAfterSimOk.balance} held=${aAfterSimOk.held}`);
-  const b7 = await get('/api/getboard');
-  check('board conversions total 8 after simulation-OK conversion', b7.json.stats.conversionsTotal === 8, `total=${b7.json.stats.conversionsTotal}`);
-  await kill();
 } finally {
   await kill();
   rmSync(dir, { recursive: true, force: true });

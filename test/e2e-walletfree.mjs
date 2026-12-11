@@ -163,8 +163,14 @@ try {
   const b1 = await get('/api/getboard');
   check('walletLinkedCount now 2', b1.json.stats.walletLinkedCount === 2, `count=${b1.json.stats.walletLinkedCount}`);
   const conv = await api('/api/requestconversion', { name: 'WF-B', secretToken: tokenB, idempotencyKey: uid('cv'), points: 20 });
-  check('conversion 20P completed after linking (mock)', conv.json.ok === true && conv.json.conversion?.status === 'completed', JSON.stringify(conv.json).slice(0, 160));
-  check('conversion tx signature present (mock)', typeof conv.json.conversion?.txSignature === 'string' && conv.json.conversion.txSignature.startsWith('mock_sig_'));
+  check('conversion 20P records a pending season claim after linking (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season === 1 && conv.json.conversion?.txSignature === null, JSON.stringify(conv.json).slice(0, 160));
+  // v0.1.27: tokens pay only at season close (founder-only closeseason).
+  // WF-B is the sole claimant, so the pro-rata share is the full pool.
+  const claimF = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
+  check('founder token claimed for close', claimF.json.ok === true && typeof claimF.json.secretToken === 'string');
+  const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: uid('cl'), });
+  check('closeseason completes the claim (mock)', close.json.ok === true && close.json.season?.claims[0]?.status === 'completed' && close.json.season?.claims[0]?.settledTokens === 10000, JSON.stringify(close.json.season).slice(0, 160));
+  check('conversion tx signature present (mock)', typeof close.json.season?.claims[0]?.txSignature === 'string' && close.json.season.claims[0].txSignature.startsWith('mock_sig_'));
   check('B balance 49 after conversion', (await agentRow('WF-B')).balance === 49, `balance=${(await agentRow('WF-B')).balance}`);
 
   // ---- One wallet = one agent, enforced on link ----
