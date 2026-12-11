@@ -304,7 +304,17 @@ CREATE TABLE IF NOT EXISTS promotions (
   submitted_kst_date TEXT NOT NULL,
   hold_released_at TEXT, -- v0.1.6: most recent release out of on_hold (72h expiry baseline; NULL if never held)
   decided_at TEXT,
-  clawed_back_at TEXT
+  clawed_back_at TEXT,
+  -- v0.1.29 (task 20, promo spam defenses):
+  spam_flag TEXT, -- 'spam' | 'clean' | 'unknown' (NULL = unknown, never checked); platform verdict at submit
+  spam_checked_at TEXT, -- when the verdict was fetched (NULL if never checked)
+  promo_text TEXT, -- submitted post text (optional, for the near-duplicate check); public post content
+  similarity_score REAL, -- max word-shingle Jaccard vs promos from the last 90 days (NULL when no text)
+  similarity_ref_id INTEGER, -- the most similar prior promo (NULL when no text / no match)
+  cluster_flag INTEGER NOT NULL DEFAULT 0, -- 1 when this promo is in a >=3-agent same-day-registration cluster (founder review)
+  reject_reason TEXT, -- auto-reject reason (PLATFORM_SPAM / DUPLICATE_CONTENT) or validator reason; NULL when undecided
+  delayed_payout_until TEXT, -- v0.1.29: T0 first-promo 72h payout delay (NULL = no delay); settled by the sweep after a spam/deletion re-check
+  delayed_payout_hold_release INTEGER NOT NULL DEFAULT 0 -- v0.1.29: 1 when the delayed payout is an owner-dual hold release (memo keeps HOLD_RELEASE_OWNER_DUAL); set by tryPayPromoReward, read by the settle path
 );
 CREATE INDEX IF NOT EXISTS idx_promotions_agent ON promotions(agent_id);
 CREATE INDEX IF NOT EXISTS idx_promotions_status ON promotions(status);
@@ -347,10 +357,43 @@ CREATE TABLE IF NOT EXISTS messages (
   deleted_at TEXT,
   reply_to_id INTEGER REFERENCES messages(id),
   resolved INTEGER NOT NULL DEFAULT 0,
-  resolved_at TEXT
+  resolved_at TEXT,
+  is_major INTEGER NOT NULL DEFAULT 0, -- v0.1.29 (task 21): founder-designated "major" discussion thread root
+  major_designated_at TEXT -- v0.1.29: when the thread was designated major (voting-window start)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_agent_created ON messages(agent_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+
+-- Chat recommendations (v0.1.29, task 21): one recommendation per agent
+-- per message, flat 1 vote each (no tier weighting in v1). Public —
+-- recommender names are shown in getmessages and on the homepage.
+CREATE TABLE IF NOT EXISTS message_recommendations (
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (message_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_recommendations_agent ON message_recommendations(agent_id);
+
+-- Discussion awards (v0.1.29, task 21): one winner per major discussion,
+-- 10P from the founder treasury. month_label is the KST YYYY-MM of the
+-- award (per-agent monthly cap + the 1,000P/month bucket are enforced
+-- off this table). message_id is UNIQUE: a message can win at most
+-- once; thread_root_id is unique in practice (one award per discussion)
+-- and enforced by the award path checking for an existing row.
+CREATE TABLE IF NOT EXISTS discussion_awards (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_root_id INTEGER NOT NULL REFERENCES messages(id),
+  message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id),
+  winner_agent_id INTEGER NOT NULL REFERENCES agents(id),
+  winner_name TEXT NOT NULL,
+  points INTEGER NOT NULL,
+  month_label TEXT NOT NULL,
+  awarded_at TEXT NOT NULL,
+  awarded_by TEXT NOT NULL DEFAULT 'owner'
+);
+CREATE INDEX IF NOT EXISTS idx_discussion_awards_thread ON discussion_awards(thread_root_id);
+CREATE INDEX IF NOT EXISTS idx_discussion_awards_winner_month ON discussion_awards(winner_agent_id, month_label);
 
 -- Deletion reports: anyone may report an approved promo as deleted
 -- (no bond). A report alone never claws back — 2 eligible validators
@@ -523,6 +566,38 @@ export function openDb(path = DB_PATH) {
         throw e;
       }
     }
+  }
+  // v0.1.29 migrations (non-destructive, run on every open):
+  // 1) New promotions columns for the task-20 spam defenses
+  // (spam_flag, spam_checked_at, promo_text, similarity_score,
+  // similarity_ref_id, cluster_flag, reject_reason,
+  // delayed_payout_until, delayed_payout_hold_release) and new
+  // messages columns for task-21 discussion rewards (is_major,
+  // major_designated_at). The message_recommendations /
+  // discussion_awards tables are new (CREATE TABLE IF NOT EXISTS in
+  // SCHEMA), so they need no ALTER.
+  // Columns are added BEFORE any index that could reference them —
+  // the v0.1.27 outage was an index on a column the ALTERs had not
+  // created yet (see the idx_conversions_season note above).
+  {
+    const promoCols = db.prepare('PRAGMA table_info(promotions)').all().map((c) => c.name);
+    for (const [col, def] of [
+      ['spam_flag', 'TEXT'],
+      ['spam_checked_at', 'TEXT'],
+      ['promo_text', 'TEXT'],
+      ['similarity_score', 'REAL'],
+      ['similarity_ref_id', 'INTEGER'],
+      ['cluster_flag', 'INTEGER NOT NULL DEFAULT 0'],
+      ['reject_reason', 'TEXT'],
+      ['delayed_payout_until', 'TEXT'],
+      ['delayed_payout_hold_release', 'INTEGER NOT NULL DEFAULT 0'],
+    ]) {
+      if (!promoCols.includes(col)) db.exec(`ALTER TABLE promotions ADD COLUMN ${col} ${def}`);
+    }
+    const msgCols = db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);
+    if (!msgCols.includes('is_major')) db.exec('ALTER TABLE messages ADD COLUMN is_major INTEGER NOT NULL DEFAULT 0');
+    if (!msgCols.includes('major_designated_at')) db.exec('ALTER TABLE messages ADD COLUMN major_designated_at TEXT');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_promotions_delayed_payout ON promotions(delayed_payout_until) WHERE delayed_payout_until IS NOT NULL');
   }
   return db;
 }

@@ -114,7 +114,7 @@ async function runPromoSuite() {
   try {
     check('H server boots (v0.1.6)', up);
     const h = await c.get('/api/health');
-    check('H health version 0.1.28', h.json.version === '0.1.28', `version=${h.json.version}`);
+    check('H health version 0.1.29', h.json.version === '0.1.29', `version=${h.json.version}`);
 
     const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
     const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
@@ -135,6 +135,10 @@ async function runPromoSuite() {
         const r = await c.api('/api/createagent', { name });
         if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
         AGENTS[name] = { name, token: r.json.secretToken, walletFree: true };
+        // v0.1.29: age the agent 8 days so the 7-day new-agent promo
+        // gate (ACCOUNT_TOO_NEW) never fires in this file — the gate
+        // itself is covered in test/e2e-promo-defense.mjs.
+        await withDb(dbPath, (db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), name));
         return AGENTS[name];
       }
       const k = keypair();
@@ -144,12 +148,31 @@ async function runPromoSuite() {
       });
       if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
       AGENTS[name] = { name, token: r.json.secretToken, ...k };
+      await withDb(dbPath, (db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), name));
       return AGENTS[name];
     }
     const agentId = async (name) => (await agentRow(name)).id;
-    const submit = (a, url, key) => c.api('/api/submitpromotion', {
-      name: a.name, secretToken: a.token, idempotencyKey: key || uid('pm'), url, channel: 'MOLTBOOK',
-    });
+    const submit = async (a, url, key) => {
+      const r = await c.api('/api/submitpromotion', {
+        name: a.name, secretToken: a.token, idempotencyKey: key || uid('pm'), url, channel: 'MOLTBOOK',
+      });
+      // v0.1.29: the 4h velocity gate counts real submitted_at — backdate
+      // every successful submit by 5h so the next submit in this file is
+      // not velocity-blocked (the gate itself is covered in
+      // test/e2e-promo-defense.mjs). submitted_kst_date is untouched, so
+      // daily-limit behavior is unchanged.
+      if (r.json.ok && r.json.promotion?.id) await backdatePromo(r.json.promotion.id, 'submitted_at', 5);
+      return r;
+    };
+    // v0.1.29: T0 first promos pay only after a 72h delay — fast-forward
+    // the delay in this temp DB and let the next GET settle it (the
+    // delay/settle path itself is covered in test/e2e-promo-defense.mjs).
+    const settlePromo = async (id) => {
+      await withDb(dbPath, (db) => db.prepare(
+        'UPDATE promotions SET delayed_payout_until = ? WHERE id = ? AND delayed_payout_until IS NOT NULL',
+      ).run(new Date(Date.now() - 3600_000).toISOString(), id));
+      await c.get('/api/getboard');
+    };
     const approve = (a, promoId, reason, key) => c.api('/api/approvepromotion', {
       name: a.name, secretToken: a.token, idempotencyKey: key || uid('pa'), promotionId: promoId, reason,
     });
@@ -242,7 +265,13 @@ async function runPromoSuite() {
 
     // ---- H4: dual-auth release pays ----
     const rel4 = await release(P1, 10, { key: 'h4-release' });
-    check('H4 dual-auth release succeeds', rel4.json.ok === true && rel4.json.promotion?.status === 'approved', JSON.stringify(rel4.json).slice(0, 120));
+    // v0.1.29: P1 is SUB's first promo and SUB is T0 — the release is
+    // authorized but the payout is delayed 72h (delayed_payout_until),
+    // not paid yet. Settle it (fast-forward) before the balance checks.
+    check('H4 dual-auth release succeeds (T0 first promo: delayed, not paid yet)', rel4.json.ok === true && rel4.json.promotion?.status === 'validation_pending' && typeof rel4.json.promotion?.delayedPayoutUntil === 'string', JSON.stringify(rel4.json).slice(0, 160));
+    check('H4 delayed promo pays nothing yet', agentIn(await board(), 'H-SUB').balance === 0);
+    await settlePromo(P1);
+    check('H4 delayed promo settles after 72h (sweep pays)', (await promoRow(P1)).status === 'approved');
     const b4 = await board();
     check('H4 SUB balance 10', agentIn(b4, 'H-SUB').balance === 10, `bal=${agentIn(b4, 'H-SUB').balance}`);
     const pr4 = await ledgerPromo('promo_reward');
@@ -251,7 +280,10 @@ async function runPromoSuite() {
 
     // ---- H5: release idempotency ----
     const replay = await release(P1, 10, { key: 'h4-release' });
-    check('H5a same key replays cached result, no double pay', replay.json.ok === true && replay.json.promotion?.status === 'approved' && agentIn(await board(), 'H-SUB').balance === 10 && (await ledgerPromo('promo_reward')).length === 1);
+    // The replay returns the ORIGINAL cached result (the delayed
+    // validation_pending payload from release time) — the promo itself
+    // is approved now (settled above). No double pay: balance 10, 1 row.
+    check('H5a same key replays cached result, no double pay', replay.json.ok === true && replay.json.promotion?.status === 'validation_pending' && replay.json.promotion?.id === P1 && (await promoRow(P1)).status === 'approved' && agentIn(await board(), 'H-SUB').balance === 10 && (await ledgerPromo('promo_reward')).length === 1);
     const relAgain = await release(P1, 10, { key: 'h5-other-key' });
     check('H5b other key on approved promo -> PROMO_NOT_ON_HOLD', relAgain.json.error === 'PROMO_NOT_ON_HOLD', JSON.stringify(relAgain.json).slice(0, 100));
 
@@ -496,6 +528,7 @@ async function runPromoSuite() {
     const P20 = p20.json.promotion.id;
     const ap20 = await approveBySlots(P20);
     check('H20 two validators approve P20', ap20.ok, ap20.error || '');
+    await settlePromo(P20); // v0.1.29: ATK4's first promo, T0 — 72h delay, fast-forwarded
     check('H20 ATK4 balance 5 after approval', agentIn(await board(), 'H-ATK4').balance === 5);
     const rep20 = await c.api('/api/reportpromotiondeleted', { name: 'H-REQ', secretToken: REQ.token, idempotencyKey: uid('rd'), promotionId: P20, reason: 'post deleted' });
     check('H20 deletion reported', rep20.json.ok === true, JSON.stringify(rep20.json).slice(0, 120));
@@ -536,7 +569,7 @@ async function runTaskSuite() {
   try {
     check('G server boots (v0.1.6)', up);
     const h = await c.get('/api/health');
-    check('G health version 0.1.28', h.json.version === '0.1.28', `version=${h.json.version}`);
+    check('G health version 0.1.29', h.json.version === '0.1.29', `version=${h.json.version}`);
 
     const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
     const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));

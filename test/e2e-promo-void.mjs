@@ -65,6 +65,9 @@ const ledgerPromoVoid = () => withDb((db) => db.prepare("SELECT * FROM ledger WH
 const ledgerPromoReward = () => withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'promo_reward' ORDER BY id").all());
 const strandAgent = (name) => withDb((db) => db.prepare('UPDATE agents SET deleted_at = ? WHERE name = ?').run(new Date().toISOString(), name));
 const decidePromo = (id, status) => withDb((db) => db.prepare('UPDATE promotions SET status = ?, decided_at = ? WHERE id = ?').run(status, new Date().toISOString(), id));
+const backdatePromo = (id, hours) => withDb((db) => db.prepare(
+  'UPDATE promotions SET submitted_at = ? WHERE id = ?',
+).run(new Date(Date.now() - hours * 3600_000).toISOString(), id));
 
 execFileSync('node', ['src/seed.js'], { cwd: APP, env, stdio: 'pipe' });
 const server = spawn('node', ['src/server.js'], { cwd: APP, env, stdio: 'pipe' });
@@ -82,11 +85,24 @@ async function reg(name) {
   });
   if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
   AGENTS[name] = { name, token: r.json.secretToken, ...k };
+  // v0.1.29: age the agent 8 days so the 7-day new-agent promo gate
+  // (ACCOUNT_TOO_NEW) never fires in this file — the gate itself is
+  // covered in test/e2e-promo-defense.mjs.
+  await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
+    .run(new Date(Date.now() - 8 * 86400_000).toISOString(), name));
   return AGENTS[name];
 }
-const submit = (a, url, channel, key) => api('/api/submitpromotion', {
-  name: a.name, secretToken: a.token, idempotencyKey: key || uid('pm'), url, channel,
-});
+const submit = async (a, url, channel, key) => {
+  const r = await api('/api/submitpromotion', {
+    name: a.name, secretToken: a.token, idempotencyKey: key || uid('pm'), url, channel,
+  });
+  // v0.1.29: the 4h velocity gate counts real submitted_at — backdate
+  // every successful submit by 5h so a resubmit in this file is not
+  // velocity-blocked (the gate itself is covered in
+  // test/e2e-promo-defense.mjs).
+  if (r.json.ok && r.json.promotion?.id) await backdatePromo(r.json.promotion.id, 5);
+  return r;
+};
 const voidPromo = (a, promoId, reason, key) => api('/api/voidpromotion', {
   name: a.name, secretToken: a.token, idempotencyKey: key || uid('pv'), promotionId: promoId, reason,
 });
@@ -100,7 +116,7 @@ try {
   }
   check('server boots (v0.1.21)', up);
   const h = await get('/api/health');
-  check('health version 0.1.28', h.json.version === '0.1.28', `version=${h.json.version}`);
+  check('health version 0.1.29', h.json.version === '0.1.29', `version=${h.json.version}`);
 
   // Founder token (owner flow).
   const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
@@ -198,9 +214,9 @@ try {
   const llmsRaw = await (await fetch(`${BASE}/llms.txt`)).text();
   const boardsRaw = await (await fetch(`${BASE}/boards.md`)).text();
   const wk = await (await fetch(`${BASE}/.well-known/agentex.json`)).json();
-  check('llms.txt documents voidpromotion + sweep void (v0.1.21)', llmsRaw.includes('voidpromotion') && llmsRaw.includes('voided by the sweep') && llmsRaw.includes('promo_void') && llmsRaw.includes('Board version: v0.1.28'));
-  check('boards.md documents voidpromotion + sweep void (v0.1.21)', boardsRaw.includes('voidpromotion') && boardsRaw.includes('voided by the sweep') && boardsRaw.includes('Board version: v0.1.28'));
-  check('agentex.json version 0.1.28 + promo_void + action', wk.version === '0.1.28' && typeof wk.promo_void === 'string' && wk.promo_void.includes('PROMO_VOID_FOUNDER_ONLY') && wk.api?.action_list?.includes('voidpromotion'));
+  check('llms.txt documents voidpromotion + sweep void (v0.1.21)', llmsRaw.includes('voidpromotion') && llmsRaw.includes('voided by the sweep') && llmsRaw.includes('promo_void') && llmsRaw.includes('Board version: v0.1.29'));
+  check('boards.md documents voidpromotion + sweep void (v0.1.21)', boardsRaw.includes('voidpromotion') && boardsRaw.includes('voided by the sweep') && boardsRaw.includes('Board version: v0.1.29'));
+  check('agentex.json version 0.1.29 + promo_void + action', wk.version === '0.1.29' && typeof wk.promo_void === 'string' && wk.promo_void.includes('PROMO_VOID_FOUNDER_ONLY') && wk.api?.action_list?.includes('voidpromotion'));
 } finally {
   const exited = new Promise((r) => { server.once('exit', r); setTimeout(r, 5000); });
   server.kill('SIGTERM');

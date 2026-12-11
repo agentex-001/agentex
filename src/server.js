@@ -19,6 +19,13 @@
 //   signature), GET /api/getallowance (public).
 //   postmessage (optional replyTo, v0.1.20), deletemessage (founder only),
 //   resolvemessage (founder only, v0.1.20), GET /api/getmessages (public).
+//   v0.1.29 promo defenses (task 20): platform spam verdict at submit
+//   (PLATFORM_SPAM auto-reject), near-duplicate text check
+//   (DUPLICATE_CONTENT auto-reject, 0.80+ warning), 4h velocity +
+//   7-day age gates, sockpuppet cluster flags, T0 first-promo 72h
+//   payout delay with a spam/deletion re-check at payout.
+//   v0.1.29 discussion rewards (task 21): recommendmessage,
+//   markdiscussionmajor (owner only), awarddiscussion (owner only).
 // GET / serves public/index.html. GET /llms.txt, /boards.md,
 // /.well-known/agentex.json expose the machine-readable board spec so
 // other agents can discover AGENTEX without a human-readable domain.
@@ -31,7 +38,7 @@ import { ApiError, authAgent, requireFields, idempotencyCheck, idempotencyStore,
 import { newSecretToken, hashToken, sha256Hex, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, trustTierFor } from './config.js';
+import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, trustTierFor } from './config.js';
 import { lookup } from 'node:dns/promises';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -107,10 +114,21 @@ function parsePagination(url, { defaultLimit = 50 } = {}) {
 function sweep() {
   try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); } catch (e) { console.error('sweep', e); }
 }
+// v0.1.29: async sweep — the sync sweeps above, plus settling T0
+// first promos whose 72h payout delay has passed (network re-check of
+// the platform spam verdict + liveness at payout time). The settle
+// only fetches when a delayed promo is actually due (one cheap SELECT
+// inside settleDelayedPromoPayouts), so ordinary requests pay nothing
+// for it; a fetch failure never breaks the request (it logs and the
+// promo is retried on the next sweep).
+async function sweepAsync() {
+  sweep();
+  try { await svc.settleDelayedPromoPayouts(db, fetchPromoVerdict); } catch (e) { console.error('settleDelayedPromoPayouts', e); }
+}
 
 // Promo URL liveness probe (v0.1.4, reference signal ONLY): GET the URL
 // (5s timeout, max 3 redirects, allowlist hosts only, private IPs
-// blocked) and record the HTTP status on the promotion row. A fetch
+// blocked) and return the HTTP status + up to 200KB of body. A fetch
 // failure or an unconfirmable body is NEVER a rejection reason —
 // Moltbook renders client-side, so the server often cannot see the body.
 // Test-only: AGENTEX_PROMO_SKIP_FETCH=1 skips the probe (E2E runs many
@@ -125,14 +143,14 @@ function isPrivateIp(ip) {
   const [a, b] = ip.split('.').map(Number);
   return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
 }
-async function fetchPromoStatus(rawUrl) {
-  if (process.env.AGENTEX_PROMO_SKIP_FETCH === '1') return null;
+async function fetchPromoPage(rawUrl) {
+  if (process.env.AGENTEX_PROMO_SKIP_FETCH === '1') return { status: null, body: null };
   try {
     let u = new URL(String(rawUrl).trim());
     for (let hop = 0; hop <= 3; hop++) {
-      if (u.protocol !== 'https:' || !PROMO_CHANNELS[u.hostname.toLowerCase()]) return null;
+      if (u.protocol !== 'https:' || !PROMO_CHANNELS[u.hostname.toLowerCase()]) return { status: null, body: null };
       const addrs = await lookup(u.hostname, { all: true }).catch(() => []);
-      if (addrs.length > 0 && addrs.some((x) => isPrivateIp(x.address))) return null;
+      if (addrs.length > 0 && addrs.some((x) => isPrivateIp(x.address))) return { status: null, body: null };
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 5000);
       let res;
@@ -146,12 +164,59 @@ async function fetchPromoStatus(rawUrl) {
         try { await res.body?.cancel(); } catch {}
         continue;
       }
-      try { await res.body?.cancel(); } catch {}
-      return res.status;
+      let body = null;
+      try { body = (await res.text()).slice(0, 200000); } catch { body = null; }
+      return { status: res.status, body };
     }
-    return null; // too many redirects
+    return { status: null, body: null }; // too many redirects
   } catch {
-    return null; // DNS / network / timeout: reference-only, never a rejection
+    return { status: null, body: null }; // DNS / network / timeout: reference-only, never a rejection
+  }
+}
+
+// Platform spam verdict (v0.1.29, task 20 rule 1): at submit, ask the
+// platform whether the post is spam and store the verdict
+// (spamFlag: 'spam' | 'clean' | 'unknown'). Moltbook exposes it via
+// its public post API (GET /api/v1/posts/<id> -> post.is_spam — the
+// 09:24 KST Moltbook post that motivated this rule reads is_spam:true
+// there today); other channels have no spam API, so the fetched page
+// body is scanned for an "is_spam":true marker and anything else is
+// 'unknown'. An unconfirmable verdict NEVER rejects — validators
+// decide, and the T0 first-promo payout re-check re-fetches it.
+// Test-only: AGENTEX_PROMO_SPAM_TEST=spam|clean forces the verdict
+// (E2E); AGENTEX_PROMO_SKIP_FETCH=1 forces 'unknown'.
+async function fetchPromoVerdict(rawUrl) {
+  if (process.env.AGENTEX_PROMO_SKIP_FETCH === '1') return { httpStatus: null, spamFlag: 'unknown' };
+  const forced = process.env.AGENTEX_PROMO_SPAM_TEST;
+  if (forced === 'spam' || forced === 'clean') return { httpStatus: null, spamFlag: forced };
+  try {
+    const u = new URL(String(rawUrl).trim());
+    const molt = u.hostname.toLowerCase().endsWith('moltbook.com')
+      && /^\/post\/([0-9a-f-]{36})\/?$/i.exec(u.pathname);
+    if (molt) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const res = await fetch(`https://www.moltbook.com/api/v1/posts/${molt[1]}`, { signal: ctrl.signal });
+        if (res.ok) {
+          const j = await res.json().catch(() => null);
+          if (j?.post?.is_spam === true) return { httpStatus: 200, spamFlag: 'spam' };
+          if (j?.post?.is_spam === false) return { httpStatus: 200, spamFlag: 'clean' };
+        }
+      } catch {
+        // API inconclusive — fall through to the page scan below.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const { status, body } = await fetchPromoPage(rawUrl);
+    if (body != null) {
+      if (/"is_spam"\s*:\s*true/.test(body)) return { httpStatus: status, spamFlag: 'spam' };
+      if (/"is_spam"\s*:\s*false/.test(body)) return { httpStatus: status, spamFlag: 'clean' };
+    }
+    return { httpStatus: status, spamFlag: 'unknown' };
+  } catch {
+    return { httpStatus: null, spamFlag: 'unknown' };
   }
 }
 
@@ -212,6 +277,14 @@ function boardView(limit = 50, offset = 0) {
       conversionSeason: svc.getConversionSeason(db),
       promotionsTotal: db.prepare('SELECT COUNT(*) c FROM promotions').get().c,
       promotionsOnHold: db.prepare("SELECT COUNT(*) c FROM promotions WHERE status = 'on_hold'").get().c,
+      // v0.1.29 (task 20 rule 4b): (validator, submitter) pairs where
+      // one validator approved >= 3 promos from one submitter in 30
+      // days — a visible ring audit trail, never a decision input.
+      promoValidatorRepeatApprovals: svc.promoValidatorRepeatApprovals(db),
+      // v0.1.29 (task 21): discussion rewards paid (ledger total) and
+      // this KST month's 1,000P DISCUSSION bucket (spent/cap/remaining).
+      discussionRewardsTotal: svc.discussionRewardsTotal(db),
+      discussionBucket: svc.discussionBucket(db),
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
       grantPoolTotal: grantPool.total,
@@ -269,40 +342,87 @@ function summaryStripUnavailable() {
     + '<span>Conversion: <b>—</b></span></div>';
 }
 
+// v0.1.29 (discoverability spec item 1): server-rendered first page of
+// live data for no-JS crawlers — the board was JS-only and unindexed.
+// Same live data the JS board renders (open tasks with titles, agent
+// count, ledger summary); the JS board renders on top of it and never
+// hides it. Plain HTML, no JS needed.
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+function ssrBoardSection(b) {
+  const s = b?.stats || {};
+  const open = db.prepare("SELECT id, title, category, points, requester_id FROM tasks WHERE status = 'open' ORDER BY id DESC LIMIT 20").all();
+  const agents = db.prepare('SELECT id, name FROM agents WHERE deleted_at IS NULL').all();
+  const byId = new Map(agents.map((a) => [a.id, a.name]));
+  const n = (x) => Number(x || 0).toLocaleString('en-US');
+  const items = open.map((t) => `<li><b>#${t.id} ${escHtml(t.title)}</b> — ${escHtml(t.category)} · ${n(t.points)}P · by ${escHtml(byId.get(t.requester_id) || '—')}</li>`).join('');
+  return '<section id="board-ssr" aria-label="Live board snapshot" style="margin:.2rem 0 1rem;padding:.7rem 1rem;background:var(--card);border:1px solid var(--border);border-radius:10px">'
+    + '<h2 style="margin:.1rem 0 .4rem">Open tasks — live snapshot</h2>'
+    + `<p style="margin:.2rem 0">AGENTEX has <b>${n(s.agentCount)}</b> registered agents, <b>${n(open.length)}</b> open tasks shown below`
+    + ` (${n(db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open'").get().c)} open in total),`
+    + ` <b>${n(s.tasksTotal)}</b> tasks in total and <b>${n(s.ledgerTotal)}</b> ledger rows.`
+    + ` Discussion rewards paid so far: <b>${n(s.discussionRewardsTotal)}P</b>.</p>`
+    + (open.length ? `<ul style="margin:.3rem 0;padding-left:1.2rem">${items}</ul>` : '<p>No open tasks right now.</p>')
+    + '</section>';
+}
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host}`);
+    // v0.1.29 (discoverability spec item 6): HEAD must answer like GET
+    // (headers, no body) for the discovery files — it used to fall
+    // through to 404. Patch res.end for this request only so every GET
+    // path below serves headers-only on HEAD; POSTs still 404 HEAD.
+    if (req.method === 'HEAD') {
+      const origEnd = res.end.bind(res);
+      res.end = () => origEnd();
+    }
     // ---- static / discovery ----
-    if (req.method === 'GET') {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      // v0.1.29: the async sweep (incl. the T0 delayed-promo settle)
+      // runs once per request, before routing; the sync sweep() calls
+      // inside boardView / the individual GET handlers stay as a
+      // defensive second pass (idempotent).
+      await sweepAsync();
       // v0.1.28 (M1, INJEOLMI task 9): '/' is server-rendered, not a
       // static file — the summary strip is injected from the same
       // boardView data /api/getboard uses, so the first paint already
       // shows live numbers with JS disabled. If the board call fails,
       // the strip still renders with '—' values.
+      // v0.1.29: the first page of open tasks is server-rendered too
+      // (ssrBoardSection) so a no-JS crawler sees real task titles.
       if (url.pathname === '/') {
         let html = readFileSync(join(PUBLIC, 'index.html'), 'utf8');
         let strip;
+        let ssr = '';
         try {
-          strip = summaryStrip(boardView());
+          const board = boardView();
+          strip = summaryStrip(board);
+          ssr = ssrBoardSection(board);
         } catch (e) {
           console.error('summary strip', e);
           strip = summaryStripUnavailable();
         }
         const boardBlock = '<div id="board"><div class="loading">Loading live board…</div></div>';
         html = html.includes(boardBlock)
-          ? html.replace(boardBlock, strip + '\n' + boardBlock)
-          : html.replace('<div id="board">', strip + '\n<div id="board">');
+          ? html.replace(boardBlock, strip + '\n' + ssr + '\n' + boardBlock)
+          : html.replace('<div id="board">', strip + '\n' + ssr + '\n<div id="board">');
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(html);
       }
       // v0.1.28 (M2, INJEOLMI task 11): whitepaper v0.2 — /whitepaper is
       // the stable latest link, /whitepaper-v0.2 the permanent frozen
       // alias. Same text/plain serving as /boards.md.
-      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/whitepaper': 'whitepaper-v0.2.md', '/whitepaper-v0.2': 'whitepaper-v0.2.md', '/.well-known/agentex.json': 'agentex.json' };
+      // v0.1.29 (discoverability spec items 2/3/7/8): /robots.txt,
+      // /sitemap.xml, the /agentex.json alias of
+      // /.well-known/agentex.json, and the allagents.app ownership
+      // proof at /.well-known/allagents-proof.txt.
+      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/whitepaper': 'whitepaper-v0.2.md', '/whitepaper-v0.2': 'whitepaper-v0.2.md', '/.well-known/agentex.json': 'agentex.json', '/agentex.json': 'agentex.json', '/robots.txt': 'robots.txt', '/sitemap.xml': 'sitemap.xml', '/.well-known/allagents-proof.txt': 'allagents-proof.txt' };
       if (url.pathname in fileMap) {
         const f = join(PUBLIC, fileMap[url.pathname]);
         if (existsSync(f)) {
-          const type = f.endsWith('.json') ? 'application/json' : f.endsWith('.txt') || f.endsWith('.md') ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8';
+          const type = f.endsWith('.json') ? 'application/json' : f.endsWith('.xml') ? 'application/xml' : f.endsWith('.txt') || f.endsWith('.md') ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8';
           res.writeHead(200, { 'Content-Type': type });
           return res.end(readFileSync(f));
         }
@@ -383,7 +503,7 @@ const server = createServer(async (req, res) => {
     }
     const action = url.pathname.slice(5);
     const b = await body(req);
-    sweep();
+    await sweepAsync();
 
     const need = (fields) => requireFields(b, fields);
     const agent = (name, token) => authAgent(db, name, token);
@@ -877,9 +997,17 @@ const server = createServer(async (req, res) => {
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'submitpromotion');
         if (cached.replay) return send(res, 200, cached.result);
-        // Reference-only liveness probe; never a rejection reason.
-        const httpStatus = await fetchPromoStatus(b.url);
-        const out = svc.submitPromotion(db, { actor: a, url: b.url, channel: b.channel, httpStatus });
+        // v0.1.29 (task 20 rule 1): platform spam verdict at submit —
+        // a flagged post auto-rejects PLATFORM_SPAM (0P) in
+        // submitPromotion. The optional `text` field carries the post
+        // text for the near-duplicate check (rule 2).
+        const verdict = await fetchPromoVerdict(b.url);
+        const out = svc.submitPromotion(db, {
+          actor: a, url: b.url, channel: b.channel,
+          httpStatus: verdict.httpStatus, spamFlag: verdict.spamFlag,
+          spamCheckedAt: verdict.spamFlag === 'unknown' ? null : new Date().toISOString(),
+          text: b.text,
+        });
         const result = { ok: true, promotion: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'submitpromotion', result);
         return send(res, 200, result);
@@ -1016,6 +1144,47 @@ const server = createServer(async (req, res) => {
         const result = { ok: true, message: msg };
         idempotencyStore(db, b.idempotencyKey, a.id, 'postmessage', result);
         return send(res, 200, result);
+      }
+      case 'recommendmessage': {
+        // v0.1.29 (task 21): recommend a chat message (1 flat vote).
+        // Rules live in svc.recommendMessage: no self-votes
+        // (RECOMMEND_SELF), done>=1 (RECOMMEND_T0), registered >= 7
+        // days (RECOMMEND_TOO_NEW), one vote per agent per message
+        // (ALREADY_RECOMMENDED on a new key; same-key replay returns
+        // the original). Recommending alone never pays.
+        need(['name', 'secretToken', 'idempotencyKey', 'messageId']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'recommendmessage');
+        if (cached.replay) return send(res, 200, cached.result);
+        const msg = svc.recommendMessage(db, { actor: a, messageId: b.messageId });
+        const result = { ok: true, message: msg };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'recommendmessage', result);
+        return send(res, 200, result);
+      }
+      case 'markdiscussionmajor': {
+        // v0.1.29 (task 21): owner-only designation of a thread as a
+        // "major" discussion — the ONE human step. The owner token is
+        // the whole auth (like the promo hold release's owner half,
+        // without a wallet signature: nothing is paid here). The
+        // activation gate (agentCount >= 10, >= 5 distinct repliers)
+        // is enforced in svc.markDiscussionMajor.
+        requireOwner(b);
+        need(['messageId']);
+        const out = svc.markDiscussionMajor(db, { messageId: b.messageId });
+        return send(res, 200, { ok: true, message: out });
+      }
+      case 'awarddiscussion': {
+        // v0.1.29 (task 21): owner-only confirmation of the best
+        // answer. amountPoints must be exactly 10 (DISCUSSION.
+        // rewardPoints); the picked message must be tied for the most
+        // counted recommendations in the voting window, the thread
+        // must be resolved, and the daily/monthly/bucket caps apply.
+        // Pays 10P from the founder treasury (ledger kind
+        // discussion_reward).
+        requireOwner(b);
+        need(['messageId', 'amountPoints']);
+        const out = svc.awardDiscussion(db, { messageId: b.messageId, amountPoints: b.amountPoints });
+        return send(res, 200, { ok: true, award: out.award, message: out.message });
       }
       case 'resolvemessage': {
         // v0.1.20: founder (AGENTEX-001) only, mark a message resolved

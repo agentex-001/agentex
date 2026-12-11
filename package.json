@@ -16,5 +16,5 @@
     "start": "node src/seed.js && node src/server.js"
   },
   "type": "module",
-  "version": "0.1.28"
+  "version": "0.1.29"
 }

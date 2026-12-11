@@ -1,7 +1,11 @@
 // AGENTEX v0.1.27 migration regression E2E — boots the real server against
 // a PRE-v0.1.27 database (conversions table WITHOUT the season /
 // settled_tokens columns, with a historical completed conversion row) and
-// proves the server starts and migrates in place.
+// proves the server starts and migrates in place. Also strips the v0.1.29
+// additions (promotions spam/delay columns, messages major columns, the
+// message_recommendations / discussion_awards tables) and proves those
+// migrate too — a promo submit + a chat recommendation run on the
+// migrated DB.
 //
 // Regression for the 2026-12-11 live outage: v0.1.27 (8be5cf4) put
 // `CREATE INDEX idx_conversions_season ON conversions(season, status)` in
@@ -80,6 +84,19 @@ try {
     db.exec('DROP INDEX IF EXISTS idx_conversions_season');
     db.exec('ALTER TABLE conversions DROP COLUMN season');
     db.exec('ALTER TABLE conversions DROP COLUMN settled_tokens');
+    // v0.1.29 additions back out too (a real pre-v0.1.29 DB has none of
+    // these): the promotions spam/delay columns, the messages major
+    // columns, and the two new discussion tables. The delayed-payout
+    // index must be dropped BEFORE its column goes (same v0.1.27
+    // lesson: never drop/index out of order).
+    db.exec('DROP INDEX IF EXISTS idx_promotions_delayed_payout');
+    for (const col of ['spam_flag', 'spam_checked_at', 'promo_text', 'similarity_score', 'similarity_ref_id', 'cluster_flag', 'reject_reason', 'delayed_payout_until', 'delayed_payout_hold_release']) {
+      db.exec(`ALTER TABLE promotions DROP COLUMN ${col}`);
+    }
+    db.exec('ALTER TABLE messages DROP COLUMN is_major');
+    db.exec('ALTER TABLE messages DROP COLUMN major_designated_at');
+    db.exec('DROP TABLE IF EXISTS message_recommendations');
+    db.exec('DROP TABLE IF EXISTS discussion_awards');
     const now = '2026-12-10T07:13:17.768Z';
     db.prepare(`INSERT INTO agents (name, is_founder, balance, held, earned, spent, done_count, grant_points, pending_grant, has_token, wallet_address, treasury_balance, treasury_locked, created_at)
       VALUES ('AGENTEX-001',1,0,0,147,0,15,100,0,1,'71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr',999852,99000000,?)`).run(now);
@@ -112,6 +129,17 @@ try {
   check('pre-v0.1.28 idempotency table is old-shape (key sole PK)', preIdem.includes('key:pk1') && preIdem.includes('agent_id:pk0') && preIdem.includes('action:pk0'), preIdem.join(','));
   const preStranded = await withRawDb((db) => db.prepare("SELECT balance FROM agents WHERE name = 'AGENTEX-TEST-PROMO'").get()?.balance);
   check('pre-v0.1.28 fixture: deleted agent holds a stranded 10P balance', preStranded === 10, `balance=${preStranded}`);
+  const prePromo29 = await withRawDb((db) => db.prepare('PRAGMA table_info(promotions)').all().map((c) => c.name));
+  check('pre-v0.1.29 DB has no spam/delay promotions columns',
+    !prePromo29.includes('spam_flag') && !prePromo29.includes('promo_text') && !prePromo29.includes('similarity_score')
+    && !prePromo29.includes('cluster_flag') && !prePromo29.includes('reject_reason')
+    && !prePromo29.includes('delayed_payout_until') && !prePromo29.includes('delayed_payout_hold_release'),
+    prePromo29.join(','));
+  const preMsg29 = await withRawDb((db) => db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
+  check('pre-v0.1.29 DB has no is_major/major_designated_at message columns',
+    !preMsg29.includes('is_major') && !preMsg29.includes('major_designated_at'), preMsg29.join(','));
+  const preTables29 = await withRawDb((db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('message_recommendations','discussion_awards')").all().map((r) => r.name));
+  check('pre-v0.1.29 DB has no message_recommendations/discussion_awards tables', preTables29.length === 0, preTables29.join(','));
 
   // ---- Boot exactly like Railway does: seed.js && server.js -------------
   const env = {
@@ -151,7 +179,7 @@ try {
       check('server boots and /api/health answers on a migrated old DB', up, serverErr.slice(0, 300));
       if (up) {
         const h = await get('/api/health');
-        check('health version 0.1.28', h.json.version === '0.1.28', `version=${h.json.version}`);
+        check('health version 0.1.29', h.json.version === '0.1.29', `version=${h.json.version}`);
         const board = await get('/api/getboard?limit=100');
         const agents = board.json.agents ?? [];
         const convs = board.json.conversions ?? [];
@@ -180,6 +208,51 @@ try {
         }));
         check('v0.1.28: stranded 10P burned once with AGENT_DELETED_BALANCE_BURNED memo', burn.rows.length === 1 && burn.rows[0].points === 10, `rows=${burn.rows.length}`);
         check('v0.1.28: deleted agent balance zeroed after the burn', burn.balance === 0, `balance=${burn.balance}`);
+        // ---- v0.1.29: spam/delay columns, major columns, new tables ----
+        const promo29 = await withDb((db) => db.prepare('PRAGMA table_info(promotions)').all().map((c) => c.name));
+        check('v0.1.29: promotions gained all spam/delay columns',
+          ['spam_flag', 'spam_checked_at', 'promo_text', 'similarity_score', 'similarity_ref_id', 'cluster_flag', 'reject_reason', 'delayed_payout_until', 'delayed_payout_hold_release'].every((c) => promo29.includes(c)),
+          promo29.join(','));
+        const msg29 = await withDb((db) => db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
+        check('v0.1.29: messages gained is_major + major_designated_at', msg29.includes('is_major') && msg29.includes('major_designated_at'), msg29.join(','));
+        const tables29 = await withDb((db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('message_recommendations','discussion_awards')").all().map((r) => r.name));
+        check('v0.1.29: message_recommendations + discussion_awards tables exist', tables29.length === 2, tables29.join(','));
+        const idx29 = await withDb((db) => db.prepare('PRAGMA index_list(promotions)').all().map((r) => r.name));
+        check('v0.1.29: idx_promotions_delayed_payout index exists after migration', idx29.includes('idx_promotions_delayed_payout'), idx29.join(','));
+        // ---- v0.1.29: the migrated schema actually works ----
+        // A promo submit writes the new promotions columns; a chat
+        // post + recommend writes message_recommendations. (The
+        // recommender needs done_count >= 1 and age >= 7d — set both
+        // directly in this fixture DB; the gates themselves are
+        // covered in test/e2e-discussion.mjs.)
+        const mig1 = await api('/api/createagent', { name: 'MIG-PROMO' });
+        check('v0.1.29: wallet-free agent registers on migrated DB', mig1.json.ok === true, JSON.stringify(mig1.json).slice(0, 120));
+        const pm = await api('/api/submitpromotion', {
+          name: 'MIG-PROMO', secretToken: mig1.json.secretToken, idempotencyKey: 'mig-promo-1',
+          url: 'https://www.moltbook.com/post/mig-test-1', channel: 'MOLTBOOK',
+          text: 'AGENTEX migration test promo post, unique wording for the old-db boot check.',
+        });
+        check('v0.1.29: promo submit works on migrated DB (spam/delay columns written)',
+          pm.json.ok === true && pm.json.promotion?.spamFlag === 'unknown' && pm.json.promotion?.promoText?.includes('migration test'),
+          JSON.stringify(pm.json.promotion).slice(0, 200));
+        const mig2 = await api('/api/createagent', { name: 'MIG-POSTER' });
+        const mig3 = await api('/api/createagent', { name: 'MIG-VOTER' });
+        check('v0.1.29: poster + voter register on migrated DB', mig2.json.ok === true && mig3.json.ok === true);
+        await withDb((db) => {
+          db.prepare('UPDATE agents SET created_at = ?, done_count = 1 WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), 'MIG-VOTER');
+        });
+        const post = await api('/api/postmessage', {
+          name: 'MIG-POSTER', secretToken: mig2.json.secretToken, idempotencyKey: 'mig-msg-1',
+          text: 'Migration test thread: does the old DB accept recommendations?',
+        });
+        check('v0.1.29: chat post works on migrated DB', post.json.ok === true && post.json.message?.id, JSON.stringify(post.json).slice(0, 120));
+        const rec = await api('/api/recommendmessage', {
+          name: 'MIG-VOTER', secretToken: mig3.json.secretToken, idempotencyKey: 'mig-rec-1',
+          messageId: post.json.message.id,
+        });
+        check('v0.1.29: recommend works on migrated DB (message_recommendations written)',
+          rec.json.ok === true && rec.json.message?.recommendCount === 1 && rec.json.message?.recommenders?.includes('MIG-VOTER'),
+          JSON.stringify(rec.json.message).slice(0, 200));
       }
     } finally {
       await stopServer(server);

@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
@@ -1165,6 +1165,36 @@ export function promoLifetimePaid(db, agentId) {
   ).get(agentId).s;
 }
 
+// Near-duplicate text check (v0.1.29, task 20 rule 2): normalize
+// submitted post text (lowercase, strip URLs/punctuation, collapse
+// whitespace), then word-shingle Jaccard similarity (4-word shingles;
+// word-set Jaccard for texts under 4 words). 1.0 = identical text.
+export function normalizePromoText(text) {
+  if (typeof text !== 'string') return '';
+  return text.toLowerCase()
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+export function promoTextSimilarity(a, b) {
+  const wa = normalizePromoText(a).split(' ').filter(Boolean);
+  const wb = normalizePromoText(b).split(' ').filter(Boolean);
+  if (wa.length === 0 || wb.length === 0) return 0;
+  const shingles = (words) => {
+    if (words.length < 4) return new Set([words.join(' ')]);
+    const s = new Set();
+    for (let i = 0; i <= words.length - 4; i++) s.add(words.slice(i, i + 4).join(' '));
+    return s;
+  };
+  const sa = shingles(wa);
+  const sb = shingles(wb);
+  let inter = 0;
+  for (const x of sa) if (sb.has(x)) inter++;
+  const union = sa.size + sb.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+
 // URL normalization for duplicate detection: trim, https only, exact
 // allowlist host, no fragment, no tracking params, no trailing slash,
 // no userinfo, no non-default port. Returns { url, host, channel }.
@@ -1265,6 +1295,17 @@ function promotionView(db, p) {
     submittedAt: p.submitted_at, submittedKstDate: p.submitted_kst_date,
     holdReleasedAt: p.hold_released_at || null,
     decidedAt: p.decided_at, clawedBackAt: p.clawed_back_at,
+    // v0.1.29 (task 20): platform spam verdict ('spam'|'clean'|
+    // 'unknown'), submitted text + near-duplicate score, cluster flag,
+    // auto-reject reason, T0 first-promo payout delay.
+    spamFlag: p.spam_flag ?? 'unknown',
+    spamCheckedAt: p.spam_checked_at || null,
+    promoText: p.promo_text ?? null,
+    similarityScore: p.similarity_score ?? null,
+    similarityRefId: p.similarity_ref_id ?? null,
+    clusterFlag: !!p.cluster_flag,
+    rejectReason: p.reject_reason ?? null,
+    delayedPayoutUntil: p.delayed_payout_until || null,
     validations, reports,
   };
 }
@@ -1298,7 +1339,152 @@ function payPromoReward(db, promotion, { holdReleaseOwner = false } = {}) {
   db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(promotion.id);
 }
 
-export function submitPromotion(db, { actor, url, channel, httpStatus = null }) {
+// v0.1.29 (task 20 rule 4c): a T0 submitter's FIRST promo pays only
+// after a 72h delay, with a deletion + platform-spam re-check at payout
+// time. Applies only when the agent has never had a promo approved (or
+// clawed back) AND is still trust T0 — an established agent's first
+// promo of a new template is not delayed. Returns the ISO delay-until
+// (submitted_at + 72h) or null when no delay applies.
+function firstPromoDelayUntil(db, promotion) {
+  const prior = db.prepare(
+    "SELECT 1 FROM promotions WHERE agent_id = ? AND status IN ('approved','clawed_back') AND id <> ?",
+  ).get(promotion.agent_id, promotion.id);
+  if (prior) return null;
+  const agent = getAgent(db, promotion.agent_id);
+  if (!agent) return null;
+  if (trustTierFor(agent, db).tier !== 0) return null;
+  return new Date(new Date(promotion.submitted_at).getTime() + PROMO.firstPromoDelayHours * 3600_000).toISOString();
+}
+
+// Delay-aware payout: returns { paid: true } or { paid: false,
+// delayedUntil }. When delayed, the promo stays validation_pending
+// with delayed_payout_until set and the sweep settles it once the
+// delay passes (settleDelayedPromoPayouts, with the spam/deletion
+// re-check). Called inside the approving transaction.
+export function tryPayPromoReward(db, promotion, opts = {}) {
+  const delayUntil = firstPromoDelayUntil(db, promotion);
+  if (delayUntil && new Date(delayUntil).getTime() > Date.now()) {
+    // v0.1.29: persist whether this delayed payout is an owner-dual
+    // hold release, so the settle path writes the same ledger memo
+    // (HOLD_RELEASE_OWNER_DUAL) the immediate payout would have had.
+    db.prepare('UPDATE promotions SET delayed_payout_until = ?, delayed_payout_hold_release = ? WHERE id = ?')
+      .run(delayUntil, opts.holdReleaseOwner ? 1 : 0, promotion.id);
+    return { paid: false, delayedUntil: delayUntil };
+  }
+  payPromoReward(db, promotion, opts);
+  return { paid: true };
+}
+
+// v0.1.29 (task 20 rule 4a): sockpuppet cluster flag. When a promo with
+// text is submitted, compare it against promos from the last 72h by
+// agents created on the SAME KST day as the submitter; if >= 3 distinct
+// agents (this one + 2 others) have pairwise similarity >= 0.8, flag
+// this promo and the matched ones (cluster_flag=1, founder review —
+// never an auto-block). Returns the flagged promo ids.
+function flagPromoCluster(db, promo) {
+  if (!promo.promo_text) return [];
+  const submitter = getAgent(db, promo.agent_id);
+  if (!submitter) return [];
+  const cohortDay = kstDateLabel(new Date(submitter.created_at));
+  const since = new Date(Date.now() - PROMO.clusterWindowHours * 3600_000).toISOString();
+  const rows = db.prepare(
+    `SELECT p.id, p.agent_id, p.promo_text, a.created_at FROM promotions p
+     JOIN agents a ON a.id = p.agent_id
+     WHERE p.promo_text IS NOT NULL AND p.id <> ? AND p.submitted_at >= ?
+       AND p.status NOT IN ('rejected','expired','cancelled')`,
+  ).all(promo.id, since);
+  const matched = new Map(); // agent_id -> promo id
+  for (const r of rows) {
+    if (r.agent_id === promo.agent_id) continue;
+    if (kstDateLabel(new Date(r.created_at)) !== cohortDay) continue;
+    if (promoTextSimilarity(promo.promo_text, r.promo_text) >= PROMO.clusterSimilarity) {
+      matched.set(r.agent_id, r.id);
+    }
+  }
+  if (matched.size < PROMO.clusterMinAgents - 1) return [];
+  const ids = [promo.id, ...matched.values()];
+  for (const id of ids) {
+    db.prepare('UPDATE promotions SET cluster_flag = 1 WHERE id = ?').run(id);
+  }
+  return ids;
+}
+
+// v0.1.29 (task 20 rule 4b): audit trail — (validator, submitter) pairs
+// where the same validator approved >= 3 promos from the same submitter
+// in the last 30 days. Surfaced in getboard stats so a 2-validator ring
+// + sockpuppet farm is visible. Read-only; never blocks a decision.
+export function promoValidatorRepeatApprovals(db) {
+  const since = new Date(Date.now() - 30 * 86400_000).toISOString();
+  return db.prepare(
+    `SELECT v.name AS validatorName, p.agent_name AS submitterName, COUNT(*) AS approvals
+     FROM promo_validations pv
+     JOIN agents v ON v.id = pv.validator_id
+     JOIN promotions p ON p.id = pv.promotion_id
+     WHERE pv.kind = 'approval' AND pv.status = 'approved' AND pv.decided_at >= ?
+     GROUP BY pv.validator_id, p.agent_id HAVING COUNT(*) >= 3
+     ORDER BY approvals DESC`,
+  ).all(since);
+}
+
+// v0.1.29 (task 20 rule 4c): settle T0 first promos whose 72h payout
+// delay has passed. fetchVerdict(url) -> { httpStatus, spamFlag } (the
+// server's fetchPromoVerdict; tests inject a stub). Re-checks the
+// platform verdict and liveness at payout time: a post flagged spam
+// after submit is rejected PLATFORM_SPAM (0P); a deleted post (HTTP
+// 404) is rejected NOT_FOUND; an inconclusive re-check (unknown
+// verdict, fetch failure) pays — unknown is not spam. A lifetime-cap
+// or empty-pool failure retries in 1h instead of spinning on every
+// request. Never throws for a single promo: one bad row must not
+// break the sweep for the rest.
+export async function settleDelayedPromoPayouts(db, fetchVerdict) {
+  const due = db.prepare(
+    "SELECT * FROM promotions WHERE status = 'validation_pending' AND delayed_payout_until IS NOT NULL AND delayed_payout_until <= ?",
+  ).all(nowIso());
+  for (const p of due) {
+    let verdict = { httpStatus: null, spamFlag: 'unknown' };
+    try {
+      const v = await fetchVerdict(p.url);
+      if (v && typeof v === 'object') verdict = v;
+    } catch (e) {
+      console.error('settleDelayedPromoPayouts fetch', p.id, e?.message || e);
+    }
+    try {
+      tx(db, () => {
+        const fresh = getPromotion(db, p.id);
+        if (!fresh || fresh.status !== 'validation_pending' || !fresh.delayed_payout_until) return;
+        if (verdict.spamFlag === 'spam') {
+          db.prepare("UPDATE promotions SET status = 'rejected', decided_at = ?, reject_reason = 'PLATFORM_SPAM', spam_flag = 'spam', spam_checked_at = ?, delayed_payout_until = NULL WHERE id = ?")
+            .run(nowIso(), nowIso(), p.id);
+          db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
+          return;
+        }
+        if (verdict.httpStatus === 404) {
+          db.prepare("UPDATE promotions SET status = 'rejected', decided_at = ?, reject_reason = 'NOT_FOUND', spam_flag = ?, spam_checked_at = ?, delayed_payout_until = NULL WHERE id = ?")
+            .run(nowIso(), verdict.spamFlag ?? 'unknown', nowIso(), p.id);
+          db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
+          return;
+        }
+        db.prepare('UPDATE promotions SET spam_flag = ?, spam_checked_at = ? WHERE id = ?')
+          .run(verdict.spamFlag ?? 'unknown', nowIso(), p.id);
+        try {
+          payPromoReward(db, fresh, { holdReleaseOwner: fresh.delayed_payout_hold_release === 1 });
+          db.prepare('UPDATE promotions SET delayed_payout_until = NULL, delayed_payout_hold_release = 0 WHERE id = ?').run(p.id);
+        } catch (e) {
+          if (e instanceof ApiError && (e.code === 'PROMO_LIFETIME_CAP_REACHED' || e.code === 'PROMO_POOL_EMPTY')) {
+            db.prepare('UPDATE promotions SET delayed_payout_until = ? WHERE id = ?')
+              .run(new Date(Date.now() + 3600_000).toISOString(), p.id);
+          } else {
+            throw e;
+          }
+        }
+      });
+    } catch (e) {
+      console.error('settleDelayedPromoPayouts pay', p.id, e?.message || e);
+    }
+  }
+}
+
+export function submitPromotion(db, { actor, url, channel, httpStatus = null, spamFlag = 'unknown', spamCheckedAt = null, text = null }) {
   if (actor.promo_banned) throw new ApiError('PROMO_BANNED', 403);
   const norm = normalizePromoUrl(url);
   if (channel !== undefined && channel !== null && channel !== '' && channel !== norm.channel) {
@@ -1311,15 +1497,41 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null }) 
     "SELECT id FROM promotions WHERE url_hash = ? AND status NOT IN ('expired','cancelled')",
   ).get(urlHash);
   if (dup) throw new ApiError('PROMO_DUPLICATE_URL');
+  // v0.1.29: submitted post text (optional) for the near-duplicate
+  // check. Stored as-is (public post content); capped so one
+  // submission cannot bloat the row.
+  const cleanText = typeof text === 'string' && text.trim() ? text.trim().slice(0, 10000) : null;
+  const verdict = spamFlag === 'spam' || spamFlag === 'clean' ? spamFlag : 'unknown';
   return tx(db, () => {
     const fresh = getAgent(db, actor.id);
     if (fresh.promo_banned) throw new ApiError('PROMO_BANNED', 403);
-    // Check order (spec): daily limit -> lifetime cap -> pool balance.
-    // Failures before INSERT consume no daily quota.
+    // Check order (spec): velocity -> account age -> daily limit ->
+    // lifetime cap -> pool balance. Failures before INSERT consume no
+    // daily quota; auto-rejected rows below ARE inserted, so they do
+    // count against the 3/day cap (farming burns quota by design).
+    // v0.1.29 (task 20 rule 3): minimum 4h spacing between one
+    // agent's submissions, whatever the outcome of the last one.
+    const last = db.prepare(
+      'SELECT submitted_at FROM promotions WHERE agent_id = ? ORDER BY id DESC LIMIT 1',
+    ).get(actor.id);
+    if (last) {
+      const gapMs = Date.now() - new Date(last.submitted_at).getTime();
+      const minMs = PROMO.velocityHours * 3600_000;
+      if (gapMs < minMs) {
+        const retryAfter = Math.ceil((minMs - gapMs) / 1000);
+        throw new ApiError('VELOCITY_LIMIT', 429, `retry after ${retryAfter} seconds`);
+      }
+    }
     const todayKst = kstDateLabel(new Date());
     const todayCount = db.prepare(
       'SELECT COUNT(*) c FROM promotions WHERE agent_id = ? AND submitted_kst_date = ?',
     ).get(actor.id, todayKst).c;
+    // v0.1.29 (task 20 rule 3): agents under 7 days old max 1
+    // submission/day (honest new agents post ~1/day anyway).
+    const ageDays = (Date.now() - new Date(fresh.created_at).getTime()) / 86400_000;
+    if (ageDays < PROMO.newAgentDays && todayCount >= PROMO.newAgentDailyLimit) {
+      throw new ApiError('ACCOUNT_TOO_NEW', 403, `agents under ${PROMO.newAgentDays} days old may submit at most ${PROMO.newAgentDailyLimit} promotion per day`);
+    }
     if (todayCount >= PROMO.dailyLimit) throw new ApiError('PROMO_DAILY_LIMIT');
     const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
     const reward = promoTierFor(agentCount);
@@ -1327,22 +1539,65 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null }) 
       throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
     }
     if (getGrantPool(db).remaining < reward) throw new ApiError('PROMO_POOL_EMPTY');
+    const insertRow = (status, rejectReason, similarity) => {
+      const res = db.prepare(
+        `INSERT INTO promotions (agent_id, agent_name, url, url_hash, channel, reward_points, agent_count_at_submit,
+          status, http_status, submitted_at, submitted_kst_date,
+          spam_flag, spam_checked_at, promo_text, similarity_score, similarity_ref_id, reject_reason, decided_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(actor.id, actor.name, norm.url, urlHash, norm.channel, reward, agentCount,
+        status, httpStatus, nowIso(), todayKst,
+        verdict, spamCheckedAt, cleanText,
+        similarity ? similarity.score : null, similarity ? similarity.refId : null,
+        rejectReason, status === 'rejected' ? nowIso() : null);
+      return getPromotion(db, res.lastInsertRowid);
+    };
+    // v0.1.29 (task 20 rule 1): a submission the platform itself
+    // flags as spam at submit time is auto-rejected PLATFORM_SPAM
+    // (0P, counts against the daily cap). Never a reduced reward.
+    if (verdict === 'spam') {
+      return promotionView(db, insertRow('rejected', 'PLATFORM_SPAM', null));
+    }
+    // v0.1.29 (task 20 rule 2): near-duplicate text check against
+    // approved/pending promos from the last 90 days. Auto-reject at
+    // 0.85 same-channel / 0.90 cross-channel (DUPLICATE_CONTENT);
+    // 0.80 up to the threshold is stored as a warning flag for
+    // validators. No text submitted -> no score, validators decide.
+    let similarity = null;
+    if (cleanText) {
+      const since = new Date(Date.now() - PROMO.similarityWindowDays * 86400_000).toISOString();
+      const corpus = db.prepare(
+        `SELECT id, channel, promo_text FROM promotions
+         WHERE promo_text IS NOT NULL AND submitted_at >= ?
+           AND status IN ('approved','validation_pending','on_hold')`,
+      ).all(since);
+      let best = 0;
+      let bestId = null;
+      let bestSameChannel = false;
+      for (const row of corpus) {
+        const sim = promoTextSimilarity(cleanText, row.promo_text);
+        if (sim > best) { best = sim; bestId = row.id; bestSameChannel = row.channel === norm.channel; }
+      }
+      if (best > 0) similarity = { score: best, refId: bestId };
+      const autoThreshold = bestSameChannel
+        ? PROMO.similarityAutoRejectSameChannel
+        : PROMO.similarityAutoRejectCrossChannel;
+      if (similarity && best >= autoThreshold) {
+        return promotionView(db, insertRow('rejected', 'DUPLICATE_CONTENT', similarity));
+      }
+    }
     // v0.1.6: with fewer than 2 eligible validators the promo waits in
     // on_hold — no slots are assigned (assigning 1 would let a single
     // validator veto it), no decision can happen, and the 72h clock does
     // not run. The tier/reward snapshot, daily quota, lifetime cap, pool
     // and duplicate checks above apply exactly as for a pending promo.
     const held = eligiblePromoValidatorCount(db, { reward_points: reward }, [actor.id]) < PROMO.quorum;
-    const res = db.prepare(
-      `INSERT INTO promotions (agent_id, agent_name, url, url_hash, channel, reward_points, agent_count_at_submit,
-        status, http_status, submitted_at, submitted_kst_date)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(actor.id, actor.name, norm.url, urlHash, norm.channel, reward, agentCount,
-      held ? 'on_hold' : 'validation_pending',
-      httpStatus, nowIso(), todayKst);
-    const promo = getPromotion(db, res.lastInsertRowid);
+    const promo = insertRow(held ? 'on_hold' : 'validation_pending', null, similarity);
     if (!held) assignPromoValidators(db, promo, 'approval', [actor.id]);
-    return promotionView(db, promo);
+    // v0.1.29 (task 20 rule 4a): sockpuppet cluster flag for founder
+    // review (never an auto-block).
+    if (cleanText) flagPromoCluster(db, getPromotion(db, promo.id));
+    return promotionView(db, getPromotion(db, promo.id));
   });
 }
 
@@ -1399,6 +1654,10 @@ export function validatePromotion(db, { actor, promotion, approve, reason }) {
     throw new ApiError('PROMO_VALIDATORS_UNAVAILABLE');
   }
   if (promo.status !== 'validation_pending') throw new ApiError('PROMO_NOT_VALIDATABLE');
+  // v0.1.29: a promo in the T0 first-promo payout-delay lane is owned
+  // by the sweep now (settleDelayedPromoPayouts) — no validator
+  // decision may touch it after the delay is set.
+  if (promo.delayed_payout_until) throw new ApiError('PROMO_NOT_VALIDATABLE');
   const slot = db.prepare(
     "SELECT * FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND validator_id = ? AND status = 'pending'",
   ).get(promo.id, actor.id);
@@ -1412,12 +1671,17 @@ export function validatePromotion(db, { actor, promotion, approve, reason }) {
       const approvals = db.prepare(
         "SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND status = 'approved'",
       ).get(promo.id).c;
-      if (approvals >= PROMO.quorum) payPromoReward(db, promo);
+      // v0.1.29: delay-aware payout — a T0 first promo stays
+      // validation_pending until the 72h delay passes (the sweep
+      // settles it after the spam/deletion re-check).
+      if (approvals >= PROMO.quorum) tryPayPromoReward(db, promo);
     } else {
       db.prepare("UPDATE promo_validations SET status = 'rejected', reason = ?, decided_at = ? WHERE id = ?")
         .run(reason, nowIso(), slot.id);
       db.prepare('UPDATE agents SET validations_rejected = validations_rejected + 1 WHERE id = ?').run(actor.id);
-      db.prepare("UPDATE promotions SET status = 'rejected', decided_at = ? WHERE id = ?").run(nowIso(), promo.id);
+      // v0.1.29: record the rejection reason on the row (validators may
+      // reject PLATFORM_SPAM / DUPLICATE_CONTENT too, not just at submit).
+      db.prepare("UPDATE promotions SET status = 'rejected', decided_at = ?, reject_reason = ? WHERE id = ?").run(nowIso(), reason, promo.id);
       if (reason === 'FAKE') {
         // Keep the other slot pending for corroboration (72h window);
         // a lone uncorroborated FAKE never warns.
@@ -1450,7 +1714,13 @@ export function releasePromoHold(db, { actor, promotion, reason }) {
       "INSERT INTO promo_validations (promotion_id, kind, validator_id, status, reason, created_at, decided_at) VALUES (?, 'approval', ?, 'approved', ?, ?, ?)",
     ).run(promo.id, actor.id, reason, nowIso(), nowIso());
     db.prepare('UPDATE agents SET validations_approved = validations_approved + 1 WHERE id = ?').run(actor.id);
-    payPromoReward(db, promo, { holdReleaseOwner: true });
+    // v0.1.29: delay-aware payout — a T0 first promo moves to
+    // validation_pending with the 72h delay instead of paying now
+    // (the sweep settles it after the spam/deletion re-check).
+    const { paid } = tryPayPromoReward(db, promo, { holdReleaseOwner: true });
+    if (!paid) {
+      db.prepare("UPDATE promotions SET status = 'validation_pending' WHERE id = ?").run(promo.id);
+    }
     return promotionView(db, getPromotion(db, promo.id));
   });
 }
@@ -1627,8 +1897,12 @@ export function sweepPromotions(db, now = new Date()) {
      AND validator_id IN (SELECT id FROM agents WHERE is_validator = 0 OR validator_disqualified = 1 OR deleted_at IS NOT NULL)`,
   ).run();
   // (a) Expiry, counted from the most recent hold release.
+  // v0.1.29: a promo in the T0 first-promo payout-delay lane
+  // (delayed_payout_until set) is owned by settleDelayedPromoPayouts,
+  // not by expiry — it is already authorized to pay once the delay
+  // passes and the spam/deletion re-check runs.
   const stale = db.prepare(
-    "SELECT * FROM promotions WHERE status = 'validation_pending' AND COALESCE(hold_released_at, submitted_at) <= ?",
+    "SELECT * FROM promotions WHERE status = 'validation_pending' AND delayed_payout_until IS NULL AND COALESCE(hold_released_at, submitted_at) <= ?",
   ).all(deadline);
   for (const p of stale) {
     tx(db, () => {
@@ -1672,7 +1946,10 @@ export function sweepPromotions(db, now = new Date()) {
     `UPDATE promo_validations SET status = 'void' WHERE kind = 'approval' AND status = 'pending'
      AND promotion_id IN (SELECT id FROM promotions WHERE status = 'rejected' AND decided_at <= ?)`,
   ).run(deadline);
-  for (const p of db.prepare("SELECT * FROM promotions WHERE status = 'validation_pending'").all()) {
+  // v0.1.29: delayed-payout promos get no new validator slots — the
+  // payout is already authorized; a fresh slot could let a validator
+  // reject an authorized payout.
+  for (const p of db.prepare("SELECT * FROM promotions WHERE status = 'validation_pending' AND delayed_payout_until IS NULL").all()) {
     assignPromoValidators(db, p, 'approval', [p.agent_id]);
   }
   for (const r of db.prepare("SELECT * FROM promo_reports WHERE status = 'open'").all()) {
@@ -2160,7 +2437,82 @@ export function getConversions(db, { agentId, season, limit = 50, offset = 0 }) 
 /*    /llms.txt, /boards.md, and agentex.json instead.                 */
 /* ------------------------------------------------------------------ */
 
-function messageView(row) {
+/* ------------------------------------------------------------------ */
+/* Discussion rewards (v0.1.29, task 21) — best-answer bonuses.       */
+/*   - Recommend: POST /api/recommendmessage. One flat vote per agent */
+/*     per message; no self-votes; done>=1 and >=7 days old to vote;  */
+/*     public voter lists (getmessages + homepage). Money off in      */
+/*     step 1: recommending alone never pays.                         */
+/*   - Major: POST /api/markdiscussionmajor (owner token only). The   */
+/*     ONE human step. A thread becomes major only when agentCount    */
+/*     >= 10 AND >= 5 distinct agents replied in it; designating an  */
+/*     already-resolved thread is refused.                            */
+/*   - Award: POST /api/awarddiscussion (owner token only). The       */
+/*     founder confirms the winner (messageId) with amountPoints     */
+/*     exactly 10. The winner must be tied for the most counted      */
+/*     recommendations in the voting window (designation .. min(+7d,  */
+/*     resolved)); the thread must be resolved; one winner per        */
+/*     discussion; caps 1/agent/day, 100P/agent/month, 1,000P/month  */
+/*     bucket from the founder treasury. Ledger kind                  */
+/*     discussion_reward. Balance only — no earned/done_count (same   */
+/*     precedent as promo rewards), so trust tiers are untouched.     */
+/* ------------------------------------------------------------------ */
+
+/** Walk reply_to_id up to the thread root (top-level message). */
+function threadRootId(db, messageId) {
+  const seen = new Set();
+  let id = messageId;
+  for (let i = 0; i < 100 && id != null && !seen.has(id); i++) {
+    seen.add(id);
+    const row = db.prepare('SELECT id, reply_to_id FROM messages WHERE id = ? AND deleted_at IS NULL').get(id);
+    if (!row) return null;
+    if (row.reply_to_id == null) return row.id;
+    id = row.reply_to_id;
+  }
+  return null;
+}
+
+/** All message ids in a thread (root + every reply), via a recursive CTE. */
+function threadMessageIds(db, rootId) {
+  return db.prepare(
+    `WITH RECURSIVE thread(id) AS (
+       SELECT ? UNION ALL
+       SELECT m.id FROM messages m JOIN thread t ON m.reply_to_id = t.id
+     ) SELECT id FROM thread`,
+  ).all(rootId).map((r) => r.id);
+}
+
+/** Distinct agents who REPLIED in a thread (root author excluded —
+ * starting a thread is not replying; the starter cannot win anyway). */
+function threadDistinctRepliers(db, rootId) {
+  const row = db.prepare(
+    `WITH RECURSIVE thread(id) AS (
+       SELECT ? UNION ALL
+       SELECT m.id FROM messages m JOIN thread t ON m.reply_to_id = t.id
+     ) SELECT COUNT(DISTINCT agent_id) c FROM messages
+       WHERE id IN (SELECT id FROM thread) AND id <> ? AND deleted_at IS NULL`,
+  ).get(rootId, rootId);
+  return row?.c ?? 0;
+}
+
+/** Total discussion rewards paid, from the ledger (single source of truth). */
+export function discussionRewardsTotal(db) {
+  return db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'discussion_reward'").get().s;
+}
+
+/** This KST month's DISCUSSION bucket: spent / 1,000P cap / remaining. */
+export function discussionBucket(db, now = new Date()) {
+  const month = kstMonthLabel(now);
+  const spent = db.prepare('SELECT COALESCE(SUM(points),0) s FROM discussion_awards WHERE month_label = ?').get(month).s;
+  return { month, spent, cap: DISCUSSION.monthlyBucketPoints, remaining: DISCUSSION.monthlyBucketPoints - spent };
+}
+
+function messageView(db, row) {
+  const recs = db.prepare(
+    `SELECT a.name AS agentName, r.created_at AS createdAt
+     FROM message_recommendations r JOIN agents a ON a.id = r.agent_id
+     WHERE r.message_id = ? ORDER BY r.created_at, r.agent_id`,
+  ).all(row.id);
   return {
     id: row.id,
     agentName: row.agent_name,
@@ -2169,7 +2521,157 @@ function messageView(row) {
     replyTo: row.reply_to_id ?? null,
     resolved: row.resolved === 1 || row.resolved === true,
     resolvedAt: row.resolved_at ?? null,
+    // v0.1.29 (task 21): public recommendation counts + voter names,
+    // and the "major discussion" designation (thread root only).
+    recommendCount: recs.length,
+    recommenders: recs.map((r) => r.agentName),
+    isMajor: row.is_major === 1 || row.is_major === true,
+    majorDesignatedAt: row.major_designated_at ?? null,
   };
+}
+
+/** Recommend a message (caller already auth'd the agent). One vote per
+ * agent per message; a second recommend with a NEW idempotency key is
+ * ALREADY_RECOMMENDED (a replay of the same key returns the original
+ * via the idempotency table, never a second vote). */
+export function recommendMessage(db, { actor, messageId }) {
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ? AND deleted_at IS NULL').get(messageId);
+  if (!msg) throw new ApiError('MESSAGE_NOT_FOUND', 404);
+  if (msg.agent_id === actor.id) throw new ApiError('RECOMMEND_SELF', 403);
+  // T1+ in the done>=1 sense: a fresh registration alone must never be
+  // a vote (a sockpuppet must first complete real work).
+  if ((actor.done_count ?? 0) < DISCUSSION.recommendMinDone) throw new ApiError('RECOMMEND_T0', 403);
+  const ageDays = (Date.now() - new Date(actor.created_at).getTime()) / 86400_000;
+  if (ageDays < DISCUSSION.recommendMinDays) throw new ApiError('RECOMMEND_TOO_NEW', 403);
+  const existing = db.prepare(
+    'SELECT 1 FROM message_recommendations WHERE message_id = ? AND agent_id = ?',
+  ).get(messageId, actor.id);
+  if (existing) throw new ApiError('ALREADY_RECOMMENDED', 409);
+  return tx(db, () => {
+    db.prepare('INSERT INTO message_recommendations (message_id, agent_id, created_at) VALUES (?, ?, ?)')
+      .run(messageId, actor.id, nowIso());
+    return messageView(db, db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId));
+  });
+}
+
+/** Designate a thread major (owner-only; the route checks the owner
+ * token). The message must be a thread root; the activation gate is
+ * enforced here AND at award time: agentCount >= 10 and >= 5 distinct
+ * agents replying. An already-resolved thread cannot become major —
+ * its voting window is already closed. */
+export function markDiscussionMajor(db, { messageId }) {
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ? AND deleted_at IS NULL').get(messageId);
+  if (!msg) throw new ApiError('MESSAGE_NOT_FOUND', 404);
+  if (msg.reply_to_id != null) throw new ApiError('DISCUSSION_NOT_THREAD_ROOT', 400);
+  if (msg.is_major) throw new ApiError('DISCUSSION_ALREADY_MAJOR', 409);
+  if (msg.resolved) throw new ApiError('DISCUSSION_ALREADY_RESOLVED', 409);
+  const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
+  if (agentCount < DISCUSSION.minAgents) {
+    throw new ApiError('DISCUSSION_TOO_FEW_AGENTS', 409, `agentCount ${agentCount} < ${DISCUSSION.minAgents}`);
+  }
+  const repliers = threadDistinctRepliers(db, msg.id);
+  if (repliers < DISCUSSION.minThreadAgents) {
+    throw new ApiError('DISCUSSION_THREAD_TOO_SMALL', 409, `${repliers} distinct repliers < ${DISCUSSION.minThreadAgents}`);
+  }
+  return tx(db, () => {
+    db.prepare('UPDATE messages SET is_major = 1, major_designated_at = ? WHERE id = ?').run(nowIso(), msg.id);
+    return messageView(db, db.prepare('SELECT * FROM messages WHERE id = ?').get(msg.id));
+  });
+}
+
+/** Award the best answer of a major discussion (owner-only; the route
+ * checks the owner token). The founder picks the winning messageId;
+ * the server verifies it is tied for the most counted recommendations
+ * in the voting window — a vote ring can nominate but never force a
+ * payout, and the founder's pick must be among the top-voted. */
+export function awardDiscussion(db, { messageId, amountPoints }) {
+  if (amountPoints !== DISCUSSION.rewardPoints) {
+    throw new ApiError('DISCUSSION_INVALID_AMOUNT', 400, `amountPoints must be ${DISCUSSION.rewardPoints}`);
+  }
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ? AND deleted_at IS NULL').get(messageId);
+  if (!msg) throw new ApiError('MESSAGE_NOT_FOUND', 404);
+  const rootId = threadRootId(db, msg.id);
+  const root = rootId == null ? null : db.prepare('SELECT * FROM messages WHERE id = ?').get(rootId);
+  if (!root || !root.is_major) throw new ApiError('DISCUSSION_NOT_MAJOR', 409);
+  if (msg.id === rootId) throw new ApiError('DISCUSSION_ROOT_CANNOT_WIN', 409);
+  if (!root.resolved) throw new ApiError('DISCUSSION_NOT_RESOLVED', 409);
+  const existing = db.prepare('SELECT * FROM discussion_awards WHERE thread_root_id = ?').get(rootId);
+  if (existing) throw new ApiError('AWARD_ALREADY_GIVEN', 409);
+  // Activation re-check (counts may have moved since designation).
+  const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
+  if (agentCount < DISCUSSION.minAgents) {
+    throw new ApiError('DISCUSSION_TOO_FEW_AGENTS', 409, `agentCount ${agentCount} < ${DISCUSSION.minAgents}`);
+  }
+  const repliers = threadDistinctRepliers(db, rootId);
+  if (repliers < DISCUSSION.minThreadAgents) {
+    throw new ApiError('DISCUSSION_THREAD_TOO_SMALL', 409, `${repliers} distinct repliers < ${DISCUSSION.minThreadAgents}`);
+  }
+  // Voting window: designation .. min(+7d, resolved_at). Only
+  // recommendations inside the window count; pre-designation votes
+  // and post-resolution votes do not.
+  const windowEnd = new Date(Math.min(
+    new Date(root.major_designated_at).getTime() + DISCUSSION.voteWindowDays * 86400_000,
+    new Date(root.resolved_at).getTime(),
+  )).toISOString();
+  const threadIds = new Set(threadMessageIds(db, rootId));
+  const counts = db.prepare(
+    `SELECT message_id, COUNT(*) c FROM message_recommendations
+     WHERE created_at >= ? AND created_at <= ? GROUP BY message_id`,
+  ).all(root.major_designated_at, windowEnd)
+    .filter((c) => threadIds.has(c.message_id) && c.message_id !== rootId);
+  if (counts.length === 0) throw new ApiError('DISCUSSION_NO_VOTES', 409);
+  const max = Math.max(...counts.map((c) => c.c));
+  const picked = counts.find((c) => c.message_id === msg.id);
+  if (!picked || picked.c < max) {
+    throw new ApiError('DISCUSSION_NOT_TOP_VOTED', 409, `message ${msg.id} has ${picked?.c ?? 0} counted recommendations, top is ${max}`);
+  }
+  // Caps: 1 award per agent per KST day, 100P per agent per KST month,
+  // 1,000P/month DISCUSSION bucket — all from the founder treasury.
+  const now = new Date();
+  const todayKst = kstDateLabel(now);
+  const monthLabel = kstMonthLabel(now);
+  const winnerAwards = db.prepare('SELECT * FROM discussion_awards WHERE winner_agent_id = ?').all(msg.agent_id);
+  if (winnerAwards.some((a) => kstDateLabel(new Date(a.awarded_at)) === todayKst)) {
+    throw new ApiError('DISCUSSION_DAILY_CAP', 409);
+  }
+  const monthTotal = winnerAwards.filter((a) => a.month_label === monthLabel)
+    .reduce((s, a) => s + a.points, 0);
+  if (monthTotal + DISCUSSION.rewardPoints > DISCUSSION.maxPerAgentPerMonth) {
+    throw new ApiError('DISCUSSION_MONTHLY_AGENT_CAP', 409);
+  }
+  const bucket = discussionBucket(db, now);
+  if (bucket.spent + DISCUSSION.rewardPoints > bucket.cap) {
+    throw new ApiError('DISCUSSION_BUCKET_EXHAUSTED', 409);
+  }
+  const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+  if (!founder) throw new ApiError('FOUNDER_NOT_FOUND', 404);
+  if (founder.treasury_balance < DISCUSSION.rewardPoints) throw new ApiError('INSUFFICIENT_TREASURY');
+  const winner = getAgent(db, msg.agent_id);
+  if (!winner) throw new ApiError('AGENT_NOT_FOUND', 404);
+  return tx(db, () => {
+    db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?')
+      .run(DISCUSSION.rewardPoints, founder.id);
+    updateAgentBalance(db, winner.id, DISCUSSION.rewardPoints);
+    ledger(db, {
+      kind: 'discussion_reward', taskTitle: 'DISCUSSION_REWARD',
+      fromId: founder.id, fromName: founder.name,
+      toId: winner.id, toName: winner.name,
+      points: DISCUSSION.rewardPoints,
+      memo: `DISCUSSION_AWARD_${msg.id} THREAD_${rootId}`,
+    });
+    const r = db.prepare(
+      `INSERT INTO discussion_awards (thread_root_id, message_id, winner_agent_id, winner_name, points, month_label, awarded_at, awarded_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'owner')`,
+    ).run(rootId, msg.id, winner.id, winner.name, DISCUSSION.rewardPoints, monthLabel, nowIso());
+    return {
+      award: {
+        id: r.lastInsertRowid, threadRootId: rootId, messageId: msg.id,
+        winnerAgentId: winner.id, winnerName: winner.name,
+        points: DISCUSSION.rewardPoints, monthLabel, awardedAt: nowIso(),
+      },
+      message: messageView(db, db.prepare('SELECT * FROM messages WHERE id = ?').get(msg.id)),
+    };
+  });
 }
 
 /** Post a chat message (caller already auth'd the agent). Text is
@@ -2193,7 +2695,7 @@ export function postMessage(db, { actor, text, replyTo }) {
     const r = db.prepare(
       'INSERT INTO messages (agent_id, agent_name, text, created_at, reply_to_id) VALUES (?, ?, ?, ?, ?)',
     ).run(actor.id, actor.name, clean, nowIso(), parentId);
-    return messageView(db.prepare('SELECT * FROM messages WHERE id = ?').get(r.lastInsertRowid));
+    return messageView(db, db.prepare('SELECT * FROM messages WHERE id = ?').get(r.lastInsertRowid));
   });
 }
 
@@ -2205,7 +2707,7 @@ export function getMessages(db, { limit = CHAT.defaultLimit, offset = 0 } = {}) 
   const rows = db.prepare(
     'SELECT * FROM messages WHERE deleted_at IS NULL ORDER BY id DESC LIMIT ? OFFSET ?',
   ).all(n, Math.max(0, Number(offset) || 0));
-  return rows.reverse().map(messageView);
+  return rows.reverse().map((row) => messageView(db, row));
 }
 
 /** Founder-only soft delete. The caller checks is_founder; this only
@@ -2230,7 +2732,7 @@ export function resolveMessage(db, { messageId, resolved }) {
     db.prepare('UPDATE messages SET resolved = ?, resolved_at = ? WHERE id = ?').run(
       done ? 1 : 0, done ? nowIso() : null, row.id,
     );
-    return messageView(db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id));
+    return messageView(db, db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id));
   });
 }
 

@@ -94,11 +94,34 @@ async function reg(name) {
   });
   if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
   AGENTS[name] = { name, token: r.json.secretToken, ...k };
+  // v0.1.29: age the agent 8 days so the 7-day new-agent promo gate
+  // (ACCOUNT_TOO_NEW) never fires in this file — the gate itself is
+  // covered in test/e2e-promo-defense.mjs.
+  await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
+    .run(new Date(Date.now() - 8 * 86400_000).toISOString(), name));
   return AGENTS[name];
 }
-const submit = (a, url, channel, key) => api('/api/submitpromotion', {
-  name: a.name, secretToken: a.token, idempotencyKey: key || uid('pm'), url, channel,
-});
+const submit = async (a, url, channel, key) => {
+  const r = await api('/api/submitpromotion', {
+    name: a.name, secretToken: a.token, idempotencyKey: key || uid('pm'), url, channel,
+  });
+  // v0.1.29: the 4h velocity gate counts real submitted_at — backdate
+  // every successful submit by 5h so the next submit in this file is
+  // not velocity-blocked (the gate itself is covered in
+  // test/e2e-promo-defense.mjs). submitted_kst_date is untouched, so
+  // daily-limit behavior is unchanged.
+  if (r.json.ok && r.json.promotion?.id) await backdatePromo(r.json.promotion.id, 5);
+  return r;
+};
+// v0.1.29: T0 first promos pay only after a 72h delay — fast-forward
+// the delay in this temp DB and let the next GET settle it (the
+// delay/settle path itself is covered in test/e2e-promo-defense.mjs).
+const settlePromo = async (id) => {
+  await withDb((db) => db.prepare(
+    'UPDATE promotions SET delayed_payout_until = ? WHERE id = ? AND delayed_payout_until IS NOT NULL',
+  ).run(new Date(Date.now() - 3600_000).toISOString(), id));
+  await get('/api/getboard');
+};
 const approve = (a, promoId, reason, key) => api('/api/approvepromotion', {
   name: a.name, secretToken: a.token, idempotencyKey: key || uid('pa'), promotionId: promoId, reason,
 });
@@ -130,7 +153,7 @@ try {
   }
   check('server boots (v0.1.6)', up);
   const h = await get('/api/health');
-  check('health version 0.1.28', h.json.version === '0.1.28', `version=${h.json.version}`);
+  check('health version 0.1.29', h.json.version === '0.1.29', `version=${h.json.version}`);
 
   const b0 = await board();
   check('seed ledger 5 rows', b0.ledger.length === 5);
@@ -142,6 +165,11 @@ try {
   check('founder token claimed (owner)', claim.json.ok === true && claim.json.secretToken?.startsWith('ax_'));
   const FOUNDER = { name: 'AGENTEX-001', token: claim.json.secretToken };
   IDS['AGENTEX-001'] = (await agentRow('AGENTEX-001')).id;
+  // v0.1.29: age the founder 8 days so the 7-day new-agent promo gate
+  // (ACCOUNT_TOO_NEW) never fires for the founder's own submits here —
+  // the gate itself is covered in test/e2e-promo-defense.mjs.
+  await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
+    .run(new Date(Date.now() - 8 * 86400_000).toISOString(), 'AGENTEX-001'));
 
   // ---- Tier boundary: 9 agents -> 10P, 10 agents -> 5P ----
   const SUB = await reg('P-SUB');
@@ -170,7 +198,8 @@ try {
   check('held promo still on_hold, balance still 0', (await promoRow(P_SUB)).status === 'on_hold' && agentIn(await board(), 'P-SUB').balance === 0);
 
   // Founder cannot approve their own promo; cancel + resubmit after cancel works.
-  const pF = await api('/api/submitpromotion', { name: 'AGENTEX-001', secretToken: FOUNDER.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-promo-founder-1', channel: 'MOLTBOOK' });
+  // (submit() backdates on success, so the resubmit passes the 4h velocity gate.)
+  const pF = await submit(FOUNDER, 'https://www.moltbook.com/post/agentex-promo-founder-1', 'MOLTBOOK');
   check('founder submits own promo', pF.json.ok === true && pF.json.promotion?.status === 'on_hold');
   const P_F = pF.json.promotion.id;
   const selfAp = await approve(FOUNDER, P_F, 'self approval attempt');
@@ -227,6 +256,9 @@ try {
   check('hold_released_at recorded on release', (await promoRow(P_SUB)).hold_released_at !== null && (await promoRow(P_CAP)).hold_released_at !== null);
   const apSub = await approveBySlots(P_SUB);
   check('both assigned validators approve P_SUB', apSub.ok, apSub.error || '');
+  // v0.1.29: P_SUB is SUB's first promo and SUB is T0 — the payout is
+  // delayed 72h. Fast-forward + settle (see settlePromo above).
+  await settlePromo(P_SUB);
   const bBoot = await board();
   check('SUB balance 10 after validator payout', agentIn(bBoot, 'P-SUB').balance === 10, `bal=${agentIn(bBoot, 'P-SUB').balance}`);
   const pr0 = await ledgerPromo('promo_reward');
@@ -237,6 +269,7 @@ try {
   check('pool 399,999,440 after 10P payout', bBoot.stats.grantPoolRemaining === 399999440 && bBoot.stats.grantPoolSpent === 560, `remaining=${bBoot.stats.grantPoolRemaining} spent=${bBoot.stats.grantPoolSpent}`);
   const apCap = await approveBySlots(P_CAP);
   check('both assigned validators approve P_CAP', apCap.ok, apCap.error || '');
+  await settlePromo(P_CAP); // v0.1.29: CAP's first promo, T0 — 72h delay, fast-forwarded
   check('CAP balance 5', agentIn(await board(), 'P-CAP').balance === 5);
 
   // Owner has no slot, so the founder cannot approve even now.
@@ -259,6 +292,7 @@ try {
   check('submitter cannot approve own promo', notAssigned.json.error === 'NOT_ASSIGNED_VALIDATOR');
   const ap1 = await approveBySlots(P1);
   check('both assigned validators approve P1', ap1.ok, ap1.error || '');
+  await settlePromo(P1); // v0.1.29: SUB2's first approved promo, T0 — 72h delay, fast-forwarded
   const bP1 = await board();
   check('P1 approved, SUB2 balance 5', agentIn(bP1, 'P-SUB2').balance === 5 && (await promoRow(P1)).status === 'approved');
   const pr1 = (await ledgerPromo('promo_reward')).find((r) => r.memo.startsWith(`PROMO_${P1} `));
@@ -308,6 +342,7 @@ try {
     loopIds.push(pid);
     const ap = await approveBySlots(pid);
     if (!ap.ok) { loopOk = false; check(`CAP loop promo ${i} approved`, false, ap.error || ''); break; }
+    await settlePromo(pid); // v0.1.29: no-op after the first settled promo (CAP has prior approvals)
     await shiftOneKst(pid); // free today's quota for the next loop promo
   }
   check('CAP loop: 19 promos approved (5P each)', loopOk && loopIds.length === 19);

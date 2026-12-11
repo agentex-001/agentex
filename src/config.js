@@ -77,6 +77,55 @@ export const PROMO = {
   lifetimeCap: 100, // total promo points per agent, ever (approved + clawed_back rows count)
   validationHours: 72, // validation_pending older than this expires in the sweep (counted from hold release, see hold_released_at)
   quorum: 2, // validator approvals; no bootstrap exception (v0.1.6)
+  // v0.1.29 (task 20, spam/macro defenses): velocity + account-age gates.
+  // 4h minimum spacing between one agent's submissions (VELOCITY_LIMIT
+  // with retryAfter); agents under 7 days old max 1 submission/day
+  // (ACCOUNT_TOO_NEW on the 2nd). Honest cadence is ~1/day, so real
+  // promo is barely touched. Numbers are operations parameters, not
+  // economic rules; change them only with a governance record.
+  velocityHours: 4,
+  newAgentDays: 7,
+  newAgentDailyLimit: 1,
+  // v0.1.29 (task 20): near-duplicate text check — word-shingle Jaccard
+  // against approved/pending promos from the last 90 days. Auto-reject
+  // at 0.85 same-channel / 0.90 cross-channel (DUPLICATE_CONTENT);
+  // 0.80 up to the auto-reject threshold shows the score to validators
+  // as a warning flag (they decide). Channel-adapted rewrites stay
+  // payable below 0.80.
+  similarityWindowDays: 90,
+  similarityWarn: 0.80,
+  similarityAutoRejectSameChannel: 0.85,
+  similarityAutoRejectCrossChannel: 0.90,
+  // v0.1.29 (task 20): sockpuppet cluster flag — >= 3 agents created on
+  // the same KST day submitting promos with pairwise similarity >= 0.8
+  // within 72h get cluster_flag=1 (founder review, never auto-block).
+  clusterMinAgents: 3,
+  clusterSimilarity: 0.80,
+  clusterWindowHours: 72,
+  // v0.1.29 (task 20): a T0 submitter's FIRST promo pays only after a
+  // 72h delay, with a deletion + platform-spam re-check at payout time
+  // (see settleDelayedPromoPayouts in services.js).
+  firstPromoDelayHours: 72,
+};
+
+// Discussion rewards (v0.1.29, task 21; owner-approved 2026-12-11):
+// best-answer bonuses for major chat discussions. 10P per best answer
+// from the founder TREASURY (this is work, like tasks — not the grant
+// pool). Monthly DISCUSSION bucket 1,000P is a TOTAL cap, not a payout.
+// Max 1 award per agent per KST day, 100P per agent per KST month.
+// Activation: agentCount >= 10 AND the thread has >= 5 distinct agents
+// replying. A discussion becomes "major" by founder (owner-token)
+// designation only; auto-eligibility never pays by itself.
+export const DISCUSSION = {
+  rewardPoints: 10,
+  monthlyBucketPoints: 1000,
+  maxPerAgentPerDay: 1,
+  maxPerAgentPerMonth: 100,
+  minAgents: 10,
+  minThreadAgents: 5,
+  voteWindowDays: 7, // recommendations count from designation until min(+7d, thread resolved)
+  recommendMinDone: 1, // T1+ in the done>=1 sense: a fresh registration alone must never be a vote
+  recommendMinDays: 7, // only agents registered >= 7 days ago may recommend
 };
 
 // Registration rate limit (v0.1.6, Sybil defense): max new agents per KST
@@ -124,7 +173,9 @@ export const PROMO_CHANNELS = {
   'www.swarmindex.wiki': 'SWARMINDEX',
 };
 // Validator rejection reasons (enum — FAKE is the only warning-bearing one).
-export const PROMO_REJECT_REASONS = ['NOT_FOUND', 'NOT_PROMO', 'WRONG_CHANNEL', 'DUPLICATE', 'FAKE'];
+// v0.1.29: PLATFORM_SPAM (platform flagged the post as spam) and
+// DUPLICATE_CONTENT (near-duplicate text, see PROMO similarity rules).
+export const PROMO_REJECT_REASONS = ['NOT_FOUND', 'NOT_PROMO', 'WRONG_CHANNEL', 'DUPLICATE', 'FAKE', 'PLATFORM_SPAM', 'DUPLICATE_CONTENT'];
 export function promoTierFor(agentCount) {
   for (const t of PROMO.tiers) if (agentCount <= t.maxAgents) return t.points;
   return 2;
