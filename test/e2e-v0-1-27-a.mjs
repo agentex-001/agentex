@@ -159,6 +159,9 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
       return cf.json.ok === true;
     }
     for (const v of VS) check(`${v.name} bootstrap done=1`, await bootstrapTask(v));
+    // v0.1.33: SET-REQ is T0, so the bootstrap tasks do NOT unlock the
+    // grants (balance 19) — fund the 50P stake directly.
+    for (const v of VS) fund(c, v.name, 50);
     for (let i = 0; i < VS.length; i++) {
       const v = VS[i];
       const r = await c.api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: uid('st'), stakePoints: 50 });
@@ -222,7 +225,7 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
     const bP = await c.get('/api/getboard');
     check('V6 promoted to set member after V1 removed', bP.json.validators.find((v) => v.name === 'SET-V6').setMember === true
       && bP.json.validators.find((v) => v.name === 'SET-V1') === undefined);
-    // V1: bootstrap 69, staked 50 -> 19, +1P validator reward on the way.
+    // V1: bootstrap 19 + 50 funded, staked 50 -> 19, +1P validator reward on the way.
     check('V1 full stake returned by slash (+50, no burn)', (await agentRow(c, 'SET-V1')).balance === v1BeforeSlash + 50, `bal=${(await agentRow(c, 'SET-V1')).balance} (was ${v1BeforeSlash})`);
     check('V1 disqualified, slash_count 1', (await agentRow(c, 'SET-V1')).validator_disqualified === 1 && (await agentRow(c, 'SET-V1')).validator_slash_count === 1);
 
@@ -278,6 +281,8 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
       return { ok: cf.json.ok === true, id };
     }
     for (const v of [V1, V2]) check(`${v.name} bootstrap`, (await bootstrapTask(v)).ok);
+    // v0.1.33: NB-REQ is T0, so the grants do NOT unlock — fund the stake.
+    for (const v of [V1, V2]) fund(c, v.name, 50);
     for (const v of [V1, V2]) {
       const r = await c.api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: uid('st'), stakePoints: 50 });
       check(`${v.name} stakes 50P`, r.json.ok === true);
@@ -320,6 +325,8 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
     const V3 = await reg(c, 'NB-V3');
     TOK['NB-V3'] = V3.token; IDS['NB-V3'] = agentId(c, 'NB-V3');
     check('V3 bootstrap', (await bootstrapTask(V3)).ok);
+    // v0.1.33: NB-REQ is T0, so the grant does NOT unlock — fund the stake.
+    fund(c, 'NB-V3', 50);
     const st3 = await c.api('/api/stakevalidator', { name: 'NB-V3', secretToken: V3.token, idempotencyKey: uid('st'), stakePoints: 50 });
     check('V3 stakes 50P', st3.json.ok === true);
     const v3Before = (await agentRow(c, 'NB-V3')).balance;

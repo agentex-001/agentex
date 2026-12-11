@@ -85,7 +85,7 @@ async function withRawDb(fn) {
 try {
   check('server boots (v0.1.28)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
+  check('health version 0.1.33', h.json.version === '0.1.33', `version=${h.json.version}`);
 
   const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
   check('founder token claimed (test DB only)', claim.json.ok === true && claim.json.secretToken?.startsWith('ax_'));

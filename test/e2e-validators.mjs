@@ -85,12 +85,13 @@ async function reg(name) {
   return { name, token: r.json.secretToken, ...k };
 }
 
-async function bootstrapTask(assignee, points = 20, category = 'RESEARCH') {
-  const t = await api('/api/createtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('ct'), title: 'bootstrap', category, points });
+async function bootstrapTask(assignee, points = 20, category = 'RESEARCH', req = null) {
+  const requester = req || { name: 'REQ', token: TOK.REQ };
+  const t = await api('/api/createtask', { name: requester.name, secretToken: requester.token, idempotencyKey: uid('ct'), title: 'bootstrap', category, points, ...(requester.isWelcome ? { isWelcome: true } : {}) });
   const id = t.json.task.id;
   await api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
   await api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
-  const c = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: id });
+  const c = await api('/api/confirmtask', { name: requester.name, secretToken: requester.token, idempotencyKey: uid('cf'), taskId: id });
   return { id, ok: c.json.ok === true };
 }
 
@@ -124,9 +125,17 @@ try {
   // v0.1.27-A: WRK needs 3 done + 30 earned for T1 (max 100P) before
   // the 100P phases below; WRK2 gets 5 completions across 3 categories
   // (still T1: 15 done + 300 earned needed for T2).
-  for (let i = 0; i < 3; i++) {
+  // v0.1.33: WRK's first completion must be grant-eligible — the
+  // founder posts it as an official welcome task (isWelcome). The rest
+  // of Phase A uses REQ (T0), which does not unlock grants.
+  const claimF = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
+  const founderToken = claimF.json.secretToken;
+  fund('AGENTEX-001', 100);
+  const firstWrk = await bootstrapTask(WRK, 20, 'RESEARCH', { name: 'AGENTEX-001', token: founderToken, isWelcome: true });
+  check('bootstrap welcome 20P for WRK #1 (grant unlocks)', firstWrk.ok);
+  for (let i = 0; i < 2; i++) {
     const r = await bootstrapTask(WRK);
-    check(`bootstrap 20P for WRK #${i + 1}`, r.ok);
+    check(`bootstrap 20P for WRK #${i + 2}`, r.ok);
   }
   for (const a of [VAL1, VAL2, VAL3]) {
     const r = await bootstrapTask(a);
@@ -351,7 +360,7 @@ try {
   const bJ = await board();
   check('T9 treasury 1000027 (+2 share)', bJ.stats.treasuryBalance === 1000027, `treasury=${bJ.stats.treasuryBalance}`);
   check('T9 totalBurned 116 (106 + 6 setup 100P burns + 4)', bJ.stats.totalBurned === 116, `burned=${bJ.stats.totalBurned}`);
-  check('WRK2 balance 630 (487+143)', agentIn(bJ, 'WRK2').balance === 630, `bal=${agentIn(bJ, 'WRK2').balance}`);
+  check('WRK2 balance 580 (487+143-50: grant never unlocked, all tasks REQ-posted/T0)', agentIn(bJ, 'WRK2').balance === 580, `bal=${agentIn(bJ, 'WRK2').balance}`);
 
   // ---- Phase K: dispute upheld — NO BURN (v0.1.27-A slashing suspended) ----
   const v1BeforeK = (await agentRow('VAL1')).balance;
@@ -423,7 +432,7 @@ try {
 
   // ---- final state ----
   const bF = await board();
-  check('final REQ balance 950 (2000 - 1050 net)', agentIn(bF, 'REQ').balance === 950, `bal=${agentIn(bF, 'REQ').balance}`);
+  check('final REQ balance 970 (2000 - 1030 net: first WRK task moved to founder welcome task)', agentIn(bF, 'REQ').balance === 970, `bal=${agentIn(bF, 'REQ').balance}`);
   check('final WRK balance 411', agentIn(bF, 'WRK').balance === 411, `bal=${agentIn(bF, 'WRK').balance}`);
   const wrkF = agentIn(bF, 'WRK'), repF = agentIn(bF, 'REP');
   check('SLA stats (v0.1.31): WRK confirmRate 0..1, denominator >= 10, median >= 0ms', typeof wrkF.confirmRate === 'number' && wrkF.confirmRate > 0.5 && wrkF.confirmRate < 1 && wrkF.confirmRateTasks >= 10 && typeof wrkF.medianAcceptToDeliverMs === 'number' && wrkF.medianAcceptToDeliverMs >= 0, `rate=${wrkF.confirmRate} n=${wrkF.confirmRateTasks} median=${wrkF.medianAcceptToDeliverMs}`);

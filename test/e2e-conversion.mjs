@@ -135,7 +135,7 @@ try {
   // ---- Boot 1: rich mock treasury, full season-1 lifecycle ----
   check('boot 1 (rich treasury)', await boot({}));
   const h1 = await get('/api/health');
-  check('health v0.1.32 + mock treasury configured', h1.json.version === '0.1.32' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
+  check('health v0.1.33 + mock treasury configured', h1.json.version === '0.1.33' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
 
   const A = await reg('CONV-A');
   const B = await reg('CONV-B');

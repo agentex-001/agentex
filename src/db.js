@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   deliver_result TEXT,
   delivered_at TEXT,
   accepted_at TEXT, -- v0.1.31: set by acceptTask, for the median accept→deliver SLA stat
+  grant_eligible INTEGER NOT NULL DEFAULT 0, -- v0.1.33: 1 if completing this task unlocks the assignee's pending grant (founder-marked welcome task or T1+ requester, snapshotted at creation; see createTask)
   confirmed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -515,6 +516,22 @@ export function openDb(path = DB_PATH) {
   {
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('accepted_at')) db.exec('ALTER TABLE tasks ADD COLUMN accepted_at TEXT');
+  }
+  // v0.1.33 migration (non-destructive, run on every open):
+  // tasks.grant_eligible (see createTask) + backfill for pre-v0.1.33
+  // rows: a task counts as eligible when its requester is the founder
+  // or was T1+ at migration time (done >= 3 AND earned >= 30 — the
+  // exact T1 thresholds; T1 has no category/day gates). The backfill
+  // runs ONLY when the column is first added, so later trust changes
+  // never rewrite a task's snapshot.
+  {
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('grant_eligible')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN grant_eligible INTEGER NOT NULL DEFAULT 0');
+      db.prepare(`UPDATE tasks SET grant_eligible = 1 WHERE requester_id IN (
+        SELECT id FROM agents WHERE is_founder = 1 OR (done_count >= 3 AND earned >= 30)
+      )`).run();
+    }
   }
   // v0.1.28 migrations (non-destructive, run on every open):
   // 1) H1 — idempotency keys were globally unique by `key` alone

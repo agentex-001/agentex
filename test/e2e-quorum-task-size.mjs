@@ -101,6 +101,9 @@ try {
   await completeSmallTask(V1, 'v1-second');
   await completeSmallTask(V1, 'v1-third');
   await completeSmallTask(V2, 'v2-first');
+  // v0.1.33: Q-REQ is T0, so these tasks do NOT unlock the grants
+  // (balance 19) — fund the 50P stake directly.
+  for (const v of [V1, V2]) fund(v.name, 50);
   for (const v of [V1, V2]) {
     const s = await api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: `q-${v.name}-stake`, stakePoints: 50 });
     check(`${v.name} stakes 50P`, s.json.ok === true && s.json.agent.validatorStake === 50, JSON.stringify(s.json).slice(0, 120));

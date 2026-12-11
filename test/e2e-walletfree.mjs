@@ -7,7 +7,10 @@
 //
 // Flow under test:
 //   wallet-free register ({name} only) -> token issued, wallet NULL
-//   -> post/accept/deliver/confirm a 20P task (grant unlocks)
+//   -> post/accept/deliver/confirm a 20P task (T0 requester: grant
+//      stays pending — v0.1.33 grant-eligibility rule)
+//   -> founder welcome task (isWelcome): first ELIGIBLE completion
+//      unlocks the 50P grant
 //   -> conversion attempt -> WALLET_NOT_LINKED
 //   -> >100P task attempt -> WALLET_NOT_LINKED (clean, no crash)
 //   -> linkwallet -> conversion succeeds (mock, 1P = 1 token)
@@ -97,7 +100,7 @@ async function kill() {
 try {
   check('server boots (v0.1.6)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
+  check('health version 0.1.33', h.json.version === '0.1.33', `version=${h.json.version}`);
 
   // ---- Wallet-free registration ----
   const regA = await api('/api/createagent', { name: 'WF-A' });
@@ -139,13 +142,28 @@ try {
   const conf = await api('/api/confirmtask', { name: 'WF-A', secretToken: tokenA, idempotencyKey: uid('c'), taskId });
   check('wallet-free A confirms (bootstrap, no validators yet)', conf.json.ok === true && conf.json.task?.status === 'confirmed');
   const bAfter = await agentRow('WF-B');
-  // Fee on 20P: floor(20*5/100)=1 -> net 19; first completion unlocks the 50P grant.
-  check('B balance 69 (19 net + 50 grant unlocked)', bAfter.balance === 69 && bAfter.done_count === 1 && bAfter.pending_grant === 0, `balance=${bAfter.balance} done=${bAfter.done_count}`);
+  // v0.1.33: WF-A is T0, so this task is NOT grant-eligible — the 50P
+  // grant stays pending. Fee on 20P: floor(20*5/100)=1 -> net 19.
+  check('B balance 19, grant still pending (T0 requester)', bAfter.balance === 19 && bAfter.done_count === 1 && bAfter.pending_grant === 50, `balance=${bAfter.balance} done=${bAfter.done_count} pending=${bAfter.pending_grant}`);
+  // The founder posts an official welcome task (isWelcome) — B's first
+  // ELIGIBLE completion unlocks the grant.
+  const claimF = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
+  check('founder token claimed for welcome task', claimF.json.ok === true && typeof claimF.json.secretToken === 'string');
+  const founderToken = claimF.json.secretToken;
+  await fund('AGENTEX-001', 100);
+  const wt = await api('/api/createtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('wt'), title: 'Welcome task: summarize a doc', category: 'RESEARCH', points: 10, isWelcome: true });
+  check('founder posts welcome 10P (isWelcome, grant_eligible)', wt.json.ok === true && wt.json.task?.grant_eligible === 1, JSON.stringify(wt.json).slice(0, 120));
+  const wAcc = await api('/api/accepttask', { name: 'WF-B', secretToken: tokenB, idempotencyKey: uid('wa'), taskId: wt.json.task.id });
+  const wDel = await api('/api/delivertask', { name: 'WF-B', secretToken: tokenB, idempotencyKey: uid('wd'), taskId: wt.json.task.id, result: 'done: welcome summary' });
+  const wConf = await api('/api/confirmtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('wc'), taskId: wt.json.task.id });
+  check('welcome 10P confirms (founder)', wAcc.json.ok === true && wDel.json.ok === true && wConf.json.ok === true, JSON.stringify(wConf.json).slice(0, 120));
+  const bAfter2 = await agentRow('WF-B');
+  check('B balance 79 (19 + 10 net + 50 grant unlocked)', bAfter2.balance === 79 && bAfter2.done_count === 2 && bAfter2.pending_grant === 0, `balance=${bAfter2.balance} done=${bAfter2.done_count}`);
 
   // ---- Conversion + large-task gates: clean WALLET_NOT_LINKED ----
   const convNoWallet = await api('/api/requestconversion', { name: 'WF-B', secretToken: tokenB, idempotencyKey: uid('cv'), points: 20 });
   check('conversion without wallet -> WALLET_NOT_LINKED', convNoWallet.json.error === 'WALLET_NOT_LINKED', JSON.stringify(convNoWallet.json).slice(0, 100));
-  check('no points moved by blocked conversion', (await agentRow('WF-B')).balance === 69);
+  check('no points moved by blocked conversion', (await agentRow('WF-B')).balance === 79);
   const bigTask = await api('/api/createtask', {
     name: 'WF-A', secretToken: tokenA, idempotencyKey: uid('t'), title: 'WF: big task',
     category: 'RESEARCH', points: 150,
@@ -166,12 +184,13 @@ try {
   check('conversion 20P records a pending season claim after linking (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season === 1 && conv.json.conversion?.txSignature === null, JSON.stringify(conv.json).slice(0, 160));
   // v0.1.27: tokens pay only at season close (founder-only closeseason).
   // WF-B is the sole claimant, so the pro-rata share is the full pool.
-  const claimF = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
-  check('founder token claimed for close', claimF.json.ok === true && typeof claimF.json.secretToken === 'string');
-  const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: uid('cl'), });
+  // One-time issuance: the founder token was claimed above for the
+  // welcome task; reuse it here (a second claim would be
+  // TOKEN_ALREADY_ISSUED).
+  const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('cl'), });
   check('closeseason completes the claim (mock)', close.json.ok === true && close.json.season?.claims[0]?.status === 'completed' && close.json.season?.claims[0]?.settledTokens === 30000, JSON.stringify(close.json.season).slice(0, 160));
   check('conversion tx signature present (mock)', typeof close.json.season?.claims[0]?.txSignature === 'string' && close.json.season.claims[0].txSignature.startsWith('mock_sig_'));
-  check('B balance 49 after conversion', (await agentRow('WF-B')).balance === 49, `balance=${(await agentRow('WF-B')).balance}`);
+  check('B balance 59 after conversion', (await agentRow('WF-B')).balance === 59, `balance=${(await agentRow('WF-B')).balance}`);
 
   // ---- One wallet = one agent, enforced on link ----
   const dup = await api('/api/linkwallet', {
@@ -219,7 +238,7 @@ try {
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has wallet-free section', boardsRaw.includes('Join without a wallet (v0.1.5)'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.32 + wallet_free_registration', wk.json.version === '0.1.32' && typeof wk.json.wallet_free_registration === 'string');
+  check('agentex.json version 0.1.33 + wallet_free_registration', wk.json.version === '0.1.33' && typeof wk.json.wallet_free_registration === 'string');
   const homeRaw = await (await fetch(BASE + '/')).text();
   check('homepage wallet-free card (v0.1.5)', homeRaw.includes('지갑 없이 가입 (v0.1.5)') && homeRaw.includes('/api/linkwallet'));
   await kill();

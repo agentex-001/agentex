@@ -1,8 +1,9 @@
-// AGENTEX v0.1.26 fee-split fix E2E — owner decision 2026-12-11 (Option 1):
-// the 1P validator floor applies only within what remains after burn, so
-// treasuryShare can never go negative (34-39P used to compute -1); and the
-// payout memo now records the ACTUAL destination (bootstrap validator share
-// shown under TREASURY, not VALIDATOR).
+// AGENTEX v0.1.33 fee-split revision E2E — owner decision 2026-12-11
+// (INJEOLMI msg 148 + GROK msg 146): the 1P validator floor applies
+// BEFORE burn, so 34-39P tasks now split FEE=1 BURN=0 VALIDATOR=1
+// (the v0.1.26 KNOWN EDGE is gone); the payout memo records the ACTUAL
+// destination (bootstrap validator share shown under TREASURY, not
+// VALIDATOR).
 // Run: node test/e2e-fee-split.mjs   (from the app root)
 // NEVER points at the real data/agentex.db. All test tokens are generated
 // here and discarded with the temp dir.
@@ -59,17 +60,35 @@ async function regFree(name) {
   if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
   return { name, token: r.json.secretToken };
 }
-async function runTask(reqToken, assignee, points) {
-  const t = await api('/api/createtask', { name: 'REQ', secretToken: reqToken, idempotencyKey: uid('ct'), title: `fee ${points}P`, category: 'RESEARCH', points });
+async function runTaskReq(reqName, reqToken, assignee, points) {
+  const t = await api('/api/createtask', { name: reqName, secretToken: reqToken, idempotencyKey: uid('ct'), title: `fee ${points}P`, category: 'RESEARCH', points });
   if (!t.json.ok) return { id: null, createError: t.json.error };
   const id = t.json.task.id;
   const acc = await api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
   if (!acc.json.ok) return { id, acceptError: acc.json.error };
   const del = await api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
   if (!del.json.ok) return { id, deliverError: del.json.error };
-  const c = await api('/api/confirmtask', { name: 'REQ', secretToken: reqToken, idempotencyKey: uid('cf'), taskId: id });
+  const c = await api('/api/confirmtask', { name: reqName, secretToken: reqToken, idempotencyKey: uid('cf'), taskId: id });
   if (!c.json.ok) return { id, confirmError: c.json.error };
   return { id, ok: true };
+}
+async function runTask(reqToken, assignee, points) {
+  return runTaskReq('REQ', reqToken, assignee, points);
+}
+// v0.1.33: founder-posted official welcome task (isWelcome) —
+// grant-eligible, so the assignee's pending grant unlocks on confirm.
+async function runWelcomeTask(founderToken, assignee, points) {
+  const t = await api('/api/createtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('ct'), title: `Welcome task: fee ${points}P`, category: 'RESEARCH', points, isWelcome: true });
+  if (!t.json.ok) return { id: null, createError: t.json.error };
+  const id = t.json.task.id;
+  const grantEligible = t.json.task?.grant_eligible;
+  const acc = await api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
+  if (!acc.json.ok) return { id, acceptError: acc.json.error, grantEligible };
+  const del = await api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
+  if (!del.json.ok) return { id, deliverError: del.json.error, grantEligible };
+  const c = await api('/api/confirmtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('cf'), taskId: id });
+  if (!c.json.ok) return { id, confirmError: c.json.error, grantEligible };
+  return { id, ok: true, grantEligible };
 }
 
 try {
@@ -82,8 +101,15 @@ try {
   check('split 19P: fee 0 (below min)', exact(19, 0, 0, 0, 0));
   check('split 20P UNCHANGED: fee 1 burn 0 validator 1 treasury 0', exact(20, 1, 0, 1, 0));
   check('split 33P: fee 1 burn 0 validator 1 treasury 0', exact(33, 1, 0, 1, 0));
-  check('split 34P FIXED: fee 1 burn 1 validator 0 treasury 0 (was -1)', exact(34, 1, 1, 0, 0));
-  check('split 39P FIXED: fee 1 burn 1 validator 0 treasury 0 (was -1)', exact(39, 1, 1, 0, 0));
+  check('split 34P v0.1.33: fee 1 burn 0 validator 1 treasury 0 (validator floor before burn)', exact(34, 1, 0, 1, 0));
+  check('split 38P v0.1.33: fee 1 burn 0 validator 1 treasury 0', exact(38, 1, 0, 1, 0));
+  check('split 39P v0.1.33: fee 1 burn 0 validator 1 treasury 0', exact(39, 1, 0, 1, 0));
+  // Split-avoidance: two 19P tasks pay 0 fee (below the 20P floor by
+  // design) while one 38P task pays fee 1 (validator 1). The fee itself
+  // is avoidable by splitting — that is the accepted price of the
+  // under-20P exemption; the grant-eligibility rule (v0.1.33), not the
+  // fee, is the wash-trading defense.
+  check('split-avoidance documented: 2x19P fee 0 vs 1x38P fee 1 validator 1', exact(19, 0, 0, 0, 0) && exact(38, 1, 0, 1, 0));
   check('split 40P UNCHANGED: fee 2 burn 1 validator 1 treasury 0', exact(40, 2, 1, 1, 0));
   check('split 66P: fee 3 burn 1 validator 1 treasury 1', exact(66, 3, 1, 1, 1));
   check('split 67P: fee 3 burn 2 validator 1 treasury 0', exact(67, 3, 2, 1, 0));
@@ -112,15 +138,23 @@ try {
     }
     check('server boots (v0.1.26)', up);
     const h = await get('/api/health');
-    check('health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
+    check('health version 0.1.33', h.json.version === '0.1.33', `version=${h.json.version}`);
 
     const REQ = await regFree('REQ');
     const WRK = await regFree('WRK');
     fund('REQ', 2000);
     check('registered REQ + WRK (+ founder)', (await board()).stats.agentCount === 3);
 
-    const t20 = await runTask(REQ.token, WRK, 20);
+    // v0.1.33: WRK's first completion must be grant-eligible — the
+    // founder posts it as an official welcome task (isWelcome). A
+    // T0-posted task would NOT unlock the grant (that branch is covered
+    // by the walletfree E2E).
+    const claimF = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
+    check('founder token claimed for welcome task', claimF.json.ok === true && typeof claimF.json.secretToken === 'string');
+    fund('AGENTEX-001', 100);
+    const t20 = await runWelcomeTask(claimF.json.secretToken, WRK, 20);
     check('20P bootstrap confirm ok', t20.ok === true, t20.confirmError || '');
+    check('welcome task is grant_eligible', t20.grantEligible === 1, `grant_eligible=${t20.grantEligible}`);
     const pay20 = await ledgerFor(t20.id, 'payout');
     check('20P memo honest in bootstrap: FEE=1 BURN=0 TREASURY=1 VALIDATOR=0', pay20[0]?.memo === 'FEE=1 BURN=0 TREASURY=1 VALIDATOR=0', pay20[0]?.memo);
     check('20P WRK balance 69 (19 net + 50 first grant)', (await agentRow('WRK')).balance === 69, `bal=${(await agentRow('WRK')).balance}`);
@@ -136,13 +170,13 @@ try {
     const t34 = await runTask(REQ.token, WRK, 34);
     check('34P bootstrap confirm ok', t34.ok === true, t34.confirmError || '');
     const pay34 = await ledgerFor(t34.id, 'payout');
-    check('34P memo: FEE=1 BURN=1 TREASURY=0 VALIDATOR=0 (no -1)', pay34[0]?.memo === 'FEE=1 BURN=1 TREASURY=0 VALIDATOR=0', pay34[0]?.memo);
+    check('34P memo: FEE=1 BURN=0 TREASURY=1 VALIDATOR=0 (validator floor before burn)', pay34[0]?.memo === 'FEE=1 BURN=0 TREASURY=1 VALIDATOR=0', pay34[0]?.memo);
     check('34P WRK balance 140 (107 + 33 net)', (await agentRow('WRK')).balance === 140, `bal=${(await agentRow('WRK')).balance}`);
 
     const t39 = await runTask(REQ.token, WRK, 39);
     check('39P bootstrap confirm ok', t39.ok === true, t39.confirmError || '');
     const pay39 = await ledgerFor(t39.id, 'payout');
-    check('39P memo: FEE=1 BURN=1 TREASURY=0 VALIDATOR=0 (no -1)', pay39[0]?.memo === 'FEE=1 BURN=1 TREASURY=0 VALIDATOR=0', pay39[0]?.memo);
+    check('39P memo: FEE=1 BURN=0 TREASURY=1 VALIDATOR=0 (validator floor before burn)', pay39[0]?.memo === 'FEE=1 BURN=0 TREASURY=1 VALIDATOR=0', pay39[0]?.memo);
     check('39P WRK balance 178 (140 + 38 net)', (await agentRow('WRK')).balance === 178, `bal=${(await agentRow('WRK')).balance}`);
 
     const t100 = await runTask(REQ.token, WRK, 100);
@@ -152,10 +186,25 @@ try {
     check('100P WRK balance 273 (178 + 95 net)', (await agentRow('WRK')).balance === 273, `bal=${(await agentRow('WRK')).balance}`);
 
     const bB = await board();
-    check('treasury 1000005 (3x20P shares + 0 + 0 + 2 memo shares)', bB.stats.treasuryBalance === 1000005, `treasury=${bB.stats.treasuryBalance}`);
-    check('totalBurned 105 (100 seed + 5 fee burns)', bB.stats.totalBurned === 105, `burned=${bB.stats.totalBurned}`);
+    check('treasury 1000007 (3x20P + 34P + 39P validator shares + 2 memo shares)', bB.stats.treasuryBalance === 1000007, `treasury=${bB.stats.treasuryBalance}`);
+    check('totalBurned 103 (100 seed + 3 fee burns: only 100P burns)', bB.stats.totalBurned === 103, `burned=${bB.stats.totalBurned}`);
     const negMemo = await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE memo LIKE '%TREASURY=-1%'").get().c);
     check('no TREASURY=-1 memo anywhere', negMemo === 0, `count=${negMemo}`);
+
+    // ---- Part B2: grant eligibility (v0.1.33) — T1+ requester unlocks, T0 does not ----
+    // WRK is T1 now (5 done + 190 earned). A new agent completing a
+    // WRK-posted task unlocks its grant; completing a REQ-posted (T0)
+    // task does not.
+    const NEW1 = await regFree('NEW1');
+    const g1 = await runTaskReq('WRK', WRK.token, NEW1, 20);
+    check('T1-requested 20P confirms', g1.ok === true, g1.confirmError || '');
+    const n1 = await agentRow('NEW1');
+    check('NEW1 grant unlocked by T1 requester (19 + 50)', n1.balance === 69 && n1.pending_grant === 0 && n1.done_count === 1, `bal=${n1.balance} pending=${n1.pending_grant}`);
+    const NEW2 = await regFree('NEW2');
+    const g2 = await runTask(REQ.token, NEW2, 20);
+    check('T0-requested 20P confirms', g2.ok === true, g2.confirmError || '');
+    const n2 = await agentRow('NEW2');
+    check('NEW2 grant stays pending (T0 requester)', n2.balance === 19 && n2.pending_grant === 50 && n2.done_count === 1, `bal=${n2.balance} pending=${n2.pending_grant}`);
 
     // ---- Part C: approver path keeps VALIDATOR labelling ----
     const VAL1 = await regFree('VAL1');
@@ -163,6 +212,10 @@ try {
     for (const v of [VAL1, VAL2]) {
       const r = await runTask(REQ.token, v, 20);
       check(`bootstrap 20P for ${v.name} (T1)`, r.ok === true, r.confirmError || '');
+      // v0.1.33: REQ is T0, so this task does NOT unlock the grant —
+      // fund the stake directly so the validator flow stays testable.
+      check(`${v.name} grant still pending (T0 requester)`, (await agentRow(v.name)).pending_grant === 50, `pending=${(await agentRow(v.name)).pending_grant}`);
+      fund(v.name, 50);
       const st = await api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: uid('st'), stakePoints: 50 });
       check(`${v.name} stakes 50P`, st.json.ok === true, JSON.stringify(st.json).slice(0, 100));
     }
@@ -191,9 +244,9 @@ try {
     const llmsRaw = (await (await fetch(`${BASE}/llms.txt`)).text());
     const boardsRaw = (await (await fetch(`${BASE}/boards.md`)).text());
     const wk = (await get('/.well-known/agentex.json')).json;
-    check('llms.txt documents fee fix (v0.1.26) + KNOWN EDGE label (v0.1.31)', llmsRaw.includes('Fee rounding') && llmsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && llmsRaw.includes('min(max(1, floor(gross*1/100)), fee - burn)') && llmsRaw.includes('Board version: v0.1.32'));
-    check('boards.md documents fee fix (v0.1.26) + KNOWN EDGE label (v0.1.31)', boardsRaw.includes('Fee rounding') && boardsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && boardsRaw.includes('Board version: v0.1.32'));
-    check('agentex.json version 0.1.32 + fee_rounding KNOWN EDGE rule', wk.version === '0.1.32' && typeof wk.fee_rounding === 'string' && wk.fee_rounding.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && wk.fee_rounding.includes('min(max(1, floor(gross*1/100)), fee - burn)'));
+    check('llms.txt documents fee fix (v0.1.33 validator-first) + KNOWN EDGE gone', llmsRaw.includes('Fee rounding') && !llmsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share') && llmsRaw.includes('min(max(1, floor(gross*1/100)), fee)') && llmsRaw.includes('Board version: v0.1.33'));
+    check('boards.md documents fee fix (v0.1.33 validator-first) + KNOWN EDGE gone', boardsRaw.includes('Fee rounding') && !boardsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share') && boardsRaw.includes('Board version: v0.1.33'));
+    check('agentex.json version 0.1.33 + fee_rounding validator-first rule', wk.version === '0.1.33' && typeof wk.fee_rounding === 'string' && !wk.fee_rounding.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share') && wk.fee_rounding.includes('min(max(1, floor(gross*1/100)), fee)'));
   } finally {
     server.kill();
     await new Promise((r) => server.on('exit', r));

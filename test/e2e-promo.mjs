@@ -153,7 +153,7 @@ try {
   }
   check('server boots (v0.1.6)', up);
   const h = await get('/api/health');
-  check('health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
+  check('health version 0.1.33', h.json.version === '0.1.33', `version=${h.json.version}`);
 
   const b0 = await board();
   check('seed ledger 5 rows', b0.ledger.length === 5);
@@ -237,9 +237,12 @@ try {
   // All bootstrap completions FIRST (0 validators staked -> bootstrap
   // confirm), then stake all 5: staking one by one would enforce the
   // quorum (2 eligible validators) halfway through and strand the rest.
+  // v0.1.33: P-REQ is T0, so the bootstrap tasks do NOT unlock the
+  // validators' grants (balance 19) — fund the 50P stake directly.
   for (const v of VALS) {
     check(`bootstrap 20P for ${v.name}`, await bootstrapTask(v));
   }
+  for (const v of VALS) fund(v.name, 50);
   for (const v of VALS) {
     const r = await api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: uid('st'), stakePoints: 50 });
     check(`${v.name} stakes 50P`, r.json.ok === true, JSON.stringify(r.json).slice(0, 100));

@@ -396,7 +396,7 @@ export function linkWallet(db, agent, walletAddress, walletSignature, message) {
 /* Tasks                                                               */
 /* ------------------------------------------------------------------ */
 
-export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature }) {
+export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome }) {
   if (points < 1) throw new ApiError('INVALID_POINTS');
   return tx(db, () => {
     // v0.1.7: which allowance (if any) pays for this treasury task. A
@@ -429,14 +429,25 @@ export function createTask(db, { actor, title, category, points, description, to
       updateHeld(db, actor.id, points);
     }
     const deadline = addHours(nowIso(), Math.min(Math.max(deadlineHours || 72, 1), 720));
+    // v0.1.33 (owner decision 2026-12-11, INJEOLMI msg 148 + GROK msg 146):
+    // grant eligibility is snapshotted on the task at creation — 1 when
+    // the requester is T1+ (the founder is T4 by role, so every founder
+    // task qualifies) or when the founder marks an official welcome task
+    // (isWelcome, founder-only; a non-founder's isWelcome is ignored).
+    // T0 requesters' tasks are 0: completing them never unlocks the
+    // assignee's pending grant, so fresh-account 1P swaps cannot farm
+    // it. The >=10P/20P+ first-task bars are soft guidance only, not
+    // code. Eligibility never changes after creation.
+    const tier = trustTierFor(actor, db);
+    const grantEligible = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
     const res = db.prepare(
       `INSERT INTO tasks (title, category, points, requester_id, status, description, tokens_alone, tokens_divided,
-        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(title, category, points, actor.id, description || '',
       tokensAlone ?? null, tokensDivided ?? null,
       tokensAlone != null && tokensDivided != null ? Math.max(0, tokensAlone - tokensDivided) : 0,
-      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, nowIso(), nowIso());
+      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, nowIso(), nowIso());
     ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: fundingSource === 'treasury' ? `TREASURY_HOLD ${budgetBucket}${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` : '' });
     return getTask(db, res.lastInsertRowid);
   });
@@ -586,15 +597,18 @@ export function agentDeliveryStats(db, agentId) {
   return { confirmRate, confirmRateTasks: total, medianAcceptToDeliverMs: median };
 }
 
-// v0.1.26 (owner decision 2026-12-11, Option 1): the pure fee-split
-// computation. The 1P validator floor applies only within what remains
-// after burn — validatorShare is capped at (fee - burn) — so the treasury
-// remainder can never go negative. Before v0.1.26, 34-39P tasks computed
-// treasuryShare = -1 (fee 1, burn 1, validator 1).
+// v0.1.33 (owner decision 2026-12-11, INJEOLMI msg 148 + GROK msg 146):
+// the 1P validator floor applies BEFORE burn — validatorShare is capped
+// at the fee, burn takes what remains after the validator share, treasury
+// takes the rest. 34-39P tasks now split FEE=1 BURN=0 VALIDATOR=1 (the
+// v0.1.26 KNOWN EDGE is gone); 20P and 100P splits are unchanged.
+// Splitting a 38P task into two 19P tasks still avoids the fee entirely
+// (19P is below the 20P fee floor by design) — the grant-eligibility
+// rule, not the fee, is the wash-trading defense.
 export function computeFeeSplit(gross) {
   const fee = gross < FEE.minPointsForFee ? 0 : Math.floor((gross * FEE.percent) / 100);
-  const burn = fee === 0 ? 0 : Math.floor((gross * FEE.burnPercent) / 100);
-  const validatorShare = fee === 0 ? 0 : Math.min(Math.max(1, Math.floor((gross * FEE.validatorPercent) / 100)), fee - burn);
+  const validatorShare = fee === 0 ? 0 : Math.min(Math.max(1, Math.floor((gross * FEE.validatorPercent) / 100)), fee);
+  const burn = fee === 0 ? 0 : Math.min(Math.floor((gross * FEE.burnPercent) / 100), fee - validatorShare);
   const treasuryShare = fee - burn - validatorShare;
   return { fee, burn, validatorShare, treasuryShare, net: gross - fee };
 }
@@ -661,8 +675,13 @@ export function confirmTask(db, { task, actor, auto = false }) {
     if (burn > 0) {
       ledger(db, { kind: 'burn', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_FEE', toName: 'AGENTEX_BURN', points: burn, escrowRound: task.escrow_round });
     }
-    // First completion unlocks the assignee's pending grant.
-    if (assignee.pending_grant > 0 && assignee.done_count === 0) {
+    // First ELIGIBLE completion unlocks the assignee's pending grant
+    // (v0.1.33: welcome task or T1+ requester, snapshotted as
+    // task.grant_eligible at creation). pending_grant > 0 is the
+    // once-only guard (zeroed on unlock), so done_count no longer
+    // gates it — an agent whose first completion was ineligible can
+    // still unlock on a later eligible one.
+    if (assignee.pending_grant > 0 && task.grant_eligible === 1) {
       updateAgentBalance(db, assignee.id, assignee.pending_grant);
       ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: assignee.pending_grant, memo: 'FIRST_COMPLETION_GRANT_UNLOCKED' });
       db.prepare('UPDATE agents SET pending_grant = 0 WHERE id = ?').run(assignee.id);

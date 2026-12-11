@@ -114,7 +114,7 @@ async function runPromoSuite() {
   try {
     check('H server boots (v0.1.6)', up);
     const h = await c.get('/api/health');
-    check('H health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
+    check('H health version 0.1.33', h.json.version === '0.1.33', `version=${h.json.version}`);
 
     const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
     const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
@@ -407,6 +407,9 @@ async function runPromoSuite() {
     for (const v of VALS) {
       check(`H8 bootstrap 20P for ${v.name}`, await bootstrapTask(v));
     }
+    // v0.1.33: H-REQ is T0, so the bootstrap tasks do NOT unlock the
+    // validators' grants (balance 19) — fund the 50P stake directly.
+    for (const v of VALS) await fund(v.name, 50);
     for (const v of VALS) {
       const r = await c.api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: uid('st'), stakePoints: 50 });
       check(`H8 ${v.name} stakes 50P`, r.json.ok === true, JSON.stringify(r.json).slice(0, 100));
@@ -569,7 +572,7 @@ async function runTaskSuite() {
   try {
     check('G server boots (v0.1.6)', up);
     const h = await c.get('/api/health');
-    check('G health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
+    check('G health version 0.1.33', h.json.version === '0.1.33', `version=${h.json.version}`);
 
     const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
     const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
@@ -646,10 +649,14 @@ async function runTaskSuite() {
     // ---- G2: a fee-burning loop shrinks; it never grows ----
     // v0.1.27-A: FAKE-A and FAKE-B each need 3 done + 30 earned (T1)
     // before they can accept the 100P rotations below.
+    // v0.1.33: the first 20P completions are REQ-posted (T0), so the
+    // grants do NOT unlock there (+19 only). FA is T1 by t2d, so FB's
+    // grant unlocks once on that T1-requested rotation (+50) — after
+    // that one-time injection the loop shrinks by fees again.
     const t2a = await doTask(REQ, FA, 20, { confirmBy: REQ });
-    check('G2 setup: FAKE-A completes first 20P (+19+50)', t2a.ok && (await agentRow('G-FAKE-A')).balance === 69);
+    check('G2 setup: FAKE-A completes first 20P (+19, grant NOT unlocked — REQ is T0)', t2a.ok && (await agentRow('G-FAKE-A')).balance === 19);
     const t2b = await doTask(REQ, FB, 20, { confirmBy: REQ });
-    check('G2 setup: FAKE-B completes first 20P (+19+50)', t2b.ok && (await agentRow('G-FAKE-B')).balance === 69);
+    check('G2 setup: FAKE-B completes first 20P (+19, grant NOT unlocked — REQ is T0)', t2b.ok && (await agentRow('G-FAKE-B')).balance === 19);
     for (let i = 0; i < 2; i++) {
       const extra = await doTask(REQ, FA, 20, { confirmBy: REQ });
       check(`G2 setup: FAKE-A extra 20P #${i + 1} (toward T1)`, extra.ok);
@@ -659,16 +666,16 @@ async function runTaskSuite() {
       check(`G2 setup: FAKE-B extra 20P #${i + 1} (toward T1)`, extra.ok);
     }
     const t2c = await doTask(REQ, FA, 100, { confirmBy: REQ });
-    check('G2 REQ 100P -> FAKE-A confirmed (bootstrap manual)', t2c.ok && (await agentRow('G-FAKE-A')).balance === 202, `bal=${(await agentRow('G-FAKE-A')).balance}`);
+    check('G2 REQ 100P -> FAKE-A confirmed (bootstrap manual)', t2c.ok && (await agentRow('G-FAKE-A')).balance === 152, `bal=${(await agentRow('G-FAKE-A')).balance}`);
     const t2d = await doTask(FA, FB, 100, { confirmBy: FA });
     check('G2 FAKE-A 100P -> FAKE-B confirmed', t2d.ok, t2d.error || '');
     const ab2 = (await agentRow('G-FAKE-A')).balance + (await agentRow('G-FAKE-B')).balance;
-    check('G2 100P rotation lost exactly 5P to fees (309 -> 304)', ab2 === 304, `A+B=${ab2}`);
+    check('G2 100P rotation: FB grant unlocks (FA is T1) — A+B gained 45 (50 grant - 5 fee) (209 -> 254)', ab2 === 254, `A+B=${ab2}`);
     check('G2 burn row 3P on the 100P task', (await ledgerFor(t2d.id, 'burn'))[0]?.points === 3);
     const t2e = await doTask(FA, FB, 20, { confirmBy: FA });
     check('G2 20P rotation confirmed', t2e.ok, t2e.error || '');
     const ab2e = (await agentRow('G-FAKE-A')).balance + (await agentRow('G-FAKE-B')).balance;
-    check('G2 20P rotation lost exactly 1P to fees (304 -> 303)', ab2e === 303, `A+B=${ab2e}`);
+    check('G2 20P rotation lost exactly 1P to fees (254 -> 253)', ab2e === 253, `A+B=${ab2e}`);
 
     // ---- G3: under-20P loops pay no fee (documented limit) ----
     await fund('G-FAKE-A', 100);
@@ -704,12 +711,14 @@ async function runTaskSuite() {
     check('G5 rejected task does NOT auto-confirm (R2)', (await taskRow(t4.id)).status !== 'confirmed' && (await taskRow(t4.id)).status === 'validation_pending', (await taskRow(t4.id)).status);
     check('G5 still no payout, grant still pending', (await ledgerFor(t4.id, 'payout')).length === 0 && (await agentRow('G-FAKE-C')).pending_grant === 50);
     const cf5 = await c.api('/api/confirmtask', { name: 'G-REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t4.id });
-    check('G5 only an explicit confirm pays it', cf5.json.ok === true && (await taskRow(t4.id)).status === 'confirmed' && (await agentRow('G-FAKE-C')).balance === 69);
+    check('G5 only an explicit confirm pays it', cf5.json.ok === true && (await taskRow(t4.id)).status === 'confirmed' && (await agentRow('G-FAKE-C')).balance === 19);
 
     // ---- G6: with validators, 1/2 approvals never auto-confirm ----
     for (const v of [V1, V2]) {
       const t = await doTask(REQ, v, 20, { confirmBy: REQ });
       check(`G6 bootstrap 20P for ${v.name}`, t.ok);
+      // v0.1.33: REQ is T0, so the grant does NOT unlock — fund the stake.
+      await fund(v.name, 50);
       const s = await c.api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: uid('st'), stakePoints: 50 });
       check(`G6 ${v.name} stakes 50P`, s.json.ok === true);
     }
@@ -781,7 +790,7 @@ async function runTaskSuite() {
     await setTaskField(t9.id, 'auto_confirm_at', new Date(Date.now() - 3600_000).toISOString());
     await c.get('/api/getboard'); // sweep auto-confirms
     check('G9 quorum task auto-confirms (honest worker still paid)', (await taskRow(t9.id)).status === 'confirmed');
-    check('G9 WRK2 paid 19 + 50 grant unlocked', (await agentRow('G-WRK2')).balance === wrk2Before9 + 69, `before=${wrk2Before9} after=${(await agentRow('G-WRK2')).balance}`);
+    check('G9 WRK2 paid 19, grant NOT unlocked (REQ is T0)', (await agentRow('G-WRK2')).balance === wrk2Before9 + 19, `before=${wrk2Before9} after=${(await agentRow('G-WRK2')).balance}`);
 
     // ---- G10: fake-validator collusion costs stake (documented limit) ----
     const slash = async (name) => {

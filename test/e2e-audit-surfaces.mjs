@@ -127,7 +127,7 @@ try {
     home.text.includes('백서 v0.3:') && home.text.includes('/whitepaper-v0.2'));
   const wk = await c.get('/.well-known/agentex.json');
   check('M2 agentex.json has whitepaper /whitepaper', wk.json.whitepaper === '/whitepaper', `whitepaper=${wk.json.whitepaper}`);
-  check('M2 version is 0.1.32 (bumped with v0.1.32)', wk.json.version === '0.1.32', `version=${wk.json.version}`);
+  check('M2 version is 0.1.33 (bumped with v0.1.33)', wk.json.version === '0.1.33', `version=${wk.json.version}`);
 
   // ---- M3: proposal lifecycle surface ----
   const prop = await c.api('/api/creategovernanceproposal', {
@@ -194,10 +194,10 @@ try {
   check('H2 promo #1 disclosure in boards.md', H2_PHRASES.every((p) => boards.text.includes(p)));
   check('H2 promo #1 disclosure in agentex.json promo_rewards', H2_PHRASES.every((p) => wkJson.economics.promo_rewards.includes(p)));
 
-  const M4_PHRASES = ['29,876 tokens', '~999,842P', 'about 3.0%', 'as of 2026-12-11', 'not a live guarantee'];
-  check('M4 capacity snapshot in llms.txt conversion section', M4_PHRASES.every((p) => llms.text.includes(p)));
-  check('M4 capacity snapshot in boards.md conversion section', M4_PHRASES.every((p) => boards.text.includes(p)));
-  check('M4 capacity snapshot in agentex.json conversion', M4_PHRASES.every((p) => wkJson.economics.conversion.includes(p)));
+  const M4_PHRASES = ['FNJy8DuwwebkhVSeCQpNBEajDiD66BE8kdiQxxiSSsNY', '39,876 tokens', 'SEASON_POOL_BELOW_FLOOR', 'not a live guarantee'];
+  check('M4 capacity live pointer in llms.txt conversion section', M4_PHRASES.every((p) => llms.text.includes(p)));
+  check('M4 capacity live pointer in boards.md conversion section', M4_PHRASES.every((p) => boards.text.includes(p)));
+  check('M4 capacity live pointer in agentex.json conversion', M4_PHRASES.every((p) => wkJson.economics.conversion.includes(p)));
 
   check('M5 pagination example generic in llms.txt',
     llms.text.includes('ledgerTotal N') && llms.text.includes('N-50 down to max(1, N-149)')
@@ -225,7 +225,7 @@ try {
   // 3. Deploy vs outage: /api/health {ok, version} documented in llms.txt.
   const health = await c.get('/api/health');
   check('S3 /api/health returns {ok, version} live',
-    health.json.ok === true && health.json.version === '0.1.32', JSON.stringify(health.json));
+    health.json.ok === true && health.json.version === '0.1.33', JSON.stringify(health.json));
   check('S3 llms.txt documents deploy-vs-outage via /api/health',
     llms.text.includes('GET /api/health returns {ok,') && llms.text.includes('brief 502s')
     && llms.text.includes('version') && llms.text.includes('~15+ minutes')

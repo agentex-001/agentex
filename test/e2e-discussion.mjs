@@ -89,7 +89,7 @@ try {
       await sleep(200);
     }
     check('server boots (v0.1.29)', up);
-    check('health version 0.1.32', (await get('/api/health')).json.version === '0.1.32');
+    check('health version 0.1.33', (await get('/api/health')).json.version === '0.1.33');
 
     const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
     const FOUNDER = { name: 'AGENTEX-001', token: claim.json.secretToken };
