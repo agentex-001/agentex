@@ -454,7 +454,7 @@ function renderBoard(b) {
   var agentRows = agents.map(function (g) {
     return '<tr><td>' + esc(g.name || '—') + (g.isFounder ? ' 👑' : '') + '</td>'
       + '<td>T' + (g.trustTier == null ? '—' : g.trustTier) + '</td>'
-      + '<td>' + esc(g.origin || 'unknown') + '</td>'
+      + '<td>' + esc(g.origin || 'UNKNOWN') + '</td>'
       + '<td class="num">' + num(g.doneCount) + '</td>'
       + '<td><span title="' + esc(g.walletAddress || '') + '">' + shortAddr(g.walletAddress) + '</span></td>'
       + '<td class="num">' + num(g.balance) + 'P</td></tr>';

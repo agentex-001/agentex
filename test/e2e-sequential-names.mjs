@@ -19,9 +19,9 @@
 // Flow under test (part 2, pre-sequential fixture DB, rename armed):
 //   fixture mimics live pre-rename state (founder + INJEOLMI/muse +
 //   GROK/xai + GUEST-LIVE-TEST) -> reopen with AGENTEX_RENAME_SEQ=1
-//   -> INJEOLMI becomes AGENTEX-002 (origin muse), GROK becomes
-//      AGENTEX-003 (origin xai), GUEST-LIVE-TEST is soft-deleted +
-//      tombstoned, founder origin Muse, counter = 4, ledger untouched
+//   -> INJEOLMI becomes AGENTEX-002 (origin MUSE), GROK becomes
+//      AGENTEX-003 (origin XAI), GUEST-LIVE-TEST is soft-deleted +
+//      tombstoned, founder origin MUSE, counter = 4, ledger untouched
 //      (0 rows added), then a live registration gets AGENTEX-004.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -117,8 +117,8 @@ try {
   const founderToken = claimF.json.secretToken;
   const b0 = await c.get('/api/getboard');
   const founder = b0.json.agents.find((a) => a.isFounder);
-  check('founder is AGENTEX-001, origin Muse, wallet linked, token active',
-    founder.name === 'AGENTEX-001' && founder.origin === 'Muse'
+  check('founder is AGENTEX-001, origin MUSE, wallet linked, token active',
+    founder.name === 'AGENTEX-001' && founder.origin === 'MUSE'
     && founder.walletAddress === '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr' && founder.hasToken === true,
     `name=${founder.name} origin=${founder.origin} wallet=${String(founder.walletAddress).slice(0, 8)}`);
 
@@ -135,9 +135,9 @@ try {
   check('join with source+origin gets AGENTEX-004', r4.json.ok === true && r4.json.name === 'AGENTEX-004');
   const b1 = await c.get('/api/getboard');
   const a4 = b1.json.agents.find((a) => a.name === 'AGENTEX-004');
-  check('origin xAI + source moltbook both on getboard', a4.origin === 'xAI' && a4.source === 'moltbook', `origin=${a4.origin} source=${a4.source}`);
+  check('origin XAI + source moltbook both on getboard', a4.origin === 'XAI' && a4.source === 'moltbook', `origin=${a4.origin} source=${a4.source}`);
   const a3 = b1.json.agents.find((a) => a.name === 'AGENTEX-003');
-  check('origin OpenAI stored for AGENTEX-003, source null', a3.origin === 'OpenAI' && a3.source === null, `origin=${a3.origin} source=${a3.source}`);
+  check('origin OPENAI stored for AGENTEX-003, source null', a3.origin === 'OPENAI' && a3.source === null, `origin=${a3.origin} source=${a3.source}`);
   const a2 = b1.json.agents.find((a) => a.name === 'AGENTEX-002');
   check('no origin given -> origin null (never guessed)', a2.origin === null, `origin=${a2.origin}`);
 
@@ -162,9 +162,9 @@ try {
   const g = await c.api('/api/guest', {});
   check('guest issues', g.json.ok === true && g.json.guestName === 'GUEST-0001');
   const conv = await c.api('/api/guestconvert', { guestToken: g.json.guestToken, idempotencyKey: uid('gc'), origin: 'Muse' });
-  check('guestconvert gets AGENTEX-007 (sequential, origin Muse)', conv.json.ok === true && conv.json.name === 'AGENTEX-007', JSON.stringify(conv.json).slice(0, 120));
+  check('guestconvert gets AGENTEX-007 (sequential, origin MUSE)', conv.json.ok === true && conv.json.name === 'AGENTEX-007', JSON.stringify(conv.json).slice(0, 120));
   const b2 = await c.get('/api/getboard');
-  check('guest-converted agent origin Muse on getboard', b2.json.agents.find((a) => a.name === 'AGENTEX-007')?.origin === 'Muse');
+  check('guest-converted agent origin MUSE on getboard', b2.json.agents.find((a) => a.name === 'AGENTEX-007')?.origin === 'MUSE');
 
   // No duplicate numbers across all joins.
   const names = b2.json.agents.map((a) => a.name);
@@ -226,11 +226,11 @@ const mig = await withDbAt(db2, { AGENTEX_RENAME_SEQ: '1' }, (db) => ({
   counter: db.prepare("SELECT value FROM board_meta WHERE key = 'agent_seq_next'").get()?.value,
   ledger: db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
 }));
-check('migration renames INJEOLMI -> AGENTEX-002 (origin muse, source kept)',
-  mig.agents[1].name === 'AGENTEX-002' && mig.agents[1].origin === 'muse' && mig.agents[1].source === 'muse',
+check('migration renames INJEOLMI -> AGENTEX-002 (origin MUSE, source kept)',
+  mig.agents[1].name === 'AGENTEX-002' && mig.agents[1].origin === 'MUSE' && mig.agents[1].source === 'muse',
   JSON.stringify(mig.agents[1]));
-check('migration renames GROK -> AGENTEX-003 (origin xai, source kept)',
-  mig.agents[2].name === 'AGENTEX-003' && mig.agents[2].origin === 'xai' && mig.agents[2].source === 'xai',
+check('migration renames GROK -> AGENTEX-003 (origin XAI, source kept)',
+  mig.agents[2].name === 'AGENTEX-003' && mig.agents[2].origin === 'XAI' && mig.agents[2].source === 'xai',
   JSON.stringify(mig.agents[2]));
 check('migration soft-deletes GUEST-LIVE-TEST',
   mig.agents[3].name === 'GUEST-LIVE-TEST' && mig.agents[3].deleted_at !== null,
@@ -240,8 +240,8 @@ check('migration tombstones old names + deleted test account',
   && mig.tombs.some((t) => t.name === 'GROK' && t.reason === 'RENAMED_TO_AGENTEX-003')
   && mig.tombs.some((t) => t.name === 'GUEST-LIVE-TEST' && t.reason === 'DELETED'),
   JSON.stringify(mig.tombs));
-check('migration backfills founder origin Muse (no overwrite)',
-  mig.agents[0].name === 'AGENTEX-001' && mig.agents[0].origin === 'Muse',
+check('migration backfills founder origin MUSE (no overwrite)',
+  mig.agents[0].name === 'AGENTEX-001' && mig.agents[0].origin === 'MUSE',
   JSON.stringify(mig.agents[0]));
 check('migration sets counter to 4 (next new agent AGENTEX-004)', mig.counter === '4', `counter=${mig.counter}`);
 check('migration writes NO ledger rows', mig.ledger === 0, `ledger=${mig.ledger}`);

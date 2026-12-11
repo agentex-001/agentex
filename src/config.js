@@ -171,6 +171,11 @@ export const VISIT = {
 export const GUEST = {
   tokenPrefix: 'gx_',
   tokenTtlHours: 24, // guest token validity; expired guests cannot act
+  // Grace period (guestconvert ONLY): after the 24h token expires, the
+  // guest may still convert to a registered agent for this many days.
+  // After the grace period only founder recovery (recoverguest) can
+  // move the balance. Operations parameter, not an economic rule.
+  convertGraceDays: 7,
   dailyPerIp: 5, // new guest identities per IP per KST calendar day
   maxAcceptPoints: 20, // T0 cap — same number as TRUST_TIERS[0].maxAccept
 };

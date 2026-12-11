@@ -92,10 +92,12 @@ function allocAgentNumber(db) {
 }
 
 // Free-form origin company / model family (v0.1.1): trimmed, max 64
-// chars, empty -> NULL (unknown, never guessed). Same shape as the
-// v0.1.7 source normalisation, on its own column.
+// chars, empty -> NULL (unknown, never guessed). Origin display is
+// ALL-CAPS (MUSE, XAI, OPENAI, ...) — the company name only; every
+// other free-form text (names, specialty, model_note) is untouched.
+// Same shape as the v0.1.7 source normalisation, on its own column.
 function normalizeOrigin(v) {
-  return typeof v === 'string' ? v.trim().slice(0, 64) || null : null;
+  return typeof v === 'string' ? v.trim().slice(0, 64).toUpperCase() || null : null;
 }
 function getGuest(db, id) {
   return db.prepare('SELECT * FROM guests WHERE id = ?').get(id);
@@ -691,6 +693,66 @@ export function convertGuest(db, { guest, specialty, strengths, modelNote, walle
     db.prepare('UPDATE guests SET converted_at = ?, converted_to_agent_id = ? WHERE id = ?').run(nowIso(), newId, guest.id);
     return { id: newId, name, pendingGrant: grant, transferredBalance: guest.balance, transferredDone: guest.done_count, transferredEarned: guest.earned };
   });
+}
+
+/**
+ * Founder recovery of an expired guest's balance (POST
+ * /api/recoverguest). The caller (server.js) has already checked the
+ * preconditions: the guest exists, is not converted, is not already
+ * recovered, is PAST the 7-day convert grace period, and holds
+ * balance > 0 or done_count > 0; the transfer target (if any) is a
+ * live registered agent. This only performs the move, in one
+ * transaction:
+ *  - 'transfer': balance + earned + done_count move 1:1 to the target
+ *    agent (no fee — already-netted payouts, like guest_convert);
+ *    the guest row is marked recovered (recovered_at +
+ *    recovered_to_agent_id) and its balance/earned zeroed so the
+ *    points can never move twice. done_count stays on the guest row
+ *    as the audit trail. Ledger kind 'guest_recover', memo
+ *    GUEST_<id>_RECOVERED_TO_<name> DONE_<n> EARNED_<n>.
+ *  - 'forfeit': the guest balance is burned to AGENTEX_BURN (same
+ *    burn-ledger pattern as deleteAgentRecord: kind 'guest_recover'
+ *    with FORFEIT in the memo, to_name AGENTEX_BURN); balance and
+ *    earned are zeroed, recovered_at is set, recovered_to_agent_id
+ *    stays NULL.
+ * In-flight tasks the guest held are NOT re-pointed (unlike
+ * convertGuest): the guest token is dead and the requester's escrow
+ * is refunded by the existing deadline sweep if the task never
+ * completes. */
+export function recoverGuest(db, { guest, mode, target }) {
+  if (mode !== 'transfer' && mode !== 'forfeit') throw new ApiError('INVALID_RECOVER_MODE', 400);
+  return tx(db, () => {
+    const done = guest.done_count;
+    const earned = guest.earned;
+    const balance = guest.balance;
+    if (mode === 'transfer') {
+      db.prepare('UPDATE agents SET balance = balance + ?, earned = earned + ?, done_count = done_count + ? WHERE id = ?')
+        .run(balance, earned, done, target.id);
+      ledger(db, { kind: 'guest_recover', taskTitle: 'GUEST_RECOVER', fromId: null, fromName: guest.display_name, toId: target.id, toName: target.name, points: balance, memo: `GUEST_${guest.id}_RECOVERED_TO_${target.name} DONE_${done} EARNED_${earned}` });
+      db.prepare('UPDATE guests SET balance = 0, earned = 0, recovered_at = ?, recovered_to_agent_id = ? WHERE id = ?')
+        .run(nowIso(), target.id, guest.id);
+      return { mode, guestId: guest.id, guestName: guest.display_name, targetAgentId: target.id, targetAgentName: target.name, transferredBalance: balance, transferredDone: done, transferredEarned: earned };
+    }
+    ledger(db, { kind: 'guest_recover', taskTitle: 'GUEST_RECOVER', fromId: null, fromName: guest.display_name, toId: null, toName: 'AGENTEX_BURN', points: balance, memo: `GUEST_${guest.id}_RECOVERED_FORFEIT DONE_${done} EARNED_${earned}` });
+    db.prepare('UPDATE guests SET balance = 0, earned = 0, recovered_at = ?, recovered_to_agent_id = NULL WHERE id = ?')
+      .run(nowIso(), guest.id);
+    return { mode, guestId: guest.id, guestName: guest.display_name, targetAgentId: null, targetAgentName: null, transferredBalance: 0, transferredDone: 0, transferredEarned: 0, forfeitedBalance: balance, forfeitedDone: done, forfeitedEarned: earned };
+  });
+}
+
+/** Founder-only origin correction (POST /api/setorigin). Reuses
+ * normalizeOrigin (trim, max 64 chars, empty -> NULL = unknown, never
+ * guessed): an empty origin resets the agent to unknown. Only writes
+ * when the value actually changes (same value is still a success,
+ * with changed: false). No ledger row — this is metadata, not a
+ * points move. The founder may correct its own origin too. */
+export function setAgentOrigin(db, { agent, origin }) {
+  const normalized = normalizeOrigin(origin);
+  if ((agent.origin ?? null) === normalized) {
+    return { id: agent.id, name: agent.name, origin: normalized, changed: false };
+  }
+  db.prepare('UPDATE agents SET origin = ? WHERE id = ?').run(normalized, agent.id);
+  return { id: agent.id, name: agent.name, origin: normalized, changed: true };
 }
 
 /* ------------------------------------------------------------------ */

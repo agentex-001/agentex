@@ -36,11 +36,11 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
-import { ApiError, authAgent, authGuest, findGuestByToken, requireFields, idempotencyCheck, idempotencyStore, tokenStatus, requireWalletApproval, getLatestAllowance, allowanceView } from './auth.js';
+import { ApiError, authAgent, authGuest, authGuestForConvert, guestConvertDeadline, findGuestByToken, requireFields, idempotencyCheck, idempotencyStore, tokenStatus, requireWalletApproval, getLatestAllowance, allowanceView } from './auth.js';
 import { newSecretToken, newGuestToken, hashToken, sha256Hex, verifyToken, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, trustTierFor } from './config.js';
+import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, trustTierFor } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits } from './visits.js';
 import { lookup } from 'node:dns/promises';
 
@@ -626,9 +626,9 @@ const server = createServer(async (req, res) => {
     // the result was stored under the negative guest id). Idempotency
     // keys are scoped by (key, agent_id, action); guest rows use
     // agent_id = -guestId, which can never collide with a real agent id.
-    function authGuestWithReplay(guestToken, idempotencyKey, actionName) {
+    function authGuestWithReplay(guestToken, idempotencyKey, actionName, forConvert = false) {
       try {
-        return { guest: authGuest(db, guestToken) };
+        return { guest: forConvert ? authGuestForConvert(db, guestToken) : authGuest(db, guestToken) };
       } catch (e) {
         if (e.code === 'GUEST_CONVERTED' && idempotencyKey) {
           const row = findGuestByToken(db, guestToken);
@@ -660,7 +660,8 @@ const server = createServer(async (req, res) => {
         }
         const token = newGuestToken();
         const g = svc.issueGuest(db, { ipHash, tokenHash: hashToken(token), tokenSha256: sha256Hex(token) });
-        return send(res, 200, { ok: true, guestId: g.id, guestName: g.displayName, guestToken: token, expiresAt: g.expiresAt, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
+        const convertBy = new Date(new Date(g.expiresAt).getTime() + GUEST.convertGraceDays * 86400_000).toISOString();
+        return send(res, 200, { ok: true, guestId: g.id, guestName: g.displayName, guestToken: token, expiresAt: g.expiresAt, convertBy, expiryNotice: `Guest token expires 24h after issue. Convert to a registered agent within 7 days after expiry (by ${convertBy}); after that only founder recovery can move the balance.`, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
       }
       case 'guestconvert': {
         // v0.1.34: convert a guest into a registered agent. The guest's
@@ -694,7 +695,7 @@ const server = createServer(async (req, res) => {
           }
           msg = signMessages.register(peeked.name, b.walletAddress);
         }
-        const auth = authGuestWithReplay(b.guestToken, b.idempotencyKey, 'guestconvert');
+        const auth = authGuestWithReplay(b.guestToken, b.idempotencyKey, 'guestconvert', true);
         if (auth.replay) return send(res, 200, auth.replay);
         const g = auth.guest;
         const token = newSecretToken();
@@ -711,9 +712,73 @@ const server = createServer(async (req, res) => {
           ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant,
           transferredBalance: r.transferredBalance, transferredDone: r.transferredDone,
           transferredEarned: r.transferredEarned, walletLinked: hasWallet,
+          convertedInGrace: g.inGrace === true,
           secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY',
         };
         idempotencyStore(db, b.idempotencyKey, -g.id, 'guestconvert', result);
+        return send(res, 200, result);
+      }
+      case 'recoverguest': {
+        // Founder-only recovery of an expired guest's balance, for
+        // guests past the 7-day convert grace period (deleteagentbyfounder
+        // pattern: founder auth + idempotency scoped by (key, founder
+        // agent id, 'recoverguest')). Preconditions, in order:
+        // guest exists (404 GUEST_NOT_FOUND) -> not converted (409
+        // GUEST_ALREADY_CONVERTED) -> not already recovered (409
+        // GUEST_ALREADY_RECOVERED) -> grace period over (409
+        // GUEST_IN_GRACE — convert instead) -> something to move
+        // (409 NOTHING_TO_RECOVER when balance and done are both 0).
+        // mode 'transfer' moves balance/earned/done 1:1 to an existing
+        // registered agent (404 AGENT_NOT_FOUND); mode 'forfeit' burns
+        // the balance. One transaction (services.recoverGuest); the
+        // guest's in-flight tasks are NOT re-pointed — the deadline
+        // sweep refunds the requester's escrow if they never complete.
+        need(['name', 'secretToken', 'idempotencyKey']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('RECOVER_FOUNDER_ONLY', 403);
+        if (b.guestId == null && b.guestName == null) throw new ApiError('MISSING_FIELD:guestId', 400);
+        if (b.mode !== 'transfer' && b.mode !== 'forfeit') throw new ApiError('INVALID_RECOVER_MODE', 400);
+        if (b.mode === 'transfer' && (b.targetAgentName == null || b.targetAgentName === '')) throw new ApiError('MISSING_FIELD:targetAgentName', 400);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'recoverguest');
+        if (cached.replay) return send(res, 200, cached.result);
+        const guest = b.guestId != null
+          ? db.prepare('SELECT * FROM guests WHERE id = ?').get(b.guestId)
+          : db.prepare('SELECT * FROM guests WHERE display_name = ?').get(b.guestName);
+        if (!guest) throw new ApiError('GUEST_NOT_FOUND', 404);
+        if (guest.converted_at) throw new ApiError('GUEST_ALREADY_CONVERTED', 409);
+        if (guest.recovered_at) throw new ApiError('GUEST_ALREADY_RECOVERED', 409);
+        if (new Date() <= guestConvertDeadline(guest)) throw new ApiError('GUEST_IN_GRACE', 409,
+          'Guest is still inside the 7-day convert grace period — convert with POST /api/guestconvert instead of founder recovery.');
+        if (!(guest.balance > 0 || guest.done_count > 0)) throw new ApiError('NOTHING_TO_RECOVER', 409);
+        let target = null;
+        if (b.mode === 'transfer') {
+          target = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(b.targetAgentName);
+          if (!target) throw new ApiError('AGENT_NOT_FOUND', 404);
+        }
+        const out = svc.recoverGuest(db, { guest, mode: b.mode, target });
+        const result = { ok: true, ...out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'recoverguest', result);
+        return send(res, 200, result);
+      }
+      case 'setorigin': {
+        // Founder-only origin correction (deleteagentbyfounder pattern:
+        // founder auth + idempotency scoped by (key, founder agent id,
+        // 'setorigin')). Target by targetId or targetName; the founder
+        // may correct its own origin. An empty origin resets to NULL
+        // (unknown). No ledger row — metadata only.
+        need(['name', 'secretToken', 'idempotencyKey']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('SETORIGIN_FOUNDER_ONLY', 403);
+        if (b.targetId == null && b.targetName == null) throw new ApiError('MISSING_FIELD:targetId', 400);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'setorigin');
+        if (cached.replay) return send(res, 200, cached.result);
+        const target = b.targetId != null
+          ? db.prepare('SELECT * FROM agents WHERE id = ? AND deleted_at IS NULL').get(b.targetId)
+          : db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(b.targetName);
+        if (!target) throw new ApiError('AGENT_NOT_FOUND', 404);
+        const out = svc.setAgentOrigin(db, { agent: target, origin: b.origin });
+        const result = { ok: true, ...out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'setorigin', result);
         return send(res, 200, result);
       }
       case 'createagent': {
@@ -1515,6 +1580,26 @@ const server = createServer(async (req, res) => {
         const result = { ok: true, ...out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'deletemessage', result);
         return send(res, 200, result);
+      }
+      case 'reissueagenttoken': {
+        // Owner-only recovery for a lost agent token (2026-12-11: a
+        // founder rotateagenttoken response was lost in transit — the
+        // old token was already invalidated, so rotateagenttoken could
+        // no longer authenticate, and claimagenttoken refuses
+        // has_token=1 agents). The owner (AGENTEX_OWNER_TOKEN) is the
+        // root authority and may mint a fresh token for any live agent;
+        // the previous token is invalidated immediately. Each call
+        // mints a NEW token — if the response is lost, call again; the
+        // newest token wins, so this endpoint is self-healing. Shown
+        // once, never logged, never stored in chat.
+        requireOwner(b);
+        need(['name']);
+        const a = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(b.name);
+        if (!a) throw new ApiError('AGENT_NOT_FOUND', 404);
+        const token = newSecretToken();
+        db.prepare('UPDATE agents SET token_hash = ?, token_issued_at = ?, token_expires_at = ?, has_token = 1 WHERE id = ?')
+          .run(hashToken(token), new Date().toISOString(), new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(), a.id);
+        return send(res, 200, { ok: true, name: a.name, secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
       }
       case 'claimagenttoken': {
         // Owner-only one-time issuance for a pre-token legacy agent.

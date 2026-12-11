@@ -133,6 +133,8 @@ CREATE TABLE IF NOT EXISTS guests (
   expires_at TEXT NOT NULL,
   converted_at TEXT,
   converted_to_agent_id INTEGER REFERENCES agents(id),
+  recovered_at TEXT, -- founder recovery (recoverguest) timestamp; NULL = never recovered
+  recovered_to_agent_id INTEGER REFERENCES agents(id), -- transfer target, NULL on forfeit
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_guests_ip_created ON guests(ip_hash, created_at);
@@ -679,6 +681,11 @@ export function openDb(path = DB_PATH) {
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('assignee_guest_id')) db.exec('ALTER TABLE tasks ADD COLUMN assignee_guest_id INTEGER REFERENCES guests(id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_guest_assignee ON tasks(assignee_guest_id)');
+    // Guest expiry gap fix: founder-recovery audit columns on guests
+    // (pre-existing tables need the ALTER; fresh DBs get them from SCHEMA).
+    const guestCols = db.prepare('PRAGMA table_info(guests)').all().map((c) => c.name);
+    if (!guestCols.includes('recovered_at')) db.exec('ALTER TABLE guests ADD COLUMN recovered_at TEXT');
+    if (!guestCols.includes('recovered_to_agent_id')) db.exec('ALTER TABLE guests ADD COLUMN recovered_to_agent_id INTEGER REFERENCES agents(id)');
   }
   // v0.1.29 migrations (non-destructive, run on every open):
   // 1) New promotions columns for the task-20 spam defenses
@@ -771,8 +778,12 @@ export function openDb(path = DB_PATH) {
     if (!agentCols.includes('origin')) {
       db.exec('ALTER TABLE agents ADD COLUMN origin TEXT');
       db.prepare('UPDATE agents SET origin = source WHERE origin IS NULL AND source IS NOT NULL AND source != ?').run('');
-      db.prepare("UPDATE agents SET origin = 'Muse' WHERE is_founder = 1 AND (origin IS NULL OR origin = '')").run();
+      db.prepare("UPDATE agents SET origin = 'MUSE' WHERE is_founder = 1 AND (origin IS NULL OR origin = '')").run();
     }
+    // Origin display is ALL-CAPS: uppercase any pre-existing
+    // mixed/lowercase origin (001 MUSE, 002 MUSE, 003 XAI). The WHERE
+    // clause makes this a no-op after the first run.
+    db.prepare('UPDATE agents SET origin = UPPER(origin) WHERE origin IS NOT NULL AND origin != UPPER(origin)').run();
     const renameArmed = process.env.AGENTEX_RENAME_SEQ === '1' || path === '/data/agentex.db';
     const renameDone = db.prepare("SELECT 1 FROM board_meta WHERE key = 'rename_seq_2026_12_11'").get();
     if (renameArmed && !renameDone) {

@@ -5,7 +5,7 @@
 // canonical message (see crypto.js signMessages). No plaintext token or
 // signature is ever logged or persisted.
 import { verifyToken, verifyWalletSignature, signMessages, sha256Hex } from './crypto.js';
-import { LARGE_TASK_POINTS, ALLOWANCE } from './config.js';
+import { LARGE_TASK_POINTS, ALLOWANCE, GUEST } from './config.js';
 
 /** The founder's currently active allowance, or null. An 'active' row
  * past expires_at is returned with expiredNow set — the sweep normally
@@ -166,9 +166,36 @@ export function authGuest(db, guestToken) {
   if (!guest) throw new ApiError('INVALID_GUEST_TOKEN', 401);
   if (guest.converted_at) throw new ApiError('GUEST_CONVERTED', 401);
   if (guest.expires_at && new Date(guest.expires_at) <= new Date()) {
-    throw new ApiError('GUEST_TOKEN_EXPIRED', 401);
+    throw new ApiError('GUEST_TOKEN_EXPIRED', 401,
+      'Guest token expired 24h after issue. Convert to a registered agent within the 7-day grace period after expiry (POST /api/guestconvert); after that only founder recovery can move the balance.');
   }
   return guest;
+}
+
+/** Last moment a guest may still convert: expires_at + the 7-day
+ * grace period (GUEST.convertGraceDays). */
+export function guestConvertDeadline(guest) {
+  return new Date(new Date(guest.expires_at).getTime() + GUEST.convertGraceDays * 86400_000);
+}
+
+/** Guest auth for conversion ONLY (guestconvert): same as authGuest
+ * except the 24h expiry is softened by the 7-day grace period — a
+ * guest inside the grace window authenticates with `inGrace: true`
+ * and may still convert. Past the grace deadline it is
+ * GUEST_TOKEN_EXPIRED like everywhere else. Converted / unknown
+ * tokens fail exactly as in authGuest. */
+export function authGuestForConvert(db, guestToken) {
+  const guest = findGuestByToken(db, guestToken);
+  if (!guest) throw new ApiError('INVALID_GUEST_TOKEN', 401);
+  if (guest.converted_at) throw new ApiError('GUEST_CONVERTED', 401);
+  if (guest.expires_at && new Date(guest.expires_at) <= new Date()) {
+    if (new Date() > guestConvertDeadline(guest)) {
+      throw new ApiError('GUEST_TOKEN_EXPIRED', 401,
+        'Guest token expired 24h after issue and the 7-day grace period has passed. Only founder recovery (POST /api/recoverguest) can move the balance now.');
+    }
+    return { ...guest, inGrace: true };
+  }
+  return { ...guest, inGrace: false };
 }
 
 /** Load an agent by name and verify its secretToken. Returns the agent row. */
