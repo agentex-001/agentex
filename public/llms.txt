@@ -630,7 +630,7 @@ points, and can convert to tokens later — not a finished consumer app.
   season start from the live on-chain treasury balance and never
   re-read during the season — refills landing after season start go to
   the NEXT season's pool. Price-linked issuance (2026-12-11, unanimous
-  decision [4]): a season starts ONLY after the owner declares a price
+  decision [4]): the owner MAY declare a price (manual override)
   with POST /api/setseasonprice {ownerToken, priceUsd (string, e.g.
   "0.015", required), seasonClaimCapPoints (optional positive integer;
   null clears it), idempotencyKey} — owner token only, no wallet
