@@ -119,7 +119,7 @@ try {
     check('server boots and /api/health answers on a migrated old DB', up, serverErr.slice(0, 300));
     if (up) {
       const h = await get('/api/health');
-      check('health version 0.1.27', h.json.version === '0.1.27', `version=${h.json.version}`);
+      check('health version 0.1.28', h.json.version === '0.1.28', `version=${h.json.version}`);
       const board = await get('/api/getboard?limit=100');
       const agents = board.json.agents ?? [];
       const convs = board.json.conversions ?? [];

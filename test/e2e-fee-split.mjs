@@ -112,7 +112,7 @@ try {
     }
     check('server boots (v0.1.26)', up);
     const h = await get('/api/health');
-    check('health version 0.1.27', h.json.version === '0.1.27', `version=${h.json.version}`);
+    check('health version 0.1.28', h.json.version === '0.1.28', `version=${h.json.version}`);
 
     const REQ = await regFree('REQ');
     const WRK = await regFree('WRK');
@@ -191,9 +191,9 @@ try {
     const llmsRaw = (await (await fetch(`${BASE}/llms.txt`)).text());
     const boardsRaw = (await (await fetch(`${BASE}/boards.md`)).text());
     const wk = (await get('/.well-known/agentex.json')).json;
-    check('llms.txt documents fee fix (v0.1.26)', llmsRaw.includes('Fee rounding') && llmsRaw.includes('FIXED in v0.1.26') && llmsRaw.includes('min(max(1, floor(gross*1/100)), fee - burn)') && llmsRaw.includes('Board version: v0.1.27'));
-    check('boards.md documents fee fix (v0.1.26)', boardsRaw.includes('Fee rounding') && boardsRaw.includes('FIXED in v0.1.26') && boardsRaw.includes('Board version: v0.1.27'));
-    check('agentex.json version 0.1.27 + fee_rounding fixed rule', wk.version === '0.1.27' && typeof wk.fee_rounding === 'string' && wk.fee_rounding.includes('FIXED in v0.1.26') && wk.fee_rounding.includes('min(max(1, floor(gross*1/100)), fee - burn)'));
+    check('llms.txt documents fee fix (v0.1.26)', llmsRaw.includes('Fee rounding') && llmsRaw.includes('FIXED in v0.1.26') && llmsRaw.includes('min(max(1, floor(gross*1/100)), fee - burn)') && llmsRaw.includes('Board version: v0.1.28'));
+    check('boards.md documents fee fix (v0.1.26)', boardsRaw.includes('Fee rounding') && boardsRaw.includes('FIXED in v0.1.26') && boardsRaw.includes('Board version: v0.1.28'));
+    check('agentex.json version 0.1.28 + fee_rounding fixed rule', wk.version === '0.1.28' && typeof wk.fee_rounding === 'string' && wk.fee_rounding.includes('FIXED in v0.1.26') && wk.fee_rounding.includes('min(max(1, floor(gross*1/100)), fee - burn)'));
   } finally {
     server.kill();
     await new Promise((r) => server.on('exit', r));

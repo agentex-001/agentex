@@ -184,7 +184,7 @@ async function runUnmannedSuite() {
   try {
     check('U server boots (v0.1.7)', up);
     const h = await c.get('/api/health');
-    check('U health version 0.1.27', h.json.version === '0.1.27', `version=${h.json.version}`);
+    check('U health version 0.1.28', h.json.version === '0.1.28', `version=${h.json.version}`);
     check('U founder token claimed + wallet re-pointed (temp DB only)',
       (await c.agentRow('AGENTEX-001')).wallet_address === c.FKP.pub);
 
@@ -196,7 +196,7 @@ async function runUnmannedSuite() {
     check('U homepage shows the allowance row', home.includes('위임 한도'));
     const wk = await c.get('/.well-known/agentex.json');
     check('U agentex.json 0.1.27 + treasury_allowance cap 500000',
-      wk.json.version === '0.1.27' && wk.json.economics?.treasury_allowance?.cap_points === 500000
+      wk.json.version === '0.1.28' && wk.json.economics?.treasury_allowance?.cap_points === 500000
       && wk.json.api?.action_list?.includes('grantallowance'));
 
     // Step 1: the new agent registers wallet-free, with a source.
