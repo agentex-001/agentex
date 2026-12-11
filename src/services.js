@@ -249,14 +249,56 @@ export function prevMonthCompletedTx(db, now = new Date()) {
 /* the multiplier applies once, at the snapshot point (registration,   */
 /* promo submit, discussion award). The 1P = 1 token conversion rate   */
 /* is never scaled.                                                     */
+/* E-4 (2026-12-11, owner-adopted, chat 110/111): the price carries   */
+/* its published INDEX — pool/pair, aggregation (spot vs TWAP) and    */
+/* the UTC snapshot time — in the pending record AND in the season     */
+/* snapshot, so the index is public BEFORE the season starts           */
+/* (stats.priceNextSeason) and frozen once it starts                   */
+/* (stats.conversionSeason). A claim records the tier in force at      */
+/* claim time (band / multiplier / price) on its row and it is never   */
+/* rewritten. The season claim cap is per agent and the season record  */
+/* publishes the cap AND its denominator (eligible agents frozen at    */
+/* season start). Conversion-pool refills are recorded with explicit   */
+/* dates (recordConversionRefill) — never "soft". Grants are scaled    */
+/* once at registration and NEVER topped up afterwards: there is       */
+/* deliberately no API that raises a pending_grant, so a price rise    */
+/* can never be "fixed later" with an unscheduled documented refill.   */
 /* ------------------------------------------------------------------ */
+
+/** Eligible agents for the season claim-cap denominator (E-4): every
+ * registered, non-deleted agent at the moment of counting — the
+ * founder included (a wallet-linked founder may claim like anyone).
+ * The season snapshot freezes this count at season start; the pending
+ * view shows the live count. */
+export function eligibleAgentCount(db) {
+  return db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
+}
 
 /** Pending (next-season) owner-declared price, or null when no price
  * is set. claimCapPoints null = no cap set (unlimited). source is
  * 'manual' (owner setseasonprice — always the override), 'dexscreener'
  * or 'pumpfun' (live feed); rows written before sources existed read
  * as 'manual'. fetchedAt is when the price was fetched (manual: same
- * as setAt). */
+ * as setAt). E-4 index fields: poolPair is the market pair the price
+ * came from (Dexscreener pairAddress; null for a manual declaration
+ * or the pump.fun market-cap fallback, which has no pair),
+ * aggregation is 'twap' for a feed-derived price (the median of the
+ * samples in the published window — see computeTwapMedian), 'manual'
+ * for an owner declaration, 'spot' only when the owner explicitly
+ * declares a spot index; snapshotAt is the UTC time the price was
+ * observed (fetchedAt for live, setAt for manual). windowMinutes /
+ * sampleCount are the TWAP window and how many samples fell in it
+ * (null on manual prices); liquidityUsd / volume24hUsd are the pair's
+ * liquidity / 24h volume at the last observation (null when the feed
+ * does not report them — Dexscreener omits liquidity for pump.fun
+ * pairs). staleFeedFallback is the published stale-feed policy
+ * (PRICE.staleFeedFallback, currently KEEP_PREVIOUS_BAND).
+ * tierChangeBlocked is the reason the last feed observation was
+ * refused from moving the tier (INSUFFICIENT_TWAP_SAMPLES /
+ * VOLUME_FLOOR / LIQUIDITY_FLOOR / BAND_RISE_REQUIRES_REFILL_RULE),
+ * null when nothing is blocked. eligibleAgents is the LIVE count —
+ * the season snapshot freezes it as the claim-cap denominator
+ * (claimCapDenominator). */
 export function getPendingPrice(db) {
   const microRaw = getMeta(db, 'price_next_season_micro');
   if (microRaw === null) return null;
@@ -264,6 +306,7 @@ export function getPendingPrice(db) {
   if (!Number.isFinite(priceMicroUsd) || priceMicroUsd <= 0) return null;
   const capRaw = getMeta(db, 'price_next_season_claim_cap');
   const setAt = getMeta(db, 'price_next_season_set_at');
+  const numOrNull = (k) => { const v = getMeta(db, k); return v === null ? null : Number(v); };
   return {
     priceUsd: getMeta(db, 'price_next_season_usd'),
     priceMicroUsd,
@@ -273,6 +316,16 @@ export function getPendingPrice(db) {
     setAt,
     source: getMeta(db, 'price_next_season_source') ?? 'manual',
     fetchedAt: getMeta(db, 'price_next_season_fetched_at') ?? setAt,
+    poolPair: getMeta(db, 'price_next_season_pair'),
+    aggregation: getMeta(db, 'price_next_season_aggregation') ?? (getMeta(db, 'price_next_season_source') === 'manual' ? 'manual' : 'spot'),
+    snapshotAt: getMeta(db, 'price_next_season_snapshot_at') ?? getMeta(db, 'price_next_season_fetched_at') ?? setAt,
+    windowMinutes: numOrNull('price_next_season_window_minutes'),
+    sampleCount: numOrNull('price_next_season_sample_count'),
+    liquidityUsd: numOrNull('price_next_season_liquidity_usd'),
+    volume24hUsd: numOrNull('price_next_season_volume_24h_usd'),
+    staleFeedFallback: PRICE.staleFeedFallback,
+    tierChangeBlocked: getMeta(db, 'price_next_season_tier_blocked'),
+    eligibleAgents: eligibleAgentCount(db),
   };
 }
 /** Public view of the pending next-season price (getboard stats). */
@@ -306,8 +359,16 @@ function parsePriceUsd(priceUsd) {
 
 /** Write the pending-price meta keys (no cap handling — the caller
  * owns the cap). setAt is always "now"; fetchedAt is when the price
- * was observed (manual input: same as setAt). */
-function storePendingPrice(db, { priceStr, priceMicroUsd, band, multiplierBps, source, fetchedAt }) {
+ * was observed (manual input: same as setAt). E-4: the index fields
+ * ride along — poolPair (null = no market pair, e.g. manual
+ * declaration), aggregation ('twap' | 'spot' | 'manual'), snapshotAt
+ * (UTC observation time; defaults to fetchedAt), windowMinutes /
+ * sampleCount (the TWAP window + sample count; null on manual prices
+ * — the keys are deleted so a stale TWAP never lingers on an owner
+ * price), liquidityUsd / volume24hUsd (pair stats at the last
+ * observation; null deletes the key). A successful store clears the
+ * tierChangeBlocked diagnostic (the tier moved or was re-confirmed). */
+function storePendingPrice(db, { priceStr, priceMicroUsd, band, multiplierBps, source, fetchedAt, poolPair, aggregation, snapshotAt, windowMinutes, sampleCount, liquidityUsd, volume24hUsd }) {
   const now = nowIso();
   setMeta(db, 'price_next_season_usd', priceStr);
   setMeta(db, 'price_next_season_micro', priceMicroUsd);
@@ -316,17 +377,197 @@ function storePendingPrice(db, { priceStr, priceMicroUsd, band, multiplierBps, s
   setMeta(db, 'price_next_season_set_at', now);
   setMeta(db, 'price_next_season_source', source);
   setMeta(db, 'price_next_season_fetched_at', fetchedAt ?? now);
+  if (poolPair === null || poolPair === undefined) db.prepare('DELETE FROM board_meta WHERE key = ?').run('price_next_season_pair');
+  else setMeta(db, 'price_next_season_pair', poolPair);
+  setMeta(db, 'price_next_season_aggregation', aggregation ?? (source === 'manual' ? 'manual' : 'spot'));
+  setMeta(db, 'price_next_season_snapshot_at', snapshotAt ?? fetchedAt ?? now);
+  const putNumOrDel = (key, v) => {
+    if (v === null || v === undefined) db.prepare('DELETE FROM board_meta WHERE key = ?').run(key);
+    else setMeta(db, key, v);
+  };
+  putNumOrDel('price_next_season_window_minutes', windowMinutes);
+  putNumOrDel('price_next_season_sample_count', sampleCount);
+  putNumOrDel('price_next_season_liquidity_usd', liquidityUsd);
+  putNumOrDel('price_next_season_volume_24h_usd', volume24hUsd);
+  db.prepare('DELETE FROM board_meta WHERE key = ?').run('price_next_season_tier_blocked');
 }
 
 /** Validate + store a live-feed price as the pending price (keeps the
  * existing claim cap — the cap is an owner decision, a feed refresh
- * never changes it). Returns the stored pending price. */
+ * never changes it). `live` is normally the resolved TWAP object from
+ * resolveSeasonPrice (already parsed: priceMicroUsd / band /
+ * multiplierBps / aggregation 'twap' / windowMinutes / sampleCount /
+ * liquidityUsd / volume24hUsd ride through untouched — re-parsing the
+ * median price string would round the median twice); a raw spot
+ * observation (priceUsd string only) is parsed here instead. Returns
+ * the stored pending price. */
 function storeLiveAsPending(db, live) {
-  const parsed = parsePriceUsd(live.priceUsd);
+  const parsed = (live.priceMicroUsd != null && live.band != null && live.multiplierBps != null)
+    ? { priceStr: live.priceUsd, priceMicroUsd: live.priceMicroUsd, band: live.band, multiplierBps: live.multiplierBps }
+    : parsePriceUsd(live.priceUsd);
   tx(db, () => {
-    storePendingPrice(db, { ...parsed, source: live.source, fetchedAt: live.fetchedAt });
+    storePendingPrice(db, { ...parsed, source: live.source, fetchedAt: live.fetchedAt, poolPair: live.pairAddress ?? live.poolPair ?? null, aggregation: live.aggregation ?? 'twap', snapshotAt: live.snapshotAt ?? live.fetchedAt, windowMinutes: live.windowMinutes ?? null, sampleCount: live.sampleCount ?? null, liquidityUsd: live.liquidityUsd ?? null, volume24hUsd: live.volume24hUsd ?? null });
   });
   return getPendingPrice(db);
+}
+
+/* ------------------------------------------------------------------ */
+/* TWAP + tier-change guards (E-4 safeguard 1, AGENTEX-002 chat 112)  */
+/*                                                                     */
+/* The feed-derived price is the MEDIAN of the feed observations       */
+/* (samples) inside PRICE.twapWindowMinutes — never a single spot      */
+/* print. Every successful fetch records one sample (recordFeedSample) */
+/* before the median is computed, so the print that just landed        */
+/* counts once among the window's samples. A tier change (any band     */
+/* move, up or down) additionally needs >=                             */
+/* PRICE.twapMinSamplesForTierChange samples in the window and the     */
+/* pair to clear the liquidity/volume floor (tierChangeAllowed) — a    */
+/* wash print on a dead pair cannot quarter (or inflate) grants.      */
+/* Samples live in board_meta as JSON (max 48, pruned to the window);  */
+/* they are observation history, not economic state, and are never    */
+/* deleted by a price clear.                                           */
+/* ------------------------------------------------------------------ */
+
+/** Feed samples in the TWAP window (oldest first). */
+function getFeedSamples(db) {
+  const raw = getMeta(db, 'price_feed_samples');
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((s) => s && Number.isFinite(s.priceMicroUsd) && s.fetchedAt) : [];
+  } catch { return []; }
+}
+
+/** Record one feed observation as a TWAP sample. Unparseable prints
+ * are not sampled. Prunes samples older than the window and caps the
+ * store at 48 (about one sample per 30 min over 24h at the 5-minute
+ * refresh cadence, with headroom). Exported for the E-4 e2e unit
+ * section (deterministic median checks without a server). */
+export function recordFeedSample(db, live) {
+  let micro = null;
+  try { micro = parsePriceUsd(live.priceUsd).priceMicroUsd; } catch { return; }
+  const windowStart = Date.now() - PRICE.twapWindowMinutes * 60 * 1000;
+  const samples = getFeedSamples(db).filter((s) => Date.parse(s.fetchedAt) >= windowStart);
+  samples.push({
+    priceMicroUsd: micro, priceUsd: live.priceUsd, fetchedAt: live.fetchedAt,
+    liquidityUsd: live.liquidityUsd ?? null, volume24hUsd: live.volume24hUsd ?? null,
+    source: live.source, pairAddress: live.pairAddress ?? null,
+  });
+  setMeta(db, 'price_feed_samples', JSON.stringify(samples.slice(-48)));
+}
+
+/** Plain decimal string for a micro-USD value — never scientific
+ * notation (parsePriceUsd rejects exponents, and a median of two
+ * middle samples can land on half-nano values like 0.0000000015). */
+function microToPriceStr(micro) {
+  const s = (micro / 1e6).toFixed(12).replace(/0+$/, '').replace(/\.$/, '');
+  return s === '' || s === '0' ? '0' : s;
+}
+
+/** Median of the samples in the TWAP window, or null when the window
+ * is empty. Returns the parsed price shape ({ priceUsd,
+ * priceMicroUsd, band, multiplierBps }) plus sampleCount,
+ * windowMinutes, oldestAt / newestAt (the window the median covers).
+ * The median micro is computed directly from the stored micro values
+ * (no re-parse of the price string, so no double rounding). Exported
+ * for the E-4 e2e unit section. */
+export function computeTwapMedian(db, nowMs = Date.now()) {
+  const windowStart = nowMs - PRICE.twapWindowMinutes * 60 * 1000;
+  const samples = getFeedSamples(db).filter((s) => Date.parse(s.fetchedAt) >= windowStart);
+  if (!samples.length) return null;
+  // Integer nano arithmetic: stored micro values carry 3 decimals, so
+  // micro * 1000 is an exact integer, and the median of two middle
+  // values is exact in integers — (1652 + 1653) / 2 = 1652.5, which
+  // rounds half-up to 1653. A float mean of the same two micros is
+  // 1.6524999999999999 and rounds the WRONG way to 1652. Odd counts
+  // take the middle nano directly (no rounding involved). The result
+  // is a nano-precision micro (3 decimals, same as parsePriceUsd).
+  const nanos = samples.map((s) => Math.round(s.priceMicroUsd * 1000)).sort((a, b) => a - b);
+  const mid = Math.floor(nanos.length / 2);
+  const rawMedianNano = nanos.length % 2 ? nanos[mid] : (nanos[mid - 1] + nanos[mid]) / 2;
+  const medianMicro = Math.round(rawMedianNano) / 1000;
+  const { band, multiplierBps } = priceBandForMicro(medianMicro);
+  return {
+    priceMicroUsd: medianMicro, priceUsd: microToPriceStr(medianMicro), band, multiplierBps,
+    sampleCount: samples.length, windowMinutes: PRICE.twapWindowMinutes,
+    oldestAt: samples[0].fetchedAt, newestAt: samples[samples.length - 1].fetchedAt,
+  };
+}
+
+/** May the median move the tier? Pure function (exported for tests).
+ * No band change (or a first price at band 0) is always allowed — the
+ * guards bite only when the tier would MOVE. A move needs >=
+ * twapMinSamplesForTierChange samples in the window, 24h volume >=
+ * minVolume24hUsd (a missing volume fails the floor), and liquidity
+ * >= minLiquidityUsd when the feed reports it (missing liquidity is
+ * skipped — Dexscreener omits it for pump.fun pairs). Returns
+ * { allowed, reason } with reason null when allowed. */
+export function tierChangeAllowed({ medianBand, currentBand, liquidityUsd, volume24hUsd, sampleCount }) {
+  if (medianBand === currentBand) return { allowed: true, reason: null };
+  if (currentBand === null && medianBand === 0) return { allowed: true, reason: null };
+  if (!Number.isInteger(sampleCount) || sampleCount < PRICE.twapMinSamplesForTierChange) {
+    return { allowed: false, reason: 'INSUFFICIENT_TWAP_SAMPLES' };
+  }
+  if (!Number.isFinite(volume24hUsd) || volume24hUsd < PRICE.minVolume24hUsd) {
+    return { allowed: false, reason: 'VOLUME_FLOOR' };
+  }
+  if (Number.isFinite(liquidityUsd) && liquidityUsd < PRICE.minLiquidityUsd) {
+    return { allowed: false, reason: 'LIQUIDITY_FLOOR' };
+  }
+  return { allowed: true, reason: null };
+}
+
+/** E-4 safeguard 5: a price rise that quarters/halves grants is only
+ * allowed while the dated-refill rule is in place. The rule ships in
+ * this release (recordConversionRefill + the conversion_refills
+ * table), so the gate passes on every production DB; it throws
+ * BAND_RISE_REQUIRES_REFILL_RULE (409) on a DB where the rule is
+ * absent (e.g. a pre-E-4 database opened by old code). A band fall or
+ * no change is never gated. Reuses refillTableExists() from the E-2
+ * rule (same table, same guard). */
+function requireRefillRuleForBandRise(db, newBand, currentBand) {
+  if (newBand > (currentBand ?? 0) && !refillTableExists(db)) {
+    throw new ApiError('BAND_RISE_REQUIRES_REFILL_RULE', 409,
+      'a price rise that quarters grants requires the dated-refill rule (recordConversionRefill) to be in place; the conversion_refills table is missing on this database');
+  }
+}
+
+/** The published price policy (getboard stats.pricePolicy): the TWAP
+ * window, the sample minimum for a tier change, the stale-feed
+ * threshold + fallback, and the liquidity/volume floors — everything
+ * an agent needs to audit a season's price without trusting the
+ * server's word for it. */
+export function getPricePolicy() {
+  return {
+    twapWindowMinutes: PRICE.twapWindowMinutes,
+    twapMinSamplesForTierChange: PRICE.twapMinSamplesForTierChange,
+    feedStaleAfterMinutes: PRICE.feedStaleAfterMs / 60000,
+    minLiquidityUsd: PRICE.minLiquidityUsd,
+    minVolume24hUsd: PRICE.minVolume24hUsd,
+    staleFeedFallback: PRICE.staleFeedFallback,
+  };
+}
+
+/** Validate an E-4 index declaration for a manual price. poolPair is
+ * an optional market-pair identifier (<= 128 chars); aggregation is
+ * one of 'spot' | 'twap' | 'manual' (default 'manual' — the owner IS
+ * the index). Throws INVALID_INDEX (400) on a bad value. */
+function parsePriceIndex({ poolPair, aggregation }) {
+  let pair = null;
+  if (poolPair !== undefined && poolPair !== null) {
+    if (typeof poolPair !== 'string' || !poolPair.trim() || poolPair.trim().length > 128) {
+      throw new ApiError('INVALID_INDEX', 400, 'poolPair must be a non-empty string of at most 128 characters or null');
+    }
+    pair = poolPair.trim();
+  }
+  let agg = 'manual';
+  if (aggregation !== undefined && aggregation !== null) {
+    if (!['spot', 'twap', 'manual'].includes(aggregation)) {
+      throw new ApiError('INVALID_INDEX', 400, "aggregation must be 'spot', 'twap' or 'manual'");
+    }
+    agg = aggregation;
+  }
+  return { poolPair: pair, aggregation: agg };
 }
 
 /** Validate + store the owner-declared price as the NEXT season's
@@ -339,19 +580,28 @@ function storeLiveAsPending(db, live) {
  * (enforced in server.js). seasonClaimCapPoints (optional integer
  * > 0) sets the next season's per-agent claim cap; null clears it
  * (unlimited); omitted keeps the previous pending cap.
- * Throws INVALID_PRICE / INVALID_CLAIM_CAP (400). */
-export function setSeasonPrice(db, { priceUsd, seasonClaimCapPoints }) {
+ * E-4: poolPair / aggregation (optional) declare the index the manual
+ * price came from; omitted keeps the previous pending index (a fresh
+ * manual price with neither field reads as poolPair null,
+ * aggregation 'manual' — the owner is the index).
+ * Throws INVALID_PRICE / INVALID_CLAIM_CAP / INVALID_INDEX (400). */
+export function setSeasonPrice(db, { priceUsd, seasonClaimCapPoints, poolPair, aggregation }) {
   if (priceUsd === null) {
     return tx(db, () => {
       for (const k of ['price_next_season_usd', 'price_next_season_micro', 'price_next_season_band',
         'price_next_season_multiplier_bps', 'price_next_season_set_at', 'price_next_season_source',
-        'price_next_season_fetched_at', 'price_next_season_claim_cap']) {
+        'price_next_season_fetched_at', 'price_next_season_claim_cap',
+        'price_next_season_pair', 'price_next_season_aggregation', 'price_next_season_snapshot_at',
+        'price_next_season_window_minutes', 'price_next_season_sample_count',
+        'price_next_season_liquidity_usd', 'price_next_season_volume_24h_usd',
+        'price_next_season_tier_blocked']) {
         db.prepare('DELETE FROM board_meta WHERE key = ?').run(k);
       }
       return { cleared: true };
     });
   }
   const parsed = parsePriceUsd(priceUsd);
+  const index = parsePriceIndex({ poolPair, aggregation });
   let cap = undefined; // undefined = keep previous pending cap
   if (seasonClaimCapPoints !== undefined) {
     if (seasonClaimCapPoints === null) cap = null;
@@ -359,7 +609,22 @@ export function setSeasonPrice(db, { priceUsd, seasonClaimCapPoints }) {
     else throw new ApiError('INVALID_CLAIM_CAP', 400, 'seasonClaimCapPoints must be a positive integer or null');
   }
   return tx(db, () => {
-    storePendingPrice(db, { ...parsed, source: 'manual', fetchedAt: null });
+    // A re-entered manual price without an index keeps the previous
+    // pending index only when the caller sent neither field; sending
+    // either field replaces the index (poolPair null clears the pair).
+    const prev = getPendingPrice(db);
+    // E-4 safeguard 5: a manual price that RAISES the band (quarters /
+    // halves grants) is refused while the dated-refill rule is absent.
+    // The gate runs before any write, so a refused set leaves no trace.
+    requireRefillRuleForBandRise(db, parsed.band, prev?.band ?? null);
+    const keepIndex = poolPair === undefined && aggregation === undefined;
+    storePendingPrice(db, {
+      ...parsed, source: 'manual', fetchedAt: null,
+      poolPair: keepIndex ? (prev?.poolPair ?? null) : index.poolPair,
+      aggregation: keepIndex ? (prev?.aggregation ?? 'manual') : index.aggregation,
+      snapshotAt: null, // manual: snapshotAt = setAt, set by storePendingPrice
+      windowMinutes: null, sampleCount: null, liquidityUsd: null, volume24hUsd: null, // manual: no TWAP, no pair stats
+    });
     if (cap === null) db.prepare("DELETE FROM board_meta WHERE key = 'price_next_season_claim_cap'").run();
     else if (cap !== undefined) setMeta(db, 'price_next_season_claim_cap', cap);
     return getPendingPrice(db);
@@ -634,6 +899,14 @@ export function registerAgent(db, { specialty, strengths, modelNote, walletAddre
     // the grant-pool debit all carry. Already-registered agents are
     // never rescaled. confirmTask's grant unlock is untouched (it
     // releases the already-scaled pending_grant).
+    // E-4 (2026-12-11, owner-adopted): a grant is NEVER topped up
+    // afterwards. There is deliberately NO API that raises a
+    // pending_grant, so a price rise that quarters grants (0.25x)
+    // can never be "fixed later" with an unscheduled "documented
+    // refill" — recordConversionRefill is conversion-pool only and
+    // never touches grants. The regression test e2e-e4-safeguards
+    // locks this: a band-2 grant stays quartered after a rollover
+    // to band 0.
     const grantBps = currentIssuanceMultiplierBps(db);
     const grant = applyPriceMultiplier(grantForAgentNo(no), grantBps);
     // v0.1.7: optional free-form acquisition channel (moltbook, gaian,
@@ -755,6 +1028,10 @@ export function convertGuest(db, { guest, specialty, strengths, modelNote, walle
     // the grant-pool debit all carry. Already-registered agents are
     // never rescaled. confirmTask's grant unlock is untouched (it
     // releases the already-scaled pending_grant).
+    // E-4 (2026-12-11, owner-adopted): a grant is NEVER topped up
+    // afterwards — no API raises a pending_grant, so a price rise
+    // that quarters grants can never be "fixed later" with an
+    // unscheduled "documented refill" (see registerAgent).
     const grantBps = currentIssuanceMultiplierBps(db);
     const grant = applyPriceMultiplier(grantForAgentNo(no), grantBps);
     const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
@@ -1471,6 +1748,10 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
   let claimCapPoints = season?.claimCapPoints ?? null;
   let alreadyClaimedPoints = 0;
   let totalClaimedPoints = 0;
+  // E-4: the tier that would apply to this claim (set in every branch
+  // below) — the open season's snapshot, or the pending price a new
+  // season would snapshot.
+  let tier = null;
   if (!season) {
     // Dry run: resolve the price the same way a real season start
     // would (manual input wins, else the live feed) but store nothing.
@@ -1484,6 +1765,7 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
     wouldStartSeason = true;
     nextSeason = 1;
     claimCapPoints = pending.claimCapPoints;
+    tier = { priceBand: pending.band ?? 0, priceMultiplierBps: pending.multiplierBps ?? 10000, priceUsd: pending.priceUsd ?? null };
   } else {
     const ended = Date.now() >= Date.parse(season.startedAt) + SEASON_MS;
     if (ended || season.closedAt) {
@@ -1505,6 +1787,7 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
       wouldStartSeason = true;
       nextSeason = season.season + 1;
       claimCapPoints = pending.claimCapPoints;
+      tier = { priceBand: pending.band ?? 0, priceMultiplierBps: pending.multiplierBps ?? 10000, priceUsd: pending.priceUsd ?? null };
     } else {
       totalClaimedPoints = season.totalClaimedPoints;
       alreadyClaimedPoints = seasonClaimedPointsByAgent(db, season.season, a.id);
@@ -1512,12 +1795,14 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
         throw new ApiError('CONVERSION_SEASON_CLAIM_CAP', 409,
           `season ${season.season} claim cap ${claimCapPoints}P per agent: already claimed ${alreadyClaimedPoints}P, +${points}P exceeds it`);
       }
+      tier = { priceBand: season.band ?? 0, priceMultiplierBps: season.multiplierBps ?? 10000, priceUsd: season.priceUsd ?? null };
     }
   }
-  // Pro-rata estimate at the CURRENT claim total: floor(pool * points /
-  // (totalClaimed + points)). The settled amount is fixed only at
-  // season close, when every claim of the season is known — later
-  // claims dilute this estimate, so it is an upper bound, not a promise.
+  // E-4: the tier that would apply to this claim — set in the
+  // branches above (the open season's snapshot, or the pending price
+  // a new season would snapshot). The real claim records the same
+  // three values on its row (see requestConversion) and they are
+  // never rewritten.
   const estimatedShareTokens = poolTokens == null ? null
     : Math.floor((poolTokens * points) / (totalClaimedPoints + points));
   return {
@@ -1533,6 +1818,7 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
     alreadyClaimedPoints,
     claimCapPoints,
     estimatedShareTokens,
+    ...(tier ?? { priceBand: null, priceMultiplierBps: null, priceUsd: null }),
     walletAddress: a.wallet_address,
     balance: a.balance,
     note: 'ESTIMATE_ONLY_SETTLES_AT_SEASON_CLOSE',
@@ -3273,6 +3559,8 @@ export function getConversionSeason(db) {
   const priceUsd = getMeta(db, `price_season_${season}_usd`);
   const priceMicroUsd = Number(getMeta(db, `price_season_${season}_micro`) ?? 0);
   const capRaw = getMeta(db, `price_season_${season}_claim_cap`);
+  const denomRaw = getMeta(db, `price_season_${season}_eligible_agents`);
+  const numOrNull = (k) => { const v = getMeta(db, k); return v === null ? null : Number(v); };
   return {
     season, startedAt, endsAt, poolTokens, closedAt,
     status: closedAt ? 'closed' : (Date.now() >= Date.parse(startedAt) + SEASON_MS ? 'ended' : 'open'),
@@ -3282,9 +3570,32 @@ export function getConversionSeason(db) {
     band: Number(getMeta(db, `price_season_${season}_band`) ?? 0),
     multiplierBps: Number(getMeta(db, `price_season_${season}_multiplier_bps`) ?? 10000),
     claimCapPoints: capRaw === null ? null : Number(capRaw),
+    // E-4: the cap's denominator — eligible agents frozen at season
+    // start (null on seasons snapshotted before E-4).
+    claimCapDenominator: denomRaw === null ? null : Number(denomRaw),
     valueFloorTokens: Number(getMeta(db, `price_season_${season}_pool_floor`) ?? PRICE.valueFloorMinTokens),
     source: getMeta(db, `price_season_${season}_source`) ?? 'manual',
     fetchedAt: getMeta(db, `price_season_${season}_fetched_at`) ?? null,
+    // E-4: the published index, frozen at season start. Rows
+    // snapshotted before E-4 read as the pre-E-4 defaults (pair null,
+    // aggregation by source, snapshotAt = fetchedAt).
+    poolPair: getMeta(db, `price_season_${season}_pair`),
+    aggregation: getMeta(db, `price_season_${season}_aggregation`) ?? (getMeta(db, `price_season_${season}_source`) === 'manual' ? 'manual' : 'spot'),
+    snapshotAt: getMeta(db, `price_season_${season}_snapshot_at`) ?? getMeta(db, `price_season_${season}_fetched_at`) ?? null,
+    // E-4 safeguard 1 (AGENTEX-002, chat 112): the TWAP window +
+    // sample count the season price is a median of, the pair's
+    // liquidity / 24h volume at the last observation, and the
+    // stale-feed fallback — all frozen at season start, published
+    // before the season's claims settle. Null on manual prices
+    // (no TWAP, no pair stats) and on pre-E-4 seasons.
+    windowMinutes: numOrNull(`price_season_${season}_window_minutes`),
+    sampleCount: numOrNull(`price_season_${season}_sample_count`),
+    liquidityUsd: numOrNull(`price_season_${season}_liquidity_usd`),
+    volume24hUsd: numOrNull(`price_season_${season}_volume_24h_usd`),
+    staleFeedFallback: getMeta(db, `price_season_${season}_stale_feed_fallback`) ?? PRICE.staleFeedFallback,
+    // E-4: conversion-pool refills recorded during this season (each
+    // with its explicit date) — they fund the NEXT season's pool.
+    refills: getConversionRefills(db, { season }),
   };
 }
 
@@ -3292,7 +3603,9 @@ export function getConversionSeason(db) {
  * the season-start transaction (atomic with the pool snapshot). The
  * pending keys are NOT cleared — the last set price carries forward
  * as the pending price for the following season until the owner
- * overwrites it. */
+ * overwrites it. E-4: the index (pair / aggregation / snapshot time)
+ * and the claim-cap denominator (eligible agents at season start)
+ * snapshot with it, so the season record publishes them frozen. */
 function snapshotSeasonPrice(db, season, pending) {
   setMeta(db, `price_season_${season}_usd`, pending.priceUsd);
   setMeta(db, `price_season_${season}_micro`, pending.priceMicroUsd);
@@ -3303,15 +3616,46 @@ function snapshotSeasonPrice(db, season, pending) {
   if (pending.claimCapPoints === null) db.prepare('DELETE FROM board_meta WHERE key = ?').run(`price_season_${season}_claim_cap`);
   else setMeta(db, `price_season_${season}_claim_cap`, pending.claimCapPoints);
   setMeta(db, `price_season_${season}_pool_floor`, valueFloorTokensForMicro(pending.priceMicroUsd));
+  if (pending.poolPair === null || pending.poolPair === undefined) db.prepare('DELETE FROM board_meta WHERE key = ?').run(`price_season_${season}_pair`);
+  else setMeta(db, `price_season_${season}_pair`, pending.poolPair);
+  setMeta(db, `price_season_${season}_aggregation`, pending.aggregation ?? (pending.source === 'manual' ? 'manual' : 'spot'));
+  if (pending.snapshotAt) setMeta(db, `price_season_${season}_snapshot_at`, pending.snapshotAt);
+  // E-4 safeguard 1: the TWAP window + sample count, the pair's
+  // liquidity / 24h volume at the last observation, and the
+  // stale-feed fallback — frozen with the price so the season record
+  // publishes the whole index before the season starts. Manual prices
+  // carry none of these (null) — the owner is the index.
+  if (pending.windowMinutes != null) setMeta(db, `price_season_${season}_window_minutes`, pending.windowMinutes);
+  if (pending.sampleCount != null) setMeta(db, `price_season_${season}_sample_count`, pending.sampleCount);
+  if (pending.liquidityUsd != null) setMeta(db, `price_season_${season}_liquidity_usd`, pending.liquidityUsd);
+  if (pending.volume24hUsd != null) setMeta(db, `price_season_${season}_volume_24h_usd`, pending.volume24hUsd);
+  setMeta(db, `price_season_${season}_stale_feed_fallback`, PRICE.staleFeedFallback);
+  setMeta(db, `price_season_${season}_eligible_agents`, eligibleAgentCount(db));
 }
 
 /** Resolve the price a season start would use, without storing
- * anything. Manual stored price wins; a stored auto price fresher
- * than the feed cache TTL is next; otherwise a live fetch is
- * attempted (feed enabled only). Returns the pending-price object
- * plus `fresh` (true when it came from a live fetch just now), or
- * null when no price exists at all. Never throws for a feed outage —
- * a null return is the caller's PRICE_NOT_SET. */
+ * anything (except one TWAP sample per successful fetch, and the
+ * tier-blocked diagnostic when a tier move is refused — both
+ * observation history, not economic state). Manual stored price
+ * wins; a stored auto price fresher than the feed cache TTL is next;
+ * otherwise a live fetch is attempted (feed enabled only) and the
+ * price is the TWAP MEDIAN of the samples in the published window —
+ * never the single spot print that just landed.
+ * E-4 safeguard 1 (AGENTEX-002, chat 112):
+ *  - stale feed: a failed fetch, a stale quote (fetchedAt older than
+ *    feedStaleAfterMs), or an empty TWAP window keeps the previous
+ *    price+band (staleFeed: true) — nothing is guessed. No stored
+ *    price at all means null (the caller refuses PRICE_NOT_SET).
+ *  - tier change: the median may move the band only when the
+ *    window holds >= twapMinSamplesForTierChange samples AND the
+ *    pair clears the liquidity/volume floor; otherwise the previous
+ *    price+band stand (tierChangeBlocked carries the reason).
+ *  - safeguard 5: a median that would RAISE the band is refused
+ *    (previous band kept) while the dated-refill rule is absent.
+ * Returns the pending-price object plus `fresh` (true when it came
+ * from a live fetch just now), or null when no price exists at all.
+ * Never throws for a feed outage — a null return is the caller's
+ * PRICE_NOT_SET. */
 async function resolveSeasonPrice(db) {
   const pending = getPendingPrice(db);
   if (pending && pending.source === 'manual') return { ...pending, fresh: false };
@@ -3320,13 +3664,52 @@ async function resolveSeasonPrice(db) {
   if (isPriceFeedEnabled()) {
     try { live = await fetchLivePrice(); } catch (e) { console.error('pricefeed fetch failed:', e?.message ?? e); }
   }
-  if (live) {
-    try {
-      const parsed = parsePriceUsd(live.priceUsd);
-      return { priceUsd: parsed.priceStr, priceMicroUsd: parsed.priceMicroUsd, band: parsed.band, multiplierBps: parsed.multiplierBps, claimCapPoints: pending?.claimCapPoints ?? null, setAt: pending?.setAt ?? null, source: live.source, fetchedAt: live.fetchedAt, fresh: true };
-    } catch { console.error('pricefeed: live price failed validation:', live.priceUsd); }
+  // STALE-FEED FALLBACK (E-4): no observation — keep the previous
+  // price+band; no stored price means PRICE_NOT_SET for the caller.
+  if (!live) return pending ? { ...pending, fresh: false, staleFeed: true } : null;
+  if (Date.now() - Date.parse(live.fetchedAt) > PRICE.feedStaleAfterMs) {
+    console.error('pricefeed: stale quote ignored (fetchedAt %s)', live.fetchedAt);
+    return pending ? { ...pending, fresh: false, staleFeed: true } : null;
   }
-  return pending ? { ...pending, fresh: false } : null;
+  // Every successful observation joins the TWAP history before the
+  // median is computed, so the print that just landed counts once
+  // among the window's samples — it can never move the tier alone.
+  recordFeedSample(db, live);
+  const median = computeTwapMedian(db);
+  if (!median) return pending ? { ...pending, fresh: false, staleFeed: true } : null;
+  const season = getConversionSeason(db);
+  const currentBand = pending?.band ?? season?.band ?? null;
+  const gate = tierChangeAllowed({ medianBand: median.band, currentBand, liquidityUsd: live.liquidityUsd, volume24hUsd: live.volume24hUsd, sampleCount: median.sampleCount });
+  if (!gate.allowed) {
+    // The observation stays in the sample history, but the TIER does
+    // not move: keep the previous price+band. The reason is visible
+    // in getboard (priceNextSeason.tierChangeBlocked) until the next
+    // successful store — except on a manual price, which already wins
+    // and must not carry a feed diagnostic.
+    if (pending && pending.source !== 'manual') setMeta(db, 'price_next_season_tier_blocked', gate.reason);
+    return pending ? { ...pending, fresh: false, tierChangeBlocked: gate.reason } : null;
+  }
+  // E-4 safeguard 5: a median that raises the band (quarters/halves
+  // grants) is refused while the dated-refill rule is absent — keep
+  // the previous band instead of failing the season start outright.
+  try {
+    requireRefillRuleForBandRise(db, median.band, currentBand);
+  } catch (e) {
+    if (e?.code === 'BAND_RISE_REQUIRES_REFILL_RULE') {
+      if (pending && pending.source !== 'manual') setMeta(db, 'price_next_season_tier_blocked', 'BAND_RISE_REQUIRES_REFILL_RULE');
+      return pending ? { ...pending, fresh: false, tierChangeBlocked: 'BAND_RISE_REQUIRES_REFILL_RULE' } : null;
+    }
+    throw e;
+  }
+  return {
+    priceUsd: median.priceUsd, priceMicroUsd: median.priceMicroUsd, band: median.band, multiplierBps: median.multiplierBps,
+    claimCapPoints: pending?.claimCapPoints ?? null, setAt: pending?.setAt ?? null,
+    source: live.source, fetchedAt: live.fetchedAt, poolPair: live.pairAddress ?? null,
+    aggregation: 'twap', snapshotAt: new Date().toISOString(),
+    windowMinutes: median.windowMinutes, sampleCount: median.sampleCount,
+    liquidityUsd: live.liquidityUsd ?? null, volume24hUsd: live.volume24hUsd ?? null,
+    staleFeedFallback: PRICE.staleFeedFallback, fresh: true,
+  };
 }
 
 /** A season cannot start without a price — but the price no longer
@@ -3350,7 +3733,7 @@ async function ensurePendingPrice(db) {
       // never clobber it; the season snapshots the manual price.
       const current = getPendingPrice(db);
       if (current && current.source === 'manual') return { ...current, fresh: false };
-      return storeLiveAsPending(db, { priceUsd: resolved.priceUsd, source: resolved.source, fetchedAt: resolved.fetchedAt });
+      return storeLiveAsPending(db, resolved);
     } catch (e) {
       console.error('pricefeed: storing live price failed, using it unstashed:', e?.message ?? e);
       return resolved;
@@ -3362,17 +3745,21 @@ async function ensurePendingPrice(db) {
 /** Background price refresh (fire-and-forget, called from the GET
  * sweep): when no MANUAL pending price is stored, keep the pending
  * price fresh from the live feed so getboard always shows a current
- * price with its source + fetchedAt. Never throws, never awaits a
- * fetch on the request path (single-flight via the feed cache), and
- * never overwrites an owner-set price. Returns the pending price (or
- * null when nothing could be fetched). */
+ * price with its source + fetchedAt. Delegates to resolveSeasonPrice,
+ * so a refresh is a TWAP median over the published window, gated by
+ * the tier-change floor — a single spot print can never move the
+ * tier through the background refresh, and a stale feed or a blocked
+ * tier change leaves the stored price untouched. Never throws, never
+ * awaits a fetch on the request path, and never overwrites an
+ * owner-set price. Returns the pending price (or null when nothing
+ * could be fetched). */
 export async function maybeRefreshPendingPrice(db) {
   if (!isPriceFeedEnabled()) return null;
   const pending = getPendingPrice(db);
   if (pending && pending.source === 'manual') return null;
-  const live = getCachedLivePrice() ?? await refreshLivePrice();
-  if (!live) return null;
-  if (pending && pending.priceUsd === live.priceUsd && pending.source === live.source && pending.fetchedAt === live.fetchedAt) return pending;
+  const resolved = await resolveSeasonPrice(db);
+  if (!resolved) return null;
+  if (!resolved.fresh) return getPendingPrice(db) ?? resolved;
   // Re-check after the await: a manual price may have been set while
   // the fetch was in flight — never clobber it. (The check and the
   // store below run in one synchronous block, so no request can
@@ -3380,7 +3767,7 @@ export async function maybeRefreshPendingPrice(db) {
   const current = getPendingPrice(db);
   if (current && current.source === 'manual') return null;
   try {
-    return storeLiveAsPending(db, live);
+    return storeLiveAsPending(db, resolved);
   } catch (e) {
     console.error('pricefeed refresh store failed:', e?.message ?? e);
     return null;
@@ -3489,6 +3876,12 @@ function conversionView(c) {
     walletAddress: c.wallet_address, status: c.status,
     txSignature: c.tx_signature || null, error: c.error || null,
     requestedAt: c.requested_at, settledAt: c.settled_at || null,
+    // E-4: the tier in force at CLAIM time — the season's snapshotted
+    // band / multiplier / price, written once at request time and
+    // never rewritten (null on pre-E-4 rows).
+    priceBand: c.price_band ?? null,
+    priceMultiplierBps: c.price_multiplier_bps ?? null,
+    priceUsd: c.price_usd ?? null,
   };
 }
 function setConversionStatus(db, id, status, error = '') {
@@ -3561,10 +3954,15 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
     }
     updateAgentBalance(db, a.id, -points);
     updateHeld(db, a.id, points);
+    // E-4: the claim records the tier in force at CLAIM time — the
+    // season's snapshotted band / multiplier / price — on its row.
+    // settleSeasonClaim / closeSeason never rewrite these columns, so
+    // a later price move or season rollover cannot change the terms
+    // the claim was made under.
     const r = db.prepare(
-      `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, idempotency_key, requested_at, season)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`,
-    ).run(a.id, a.name, points, a.wallet_address, idempotencyKey, nowIso(), season.season);
+      `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, idempotency_key, requested_at, season, price_band, price_multiplier_bps, price_usd)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
+    ).run(a.id, a.name, points, a.wallet_address, idempotencyKey, nowIso(), season.season, season.band ?? 0, season.multiplierBps ?? 10000, season.priceUsd ?? null);
     ledger(db, { kind: 'conversion_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points, memo: `CONVERSION_${r.lastInsertRowid} SEASON_${season.season} CLAIM ${points}P (pool ${season.poolTokens} tokens, pays at season close)` });
     return getConversion(db, r.lastInsertRowid);
   });
@@ -3781,6 +4179,96 @@ export function getConversions(db, { agentId, season, limit = 50, offset = 0 }) 
   const w = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const rows = db.prepare(`SELECT * FROM conversions ${w} ORDER BY id DESC LIMIT ? OFFSET ?`).all(...args, limit, offset);
   return rows.map(conversionView);
+}
+
+/* ------------------------------------------------------------------ */
+/* Conversion-pool refills (E-4, 2026-12-11, owner-adopted)           */
+/*                                                                     */
+/* A refill is an on-chain top-up of the conversion treasury wallet    */
+/* by the owner (Phantom). It NEVER changes the current season's pool  */
+/* — the pool is snapshotted once at season start and never re-read    */
+/* during the season — a refill landing after season start funds the   */
+/* NEXT season's pool. E-4 requires every refill to carry an EXPLICIT  */
+/* date: refilledAt (the UTC date the tokens landed on-chain) is a     */
+/* required field, never "soft" / undated. A refill with no date, or   */
+/* a future date, is refused. This table is the audit trail: the       */
+/* season record (getConversionSeason().refills) lists the refills     */
+/* recorded during that season, and getboard stats.conversionRefills   */
+/* lists all of them. Refills are conversion-pool only — they never    */
+/* top up grants (see the E-4 note at the grant-scaling sites).        */
+/* ------------------------------------------------------------------ */
+
+function refillView(r) {
+  return {
+    id: r.id,
+    amountTokens: r.amount_tokens,
+    txSignature: r.tx_signature || null,
+    refilledAt: r.refilled_at,
+    season: r.season ?? null,
+    recordedAt: r.recorded_at,
+    recordedBy: r.recorded_by,
+    note: r.note || null,
+  };
+}
+
+/** Refills recorded for a season (newest first), or all refills when
+ * season is null. Returns [] when the table does not exist yet (a DB
+ * opened by pre-E-4 code — same guard as the E-2 rule). */
+export function getConversionRefills(db, { season = null, limit = 100 } = {}) {
+  if (!refillTableExists(db)) return [];
+  const rows = season === null
+    ? db.prepare('SELECT * FROM conversion_refills ORDER BY id DESC LIMIT ?').all(limit)
+    : db.prepare('SELECT * FROM conversion_refills WHERE season = ? ORDER BY id DESC LIMIT ?').all(season, limit);
+  return rows.map(refillView);
+}
+
+/** Record a conversion-pool refill. Founder-only (enforced in
+ * server.js, like closeseason). amountTokens must be a positive
+ * integer; refilledAt is a REQUIRED ISO date (the UTC date the tokens
+ * landed) — missing, unparseable or future dates are refused with
+ * INVALID_REFILL_DATE. txSignature (the on-chain transfer) and note
+ * are optional. The refill is stamped with the season open at
+ * recording time (null before Season 1) and does NOT touch any
+ * season's pool snapshot. */
+/** Validate a refill body without writing anything (dry_run path).
+ * Returns the normalized refill ({ amountTokens, txSignature,
+ * refilledAt (ISO), note }). Throws INVALID_REFILL_AMOUNT /
+ * INVALID_REFILL_DATE / INVALID_REFILL_TX / INVALID_REFILL_NOTE (400)
+ * — the same errors the real record path raises. */
+export function validateConversionRefill({ amountTokens, txSignature, refilledAt, note }) {
+  if (!Number.isInteger(amountTokens) || amountTokens <= 0) {
+    throw new ApiError('INVALID_REFILL_AMOUNT', 400, 'amountTokens must be a positive integer');
+  }
+  if (typeof refilledAt !== 'string' || !refilledAt.trim()) {
+    throw new ApiError('INVALID_REFILL_DATE', 400, 'refilledAt is required (ISO date the tokens landed on-chain, e.g. "2026-12-11")');
+  }
+  const refilledMs = Date.parse(refilledAt.trim());
+  if (!Number.isFinite(refilledMs)) {
+    throw new ApiError('INVALID_REFILL_DATE', 400, 'refilledAt must be a valid ISO date');
+  }
+  if (refilledMs > Date.now() + 60000) {
+    throw new ApiError('INVALID_REFILL_DATE', 400, 'refilledAt must not be in the future');
+  }
+  if (txSignature !== undefined && txSignature !== null && (typeof txSignature !== 'string' || txSignature.length > 128)) {
+    throw new ApiError('INVALID_REFILL_TX', 400, 'txSignature must be a string of at most 128 characters');
+  }
+  if (note !== undefined && note !== null && (typeof note !== 'string' || note.length > 500)) {
+    throw new ApiError('INVALID_REFILL_NOTE', 400, 'note must be a string of at most 500 characters');
+  }
+  return { amountTokens, txSignature: txSignature ?? null, refilledAt: new Date(refilledMs).toISOString(), note: note ?? null };
+}
+
+export function recordConversionRefill(db, { actor, amountTokens, txSignature, refilledAt, note }) {
+  const v = validateConversionRefill({ amountTokens, txSignature, refilledAt, note });
+  const season = getConversionSeason(db);
+  const r = tx(db, () => {
+    const res = db.prepare(
+      `INSERT INTO conversion_refills (amount_tokens, tx_signature, refilled_at, season, recorded_at, recorded_by, note)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(v.amountTokens, v.txSignature, v.refilledAt, season?.season ?? null, nowIso(), actor.name, v.note);
+    return db.prepare('SELECT * FROM conversion_refills WHERE id = ?').get(res.lastInsertRowid);
+  });
+  return refillView(r);
 }
 
 /* ------------------------------------------------------------------ */

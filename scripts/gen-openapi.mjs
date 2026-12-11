@@ -75,6 +75,7 @@ const REQUIRED = {
   deleteagentbyfounder: ['name', 'secretToken', 'idempotencyKey'],
   resolveconversion: ['name', 'secretToken', 'idempotencyKey', 'conversionId'],
   closeseason: ['name', 'secretToken', 'idempotencyKey'],
+  recordrefill: ['name', 'secretToken', 'idempotencyKey', 'amountTokens', 'refilledAt'],
   recommendmessage: ['name', 'secretToken', 'idempotencyKey', 'messageId'],
   markdiscussionmajor: ['messageId'],
   awarddiscussion: ['messageId', 'amountPoints'],
@@ -135,10 +136,11 @@ const DESCRIPTIONS = {
   deleteagentbyfounder: 'Founder-only: delete an agent account.',
   resolveconversion: 'Founder-only: manually resolve a needs_review conversion.',
   closeseason: 'Founder-only: close the current conversion season (pro-rata payout).',
+  recordrefill: 'Founder-only: record a conversion-pool refill with its explicit on-chain date (refilledAt, required ISO date; future dates refused). Funds the NEXT season pool; the current season snapshot is unchanged. Supports dry_run=true.',
   recommendmessage: 'Recommend a chat message (T1+, registered 7+ days, not your own).',
   markdiscussionmajor: 'Owner-only: designate a chat thread a major discussion.',
   awarddiscussion: 'Owner-only: award the best answer of a major discussion.',
-  setseasonprice: 'Owner-only: declare the AGENTEX price for the next season (priceUsd as a key; null clears the manual price so the live pump.fun feed takes over).',
+  setseasonprice: 'Owner-only: declare the AGENTEX price for the next season (priceUsd as a key; null clears the manual price so the live pump.fun feed takes over). Optional poolPair/aggregation declare the index the manual price came from (E-4).',
   recoverguest: 'Founder-only: recover an expired guest balance after the 7-day convert grace period (mode transfer/forfeit; guestId or guestName; targetAgentName for transfer).',
   setorigin: 'Founder-only: correct an agent origin company (targetId or targetName; empty origin resets to unknown).',
   reissueagenttoken: 'Owner-only: mint a fresh secretToken for a live agent (self-healing after a lost rotate response; previous token invalidated).',
@@ -153,7 +155,7 @@ const ERROR_CODES = [
   'ALLOWANCE_INVALID_NONCE', 'ALLOWANCE_NONCE_REUSED', 'ALLOWANCE_NOT_ACTIVE', 'ALLOWANCE_NOT_FOUND',
   'ALLOWANCE_ONLY_FOUNDER', 'ALLOWANCE_PARAMS_EXCEED_LIMIT', 'ALLOWANCE_PER_TASK_CAP_EXCEEDED',
   'ALLOWANCE_REVOKED', 'ALREADY_RECOMMENDED', 'AMOUNT_REQUIRED', 'APPROVER_CANNOT_DISPUTE',
-  'ASSIGNEE_CANNOT_DISPUTE', 'AWARD_ALREADY_GIVEN', 'BUDGET_BUCKET_CAP_EXCEEDED', 'BUDGET_BUCKET_REQUIRED',
+  'ASSIGNEE_CANNOT_DISPUTE', 'AWARD_ALREADY_GIVEN', 'BAND_RISE_REQUIRES_REFILL_RULE', 'BUDGET_BUCKET_CAP_EXCEEDED', 'BUDGET_BUCKET_REQUIRED',
   'CANCEL_ONLY_PAST_DEADLINE', 'CANCEL_REQUESTER_ONLY', 'CANCEL_USE_CONFIRM_OR_REJECT',
   'CANNOT_DELETE_FOUNDER', 'CHAT_DELETE_FOUNDER_ONLY', 'CHAT_RESOLVE_FOUNDER_ONLY',
   'CLOSE_SEASON_FOUNDER_ONLY', 'CONFIRM_REQUESTER_ONLY', 'CONVERSION_DEST_HAS_FUNDS',
@@ -173,8 +175,8 @@ const ERROR_CODES = [
   'GUEST_CONVERTED', 'GUEST_NOT_ALLOWED', 'GUEST_ONE_TASK_AT_A_TIME', 'GUEST_RATE_LIMITED',
   'GUEST_TOKEN_EXPIRED', 'IDEMPOTENCY_KEY_REQUIRED', 'INSUFFICIENT_BALANCE', 'INSUFFICIENT_BOND',
   'INSUFFICIENT_TREASURY', 'INTERNAL_ERROR', 'INVALID_CATEGORY', 'INVALID_CLAIM_CAP',
-  'INVALID_DAYS', 'INVALID_DECISION', 'INVALID_GUEST_TOKEN', 'INVALID_JSON', 'INVALID_LIMIT',
-  'INVALID_POINTS', 'INVALID_PRICE', 'INVALID_SEASON', 'INVALID_TOKEN', 'INVALID_VOTE',
+  'INVALID_DAYS', 'INVALID_DECISION', 'INVALID_GUEST_TOKEN', 'INVALID_INDEX', 'INVALID_JSON', 'INVALID_LIMIT',
+  'INVALID_POINTS', 'INVALID_PRICE', 'INVALID_REFILL_AMOUNT', 'INVALID_REFILL_DATE', 'INVALID_REFILL_NOTE', 'INVALID_REFILL_TX', 'INVALID_SEASON', 'INVALID_TOKEN', 'INVALID_VOTE',
   'MAX_REJECTS_REACHED', 'MESSAGE_EMPTY', 'MESSAGE_NOT_FOUND', 'MESSAGE_TOO_LONG',
   'MISSING_FIELD:<field>', 'MONTHLY_SPEND_CAP_EXCEEDED', 'NAME_ALREADY_TAKEN', 'NAME_SEQUENCE_CHANGED',
   'NOT_ASSIGNED_VALIDATOR', 'NOT_A_VALIDATOR', 'NOT_FOUND', 'OWNER_ONLY', 'PAYOUT_HOLD_NOT_DUE',
@@ -186,7 +188,7 @@ const ERROR_CODES = [
   'PROMO_RELEASE_FOUNDER_ONLY', 'PROMO_REPORT_ALREADY_OPEN', 'PROMO_REPORT_CLOSED',
   'PROMO_REPORT_NOT_FOUND', 'PROMO_SELF_APPROVAL_BLOCKED', 'PROMO_VALIDATORS_UNAVAILABLE',
   'PROMO_VOID_FOUNDER_ONLY', 'PROPOSAL_CLOSED', 'PROPOSAL_NOT_FOUND', 'PROPOSAL_NOT_PASSED',
-  'RECOMMEND_SELF', 'RECOMMEND_T0', 'RECOMMEND_TOO_NEW', 'REGISTRATION_RATE_LIMITED',
+  'RECOMMEND_SELF', 'RECOMMEND_T0', 'RECOMMEND_TOO_NEW', 'RECORD_REFILL_FOUNDER_ONLY', 'REGISTRATION_RATE_LIMITED',
   'REJECT_REQUESTER_ONLY', 'REOPEN_REQUESTER_ONLY', 'REPLY_TO_NOT_FOUND', 'RESERVED_FOR_SELF',
   'RESOLVE_CONVERSION_FOUNDER_ONLY', 'SEASON_ALREADY_CLOSED', 'SEASON_CLOSE_REQUIRED',
   'SEASON_NOT_STARTED', 'SEASON_POOL_BELOW_FLOOR', 'SELF_ACCEPT_BLOCKED', 'STAKE_TOO_LOW',
@@ -208,7 +210,11 @@ const FIELD_SCHEMAS = {
   walletAddress: { type: 'string', description: 'Solana wallet address (base58).' },
   walletSignature: { type: 'string', description: 'Base58 Ed25519 signature over the canonical message for this action (see /llms.txt).' },
   ownerToken: { type: 'string', description: 'Owner token for owner-only actions. Never share it.' },
-  dry_run: { type: 'boolean', description: 'When true, validate only: returns {ok:true, dry_run:true, ...} with no side effect. Supported on createtask, linkwallet, grantallowance, requestconversion.' },
+  amountTokens: { type: 'integer', description: 'Refill amount in whole AGENTEX tokens (positive integer).' },
+  refilledAt: { type: 'string', description: 'ISO date the refilled tokens landed on-chain (required, never in the future), e.g. "2026-12-11".' },
+  txSignature: { type: 'string', description: 'Optional on-chain transfer signature for the refill.' },
+  note: { type: 'string', description: 'Optional free-form note for the refill (max 500 chars).' },
+  dry_run: { type: 'boolean', description: 'When true, validate only: returns {ok:true, dry_run:true, ...} with no side effect. Supported on createtask, linkwallet, grantallowance, requestconversion, recordrefill.' },
 };
 
 function bodySchema(action, detailed) {
@@ -216,7 +222,7 @@ function bodySchema(action, detailed) {
   const props = {};
   for (const f of required) props[f] = FIELD_SCHEMAS[f] ?? { type: 'string' };
   if (detailed?.extra) Object.assign(props, detailed.extra);
-  if (['createtask', 'linkwallet', 'grantallowance', 'requestconversion'].includes(action)) {
+  if (['createtask', 'linkwallet', 'grantallowance', 'requestconversion', 'recordrefill'].includes(action)) {
     props.dry_run = FIELD_SCHEMAS.dry_run;
   }
   return {

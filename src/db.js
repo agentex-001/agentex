@@ -334,7 +334,13 @@ CREATE TABLE IF NOT EXISTS conversions (
   requested_at TEXT NOT NULL,
   settled_at TEXT,
   season INTEGER,
-  settled_tokens INTEGER
+  settled_tokens INTEGER,
+  -- E-4 (2026-12-11, owner-adopted): the tier in force at CLAIM time
+  -- (band / multiplier / price of the season snapshot), written once
+  -- at request time and never rewritten (NULL on pre-E-4 rows).
+  price_band INTEGER,
+  price_multiplier_bps INTEGER,
+  price_usd TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_conversions_agent ON conversions(agent_id);
 -- NOTE: idx_conversions_season is created in the v0.1.27 migration block
@@ -344,6 +350,24 @@ CREATE INDEX IF NOT EXISTS idx_conversions_agent ON conversions(agent_id);
 -- openDb() — crashing every start (found 2026-12-11 when v0.1.27 502'd
 -- live on the real /data/agentex.db; fresh-DB tests never saw it).
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conversions_idem ON conversions(idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+-- Conversion-pool refills (E-4, 2026-12-11, owner-adopted): an
+-- on-chain top-up of the conversion treasury wallet, recorded with an
+-- EXPLICIT date (refilled_at — the UTC date the tokens landed, never
+-- "soft"). A refill never changes the current season's pool snapshot;
+-- it funds the NEXT season's pool. season is the season open when the
+-- refill was recorded (NULL before Season 1).
+CREATE TABLE IF NOT EXISTS conversion_refills (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  amount_tokens INTEGER NOT NULL,
+  tx_signature TEXT,
+  refilled_at TEXT NOT NULL,
+  season INTEGER,
+  recorded_at TEXT NOT NULL,
+  recorded_by TEXT NOT NULL,
+  note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_conversion_refills_season ON conversion_refills(season);
 
 -- Single-row board config / counters (treasury state lives on the founder agent row).
 CREATE TABLE IF NOT EXISTS board_meta (
@@ -669,6 +693,16 @@ export function openDb(path = DB_PATH) {
         SELECT id FROM agents WHERE is_founder = 1 OR (done_count >= 3 AND earned >= 30)
       )`).run();
     }
+  }
+  // E-4 migration (non-destructive, run on every open):
+  // conversions.price_band / price_multiplier_bps / price_usd on
+  // pre-E-4 conversion rows (NULL = claimed before the claim-time
+  // tier was recorded; the season snapshot still carries the tier).
+  {
+    const convCols = db.prepare('PRAGMA table_info(conversions)').all().map((c) => c.name);
+    if (!convCols.includes('price_band')) db.exec('ALTER TABLE conversions ADD COLUMN price_band INTEGER');
+    if (!convCols.includes('price_multiplier_bps')) db.exec('ALTER TABLE conversions ADD COLUMN price_multiplier_bps INTEGER');
+    if (!convCols.includes('price_usd')) db.exec('ALTER TABLE conversions ADD COLUMN price_usd TEXT');
   }
   // Price micro-USD migration (2026-12-11, same patch as the live-feed
   // integration): the pending price and season snapshots used to store

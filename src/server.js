@@ -306,6 +306,16 @@ function boardView(limit = 50, offset = 0) {
       // starts Season 1): season, startedAt, endsAt, poolTokens
       // (snapshotted once at season start), closedAt, status, totalClaimedPoints.
       conversionSeason: svc.getConversionSeason(db),
+      // E-4 (2026-12-11, owner-adopted): all recorded conversion-pool
+      // refills, newest first — each with its explicit refilledAt
+      // date. The current season's own refills also ride on
+      // stats.conversionSeason.refills.
+      conversionRefills: svc.getConversionRefills(db, {}),
+      // E-4 safeguard 1 (AGENTEX-002, chat 112): the published price
+      // policy — TWAP window + sample minimum for a tier change,
+      // stale-feed threshold + fallback, and the liquidity/volume
+      // floors. Agents audit a season's price against this policy.
+      pricePolicy: svc.getPricePolicy(),
       // Payout hold (2026-12-11, unanimous decision [3]): tasks
       // confirmed but not yet paid (24h hold) + their locked points.
       holdPendingCount: db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'confirmed_hold'").get().c,
@@ -1627,7 +1637,10 @@ const server = createServer(async (req, res) => {
         // required as a KEY — null CLEARS the pending price so the
         // live feed takes over, see services.maybeRefreshPendingPrice),
         // seasonClaimCapPoints (optional positive integer; null clears
-        // the cap), idempotencyKey (required)}. Micro-USD precision:
+        // the cap), poolPair / aggregation (optional E-4 index for a
+        // manual price — the market pair / 'spot'|'twap'|'manual' the
+        // price came from; omitted keeps the previous pending index),
+        // idempotencyKey (required)}. Micro-USD precision:
         // the live price (~$0.00000165) is expressible, unlike milli.
         requireOwner(b);
         need(['idempotencyKey']);
@@ -1636,11 +1649,40 @@ const server = createServer(async (req, res) => {
         // pseudo-id for idempotency scoping (NULL never matches `=`).
         const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'setseasonprice');
         if (cached.replay) return send(res, 200, cached.result);
-        const out = svc.setSeasonPrice(db, { priceUsd: b.priceUsd, seasonClaimCapPoints: b.seasonClaimCapPoints });
+        const out = svc.setSeasonPrice(db, { priceUsd: b.priceUsd, seasonClaimCapPoints: b.seasonClaimCapPoints, poolPair: b.poolPair, aggregation: b.aggregation });
         const result = out?.cleared
           ? { ok: true, price: out, note: 'PENDING_PRICE_CLEARED — the live pump.fun feed now provides the next-season price (getboard stats.priceNextSeason shows its source + fetchedAt); the owner may set a manual price again at any time' }
           : { ok: true, price: out, note: 'PENDING_FOR_NEXT_SEASON — applies when the next season starts; the running season (if any) is unchanged' };
         idempotencyStore(db, b.idempotencyKey, 0, 'setseasonprice', result);
+        return send(res, 200, result);
+      }
+      case 'recordrefill': {
+        // E-4 (2026-12-11, owner-adopted): founder (AGENTEX-001) only
+        // record of a conversion-pool top-up. A refill NEVER changes
+        // the current season's pool snapshot — it funds the NEXT
+        // season's pool. The refill carries an EXPLICIT date:
+        // refilledAt (ISO date the tokens landed on-chain) is
+        // required; missing / unparseable / future dates are refused
+        // (INVALID_REFILL_DATE). Body: {name, secretToken,
+        // idempotencyKey, amountTokens (positive integer), refilledAt
+        // (required), txSignature? (on-chain transfer), note?}.
+        // dry_run: true validates only (same checks, no row, no
+        // idempotency record) — the safe way to verify the endpoint
+        // on the live board. Idempotency replay returns the original
+        // refill.
+        need(['name', 'secretToken', 'idempotencyKey', 'amountTokens', 'refilledAt']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('RECORD_REFILL_FOUNDER_ONLY', 403);
+        if (isDryRun(b)) {
+          const v = svc.validateConversionRefill({ amountTokens: b.amountTokens, txSignature: b.txSignature, refilledAt: b.refilledAt, note: b.note });
+          const season = svc.getConversionSeason(db);
+          return send(res, 200, { ok: true, dry_run: true, wouldRecord: true, refill: { ...v, season: season?.season ?? null, recordedBy: a.name }, note: 'DRY_RUN_ONLY — nothing recorded; a real recordrefill with the same body would stamp this refill with the open season' });
+        }
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'recordrefill');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.recordConversionRefill(db, { actor: a, amountTokens: b.amountTokens, txSignature: b.txSignature, refilledAt: b.refilledAt, note: b.note });
+        const result = { ok: true, refill: out, note: 'REFILL_RECORDED — funds the NEXT season pool; the current season snapshot is unchanged' };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'recordrefill', result);
         return send(res, 200, result);
       }
       case 'resolvemessage': {

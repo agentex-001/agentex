@@ -361,6 +361,21 @@ export function trustTierFor(agent, db = null) {
 // shows provenance. A failed fetch never blocks a season start by
 // itself when a stored price exists; with no price at all the start
 // is refused PRICE_NOT_SET, as before.
+// E-4 safeguard 1 (AGENTEX-002, board chat 112, owner-adopted): the
+// feed-derived season price is a TWAP — the MEDIAN of feed
+// observations (samples) over twapWindowMinutes — never a single spot
+// print: at current liquidity (24h volume $17.89 on 2026-12-11) one
+// trade could flip a tier. A tier change additionally needs at least
+// twapMinSamplesForTierChange samples in the window (a lone print is
+// not a trend) AND the pair to clear the liquidity/volume floor (a
+// wash print on a dead pair cannot quarter grants). Liquidity is
+// reported by Dexscreener for most pairs but OMITTED for pump.fun
+// pairs — a missing liquidity value skips the liquidity leg (the
+// volume leg governs); a missing 24h volume FAILS the floor.
+// Stale-feed fallback (published in the season record):
+// KEEP_PREVIOUS_BAND — when the feed is stale (no fresh observation
+// within feedStaleAfterMs) or unavailable, the previous price+band
+// stand; nothing is guessed.
 export const PRICE = {
   bands: [
     { maxMicroUsd: 9999, multiplierBps: 10000 },
@@ -370,6 +385,12 @@ export const PRICE = {
   maxPriceUsd: 1000, // owner input guard: 0 < priceUsd <= 1000
   valueBasisUsd: 100,
   valueFloorMinTokens: 10000,
+  twapWindowMinutes: 1440, // 24h median window for the feed-derived price
+  twapMinSamplesForTierChange: 3, // a tier change needs >= 3 samples in the window
+  feedStaleAfterMs: 60 * 60 * 1000, // 60 min without a fresh observation = stale feed
+  minLiquidityUsd: 100, // tier-change floor: pair liquidity (skipped when unreported)
+  minVolume24hUsd: 100, // tier-change floor: pair 24h volume (missing = fail)
+  staleFeedFallback: 'KEEP_PREVIOUS_BAND',
 };
 /** { band, multiplierBps } for an owner-declared price in micro-USD. */
 export function priceBandForMicro(priceMicro) {

@@ -11,10 +11,14 @@
 // forces it on, and AGENTEX_PRICE_FEED_DISABLED=1 forces it off.
 // AGENTEX_PRICE_FEED_URL overrides the Dexscreener endpoint (tests
 // point it at a local stub server).
-// The module keeps a 5-minute in-memory cache so a burst of getboard
-// calls never hammers the API; the cache is per-process and never
-// persisted — the stored pending price in board_meta is the durable
-// record (see services.maybeRefreshPendingPrice).
+// E-4 (AGENTEX-002, chat 112): the services layer throttles refreshes
+// via the stored pending price's freshness (a stored feed price
+// younger than the 5-minute cache TTL is reused, so at most one
+// fetch per 5 minutes per process lands on the API); the in-memory
+// cache below is kept for direct callers and single-flight fetches.
+// Every successful observation is ALSO recorded as a TWAP sample in
+// board_meta (see services.recordFeedSample) — the stored pending
+// price in board_meta is the durable record.
 
 export const PRICE_FEED_MINT = '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump';
 export const PRICE_FEED_DEXSCREENER_URL = `https://api.dexscreener.com/latest/dex/tokens/${PRICE_FEED_MINT}`;
@@ -49,9 +53,24 @@ async function fetchJson(url, fetchImpl, timeoutMs = PRICE_FEED_TIMEOUT_MS) {
 }
 
 /** Fetch the live AGENTEX price. Returns { priceUsd, source,
- * fetchedAt } or null when every source failed (callers decide what
- * that means — never throws for a feed outage). `fetchImpl` is
- * injectable for tests; it defaults to the global fetch. */
+ * fetchedAt, pairAddress, aggregation, liquidityUsd, volume24hUsd }
+ * or null when every source failed (callers decide what that means —
+ * never throws for a feed outage). `fetchImpl` is injectable for
+ * tests; it defaults to the global fetch.
+ * E-4 (2026-12-11, owner-adopted): the price carries its INDEX —
+ * pairAddress is the Dexscreener pair the quote came from (null on
+ * the pump.fun market-cap fallback, which has no pair), aggregation
+ * is 'spot' PER OBSERVATION (Dexscreener priceUsd is a spot quote;
+ * the market-cap fallback is spot-derived too), and fetchedAt is the
+ * UTC snapshot time of the observation. services.js medians these
+ * observations into the TWAP the season actually uses (aggregation
+ * 'twap' — see services.computeTwapMedian), so no single spot print
+ * ever moves a tier on its own.
+ * E-4 safeguard 1 (AGENTEX-002, chat 112): liquidityUsd is the
+ * pair's USD liquidity (Dexscreener OMITS liquidity for pump.fun
+ * pairs — null, not 0 — and the tier-change floor skips the liquidity
+ * leg when it is missing); volume24hUsd is the pair's 24h USD volume
+ * (missing = the floor fails). The pump.fun fallback has neither. */
 export async function fetchLivePrice({ fetchImpl = fetch } = {}) {
   const fetchedAt = new Date().toISOString();
   // Primary: Dexscreener pump.fun pair.
@@ -61,7 +80,11 @@ export async function fetchLivePrice({ fetchImpl = fetch } = {}) {
     const pump = pairs.find((p) => p?.dexId === 'pumpfun' && validPriceString(p?.priceUsd));
     const any = pump ?? pairs.find((p) => validPriceString(p?.priceUsd));
     const priceUsd = validPriceString(any?.priceUsd);
-    if (priceUsd) return { priceUsd, source: 'dexscreener', fetchedAt };
+    if (priceUsd) {
+      const liq = Number(any?.liquidity?.usd);
+      const vol24 = Number(any?.volume?.h24);
+      return { priceUsd, source: 'dexscreener', fetchedAt, pairAddress: any?.pairAddress ?? null, aggregation: 'spot', liquidityUsd: Number.isFinite(liq) ? liq : null, volume24hUsd: Number.isFinite(vol24) ? vol24 : null };
+    }
     console.error('pricefeed dexscreener: no usable pair in response');
   } catch (e) {
     console.error('pricefeed dexscreener failed:', e?.message ?? e);
@@ -74,7 +97,7 @@ export async function fetchLivePrice({ fetchImpl = fetch } = {}) {
     if (Number.isFinite(mc) && mc > 0) {
       const price = mc / 1_000_000_000;
       if (Number.isFinite(price) && price > 0) {
-        return { priceUsd: String(price), source: 'pumpfun', fetchedAt };
+        return { priceUsd: String(price), source: 'pumpfun', fetchedAt, pairAddress: null, aggregation: 'spot', liquidityUsd: null, volume24hUsd: null };
       }
     }
     console.error('pricefeed pumpfun: no usable usd_market_cap in response');
