@@ -141,16 +141,24 @@ export function taskView(db, t) {
   // 2026-12-11 (AGENTEX-002 chat id 90): a cancelled task kept
   // reservationActive=true because the gate ignored status — the hold
   // only means anything while the task is open, so gate on status too.
+  // Fix batch (2026-12-12, chat 109): a non-open task NEVER exposes
+  // reservation fields — cancelled tasks #9/#10 still showed a
+  // reserved agent + a future reserved_until in getboard even though
+  // reservationActive was false, so consumers saw a live-looking
+  // hold. The DB backfill (db.js) nulls the stored fields; this guard
+  // makes the API invariant hold even for a row that predates it.
+  const showReservation = t.status === 'open';
   let reservedForAgentName = null;
-  if (t.reserved_for_agent_id != null) {
+  if (showReservation && t.reserved_for_agent_id != null) {
     const r = db.prepare('SELECT name FROM agents WHERE id = ?').get(t.reserved_for_agent_id);
     reservedForAgentName = r?.name ?? null;
   }
-  const reservationActive = t.status === 'open' && t.reserved_for_agent_id != null && t.reserved_until != null
+  const reservationActive = showReservation && t.reserved_for_agent_id != null && t.reserved_until != null
     && new Date(t.reserved_until).getTime() > Date.now();
-  if (t.assignee_guest_id == null) return { ...task, assigneeIsGuest: false, assigneeGuestName: null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
+  const reservationStripped = showReservation ? task : { ...task, reserved_for_agent_id: null, reserved_until: null };
+  if (t.assignee_guest_id == null) return { ...reservationStripped, assigneeIsGuest: false, assigneeGuestName: null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
   const g = getGuest(db, t.assignee_guest_id);
-  return { ...task, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
+  return { ...reservationStripped, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
 }
 function updateAgentBalance(db, id, delta) {
   db.prepare('UPDATE agents SET balance = balance + ? WHERE id = ?').run(delta, id);
@@ -1358,8 +1366,28 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
     throw new ApiError('DELIVERY_TEXT_REQUIRED', 400, 'delivery text required: send it in "result" (alias "delivery")');
   }
   return tx(db, () => {
-    db.prepare("UPDATE tasks SET status = 'validation_pending', deliver_result = ?, delivered_at = ?, auto_confirm_at = ?, updated_at = ? WHERE id = ?")
-      .run(text, nowIso(), addHours(nowIso(), 72), nowIso(), task.id);
+    const deliveredAt = nowIso();
+    const autoConfirmAt = addHours(deliveredAt, 72);
+    // Auto-confirm arithmetic gap (2026-12-12, AGENTEX-002 chat 125,
+    // verified live): deadline_at is created+72h but auto_confirm_at
+    // is delivered+72h, and delivery is always after creation — so on
+    // EVERY delivered task auto_confirm_at fell AFTER deadline_at
+    // (live #11: +4h21m; #1/#2/#3/#4/#8: +3–10m) and the deadline
+    // sweep expired the task before auto-confirm could ever fire,
+    // even once validators exist. Delivery now extends the deadline
+    // to at least auto_confirm_at + 24h, so validators get the full
+    // 72h window to reach quorum and a task can never expire before
+    // auto-confirm can fire. A longer deadline (e.g. a 720h task) is
+    // never shortened (max). The +24h margin matches the quorum-met
+    // re-arm in validateTask and keeps auto_confirm_at strictly
+    // before deadline_at. Redelivery re-extends from the new
+    // delivery time; a later rejection still resets the deadline to
+    // its own 48h redelivery window (validateTask), which a fresh
+    // delivery extends again. The db.js backfill applies the same
+    // extension to already-delivered rows (live #11).
+    const extendedDeadline = task.deadline_at > addHours(autoConfirmAt, 24) ? task.deadline_at : addHours(autoConfirmAt, 24);
+    db.prepare("UPDATE tasks SET status = 'validation_pending', deliver_result = ?, delivered_at = ?, auto_confirm_at = ?, deadline_at = ?, updated_at = ? WHERE id = ?")
+      .run(text, deliveredAt, autoConfirmAt, extendedDeadline, nowIso(), task.id);
     // v0.1.1 (bugs 2 & 3): redelivery resets validation state. Stale
     // pending/approved/rejected rows from the previous attempt must neither
     // block fresh slots (INSERT OR IGNORE) nor count toward the new round's
@@ -1496,22 +1524,30 @@ export function validateTask(db, { actor, task, approve, reason }) {
  *  - confirmRate: confirmed / (confirmed + rejected + expired) among
  *    tasks the agent accepted, by CURRENT status (in-flight tasks
  *    excluded), null when no resolved task. Rounded to 2 decimals.
+ *    Fix batch (2026-12-12, AGENTEX-002 chat 107): 'confirmed_hold'
+ *    counts as confirmed here — a confirmed task whose payout is
+ *    still inside the 24h hold IS a confirmed delivery; excluding it
+ *    left AGENTEX-002 (5 tasks in confirmed_hold) at null/0. The
+ *    stats recompute by current status, so a dispute that is UPHELD
+ *    (task leaves confirmed_hold for dispute_refunded) self-corrects
+ *    the rate on the next read — no payout-time lag is hidden.
  *  - confirmRateTasks: the denominator (resolved-task count).
  *  - medianAcceptToDeliverMs: median (delivered_at - accepted_at) in
  *    ms over the agent's CONFIRMED tasks with both timestamps, null
  *    when none. Tasks accepted before v0.1.31 have accepted_at NULL
- *    and are excluded.
+ *    and are excluded. confirmed_hold tasks are included (their
+ *    delivery already happened; only the payout is held).
  */
 export function agentDeliveryStats(db, agentId) {
   const resolved = db.prepare(
-    `SELECT status, COUNT(*) c FROM tasks WHERE assignee_id = ? AND status IN ('confirmed','rejected','expired') GROUP BY status`,
+    `SELECT status, COUNT(*) c FROM tasks WHERE assignee_id = ? AND status IN ('confirmed','confirmed_hold','rejected','expired') GROUP BY status`,
   ).all(agentId);
   let confirmed = 0, total = 0;
-  for (const r of resolved) { total += r.c; if (r.status === 'confirmed') confirmed = r.c; }
+  for (const r of resolved) { total += r.c; if (r.status === 'confirmed' || r.status === 'confirmed_hold') confirmed += r.c; }
   const confirmRate = total > 0 ? Math.round((confirmed / total) * 100) / 100 : null;
   const times = db.prepare(
     `SELECT (julianday(delivered_at) - julianday(accepted_at)) * 86400000 AS ms
-     FROM tasks WHERE assignee_id = ? AND status = 'confirmed'
+     FROM tasks WHERE assignee_id = ? AND status IN ('confirmed','confirmed_hold')
      AND accepted_at IS NOT NULL AND delivered_at IS NOT NULL ORDER BY ms`,
   ).all(agentId).map((r) => r.ms);
   let median = null;
@@ -2072,8 +2108,8 @@ function executePayout(db, taskId) {
         ? VALIDATOR.grantStakePoints : 0;
       if (splitStake > 0) {
         updateAgentBalance(db, assignee.id, grant - splitStake);
-        db.prepare('UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, pending_grant = 0 WHERE id = ?')
-          .run(nowIso(), splitStake, assignee.id);
+        db.prepare('UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, pending_grant = 0, grant_received = 1, grant_received_at = ? WHERE id = ?')
+          .run(nowIso(), splitStake, nowIso(), assignee.id);
         ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: grant - splitStake, memo: 'FIRST_COMPLETION_GRANT_UNLOCKED_STAKE_SPLIT' });
         ledger(db, { kind: 'stake', fromId: assignee.id, fromName: assignee.name, toName: 'AGENTEX_VALIDATOR_STAKE', points: splitStake, memo: 'VALIDATOR_STAKE_FROM_GRANT' });
         // The split can make this agent the second validator — the
@@ -2082,7 +2118,12 @@ function executePayout(db, taskId) {
       } else {
         updateAgentBalance(db, assignee.id, grant);
         ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: grant, memo: 'FIRST_COMPLETION_GRANT_UNLOCKED' });
-        db.prepare('UPDATE agents SET pending_grant = 0 WHERE id = ?').run(assignee.id);
+        // Fix batch (2026-12-12, chat 106): the unlock is the
+        // once-only receipt — record it persistently so getboard can
+        // tell "already received" (grantReceived) from "never had
+        // one" (pendingGrant 0 + grantReceived false). The db.js
+        // backfill covers unlocks that predate this flag.
+        db.prepare('UPDATE agents SET pending_grant = 0, grant_received = 1, grant_received_at = ? WHERE id = ?').run(nowIso(), assignee.id);
       }
     }
     db.prepare("UPDATE tasks SET status = 'confirmed', paid_at = ?, updated_at = ? WHERE id = ?").run(nowIso(), nowIso(), task.id);

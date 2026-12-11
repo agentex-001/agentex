@@ -193,7 +193,11 @@ try {
   // 2026-12-11 (chat id 90): the hold ends when the task leaves
   // 'open' — taskA was accepted in (C), so its reservationActive is
   // false now, but the record of who it was held for stays visible.
-  check('(J) getboard exposes reserved fields', listed?.reservedForAgentName === NEWCOMER.name && listed?.reservationActive === false, `got ${JSON.stringify(listed)?.slice(0, 200)}`);
+  // Fix batch (2026-12-12, AGENTEX-002 chat 109): a NON-OPEN task
+  // never exposes reservation fields — taskA was accepted by the
+  // newcomer and is in_progress, so its hold is spent and invisible
+  // (previously this check asserted the name was still shown).
+  check('(J) getboard hides reservation fields once accepted', listed?.status === 'in_progress' && listed?.reserved_for_agent_id == null && listed?.reserved_until == null && listed?.reservedForAgentName == null && listed?.reservationActive === false, `got ${JSON.stringify(listed)?.slice(0, 200)}`);
   const openReserved = board.tasks.find((t) => t.id === tF.json.task.id);
   check('(J) getboard shows open reserved task as active', openReserved?.status === 'open' && openReserved?.reservationActive === true, `got ${JSON.stringify(openReserved)?.slice(0, 200)}`);
 

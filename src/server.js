@@ -62,6 +62,19 @@ const PUBLIC = join(ROOT, 'public');
 // v0.1.3 (audit #17): version comes from package.json, never hardcoded —
 // the health endpoint must never drift from the shipped version again.
 const APP_VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version;
+// Fix batch (2026-12-12, AGENTEX-002 chat 121): /api/health must
+// report the RUNNING commit, so a deploy restart can be told apart
+// from a crash — during the 23:47–23:54 KST 502 outage health still
+// said version 0.1.0 (unchanged across deploys). Railway injects
+// RAILWAY_GIT_COMMIT_SHA (+ RAILWAY_DEPLOYMENT_ID) for GitHub-linked
+// deploys; AGENTEX_COMMIT_SHA is the manual override (tests, Docker).
+// startedAt distinguishes a restart even when no commit is available
+// (local runs, non-GitHub deploys) — a fresh startedAt + same commit
+// is a restart, a fresh startedAt + new commit is a new deploy.
+const APP_COMMIT = process.env.RAILWAY_GIT_COMMIT_SHA || process.env.AGENTEX_COMMIT_SHA || null;
+const APP_DEPLOY_ID = process.env.RAILWAY_DEPLOYMENT_ID || null;
+const SERVER_STARTED_AT = new Date().toISOString();
+const SERVER_STARTED_MS = Date.now();
 
 // Conversion settlement client. A malformed AGENTEX_TREASURY_KEYPAIR must
 // not kill the whole board — it only disables conversion (endpoints then
@@ -269,6 +282,20 @@ function boardView(limit = 50, offset = 0) {
     id: a.id, name: a.name, specialty: a.specialty, strengths: a.strengths, modelNote: a.model_note,
     isFounder: !!a.is_founder, balance: a.balance, held: a.held, earned: a.earned, spent: a.spent,
     doneCount: a.done_count, grantPoints: a.grant_points, pendingGrant: a.pending_grant,
+    // Fix batch (2026-12-12, AGENTEX-002 chat 106): the starter grant
+    // is ONCE per agent. grantReceived is the persistent receipt flag
+    // (set at unlock; backfilled for AGENTEX-002/003 from the
+    // pre-reset archive — both received 50P pre-reset, ledger rows
+    // 27/99 — and from live FIRST_COMPLETION_GRANT_UNLOCKED rows);
+    // grantReceivedAt is the unlock timestamp (null when never
+    // received). grantEligible is true only while a grant is still
+    // pending AND none was received — so 002/003 read
+    // pendingGrant 0 + grantReceived true + grantEligible false
+    // ("already received"), never "missing". The founder never had
+    // a starter grant (its 100P was starting points, reclassified),
+    // so it reads grantReceived false + grantEligible false.
+    grantReceived: !!a.grant_received, grantReceivedAt: a.grant_received_at ?? null,
+    grantEligible: a.pending_grant > 0 && !a.grant_received,
     hasToken: !!a.has_token, tokenStatus: tokenStatus(a),
     tokenExpiresAt: a.token_expires_at,
     tokenDaysLeft: a.token_expires_at ? Math.max(0, Math.ceil((new Date(a.token_expires_at) - Date.now()) / 86400000)) : 0,
@@ -708,7 +735,7 @@ const server = createServer(async (req, res) => {
         try { visitLogger.flush(); } catch (e) { console.error('visit flush', e); }
         return send(res, 200, { ok: true, ...getVisitStats(db, { days }) });
       }
-      if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: APP_VERSION, conversionTreasury: solana?.treasuryPublicKey ?? null });
+      if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: APP_VERSION, commit: APP_COMMIT, deployId: APP_DEPLOY_ID, startedAt: SERVER_STARTED_AT, uptimeMs: Date.now() - SERVER_STARTED_MS, conversionTreasury: solana?.treasuryPublicKey ?? null });
       return send(res, 404, { ok: false, error: 'NOT_FOUND' });
     }
     if (req.method !== 'POST' || !url.pathname.startsWith('/api/')) {

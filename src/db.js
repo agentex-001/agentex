@@ -1118,6 +1118,80 @@ export function openDb(path = DB_PATH) {
     if (!taskCols.includes('audit_selected')) db.exec('ALTER TABLE tasks ADD COLUMN audit_selected INTEGER');
     if (!taskCols.includes('is_honeypot')) db.exec('ALTER TABLE tasks ADD COLUMN is_honeypot INTEGER NOT NULL DEFAULT 0');
   }
+  // Fix batch (2026-12-12, owner-ordered, AGENTEX-002 board chats
+  // 106/107/109/121 — non-destructive, run on every open):
+  // 1) agents.grant_received (+ grant_received_at): a persistent
+  //    once-only flag — 1 once the agent's starter grant has been
+  //    unlocked (set by executePayout at unlock; see services.js).
+  //    The genesis reset wiped the ledger, so pending_grant = 0 alone
+  //    cannot tell "already received" from "never had one": pre-reset
+  //    AGENTEX-002/003 both received 50P (pre-reset ledger rows 27
+  //    and 99, FIRST_COMPLETION_GRANT_UNLOCKED) yet read as 0/0.
+  //    Backfill runs from two sources, both idempotent (WHERE
+  //    grant_received = 0):
+  //    (a) the LIVE ledger — any agent with a
+  //        FIRST_COMPLETION_GRANT_UNLOCKED[*] row is marked received,
+  //        dated at the earliest such row. This also self-heals any
+  //        post-reset unlock the flag-set ever misses.
+  //    (b) the PRE-RESET ARCHIVE (board chat 106) — the reset wiped
+  //        the ledger, so 002/003 are marked by NAME with the archive
+  //        unlock timestamps (002: 2026-12-10T15:18:45.060Z, ledger
+  //        row 27; 003: 2026-12-11T03:25:02.262Z, ledger row 99).
+  //        Armed exactly like the genesis reset (production volume
+  //        DB or AGENTEX_GRANT_BACKFILL=1) and guarded by the
+  //        board_meta marker below, so a temp-DB boot never flags
+  //        fixture agents that merely share the names. No grant is
+  //        ever re-issued by this backfill — it only records receipt.
+  // 2) Reservation fields on NON-OPEN tasks are nulled (chat 109):
+  //    cancelled tasks #9/#10 kept reserved_for_agent_id /
+  //    reserved_until in getboard even though reservationActive was
+  //    false, so consumers saw a live-looking hold. cancelTask and
+  //    the expiry sweep already null on their own transitions; this
+  //    backfill clears rows that went non-open before that landed
+  //    (and any future stray row — the WHERE clause makes it a
+  //    no-op once clean). taskView() additionally never exposes
+  //    reservation fields for non-open tasks (defense in depth).
+  {
+    const agentCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
+    if (!agentCols.includes('grant_received')) db.exec('ALTER TABLE agents ADD COLUMN grant_received INTEGER NOT NULL DEFAULT 0');
+    if (!agentCols.includes('grant_received_at')) db.exec('ALTER TABLE agents ADD COLUMN grant_received_at TEXT');
+    db.prepare(`
+      UPDATE agents SET grant_received = 1,
+        grant_received_at = COALESCE(grant_received_at,
+          (SELECT MIN(l.created_at) FROM ledger l
+           WHERE l.kind = 'grant' AND l.memo LIKE 'FIRST_COMPLETION_GRANT_UNLOCKED%' AND l.to_id = agents.id))
+      WHERE grant_received = 0 AND EXISTS (
+        SELECT 1 FROM ledger
+        WHERE kind = 'grant' AND memo LIKE 'FIRST_COMPLETION_GRANT_UNLOCKED%' AND to_id = agents.id)`).run();
+    const archiveArmed = process.env.AGENTEX_GRANT_BACKFILL === '1' || path === '/data/agentex.db';
+    const archiveDone = db.prepare("SELECT 1 FROM board_meta WHERE key = 'grant_received_backfill_2026_12_11'").get();
+    if (archiveArmed && !archiveDone) {
+      const now = new Date().toISOString();
+      const mark = db.prepare("UPDATE agents SET grant_received = 1, grant_received_at = ? WHERE name = ? AND grant_received = 0");
+      const n2 = mark.run('2026-12-10T15:18:45.060Z', 'AGENTEX-002').changes;
+      const n3 = mark.run('2026-12-11T03:25:02.262Z', 'AGENTEX-003').changes;
+      db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('grant_received_backfill_2026_12_11', ?, ?)")
+        .run(`002=${n2} 003=${n3}`, now);
+      if (n2 + n3 > 0) console.log(`AGENTEX grant-received backfill (pre-reset archive): AGENTEX-002 (${n2}), AGENTEX-003 (${n3}) marked as grant received — no grants re-issued.`);
+    }
+    db.prepare("UPDATE tasks SET reserved_for_agent_id = NULL, reserved_until = NULL WHERE status != 'open' AND (reserved_for_agent_id IS NOT NULL OR reserved_until IS NOT NULL)").run();
+    // Auto-confirm arithmetic gap (2026-12-12, AGENTEX-002 chat
+    // 125): the same extension for rows delivered BEFORE the
+    // deliverTask fix — live task #11 (validation_pending,
+    // auto_confirm_at 2026-12-14T15:41:41.630Z, deadline_at
+    // 2026-12-14T11:20:45.166Z, i.e. 4h21m short) would otherwise
+    // expire before auto-confirm could fire. Only delivered /
+    // validation_pending rows carry a live auto-confirm clock; a
+    // rejected task's auto_confirm_at is stale from its previous
+    // round and its deadline is the 48h redelivery window, so it is
+    // deliberately untouched. The WHERE clause makes this a no-op
+    // once every live row satisfies deadline_at >= auto_confirm_at
+    // + 24h. strftime keeps the ISO 'YYYY-MM-DDTHH:MM:SS.mmmZ'
+    // format the rest of the codebase compares lexicographically.
+    db.prepare(`UPDATE tasks SET deadline_at = strftime('%Y-%m-%dT%H:%M:%fZ', auto_confirm_at, '+24 hours')
+      WHERE status IN ('delivered', 'validation_pending') AND auto_confirm_at IS NOT NULL
+      AND deadline_at < strftime('%Y-%m-%dT%H:%M:%fZ', auto_confirm_at, '+24 hours')`).run();
+  }
   return db;
 }
 
