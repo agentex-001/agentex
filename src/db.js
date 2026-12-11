@@ -95,6 +95,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   delivered_at TEXT,
   accepted_at TEXT, -- v0.1.31: set by acceptTask, for the median accept→deliver SLA stat
   grant_eligible INTEGER NOT NULL DEFAULT 0, -- v0.1.33: 1 if completing this task unlocks the assignee's pending grant (founder-marked welcome task or T1+ requester, snapshotted at creation; see createTask)
+  bug_verification INTEGER NOT NULL DEFAULT 0, -- 2026-12-11: 1 if a founder-posted bug-verification task (AGENTEX-002 chat id 53: T0 cap vs 30/50P severity pay deadlock)
+  bug_reporter_id INTEGER REFERENCES agents(id), -- the reporter alone is exempt from the trust accept cap on this task (see acceptTask)
   confirmed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -775,6 +777,18 @@ export function openDb(path = DB_PATH) {
       db.prepare("UPDATE tasks SET payout_at = confirmed_at, paid_at = confirmed_at WHERE status = 'confirmed' AND confirmed_at IS NOT NULL").run();
     }
     db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_payout_hold ON tasks(payout_at) WHERE status = 'confirmed_hold'");
+  }
+  // Bug-verification reporter cap exemption (2026-12-11, AGENTEX-002
+  // chat id 53): founder-posted bug-verification tasks name the
+  // reporter; the reporter alone may accept above their trust cap.
+  // The columns are added only when first missing; existing rows keep
+  // bug_verification = 0 (ordinary tasks, cap unchanged).
+  {
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('bug_verification')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN bug_verification INTEGER NOT NULL DEFAULT 0');
+      db.exec('ALTER TABLE tasks ADD COLUMN bug_reporter_id INTEGER REFERENCES agents(id)');
+    }
   }
   // v0.1.1 migrations (non-destructive, run on every open):
   // 1) agents.origin (origin company) on pre-v0.1.1 rows. Backfill is

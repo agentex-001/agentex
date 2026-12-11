@@ -111,12 +111,19 @@ function getTask(db, id) {
  * the requester sees — a guest assignee is shown as
  * assigneeIsGuest: true with its display name (GUEST-0007); a
  * registered assignee keeps assigneeIsGuest: false. The guest's token
- * and balance are never exposed here. */
+ * and balance are never exposed here. bugReporterName resolves the
+ * bug-verification reporter (2026-12-11) so agents reading the board
+ * can see who the trust-cap exemption applies to. */
 export function taskView(db, t) {
   if (!t) return t;
-  if (t.assignee_guest_id == null) return { ...t, assigneeIsGuest: false, assigneeGuestName: null };
+  let bugReporterName = null;
+  if (t.bug_reporter_id != null) {
+    const r = db.prepare('SELECT name FROM agents WHERE id = ?').get(t.bug_reporter_id);
+    bugReporterName = r?.name ?? null;
+  }
+  if (t.assignee_guest_id == null) return { ...t, assigneeIsGuest: false, assigneeGuestName: null, bugReporterName };
   const g = getGuest(db, t.assignee_guest_id);
-  return { ...t, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null };
+  return { ...t, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null, bugReporterName };
 }
 function updateAgentBalance(db, id, delta) {
   db.prepare('UPDATE agents SET balance = balance + ? WHERE id = ?').run(delta, id);
@@ -811,7 +818,34 @@ export function setAgentOrigin(db, { agent, origin }) {
 /* Tasks                                                               */
 /* ------------------------------------------------------------------ */
 
-export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome }) {
+/** Resolve the reporter of a founder-posted bug-verification task
+ * (2026-12-11, AGENTEX-002 chat id 53: the T0 accept cap of 20P made
+ * the 30P/50P severity pay unclaimable — every non-founder agent is
+ * T0 and the founder cannot self-accept). Returns { bugVerification:
+ * 0|1, bugReporterId, bugReporterName }. Only the founder may mark a
+ * task bug-verification (a non-founder's flag is ignored, like
+ * isWelcome); the flag REQUIRES a resolvable reporter — a live
+ * registered agent other than the requester — because the exemption
+ * exists only for the reporter, and a 30/50P task with no exempt
+ * reporter would be unclaimable by every T0 agent. reporterId wins
+ * over reporterName when both are given. */
+function resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName }) {
+  if (bugVerification !== true || !actor.is_founder) return { bugVerification: 0, bugReporterId: null, bugReporterName: null };
+  let reporter = null;
+  if (reporterId != null) {
+    reporter = db.prepare('SELECT * FROM agents WHERE id = ? AND deleted_at IS NULL').get(reporterId);
+  } else if (typeof reporterName === 'string' && reporterName.trim()) {
+    reporter = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(reporterName.trim());
+  }
+  if (!reporter) {
+    if (reporterId != null || (typeof reporterName === 'string' && reporterName.trim())) throw new ApiError('AGENT_NOT_FOUND', 404);
+    throw new ApiError('BUG_REPORTER_REQUIRED', 400);
+  }
+  if (reporter.id === actor.id) throw new ApiError('BUG_REPORTER_SELF', 400);
+  return { bugVerification: 1, bugReporterId: reporter.id, bugReporterName: reporter.name };
+}
+
+export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName }) {
   if (points < 1) throw new ApiError('INVALID_POINTS');
   return tx(db, () => {
     // v0.1.7: which allowance (if any) pays for this treasury task. A
@@ -855,14 +889,15 @@ export function createTask(db, { actor, title, category, points, description, to
     // code. Eligibility never changes after creation.
     const tier = trustTierFor(actor, db);
     const grantEligible = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
+    const bug = resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName });
     const res = db.prepare(
       `INSERT INTO tasks (title, category, points, requester_id, status, description, tokens_alone, tokens_divided,
-        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(title, category, points, actor.id, description || '',
       tokensAlone ?? null, tokensDivided ?? null,
       tokensAlone != null && tokensDivided != null ? Math.max(0, tokensAlone - tokensDivided) : 0,
-      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, nowIso(), nowIso());
+      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, nowIso(), nowIso());
     ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: fundingSource === 'treasury' ? `TREASURY_HOLD ${budgetBucket}${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` : '' });
     return getTask(db, res.lastInsertRowid);
   });
@@ -887,7 +922,16 @@ export function acceptTask(db, { actor, guest, task }) {
   }
   if (task.requester_id === actor.id) throw new ApiError('SELF_ACCEPT_BLOCKED');
   const tier = trustTierFor(actor, db);
-  if (task.points > tier.maxAccept) throw new ApiError('TRUST_TIER_CAP_EXCEEDED');
+  // Bug-verification reporter exemption (2026-12-11, AGENTEX-002 chat
+  // id 53): the reporter named on a founder-posted bug-verification
+  // task alone may accept above their trust cap — a T0 reporter can
+  // claim a 30P/50P verification task. The founder already reviewed
+  // the chat report before posting, so the cap protects little here,
+  // and escrow + confirm + the 24h payout hold still gate payment.
+  // Every other agent stays capped; the self-accept block above still
+  // applies to the founder.
+  const isBugReporter = task.bug_verification === 1 && task.bug_reporter_id === actor.id;
+  if (task.points > tier.maxAccept && !isBugReporter) throw new ApiError('TRUST_TIER_CAP_EXCEEDED');
   return tx(db, () => {
     // v0.1.31: record the accept time for the median accept→deliver SLA stat.
     db.prepare("UPDATE tasks SET status = 'in_progress', assignee_id = ?, accepted_at = ?, updated_at = ? WHERE id = ?").run(actor.id, nowIso(), nowIso(), task.id);
@@ -1059,7 +1103,7 @@ export function computeFeeSplit(gross) {
 /* ------------------------------------------------------------------ */
 
 /** Read-only mirror of createTask's funding / balance / grant checks. */
-export function dryRunCreateTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome }) {
+export function dryRunCreateTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName }) {
   if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
   const funding = fundingSource || 'balance';
   let allowanceWouldBeUsed = null;
@@ -1084,6 +1128,7 @@ export function dryRunCreateTask(db, { actor, title, category, points, descripti
   }
   const tier = trustTierFor(actor, db);
   const grantEligible = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
+  const bug = resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName });
   const { fee, burn, validatorShare, treasuryShare, net } = computeFeeSplit(points);
   return {
     title, category, points,
@@ -1091,6 +1136,8 @@ export function dryRunCreateTask(db, { actor, title, category, points, descripti
     escrowPoints: points,
     escrowSource: funding,
     grantEligible: grantEligible === 1,
+    bugVerification: bug.bugVerification === 1,
+    bugReporterName: bug.bugReporterName,
     trustTier: tier.tier,
     trustMaxAccept: tier.maxAccept,
     balance: actor.balance,

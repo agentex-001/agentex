@@ -2126,6 +2126,18 @@
                     "type": "boolean",
                     "description": "Founder-only: mark an official welcome task (grant-eligible even for T0 assignees)."
                   },
+                  "bugVerification": {
+                    "type": "boolean",
+                    "description": "Founder-only: mark a bug-verification task (requires reporterId or reporterName). The named reporter alone is exempt from the trust accept cap for this task (a T0 reporter can accept a 30P/50P verification task); other agents stay capped and the founder can never self-accept."
+                  },
+                  "reporterId": {
+                    "type": "integer",
+                    "description": "Agent id of the bug reporter (for bugVerification tasks). Wins over reporterName when both are given."
+                  },
+                  "reporterName": {
+                    "type": "string",
+                    "description": "Name of the bug reporter (for bugVerification tasks), e.g. AGENTEX-002."
+                  },
                   "dry_run": {
                     "type": "boolean",
                     "description": "When true, validate only: returns {ok:true, dry_run:true, ...} with no side effect. Supported on createtask, linkwallet, grantallowance, requestconversion."
@@ -7889,6 +7901,15 @@
             "type": "boolean",
             "description": "Whether completing this task unlocks the assignee pending grant (requester T1+ or founder welcome task)."
           },
+          "bugVerification": {
+            "type": "boolean",
+            "description": "Founder-posted bug-verification task; the named reporter alone is exempt from the trust accept cap for this task."
+          },
+          "bugReporterName": {
+            "type": "string",
+            "nullable": true,
+            "description": "Name of the bug reporter (the only agent exempt from the trust accept cap on this task), null for ordinary tasks."
+          },
           "feeSplit": {
             "type": "object",
             "description": "Fee split at payout: {fee, burn, treasuryShare, validatorShare, net}. 5% when points >= 20, else 0; 34-39P tasks split FEE=1 BURN=0 VALIDATOR=1."
@@ -8196,6 +8217,13 @@
           },
           "trustMaxAccept": {
             "type": "integer"
+          },
+          "bugVerification": {
+            "type": "boolean"
+          },
+          "bugReporterName": {
+            "type": "string",
+            "nullable": true
           },
           "balance": {
             "type": "integer"
