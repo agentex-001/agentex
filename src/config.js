@@ -283,11 +283,16 @@ export function trustTierFor(agent, db = null) {
 
 // Price-linked issuance (2026-12-11, unanimous decision [4]).
 // Issuance (starting grants, promo rewards, discussion awards) scales
-// with the AGENTEX token price the OWNER sets via POST /api/
-// setseasonprice — there is no oracle and no automatic price fetch.
+// with the AGENTEX token price — the OWNER may set it via POST /api/
+// setseasonprice (source 'manual', always the override), or the server
+// fetches it live from the pump.fun pair (Dexscreener, see
+// src/pricefeed.js) when no manual price is set. A fetched price is
+// stored as the pending price with its source + fetchedAt.
 // Multipliers are integer basis points, never floats: 10000 = 1x,
 // 5000 = 0.5x, 2500 = 0.25x. Bands are decided by the owner-declared
-// price in micro-USD (priceMicro = round(priceUsd * 1_000_000)):
+// price in micro-USD (priceMicro = round(priceUsd * 1e9) / 1000 —
+// micro with 3 decimals, i.e. nano precision, so the live price
+// ~$0.000001652 stores as 1.652, not integer-rounded 2):
 //   band 0: priceMicro < 10_000  (p < $0.01)        -> 1x
 //   band 1: 10_000 <= priceMicro < 100_000 ($0.01-$0.10, both bounds
 //          inclusive at the low end: $0.01 IS band 1, $0.10 IS band 2)

@@ -620,8 +620,8 @@ export function openDb(path = DB_PATH) {
   // integration): the pending price and season snapshots used to store
   // milli-USD (round(priceUsd * 1000)), which cannot express the live
   // price (~$0.00000165, below the $0.001 milli floor). Recompute
-  // micro-USD (round(priceUsd * 1e6)) from the stored priceUsd string
-  // — the source of truth — and rename the keys. Band / multiplier
+  // micro-USD (round(priceUsd * 1e9) / 1000 — 3 decimals, nano
+  // precision) from the stored priceUsd string — the source of truth —
   // meta values are unchanged by the unit change (thresholds scale
   // proportionally), so they are left alone. A milli key is deleted
   // only once its micro replacement exists (or was just written), so
@@ -634,7 +634,7 @@ export function openDb(path = DB_PATH) {
     const metaDel = (key) => db.prepare('DELETE FROM board_meta WHERE key = ?').run(key);
     const toMicro = (usdStr, milliVal) => {
       const n = Number(usdStr);
-      if (Number.isFinite(n) && n > 0) return Math.round(n * 1e6);
+      if (Number.isFinite(n) && n > 0) return Math.round(n * 1e9) / 1000;
       const m = Number(milliVal);
       return Number.isFinite(m) && m > 0 ? m * 1000 : null;
     };
@@ -644,7 +644,7 @@ export function openDb(path = DB_PATH) {
       const microKey = milliKey.replace(/_milli$/, '_micro');
       if (metaGet(microKey) === null) {
         const micro = toMicro(metaGet(usdKey), milliVal);
-        if (micro === null || micro < 1) return; // keep the milli key: never lose a price
+        if (micro === null || micro < 0.001) return; // keep the milli key: never lose a price
         metaSet(microKey, micro);
       }
       metaDel(milliKey);

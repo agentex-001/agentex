@@ -273,8 +273,13 @@ function parsePriceUsd(priceUsd) {
   if (!Number.isFinite(price) || price <= 0 || price > PRICE.maxPriceUsd) {
     throw new ApiError('INVALID_PRICE', 400, `priceUsd must satisfy 0 < price <= ${PRICE.maxPriceUsd}`);
   }
-  const priceMicroUsd = Math.round(price * 1e6);
-  if (priceMicroUsd < 1) throw new ApiError('INVALID_PRICE', 400, 'priceUsd is too small to express in micro-USD');
+  // Micro-USD is stored with 3 decimals (nano precision): the live price
+  // (~$0.000001652) rounds to integer micro 2 (+21%), which understates
+  // the value floor by ~17% (50,000,000 vs 60,532,688 tokens). Fractional
+  // micro keeps the exact value (1.652) and the floor math exact, without
+  // renaming the field. Minimum expressible price is $0.000000001 (1 nano).
+  const priceMicroUsd = Math.round(price * 1e9) / 1000;
+  if (priceMicroUsd < 0.001) throw new ApiError('INVALID_PRICE', 400, 'priceUsd is too small to express (minimum $0.000000001)');
   const { band, multiplierBps } = priceBandForMicro(priceMicroUsd);
   return { priceStr, priceMicroUsd, band, multiplierBps };
 }

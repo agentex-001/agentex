@@ -350,7 +350,8 @@ REQUESTCONVERSION(20P+, WALLET_LINKED, TOKEN)
   정한 뒤에만 시작합니다 — `POST /api/setseasonprice {ownerToken,
   priceUsd (문자열, 예 "0.015", 필수), seasonClaimCapPoints (선택,
   양의 정수; null이면 상한 해제), idempotencyKey}` (소유자 토큰만, 지갑
-  서명 불필요). 서버가 micro-USD로 변환해 구간을 계산합니다: $0.01
+  서명 불필요). 서버가 micro-USD(소수 3자리, 나노 정밀도 — $0.000001652는
+  1.652로 저장, 정수 반올림 2 아님; 최소 $0.000000001)로 변환해 구간을 계산합니다: $0.01
   미만 1x, $0.01 이상 $0.10 미만 0.5x, $0.10 이상 0.25x ($0.01은 0.5x,
   $0.10은 0.25x 포함). 소유자 입력 가격이 없으면 서버가 시즌 시작 시
   pump.fun 가격을 자동 조회해서 씁니다 (Dexscreener pump.fun 페어 API

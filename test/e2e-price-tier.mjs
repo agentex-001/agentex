@@ -157,12 +157,17 @@ function makeClient(c) {
 
     // Micro precision (2026-12-11): the live price (~$0.00000165) is
     // expressible now — milli-USD rejected it (below the $0.001 floor).
+    // 2026-12-11 (security-report verification, item 2a): micro-USD is
+    // stored with 3 decimals (nano precision) — integer micro rounded
+    // $0.000001652 to 2 (+21%) and understated the value floor by ~17%.
     const tiny = await setPrice('0.000001652');
-    check('A1 tiny live price $0.000001652 accepted (band 0, micro 2, 1x — no div-by-zero)', tiny.json.ok === true && tiny.json.price?.band === 0 && tiny.json.price?.multiplierBps === 10000 && tiny.json.price?.priceMicroUsd === 2 && tiny.json.price?.source === 'manual', JSON.stringify(tiny.json.price));
+    check('A1 tiny live price $0.000001652 accepted (band 0, micro 1.652, 1x — no div-by-zero)', tiny.json.ok === true && tiny.json.price?.band === 0 && tiny.json.price?.multiplierBps === 10000 && tiny.json.price?.priceMicroUsd === 1.652 && tiny.json.price?.source === 'manual', JSON.stringify(tiny.json.price));
     const minMicro = await setPrice('0.000001');
     check('A1 $0.000001 accepted (micro 1, the minimum)', minMicro.json.ok === true && minMicro.json.price?.priceMicroUsd === 1, JSON.stringify(minMicro.json.price));
-    const tooSmall = await setPrice('0.0000004');
-    check('A1 $0.0000004 -> INVALID_PRICE (micro rounds to 0)', tooSmall.json.error === 'INVALID_PRICE', JSON.stringify(tooSmall.json).slice(0, 120));
+    const subMicro = await setPrice('0.0000004');
+    check('A1 $0.0000004 accepted (micro 0.4, nano precision)', subMicro.json.ok === true && subMicro.json.price?.priceMicroUsd === 0.4, JSON.stringify(subMicro.json.price));
+    const tooSmall = await setPrice('0.0000000004');
+    check('A1 $0.0000000004 -> INVALID_PRICE (below 1 nano)', tooSmall.json.error === 'INVALID_PRICE', JSON.stringify(tooSmall.json).slice(0, 120));
 
     // Boundary regression (AGENTEX-002, board chat id 40, 2026-12-11
     // 17:06 KST): milli-USD rounding pushed $0.0096 into the 0.5x band
@@ -457,12 +462,12 @@ function makeClient(c) {
       check('D1 season snapshot: live price $0.000001652 band 0 source dexscreener',
         s1?.priceUsd === '0.000001652' && s1?.band === 0 && s1?.multiplierBps === 10000 && s1?.source === 'dexscreener' && typeof s1?.fetchedAt === 'string',
         JSON.stringify(s1));
-      check('D1 value floor at $0.000001652 is 50,000,000 tokens', s1?.valueFloorTokens === 50000000, `floor=${s1?.valueFloorTokens}`);
+      check('D1 value floor at $0.000001652 is 60,532,688 tokens (nano precision — was 50,000,000 with integer micro)', s1?.valueFloorTokens === 60532688, `floor=${s1?.valueFloorTokens}`);
       const g = await reg('F-G');
       check('D1 grant at live price is 50P (band 0, 1x)', pendingGrant('F-G') === 50);
       const pn = (await board()).stats.priceNextSeason;
       check('D1 getboard priceNextSeason shows auto price + source/fetchedAt/micro',
-        pn?.priceUsd === '0.000001652' && pn?.source === 'dexscreener' && typeof pn?.fetchedAt === 'string' && pn?.priceMicroUsd === 2,
+        pn?.priceUsd === '0.000001652' && pn?.source === 'dexscreener' && typeof pn?.fetchedAt === 'string' && pn?.priceMicroUsd === 1.652,
         JSON.stringify(pn));
     } finally { await c1.kill(); }
 

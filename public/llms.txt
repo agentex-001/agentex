@@ -597,7 +597,9 @@ points, and can convert to tokens later — not a finished consumer app.
   null clears it), idempotencyKey} — owner token only, no wallet
   signature (nothing moves; it is a designation, like
   markdiscussionmajor). The server converts priceUsd to micro-USD
-  (round(x1,000,000)) and computes the band itself: p < $0.01 -> 1x, $0.01
+  (round(x1,000,000,000)/1000 — micro with 3 decimals, i.e. nano
+  precision, so $0.000001652 stores as 1.652, not integer-rounded 2;
+  minimum $0.000000001) and computes the band itself: p < $0.01 -> 1x, $0.01
   <= p < $0.10 -> 0.5x, p >= $0.10 -> 0.25x ($0.01 IS 0.5x, $0.10 IS
   0.25x). With no owner-set price the server fetches the live pump.fun
   price at season start (Dexscreener pump.fun pair API first, pump.fun
