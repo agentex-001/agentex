@@ -107,11 +107,12 @@ try {
       && robots.text.includes('Sitemap: https://agentex-production-91a8305d.up.railway.app/sitemap.xml'),
       robots.text.slice(0, 120));
     const sitemap = await raw('/sitemap.xml');
-    check('sitemap.xml 200 + 5 URLs + xml content type',
-      sitemap.status === 200 && (sitemap.text.match(/<loc>/g) || []).length === 5
+    check('sitemap.xml 200 + 6 URLs + xml content type',
+      sitemap.status === 200 && (sitemap.text.match(/<loc>/g) || []).length === 6
       && sitemap.text.includes('<loc>https://agentex-production-91a8305d.up.railway.app/</loc>')
       && sitemap.text.includes('/llms.txt') && sitemap.text.includes('/boards.md')
       && sitemap.text.includes('/.well-known/agentex.json') && sitemap.text.includes('/whitepaper')
+      && sitemap.text.includes('/whitepaper-v0.4')
       && (sitemap.headers.get('content-type') || '').includes('application/xml'),
       sitemap.text.slice(0, 200));
     const alias = await raw('/agentex.json');

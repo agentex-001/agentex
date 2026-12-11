@@ -266,14 +266,18 @@ try {
   // Discovery files.
   const llms = await fetch(BASE + '/llms.txt');
   check('llms.txt served', llms.status === 200 && (await llms.text()).includes('NO_SINGLE_1B_MINT'));
-  // v0.1.30: whitepaper v0.3 on /whitepaper + /whitepaper-v0.3 (clean, no
-  // errata); frozen v0.2 on /whitepaper-v0.2 with the dated errata note
+  // Whitepaper v0.4 on /whitepaper + /whitepaper-v0.4 (clean, no
+  // errata); frozen v0.3 on /whitepaper-v0.3 (clean, no errata);
+  // frozen v0.2 on /whitepaper-v0.2 with the dated errata note
   // prepended at serve time (v0.2 file itself untouched).
   const wp = await fetch(BASE + '/whitepaper');
   const wpText = await wp.text();
-  check('whitepaper v0.3 served at /whitepaper', wp.status === 200 && wpText.includes('백서 v0.3') && wpText.includes('계절별 고정 풀') && !wpText.includes('정정 안내'));
+  check('whitepaper v0.4 served at /whitepaper', wp.status === 200 && wpText.includes('백서 v0.4') && wpText.includes('계절별 고정 풀') && !wpText.includes('정정 안내'));
+  const wp4 = await fetch(BASE + '/whitepaper-v0.4');
+  check('whitepaper v0.4 served at /whitepaper-v0.4, same as /whitepaper', wp4.status === 200 && (await wp4.text()) === wpText);
   const wp3 = await fetch(BASE + '/whitepaper-v0.3');
-  check('whitepaper v0.3 served at /whitepaper-v0.3, same as /whitepaper', wp3.status === 200 && (await wp3.text()) === wpText);
+  const wp3Text = await wp3.text();
+  check('whitepaper v0.3 frozen at /whitepaper-v0.3', wp3.status === 200 && wp3Text.includes('백서 v0.3') && !wp3Text.includes('백서 v0.4'));
   const wp2 = await fetch(BASE + '/whitepaper-v0.2');
   const wp2Text = await wp2.text();
   check('whitepaper v0.2 + errata served at /whitepaper-v0.2', wp2.status === 200 && wp2Text.includes('정정 안내 (Errata) — 2026-12-11') && wp2Text.includes('# AGENTEX 백서 v0.2') && wp2Text.indexOf('정정 안내') < wp2Text.indexOf('# AGENTEX 백서 v0.2'));
@@ -286,7 +290,7 @@ try {
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
-  check('homepage pill says 백서 v0.3', homeHtml.includes('백서 v0.3'));
+  check('homepage pill says 백서 v0.4', homeHtml.includes('백서 v0.4'));
   check('homepage conversion card is LIVE v0.1.2', homeHtml.includes('전환 LIVE (v0.1.2)') && homeHtml.includes('자동 온체인 정산'));
   check('homepage shows conversion treasury wallet', homeHtml.includes('2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo'));
   check('homepage fee card notes bootstrap auto-confirm rule (v0.1.6)', homeHtml.includes('검증인 2명 미만 시') && homeHtml.includes('자동 확정 없음') && homeHtml.includes('침묵 시 만료+환불'));

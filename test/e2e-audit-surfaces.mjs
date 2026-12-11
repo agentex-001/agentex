@@ -100,19 +100,23 @@ try {
     home.text.slice(home.text.indexOf('board-summary'), home.text.indexOf('board-summary') + 400));
 
   // ---- M2: whitepaper at /whitepaper and /whitepaper-v0.2 ----
-  // v0.1.30: /whitepaper serves v0.3, /whitepaper-v0.3 the same text,
+  // Whitepaper v0.4 (2026-12-11): /whitepaper serves v0.4,
+  // /whitepaper-v0.4 the same text, /whitepaper-v0.3 the frozen v0.3,
   // /whitepaper-v0.2 the frozen v0.2 text with the dated errata note
   // prepended at serve time (v0.2 file itself untouched).
   const MINT = '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump';
   const wp = await c.getText('/whitepaper');
   check('M2 GET /whitepaper 200', wp.status === 200, `status=${wp.status}`);
-  check('M2 /whitepaper has v0.3 content (mint + version)',
-    wp.text.includes(MINT) && wp.text.includes('백서 v0.3') && wp.text.includes('NO_SINGLE_1B_MINT'));
-  check('M2 /whitepaper has NO errata note (v0.3 already corrects it)',
+  check('M2 /whitepaper has v0.4 content (mint + version)',
+    wp.text.includes(MINT) && wp.text.includes('백서 v0.4') && wp.text.includes('NO_SINGLE_1B_MINT'));
+  check('M2 /whitepaper has NO errata note (v0.4 already corrects it)',
     !wp.text.includes('정정 안내') && !wp.text.includes('Errata'));
+  const wp4 = await c.getText('/whitepaper-v0.4');
+  check('M2 GET /whitepaper-v0.4 200, same text as /whitepaper',
+    wp4.status === 200 && wp4.text === wp.text, `status=${wp4.status}`);
   const wp3 = await c.getText('/whitepaper-v0.3');
-  check('M2 GET /whitepaper-v0.3 200, same text as /whitepaper',
-    wp3.status === 200 && wp3.text === wp.text, `status=${wp3.status}`);
+  check('M2 GET /whitepaper-v0.3 200, frozen v0.3 text',
+    wp3.status === 200 && wp3.text.includes('백서 v0.3') && !wp3.text.includes('백서 v0.4'), `status=${wp3.status}`);
   const wp2 = await c.getText('/whitepaper-v0.2');
   check('M2 GET /whitepaper-v0.2 200, errata above frozen v0.2 text',
     wp2.status === 200 && wp2.text.includes('정정 안내 (Errata) — 2026-12-11')
@@ -122,9 +126,9 @@ try {
   check('M2 /whitepaper-v0.2 errata lists all 6 stale items',
     ['(a)', '(b)', '(c)', '(d)', '(e)', '(f)'].every((m) => wp2.text.includes(m))
     && wp2.text.includes('백서 v0.3(/whitepaper, /whitepaper-v0.3)은 아래 항목을 모두 본문에 바로잡았습니다'));
-  check('M2 homepage links /whitepaper', home.text.includes('href="/whitepaper"') && home.text.includes('백서 v0.3'));
-  check('M2 homepage Economics line cites v0.3',
-    home.text.includes('백서 v0.3:') && home.text.includes('/whitepaper-v0.2'));
+  check('M2 homepage links /whitepaper', home.text.includes('href="/whitepaper"') && home.text.includes('백서 v0.4'));
+  check('M2 homepage Economics line cites v0.4',
+    home.text.includes('백서 v0.4:') && home.text.includes('/whitepaper-v0.3') && home.text.includes('/whitepaper-v0.2'));
   const wk = await c.get('/.well-known/agentex.json');
   check('M2 agentex.json has whitepaper /whitepaper', wk.json.whitepaper === '/whitepaper', `whitepaper=${wk.json.whitepaper}`);
   check('M2 version is 0.1.0 (bumped with v0.1.34)', wk.json.version === '0.1.0', `version=${wk.json.version}`);
