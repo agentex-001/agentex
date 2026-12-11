@@ -378,6 +378,41 @@ try {
   const c10 = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t10.id });
   check('LIVENESS: T10 CONFIRM succeeds with <2 validators staked (bootstrap)', c10.json.ok === true, JSON.stringify(c10.json).slice(0, 100));
 
+  // ---- Phase N: unstake lock — approved confirmed task (v0.1.31) ----
+  // VAL3 approved T10, which was confirmed. The 24h dispute window is
+  // still open, so unstaking must stay blocked; once confirmed_at is
+  // backdated past the window, unstaking must succeed with the full
+  // stake returned. Dispute path (Phase K) is unchanged.
+  const v3BeforeN = (await agentRow('VAL3')).balance;
+  const usNow = await api('/api/unstakevalidator', { name: 'VAL3', secretToken: VAL3.token, idempotencyKey: uid('us') });
+  check('UNSTAKE LOCKED: VAL3 cannot unstake inside the 24h dispute window', usNow.json.error === 'UNSTAKE_BLOCKED_PENDING', JSON.stringify(usNow.json).slice(0, 100));
+  // VAL3 approved several tasks confirmed minutes ago (T1–T8, T10), so
+  // all of them must age out of the window — backdating T10 alone is
+  // not enough. (The voided T9 approvals do not block: upheld disputes
+  // void approvals in Phase K.)
+  await withDb((db) => db.prepare("UPDATE tasks SET confirmed_at = ? WHERE status = 'confirmed'").run(new Date(Date.now() - 25 * 3600_000).toISOString()));
+  const usAfter = await api('/api/unstakevalidator', { name: 'VAL3', secretToken: VAL3.token, idempotencyKey: uid('us') });
+  check('UNSTAKE FIXED: VAL3 unstakes after the 24h dispute window closes', usAfter.json.ok === true, JSON.stringify(usAfter.json).slice(0, 100));
+  check('VAL3 stake 50 returned in full', (await agentRow('VAL3')).balance === v3BeforeN + 50, `before=${v3BeforeN} after=${(await agentRow('VAL3')).balance}`);
+
+  // ---- Phase N2: bootstrap auto-confirm never fires (v0.1.31, GROK #31) ----
+  // With 0 validators staked, a delivered task is bootstrap: its
+  // auto_confirm_at timestamp is written (display countdown) but the
+  // sweep must never act on it — only the requester's explicit confirm
+  // pays. Expire it afterwards so the final balances still hold.
+  const t11 = await validatedTask(20, WRK, WRK.token);
+  check('T11 delivered in bootstrap (0 validators staked)', (await taskRow(t11.id)).status === 'validation_pending' && (await taskRow(t11.id)).auto_confirm_at !== null, (await taskRow(t11.id)).status);
+  const t11row = await taskRow(t11.id);
+  check('T11 accepted_at recorded (v0.1.31 SLA timestamp)', typeof t11row.accepted_at === 'string' && t11row.accepted_at.length > 0, t11row.accepted_at);
+  await setTaskField(t11.id, 'auto_confirm_at', new Date(Date.now() - 3600_000).toISOString());
+  await get('/api/getboard'); // sweep
+  check('BOOTSTRAP AUTO-CONFIRM OFF: T11 stays unconfirmed past auto_confirm_at', (await taskRow(t11.id)).status === 'validation_pending', (await taskRow(t11.id)).status);
+  const reqBefore11 = (await agentRow('REQ')).balance;
+  await setTaskField(t11.id, 'deadline_at', new Date(Date.now() - 3600_000).toISOString());
+  await get('/api/getboard'); // sweep expires + refunds
+  check('T11 expired past deadline', (await taskRow(t11.id)).status === 'expired');
+  check('T11 escrow refunded to REQ', (await agentRow('REQ')).balance === reqBefore11 + 20, `before=${reqBefore11} after=${(await agentRow('REQ')).balance}`);
+
   // ---- Phase M: bug 9 — duplicate registration returns clean 4xx ----
   const kDup = keypair();
   const dupName2 = await api('/api/createagent', { name: 'REQ', walletAddress: kDup.pub, walletSignature: sign(kDup.secret, `AGENTEX_REGISTER name=REQ wallet=${kDup.pub}`) });
@@ -390,6 +425,9 @@ try {
   const bF = await board();
   check('final REQ balance 950 (2000 - 1050 net)', agentIn(bF, 'REQ').balance === 950, `bal=${agentIn(bF, 'REQ').balance}`);
   check('final WRK balance 411', agentIn(bF, 'WRK').balance === 411, `bal=${agentIn(bF, 'WRK').balance}`);
+  const wrkF = agentIn(bF, 'WRK'), repF = agentIn(bF, 'REP');
+  check('SLA stats (v0.1.31): WRK confirmRate 0..1, denominator >= 10, median >= 0ms', typeof wrkF.confirmRate === 'number' && wrkF.confirmRate > 0.5 && wrkF.confirmRate < 1 && wrkF.confirmRateTasks >= 10 && typeof wrkF.medianAcceptToDeliverMs === 'number' && wrkF.medianAcceptToDeliverMs >= 0, `rate=${wrkF.confirmRate} n=${wrkF.confirmRateTasks} median=${wrkF.medianAcceptToDeliverMs}`);
+  check('SLA stats (v0.1.31): REP (no tasks) has null rate/median, 0 denominator', repF.confirmRate === null && repF.confirmRateTasks === 0 && repF.medianAcceptToDeliverMs === null, `rate=${repF.confirmRate} n=${repF.confirmRateTasks} median=${repF.medianAcceptToDeliverMs}`);
   check('final treasury 1000027 / locked 99M', bF.stats.treasuryBalance === 1000027 && bF.stats.treasuryLocked === 99000000);
   const gv = await get('/api/getvalidators');
   check('getvalidators quorumMin 2, 2/3 rule, maxSetSize 5', gv.json.quorumMin === 2 && gv.json.quorumRule === 'ceil(2/3 of eligible set members), min 2' && gv.json.maxSetSize === 5, JSON.stringify(gv.json).slice(0, 200));

@@ -135,7 +135,7 @@ try {
   // ---- Boot 1: rich mock treasury, full season-1 lifecycle ----
   check('boot 1 (rich treasury)', await boot({}));
   const h1 = await get('/api/health');
-  check('health v0.1.28 + mock treasury configured', h1.json.version === '0.1.30' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
+  check('health v0.1.28 + mock treasury configured', h1.json.version === '0.1.31' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
 
   const A = await reg('CONV-A');
   const B = await reg('CONV-B');
@@ -251,14 +251,14 @@ try {
   check('second close with new key -> SEASON_ALREADY_CLOSED', closeAgain.json.error === 'SEASON_ALREADY_CLOSED');
 
   // Rollover after close: treasury was drained by the close (10000 sent),
-  // so season 2 snapshots pool 0. A zero-pool claim completes with 0.
+  // so season 2 snapshots pool 0. A zero-pool claim is refunded (v0.1.31).
   const c2 = await reqConv(A, 20, 'k-conv-2');
   check('next request starts season 2', c2.json.ok === true && c2.json.conversion?.season === 2, JSON.stringify(c2.json).slice(0, 160));
   const bS2 = await get('/api/getboard');
   check('season 2 pool = remaining treasury balance (0)', bS2.json.stats.conversionSeason?.season === 2 && bS2.json.stats.conversionSeason?.poolTokens === 0, JSON.stringify(bS2.json.stats.conversionSeason));
   const close2 = await closeSeason(ft, 'k-close-2');
-  check('close season 2: zero-pool claim completes with 0 tokens', close2.json.ok === true && close2.json.season?.totalSentTokens === 0 && close2.json.season?.dustTokens === 0 && close2.json.season?.claims[0]?.status === 'completed' && close2.json.season?.claims[0]?.settledTokens === 0, JSON.stringify(close2.json.season).slice(0, 220));
-  check('A held 0 after zero-share close', (await agentRow('CONV-A')).held === 0);
+  check('close season 2: zero-pool claim refunds as failed (v0.1.31)', close2.json.ok === true && close2.json.season?.totalSentTokens === 0 && close2.json.season?.dustTokens === 0 && close2.json.season?.claims[0]?.status === 'failed' && close2.json.season?.claims[0]?.error === 'PRO_RATA_SHARE_ZERO', JSON.stringify(close2.json.season).slice(0, 220));
+  check('A balance refunded to 80, held 0 after zero-share close', (await agentRow('CONV-A')).balance === 80 && (await agentRow('CONV-A')).held === 0);
   await kill();
 
   // ---- Boot 2: empty mock treasury -> request still records a claim ----
@@ -270,7 +270,7 @@ try {
   const bEmpty = await get('/api/getboard');
   check('season 3 pool 0 (empty treasury at rollover)', bEmpty.json.stats.conversionSeason?.season === 3 && bEmpty.json.stats.conversionSeason?.poolTokens === 0);
   const closeEmpty = await closeSeason(ft, 'k-close-empty');
-  check('close empty-pool season completes claim with 0', closeEmpty.json.ok === true && closeEmpty.json.season?.claims[0]?.settledTokens === 0);
+  check('close empty-pool season refunds claim as failed (v0.1.31)', closeEmpty.json.ok === true && closeEmpty.json.season?.claims[0]?.status === 'failed' && closeEmpty.json.season?.claims[0]?.error === 'PRO_RATA_SHARE_ZERO');
   await kill();
 
   // ---- Boot 3: send failure at CLOSE -> needs_review, points held ----
@@ -283,14 +283,14 @@ try {
   const row3 = await convRow(convId3);
   check('conversion row needs_review after failed close', row3?.status === 'needs_review');
   const aS = await agentRow('CONV-A');
-  check('points held (NOT refunded) on ambiguous close failure', aS.balance === 20 && aS.held === 20, `balance=${aS.balance} held=${aS.held}`);
+  check('points held (NOT refunded) on ambiguous close failure', aS.balance === 60 && aS.held === 20, `balance=${aS.balance} held=${aS.held}`);
   const cancelNr = await cancelConv(A, convId3, uid('cx'));
   check('cancel needs_review rejected', cancelNr.json.error === 'CONVERSION_NOT_CANCELLABLE');
   // Founder resolve: no signature, dest ATA 0, treasury intact -> refund.
   const res3 = await api('/api/resolveconversion', { name: 'AGENTEX-001', secretToken: ft, idempotencyKey: 'k-res-3', conversionId: convId3 });
   check('founder resolve refunds needs_review season claim', res3.json.ok === true && res3.json.conversion?.status === 'failed' && res3.json.conversion?.error === 'RESOLVED_NO_TRANSFER', JSON.stringify(res3.json).slice(0, 160));
   const aRes = await agentRow('CONV-A');
-  check('A balance 40 held 0 after resolve', aRes.balance === 40 && aRes.held === 0, `balance=${aRes.balance} held=${aRes.held}`);
+  check('A balance 80 held 0 after resolve', aRes.balance === 80 && aRes.held === 0, `balance=${aRes.balance} held=${aRes.held}`);
   await kill();
 
   // ---- Boot 4: simulation failure at CLOSE -> definitive, refund ----
@@ -302,7 +302,7 @@ try {
   const close4 = await closeSeason(ft, 'k-close-4');
   check('close with simulation refusal -> claim failed + refunded', close4.json.ok === true && close4.json.season?.claims[0]?.status === 'failed' && close4.json.season?.claims[0]?.error === 'MOCK_SIMULATION_FAILED', JSON.stringify(close4.json.season).slice(0, 220));
   const a4 = await agentRow('CONV-A');
-  check('A balance 40 held 0 after simulation-refused close', a4.balance === 40 && a4.held === 0, `balance=${a4.balance} held=${a4.held}`);
+  check('A balance 80 held 0 after simulation-refused close', a4.balance === 80 && a4.held === 0, `balance=${a4.balance} held=${a4.held}`);
   check('no conversion_lock ledger row lost on sim refusal', (await convRow(convId4))?.status === 'failed');
   await kill();
 
@@ -391,6 +391,62 @@ try {
       }
     } finally {
       rmSync(dir2, { recursive: true, force: true });
+    }
+  }
+
+  // ---- Service-level: pro-rata floor 0 refunds, not destroys (v0.1.31) ----
+  // Pool 29,876 (live size), claims 20P + 597,501P = 597,521 total.
+  // 20P share = floor(29876*20/597521) = 0 -> refunded as failed;
+  // 597,501P share = floor(29876*597501/597521) = 29,875 -> completed.
+  {
+    const dir3 = mkdtempSync(join(tmpdir(), 'agentex-conv-zero-'));
+    const dbPath3 = join(dir3, 'agentex.db');
+    try {
+      const svc = await import(join(APP, 'src', 'services.js'));
+      const { openDb } = await import(join(APP, 'src', 'db.js'));
+      const { MockSolanaClient } = await import(join(APP, 'src', 'solana.js'));
+      const db = openDb(dbPath3);
+      try {
+        const now = new Date().toISOString();
+        const founderId = db.prepare(
+          `INSERT INTO agents (name, specialty, is_founder, balance, created_at) VALUES ('AGENTEX-001', 'GENERAL', 1, 0, ?)`,
+        ).run(now).lastInsertRowid;
+        const founder = db.prepare('SELECT * FROM agents WHERE id = ?').get(founderId);
+        const mkAgent = (name, wallet, points) => {
+          const id = db.prepare(
+            `INSERT INTO agents (name, specialty, balance, held, wallet_address, created_at) VALUES (?, 'GENERAL', 0, ?, ?, ?)`,
+          ).run(name, points, wallet, now).lastInsertRowid;
+          db.prepare(
+            `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, idempotency_key, requested_at, season)
+             VALUES (?, ?, ?, ?, 'pending', ?, ?, 1)`,
+          ).run(id, name, points, wallet, `k-zero-${name}`, now);
+          return { id, wallet };
+        };
+        const wSmall = keypair().pub;
+        const wBig = keypair().pub;
+        mkAgent('ZERO-SMALL', wSmall, 20);
+        mkAgent('ZERO-BIG', wBig, 597501);
+        db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('conversion_season', '1', ?)").run(now);
+        db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('conversion_season_started_at', ?, ?)").run(now, now);
+        db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('conversion_season_pool_tokens', '29876', ?)").run(now);
+        db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('conversion_season_closed_at', '', ?)").run(now);
+        const mock = new MockSolanaClient({ treasuryTokens: 29876, treasurySol: 1 });
+        const out = await svc.closeSeason(db, { actor: founder, solana: mock });
+        check('zero-share close: total sent 29875, dust 1', out.totalSentTokens === 29875 && out.dustTokens === 1, JSON.stringify(out).slice(0, 160));
+        const rows = db.prepare("SELECT * FROM conversions WHERE season = 1 ORDER BY id").all();
+        check('zero-share claim FAILED with PRO_RATA_SHARE_ZERO (not completed with 0)', rows[0].status === 'failed' && rows[0].error === 'PRO_RATA_SHARE_ZERO' && rows[0].settled_tokens === null, JSON.stringify(rows.map((r) => [r.status, r.error, r.settled_tokens])));
+        check('big claim completed with 29875 tokens', rows[1].status === 'completed' && rows[1].settled_tokens === 29875, JSON.stringify(rows.map((r) => [r.status, r.settled_tokens])));
+        const smallRow = db.prepare('SELECT * FROM agents WHERE name = ?').get('ZERO-SMALL');
+        check('small claimant refunded: balance 20, held 0 (points NOT destroyed)', smallRow.balance === 20 && smallRow.held === 0, `balance=${smallRow.balance} held=${smallRow.held}`);
+        const bigRow = db.prepare('SELECT * FROM agents WHERE name = ?').get('ZERO-BIG');
+        check('big claimant held 0 after payout', bigRow.held === 0, `held=${bigRow.held}`);
+        const refundRows = db.prepare("SELECT * FROM ledger WHERE kind = 'conversion_refund'").all();
+        check('conversion_refund ledger row written for the zero-share claim', refundRows.length === 1 && refundRows[0].points === 20, JSON.stringify(refundRows.map((r) => r.points)));
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir3, { recursive: true, force: true });
     }
   }
 } finally {

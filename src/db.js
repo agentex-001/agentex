@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   validation_count INTEGER NOT NULL DEFAULT 0,
   deliver_result TEXT,
   delivered_at TEXT,
+  accepted_at TEXT, -- v0.1.31: set by acceptTask, for the median accept→deliver SLA stat
   confirmed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -507,6 +508,13 @@ export function openDb(path = DB_PATH) {
     if (!convCols.includes('season')) db.exec('ALTER TABLE conversions ADD COLUMN season INTEGER');
     if (!convCols.includes('settled_tokens')) db.exec('ALTER TABLE conversions ADD COLUMN settled_tokens INTEGER');
     db.exec('CREATE INDEX IF NOT EXISTS idx_conversions_season ON conversions(season, status)');
+  }
+  // v0.1.31 migration (non-destructive, run on every open):
+  // tasks.accepted_at on pre-v0.1.31 task rows (NULL for old tasks;
+  // the median accept→deliver stat excludes NULLs).
+  {
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('accepted_at')) db.exec('ALTER TABLE tasks ADD COLUMN accepted_at TEXT');
   }
   // v0.1.28 migrations (non-destructive, run on every open):
   // 1) H1 — idempotency keys were globally unique by `key` alone

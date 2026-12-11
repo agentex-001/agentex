@@ -254,6 +254,7 @@ function boardView(limit = 50, offset = 0) {
     treasuryBalance: a.treasury_balance, treasuryLocked: a.treasury_locked,
     treasuryFrozen: !!a.treasury_frozen, treasuryWarnings: a.treasury_warnings,
     maxAcceptPoints: trustTierFor(a, db).maxAccept,
+    ...svc.agentDeliveryStats(db, a.id),
     createdAt: a.created_at,
   }));
   return {

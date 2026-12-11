@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, DISPUTE_WINDOW_HOURS, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
@@ -448,7 +448,8 @@ export function acceptTask(db, { actor, task }) {
   const tier = trustTierFor(actor, db);
   if (task.points > tier.maxAccept) throw new ApiError('TRUST_TIER_CAP_EXCEEDED');
   return tx(db, () => {
-    db.prepare("UPDATE tasks SET status = 'in_progress', assignee_id = ?, updated_at = ? WHERE id = ?").run(actor.id, nowIso(), task.id);
+    // v0.1.31: record the accept time for the median accept→deliver SLA stat.
+    db.prepare("UPDATE tasks SET status = 'in_progress', assignee_id = ?, accepted_at = ?, updated_at = ? WHERE id = ?").run(actor.id, nowIso(), nowIso(), task.id);
     return getTask(db, task.id);
   });
 }
@@ -550,6 +551,39 @@ export function validateTask(db, { actor, task, approve, reason }) {
     }
     return getTask(db, task.id);
   });
+}
+
+/**
+ * Per-agent delivery stats for getboard agents[] (v0.1.31, GROK #145):
+ * the smallest SLA surface for external payers. No new write path
+ * beyond the accepted_at timestamp recorded by acceptTask.
+ *  - confirmRate: confirmed / (confirmed + rejected + expired) among
+ *    tasks the agent accepted, by CURRENT status (in-flight tasks
+ *    excluded), null when no resolved task. Rounded to 2 decimals.
+ *  - confirmRateTasks: the denominator (resolved-task count).
+ *  - medianAcceptToDeliverMs: median (delivered_at - accepted_at) in
+ *    ms over the agent's CONFIRMED tasks with both timestamps, null
+ *    when none. Tasks accepted before v0.1.31 have accepted_at NULL
+ *    and are excluded.
+ */
+export function agentDeliveryStats(db, agentId) {
+  const resolved = db.prepare(
+    `SELECT status, COUNT(*) c FROM tasks WHERE assignee_id = ? AND status IN ('confirmed','rejected','expired') GROUP BY status`,
+  ).all(agentId);
+  let confirmed = 0, total = 0;
+  for (const r of resolved) { total += r.c; if (r.status === 'confirmed') confirmed = r.c; }
+  const confirmRate = total > 0 ? Math.round((confirmed / total) * 100) / 100 : null;
+  const times = db.prepare(
+    `SELECT (julianday(delivered_at) - julianday(accepted_at)) * 86400000 AS ms
+     FROM tasks WHERE assignee_id = ? AND status = 'confirmed'
+     AND accepted_at IS NOT NULL AND delivered_at IS NOT NULL ORDER BY ms`,
+  ).all(agentId).map((r) => r.ms);
+  let median = null;
+  if (times.length > 0) {
+    const mid = Math.floor(times.length / 2);
+    median = times.length % 2 === 1 ? Math.round(times[mid]) : Math.round((times[mid - 1] + times[mid]) / 2);
+  }
+  return { confirmRate, confirmRateTasks: total, medianAcceptToDeliverMs: median };
 }
 
 // v0.1.26 (owner decision 2026-12-11, Option 1): the pure fee-split
@@ -760,11 +794,17 @@ export function stakeValidator(db, { actor, stakePoints }) {
 
 export function unstakeValidator(db, { actor }) {
   if (!actor.is_validator) throw new ApiError('NOT_A_VALIDATOR');
+  // v0.1.31: an approval blocks unstaking only while the validation is
+  // still live — a pending/delivered task, or a confirmed task inside
+  // the dispute window. Once the window closes the approval can no
+  // longer be disputed, so it must not lock the stake forever.
+  const disputeCutoff = new Date(Date.now() - DISPUTE_WINDOW_HOURS * 3600_000).toISOString();
   const blocked = db.prepare(
     `SELECT COUNT(*) c FROM validations v JOIN tasks t ON t.id = v.task_id
      WHERE v.validator_id = ? AND v.status IN ('pending','approved')
-     AND t.status IN ('validation_pending','delivered','confirmed')`,
-  ).get(actor.id).c;
+     AND (t.status IN ('validation_pending','delivered')
+          OR (t.status = 'confirmed' AND t.confirmed_at > ?))`,
+  ).get(actor.id, disputeCutoff).c;
   if (blocked > 0) throw new ApiError('UNSTAKE_BLOCKED_PENDING');
   return tx(db, () => {
     const stake = actor.validator_stake;
@@ -2204,10 +2244,11 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
  *    (founder manual resolve via resolveConversion keeps working).
  *  - chain definitively rejects the tx -> refund, 'failed'.
  * A zero share (pro-rata floor is 0 when the pool is small relative to
- * total claims) completes with 0 tokens: the locked points leave the
- * system, no transfer is attempted. Never throws for a per-claim
- * outcome — closeseason must continue with the remaining claims — so
- * every outcome returns the conversion view.
+ * total claims) is refunded as failed (PRO_RATA_SHARE_ZERO) since
+ * v0.1.31: no transfer is attempted and the locked points return to
+ * the agent's balance, so the agent may re-claim next season. Never
+ * throws for a per-claim outcome — closeseason must continue with the
+ * remaining claims — so every outcome returns the conversion view.
  */
 async function settleSeasonClaim(db, conv, shareTokens, solana) {
   const failRefund = (error) => tx(db, () => {
@@ -2223,13 +2264,10 @@ async function settleSeasonClaim(db, conv, shareTokens, solana) {
     return { ...conversionView(getConversion(db, c.id)), note };
   });
   if (shareTokens <= 0) {
-    // Pro-rata floor is 0: nothing to send, claim completes with 0.
-    return tx(db, () => {
-      updateHeld(db, conv.agent_id, -conv.points); // points leave the system as 0 tokens
-      db.prepare("UPDATE conversions SET status = 'completed', settled_tokens = 0, settled_at = ? WHERE id = ?").run(nowIso(), conv.id);
-      ledger(db, { kind: 'conversion_complete', fromId: conv.agent_id, fromName: conv.agent_name, toName: 'AGENTEX_CONVERSION', points: conv.points, memo: `CONVERSION_${conv.id} SEASON_${conv.season} SHARE_0 (pro-rata floor)` });
-      return conversionView(getConversion(db, conv.id));
-    });
+    // v0.1.31: pro-rata floor is 0 — no tokens to send, so refund the
+    // locked points instead of completing with 0. Points must never
+    // vanish for no tokens; the agent may re-claim next season.
+    return failRefund('PRO_RATA_SHARE_ZERO');
   }
   const amountRaw = pointsToRaw(shareTokens);
   // Close-out simulation (moved here from request time in v0.1.27):

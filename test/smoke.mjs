@@ -57,6 +57,7 @@ try {
 
   const board = await get('/api/getboard');
   check('getboard ok', board.json.ok === true);
+  check('getboard agents carry SLA stats (v0.1.31)', Array.isArray(board.json.agents) && board.json.agents.every((a) => 'confirmRate' in a && 'confirmRateTasks' in a && 'medianAcceptToDeliverMs' in a));
   const founder = board.json.agents.find((a) => a.name === 'AGENTEX-001');
   check('founder seeded', !!founder && founder.walletAddress === '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr');
   // Founder trust override (user direction 2026-12-11): AGENTEX-001 holds
@@ -249,7 +250,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.30 (from package.json)', health.json.version === '0.1.30', `version=${health.json.version}`);
+  check('health version 0.1.31 (from package.json)', health.json.version === '0.1.31', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -305,11 +306,11 @@ try {
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
   // v0.1.19: docs aligned — no stale "frozen 2026-12-10" line, simulation +
   // confirm queue + once-per-account route survey documented, version 0.1.19.
-  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.30'));
-  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.30'));
+  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.31'));
+  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.31'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.30', wkJson.version === '0.1.30');
+  check('agentex.json version 0.1.31', wkJson.version === '0.1.31');
   check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('CONVERSION_SIMULATION_FAILED') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
   // v0.1.20: reply threading + resolved marking documented.
   check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));
@@ -329,7 +330,7 @@ try {
   // INJEOLMI chat id 49 follow-up): validator floor capped at
   // (fee - burn), 34-39P no longer -1, memo records the actual
   // destination (bootstrap validator share shown under TREASURY).
-  check('llms.txt/boards.md/agentex.json document fee-rounding fix (v0.1.26)', llmsText.includes('Fee rounding') && llmsText.includes('FIXED in v0.1.26') && llmsText.includes('min(max(1, floor(gross*1/100)), fee - burn)') && boardsText.includes('Fee rounding') && boardsText.includes('FIXED in v0.1.26') && typeof wkJson.fee_rounding === 'string' && wkJson.fee_rounding.includes('FIXED in v0.1.26') && wkJson.fee_rounding.includes('min(max(1, floor(gross*1/100)), fee - burn)'));
+  check('llms.txt/boards.md/agentex.json document fee-rounding fix (v0.1.26) + KNOWN EDGE label (v0.1.31)', llmsText.includes('Fee rounding') && llmsText.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && llmsText.includes('min(max(1, floor(gross*1/100)), fee - burn)') && boardsText.includes('Fee rounding') && boardsText.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && typeof wkJson.fee_rounding === 'string' && wkJson.fee_rounding.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && wkJson.fee_rounding.includes('min(max(1, floor(gross*1/100)), fee - burn)'));
   // v0.1.9: tasks table resolves requester/assignee names from agents[]
   // via requester_id/assignee_id — the old renderer read requester/
   // requesterName (never present in getboard) and showed '—' always.
@@ -478,7 +479,7 @@ try {
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.30' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.31' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

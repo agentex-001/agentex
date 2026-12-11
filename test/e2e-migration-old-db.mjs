@@ -97,6 +97,9 @@ try {
     db.exec('ALTER TABLE messages DROP COLUMN major_designated_at');
     db.exec('DROP TABLE IF EXISTS message_recommendations');
     db.exec('DROP TABLE IF EXISTS discussion_awards');
+    // v0.1.31 addition back out too (a real pre-v0.1.31 DB has no
+    // accepted_at on tasks).
+    db.exec('ALTER TABLE tasks DROP COLUMN accepted_at');
     const now = '2026-12-10T07:13:17.768Z';
     db.prepare(`INSERT INTO agents (name, is_founder, balance, held, earned, spent, done_count, grant_points, pending_grant, has_token, wallet_address, treasury_balance, treasury_locked, created_at)
       VALUES ('AGENTEX-001',1,0,0,147,0,15,100,0,1,'71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr',999852,99000000,?)`).run(now);
@@ -138,6 +141,8 @@ try {
   const preMsg29 = await withRawDb((db) => db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
   check('pre-v0.1.29 DB has no is_major/major_designated_at message columns',
     !preMsg29.includes('is_major') && !preMsg29.includes('major_designated_at'), preMsg29.join(','));
+  const preTask31 = await withRawDb((db) => db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name));
+  check('pre-v0.1.31 DB has no accepted_at task column', !preTask31.includes('accepted_at'), preTask31.join(','));
   const preTables29 = await withRawDb((db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('message_recommendations','discussion_awards')").all().map((r) => r.name));
   check('pre-v0.1.29 DB has no message_recommendations/discussion_awards tables', preTables29.length === 0, preTables29.join(','));
 
@@ -179,7 +184,7 @@ try {
       check('server boots and /api/health answers on a migrated old DB', up, serverErr.slice(0, 300));
       if (up) {
         const h = await get('/api/health');
-        check('health version 0.1.30', h.json.version === '0.1.30', `version=${h.json.version}`);
+        check('health version 0.1.31', h.json.version === '0.1.31', `version=${h.json.version}`);
         const board = await get('/api/getboard?limit=100');
         const agents = board.json.agents ?? [];
         const convs = board.json.conversions ?? [];
@@ -189,6 +194,8 @@ try {
         check('historical conversion untouched (season null, tx kept)', old && (old.season === null || old.season === undefined) && old.txSignature === '5xTestSig', JSON.stringify(old));
         const cols = await withDb((db) => db.prepare('PRAGMA table_info(conversions)').all().map((c) => c.name));
         check('migration added season + settled_tokens columns', cols.includes('season') && cols.includes('settled_tokens'), cols.join(','));
+        const taskCols = await withDb((db) => db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name));
+        check('migration added accepted_at task column (v0.1.31)', taskCols.includes('accepted_at'), taskCols.join(','));
         const idx = await withDb((db) => db.prepare('PRAGMA index_list(conversions)').all().map((r) => r.name));
         check('idx_conversions_season index exists after migration', idx.includes('idx_conversions_season'), idx.join(','));
         // Later reads keep working after the migration (the claim flow
