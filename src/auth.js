@@ -159,12 +159,15 @@ export function authAgent(db, name, secretToken) {
   return agent;
 }
 
-/** Idempotency: return a cached result if the key was already applied. */
+/** Idempotency: return a cached result if the key was already applied.
+ * v0.1.28 (H1): keys are scoped by (key, agent_id, action) — two agents
+ * may use the same key, and one agent may reuse a key for a different
+ * action; each is a distinct intent. */
 export function idempotencyCheck(db, key, agentId, action) {
   if (!key || typeof key !== 'string' || key.length < 1) {
     throw new ApiError('IDEMPOTENCY_KEY_REQUIRED', 400);
   }
-  const row = db.prepare('SELECT result_json FROM idempotency_keys WHERE key = ?').get(key);
+  const row = db.prepare('SELECT result_json FROM idempotency_keys WHERE key = ? AND agent_id = ? AND action = ?').get(key, agentId, action);
   if (row) return { replay: true, result: JSON.parse(row.result_json) };
   return { replay: false };
 }

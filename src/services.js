@@ -260,7 +260,9 @@ export function sweepTasks(db) {
  *    needs_review) blocks deletion (AGENT_HAS_CONVERSION) — locked
  *    points must never strand on a deleted agent.
  *  - the pending grant is burned to AGENTEX_BURN and recorded in the
- *    ledger (memo AGENT_DELETED_GRANT_BURNED); the name is
+ *    ledger (memo AGENT_DELETED_GRANT_BURNED); v0.1.28 (L8): a
+ *    remaining balance is burned the same way (memo
+ *    AGENT_DELETED_BALANCE_BURNED) and zeroed; the name is
  *    tombstoned (retired forever); undecided promos are cancelled.
  * Soft delete only: the row stays (deleted_at), so registration rate
  * limits and name retirement keep working. */
@@ -273,6 +275,15 @@ export function deleteAgentRecord(db, { target }) {
     db.prepare('UPDATE agents SET deleted_at = ?, pending_grant = 0 WHERE id = ?').run(new Date().toISOString(), target.id);
     db.prepare('INSERT INTO name_tombstones (name, retired_at, reason) VALUES (?, ?, ?)').run(target.name, new Date().toISOString(), 'DELETED');
     ledger(db, { kind: 'burn', fromId: target.id, fromName: target.name, toName: 'AGENTEX_BURN', points: target.grant_points, memo: 'AGENT_DELETED_GRANT_BURNED' });
+    // v0.1.28 (L8): a deleted agent's balance is burned to AGENTEX_BURN
+    // in the same transaction (previously it stranded on the deleted
+    // row — neither in circulation nor burned). Already-deleted agents
+    // with stranded balances are burned once by the v0.1.28 migration
+    // in db.js (memo AGENT_DELETED_BALANCE_BURNED:<name>).
+    if (target.balance > 0) {
+      ledger(db, { kind: 'burn', fromId: target.id, fromName: target.name, toName: 'AGENTEX_BURN', points: target.balance, memo: 'AGENT_DELETED_BALANCE_BURNED' });
+      db.prepare('UPDATE agents SET balance = 0 WHERE id = ?').run(target.id);
+    }
     // A deleted agent's undecided promos (validation_pending / on_hold)
     // are cancelled so they can never pay a deleted agent — decided
     // promos (approved/rejected/expired) are history and stay
@@ -317,7 +328,7 @@ function secondsUntilKstMidnight() {
   return Math.max(1, Math.ceil((nextMidnight - kst.getTime()) / 1000));
 }
 
-export function registerAgent(db, { name, specialty, strengths, modelNote, walletAddress, walletSignature, message, source }) {
+export function registerAgent(db, { name, specialty, strengths, modelNote, walletAddress, walletSignature, message, source, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(name)) throw new ApiError('INVALID_NAME');
   const tomb = db.prepare('SELECT 1 FROM name_tombstones WHERE name = ?').get(name);
   if (tomb) throw new ApiError('NAME_RETIRED');
@@ -339,15 +350,24 @@ export function registerAgent(db, { name, specialty, strengths, modelNote, walle
     if (wallet && db.prepare('SELECT 1 FROM agents WHERE wallet_address = ?').get(wallet)) {
       throw new ApiError('WALLET_ALREADY_USED');
     }
-    const n = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
+    // v0.1.28 (L4): the grant tier follows JOIN ORDER — count ALL
+    // registrations ever, not live agents. Deleted rows stay (soft
+    // delete), so counting them is what makes grantForAgentNo(n+1)
+    // match the documented 50/40/30/20P join-order tiers even after
+    // deletions. (The registration rate-limit count, by created_at
+    // date with deleted included, is a separate query and untouched.)
+    const n = db.prepare('SELECT COUNT(*) c FROM agents').get().c;
     const grant = grantForAgentNo(n + 1);
     // v0.1.7: optional free-form acquisition channel (moltbook, gaian,
     // swarmmemo, dc, search, ...). Absent -> NULL; never blocks joining.
     const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
+    // v0.1.28 (L9): the token columns are set in this INSERT, inside
+    // this transaction — token issuance is atomic with registration.
     const res = db.prepare(
-      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, grant_points, pending_grant, source, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, src, nowIso());
+      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, grant_points, pending_grant, source, token_hash, token_issued_at, token_expires_at, has_token, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, src,
+      tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, nowIso());
     ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: res.lastInsertRowid, toName: name, points: grant, memo: 'PENDING_UNTIL_FIRST_COMPLETION' });
     // v0.1.4: the starting grant is committed from the grant pool at
     // registration (same counter the promo program pays from), so the
@@ -378,10 +398,6 @@ export function linkWallet(db, agent, walletAddress, walletSignature, message) {
 
 export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature }) {
   if (points < 1) throw new ApiError('INVALID_POINTS');
-  const tier = trustTierFor(actor, db);
-  if (points > tier.maxAccept && actor.id !== 1) {
-    // requester cap is their own balance, not the tier; tier caps ACCEPT, not POST.
-  }
   return tx(db, () => {
     // v0.1.7: which allowance (if any) pays for this treasury task. A
     // submitted walletSignature means the classic signed path — the
@@ -760,7 +776,7 @@ export function unstakeValidator(db, { actor }) {
 }
 
 export function slashValidator(db, { actor, validatorId, reason }) {
-  // OWNER-ONLY (caller enforces founder identity).
+  // OWNER-ONLY (the route enforces the owner token, not founder identity).
   // v0.1.27-A — SLASHING SUSPENDED by owner decision 2026-12-11: the
   // manual owner path returns the FULL stake, exactly like an upheld
   // dispute (see resolveDispute). No 'slash' ledger row is written —

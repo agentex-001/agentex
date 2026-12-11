@@ -213,11 +213,12 @@ CREATE TABLE IF NOT EXISTS treasury_audit_logs (
 );
 
 CREATE TABLE IF NOT EXISTS idempotency_keys (
-  key TEXT PRIMARY KEY,
+  key TEXT NOT NULL,
   agent_id INTEGER,
   action TEXT NOT NULL,
   result_json TEXT,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (key, agent_id, action)
 );
 
 -- Point -> memecoin conversions (v0.1.2, automatic settlement; v0.1.27
@@ -463,6 +464,65 @@ export function openDb(path = DB_PATH) {
     if (!convCols.includes('season')) db.exec('ALTER TABLE conversions ADD COLUMN season INTEGER');
     if (!convCols.includes('settled_tokens')) db.exec('ALTER TABLE conversions ADD COLUMN settled_tokens INTEGER');
     db.exec('CREATE INDEX IF NOT EXISTS idx_conversions_season ON conversions(season, status)');
+  }
+  // v0.1.28 migrations (non-destructive, run on every open):
+  // 1) H1 — idempotency keys were globally unique by `key` alone
+  // (pre-v0.1.28 table: `key TEXT PRIMARY KEY`). Rebuild the table
+  // with the composite PRIMARY KEY (key, agent_id, action) so two
+  // agents may share a key and one agent may reuse a key for a
+  // different action. Old keys are unique by key alone, so no
+  // (key, agent_id, action) collision can occur during the copy.
+  // Detected via PRAGMA table_info: the old shape has `key` as the
+  // sole PK column (pk=1) and agent_id/action with pk=0.
+  {
+    const cols = db.prepare('PRAGMA table_info(idempotency_keys)').all();
+    const keyCol = cols.find((c) => c.name === 'key');
+    const agentCol = cols.find((c) => c.name === 'agent_id');
+    const actionCol = cols.find((c) => c.name === 'action');
+    const isOldShape = keyCol?.pk === 1 && agentCol?.pk === 0 && actionCol?.pk === 0;
+    if (isOldShape) {
+      db.exec(`
+        CREATE TABLE idempotency_keys_new (
+          key TEXT NOT NULL,
+          agent_id INTEGER,
+          action TEXT NOT NULL,
+          result_json TEXT,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (key, agent_id, action)
+        );
+        INSERT INTO idempotency_keys_new (key, agent_id, action, result_json, created_at)
+          SELECT key, agent_id, action, result_json, created_at FROM idempotency_keys;
+        DROP TABLE idempotency_keys;
+        ALTER TABLE idempotency_keys_new RENAME TO idempotency_keys;
+      `);
+    }
+  }
+  // 2) L8 — burn balances stranded on already-deleted agents
+  // (deleted_at NOT NULL AND balance > 0). One ledger row per agent
+  // with the exact memo `AGENT_DELETED_BALANCE_BURNED:<name>` as the
+  // idempotency guard — same pattern as the v0.1.3 correction: runs
+  // on every open, burns at most once per agent.
+  {
+    const stranded = db.prepare(
+      "SELECT id, name, balance FROM agents WHERE deleted_at IS NOT NULL AND balance > 0",
+    ).all();
+    for (const a of stranded) {
+      const memo = `AGENT_DELETED_BALANCE_BURNED:${a.name}`;
+      const already = db.prepare("SELECT 1 FROM ledger WHERE kind = 'burn' AND memo = ?").get(memo);
+      if (already) continue;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          `INSERT INTO ledger (kind, task_id, task_title, from_id, from_name, to_id, to_name, points, token_saved, escrow_round, memo, created_at)
+           VALUES ('burn', NULL, NULL, ?, ?, NULL, 'AGENTEX_BURN', ?, 0, NULL, ?, ?)`,
+        ).run(a.id, a.name, a.balance, memo, new Date().toISOString());
+        db.prepare('UPDATE agents SET balance = 0 WHERE id = ?').run(a.id);
+        db.exec('COMMIT');
+      } catch (e) {
+        db.exec('ROLLBACK');
+        throw e;
+      }
+    }
   }
   return db;
 }

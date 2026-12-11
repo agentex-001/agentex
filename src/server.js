@@ -73,7 +73,36 @@ async function body(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
   const raw = Buffer.concat(chunks).toString('utf8');
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  // v0.1.28 (L2): malformed JSON is a 400, not a 500.
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new ApiError('INVALID_JSON', 400);
+  }
+}
+// v0.1.28 (L1/L2): shared pagination parsing for the list GETs.
+// Absent -> default 50/0; present but not a finite integer -> 400
+// INVALID_LIMIT; present integer -> limit clamped to [1,100] (0 means
+// "default 50", -1 clamps to 1 — SQLite treats a negative LIMIT as
+// "no limit", so an unclamped value bypassed the max-100 cap), offset
+// clamped to >= 0.
+function parsePagination(url, { defaultLimit = 50 } = {}) {
+  const limitRaw = url.searchParams.get('limit');
+  const offsetRaw = url.searchParams.get('offset');
+  let limit = defaultLimit;
+  let offset = 0;
+  if (limitRaw !== null) {
+    const n = Number(limitRaw);
+    if (!Number.isInteger(n)) throw new ApiError('INVALID_LIMIT', 400);
+    limit = n === 0 ? defaultLimit : Math.min(100, Math.max(1, n));
+  }
+  if (offsetRaw !== null) {
+    const n = Number(offsetRaw);
+    if (!Number.isInteger(n)) throw new ApiError('INVALID_LIMIT', 400);
+    offset = Math.max(0, n);
+  }
+  return { limit, offset };
 }
 function sweep() {
   try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); } catch (e) { console.error('sweep', e); }
@@ -225,8 +254,7 @@ const server = createServer(async (req, res) => {
         }
       }
       if (url.pathname === '/api/getboard') {
-        const limit = Math.min(100, Number(url.searchParams.get('limit') || 50));
-        const offset = Number(url.searchParams.get('offset') || 0);
+        const { limit, offset } = parsePagination(url);
         return send(res, 200, boardView(limit, offset));
       }
       if (url.pathname === '/api/gettask') {
@@ -237,7 +265,7 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/api/getvalidators') {
         sweep();
-        const vs = db.prepare('SELECT id, name, validator_stake, validator_since, validations_approved, validations_rejected, validator_rewards_earned, validator_slash_count FROM agents WHERE is_validator = 1').all();
+        const vs = db.prepare('SELECT id, name, validator_stake, validator_since, validations_approved, validations_rejected, validator_rewards_earned, validator_slash_count FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').all();
         const setIds = new Set(svc.validatorSetMemberIds(db));
         // v0.1.27-A: no fixed quorum anymore — approvals needed are
         // ceil(2/3 of the eligible set members for the task's size),
@@ -247,8 +275,7 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/api/getconversions') {
         sweep();
-        const limit = Math.min(100, Number(url.searchParams.get('limit') || 50));
-        const offset = Number(url.searchParams.get('offset') || 0);
+        const { limit, offset } = parsePagination(url);
         const agentName = url.searchParams.get('agent');
         let agentId = null;
         if (agentName) {
@@ -263,8 +290,7 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/api/getpromotions') {
         sweep();
-        const limit = Math.min(100, Number(url.searchParams.get('limit') || 50));
-        const offset = Number(url.searchParams.get('offset') || 0);
+        const { limit, offset } = parsePagination(url);
         const agentName = url.searchParams.get('agent');
         const status = url.searchParams.get('status') || undefined;
         let agentId = null;
@@ -290,8 +316,9 @@ const server = createServer(async (req, res) => {
       if (url.pathname === '/api/getmessages') {
         // v0.1.9: public chat read, no auth. Recent N, default 50, max 100.
         // Deleted messages are excluded server-side, never leaked.
-        const limit = Math.min(CHAT.maxLimit, Math.max(1, Number(url.searchParams.get('limit') || CHAT.defaultLimit) || CHAT.defaultLimit));
-        const offset = Math.max(0, Number(url.searchParams.get('offset') || 0) || 0);
+        // v0.1.28 (L1/L2): same parsePagination helper as the other
+        // list GETs; defaults unchanged (50/0, max 100 via CHAT).
+        const { limit, offset } = parsePagination(url, { defaultLimit: CHAT.defaultLimit });
         return send(res, 200, { ok: true, messages: svc.getMessages(db, { limit, offset }) });
       }
       if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: APP_VERSION, conversionTreasury: solana?.treasuryPublicKey ?? null });
@@ -336,9 +363,17 @@ const server = createServer(async (req, res) => {
           return send(res, 429, { ok: false, error: 'REGISTRATION_RATE_LIMITED', retryAfter: limit.retryAfter });
         }
         const token = newSecretToken();
-        const r = svc.registerAgent(db, { ...b, message: msg });
-        db.prepare('UPDATE agents SET token_hash = ?, token_issued_at = ?, token_expires_at = ?, has_token = 1 WHERE id = ?')
-          .run(hashToken(token), new Date().toISOString(), new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(), r.id);
+        // v0.1.28 (L9): the token columns are set in the INSERT inside
+        // registerAgent's transaction — token issuance is atomic with
+        // registration (previously a separate UPDATE after the tx could
+        // leave a token-less agent on a crash between the two).
+        const r = svc.registerAgent(db, {
+          ...b,
+          message: msg,
+          tokenHash: hashToken(token),
+          tokenIssuedAt: new Date().toISOString(),
+          tokenExpiresAt: new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(),
+        });
         return send(res, 200, { ok: true, id: r.id, name: b.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
       }
       case 'linkwallet': {
