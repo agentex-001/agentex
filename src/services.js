@@ -4,8 +4,8 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
-import { fetchLivePrice, getCachedLivePrice, refreshLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
@@ -1144,6 +1144,230 @@ export function agentDeliveryStats(db, agentId) {
   return { confirmRate, confirmRateTasks: total, medianAcceptToDeliverMs: median };
 }
 
+/* ------------------------------------------------------------------ */
+/* Conversion-pool refill rule (E-2, 2026-12-11, owner-adopted,      */
+/* board chats 101/103/116)                                           */
+/*                                                                     */
+/* A share of board revenue is ATTRIBUTED to the conversion pool:     */
+/* 50% until the pool covers the next season's claim cap, then 20%    */
+/* for maintenance. Revenue base: the 5% task fee (attributed at      */
+/* payout time in executePayout) AND paid-gateway net revenue (the    */
+/* gateway does not exist yet — attributeGatewayRevenue is the hook    */
+/* E-3 calls when it ships).                                          */
+/*                                                                     */
+/* Attribution is LEDGER ACCOUNTING, not a movement of points: the    */
+/* fee split (burn / treasury / validator) is unchanged, and no       */
+/* tokens move here. Each revenue event writes one auditable ledger   */
+/* row (kind 'pool_attribution', memo carries NEXT_SEASON_n, the rate, */
+/* the source and the amounts). The owner tops the conversion wallet  */
+/* up on-chain before each season snapshot, by the amount still owed  */
+/* (getPoolRefillStatus().topUpOwedPoints), and records the top-up    */
+/* with recordConversionRefill (E-4) — that is the existing top-up    */
+/* path; this rule adds the obligation, not a new transfer.           */
+/*                                                                     */
+/* Funding model (all in tokens; 1P = 1 token, so attributed points   */
+/* and refilled tokens are the same unit):                            */
+/*  - next season N+1 = the open season + 1, or 1 before Season 1.    */
+/*  - nextSeasonClaimCapTotal = pending per-agent claim cap x          */
+/*    eligible agents (the cap the owner set with setseasonprice).     */
+/*    No cap set = unbounded = never covered, so the rate stays 50%.  */
+/*  - funded(N+1) = attribution rows stamped NEXT_SEASON_N+1 +        */
+/*    conversion_refills recorded for N+1 (E-4 stamps a refill with   */
+/*    the season open at recording; pre-Season-1 refills stamp NULL    */
+/*    and fund Season 1). Refills fund the next season whatever their */
+/*    source — the coverage test is about the pool, not the revenue.   */
+/*  - rate is decided per revenue event from CURRENT funding, so it    */
+/*    flips to 20% mid-season as soon as funding covers the cap.      */
+/*                                                                     */
+/* Zero revenue (no founder backstop): if a season starts with its    */
+/* snapshotted pool below its own claim-cap total, claims are capped  */
+/* to the funded pool — the effective per-agent cap is                 */
+/* floor(poolTokens / eligibleAgents) (0 = claims paused) — and the   */
+/* coverage ratio is published (getPoolRefillStatus().currentSeason).  */
+/* The as-set cap is never raised, only lowered by underfunding.      */
+/*                                                                     */
+/* Self-containment note: conversion_refills is E-4's table and may   */
+/* not exist yet on a DB opened by this code alone (E-4 not yet       */
+/* deployed). refillTableExists() guards every read, so this rule     */
+/* works with or without E-4; no E-4 function is called. The          */
+/* claim-cap denominator likewise falls back to the board_meta key    */
+/* or the live eligible-agent count when the season object carries    */
+/* no frozen value (see seasonClaimCapDenominator).                    */
+/* ------------------------------------------------------------------ */
+
+/** True when the E-4 conversion_refills table exists on this DB. */
+function refillTableExists(db) {
+  try {
+    return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversion_refills'").get();
+  } catch { return false; }
+}
+
+/** Eligible agents for the next season's claim-cap total: every
+ * registered, non-deleted agent (same count E-4 freezes as the
+ * claim-cap denominator at season start; counted live here because
+ * the next season has not started yet). */
+function liveEligibleAgentCount(db) {
+  return db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
+}
+
+/** Funding state for the next season (shared by the rate decision and
+ * the public status view). */
+function nextSeasonFunding(db) {
+  const season = getConversionSeason(db);
+  const nextSeason = season ? season.season + 1 : 1;
+  const pending = getPendingPrice(db);
+  const eligibleAgents = liveEligibleAgentCount(db);
+  const perAgent = pending?.claimCapPoints ?? null;
+  const total = perAgent === null ? null : perAgent * eligibleAgents;
+  const attributed = db.prepare(
+    "SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'pool_attribution' AND memo LIKE ?",
+  ).get(`%NEXT_SEASON_${nextSeason} %`).s;
+  let refills = 0;
+  if (refillTableExists(db)) {
+    refills = season
+      ? db.prepare('SELECT COALESCE(SUM(amount_tokens),0) s FROM conversion_refills WHERE season = ?').get(season.season).s
+      : db.prepare('SELECT COALESCE(SUM(amount_tokens),0) s FROM conversion_refills WHERE season IS NULL').get().s;
+  }
+  const funded = attributed + refills;
+  const coverageRatio = total === null || total === 0 ? null : Math.round((funded / total) * 10000) / 10000;
+  return { season, nextSeason, perAgent, eligibleAgents, total, attributed, refills, funded, coverageRatio, covered: total !== null && funded >= total };
+}
+
+/** The attribution rate in force for the NEXT revenue event: 50%
+ * (POOL_REFILL.attributionRateBps) until next-season funding covers
+ * the next season's claim cap, then 20% (maintenanceRateBps). No cap
+ * set = unbounded = never covered, so the rate stays 50%. */
+export function currentAttributionRateBps(db) {
+  const f = nextSeasonFunding(db);
+  return f.covered ? POOL_REFILL.maintenanceRateBps : POOL_REFILL.attributionRateBps;
+}
+
+/** Attribute one revenue event to the conversion pool. Caller MUST
+ * already hold the transaction when one is open (executePayout calls
+ * this inside its payout transaction) — this function never opens one
+ * itself, like ledger(). source is 'task_fee' (revenuePoints = the 5%
+ * fee of the paid task, sourceRef = task id) or 'gateway' (revenue
+ * points = gateway net revenue, sourceRef = sale ref). The attributed
+ * amount is floor(revenue x rate), same floor convention as the fee
+ * split; an event too small to attribute (>= 0 after flooring) writes
+ * no row (no noise, like zero-share validators). Returns the
+ * attribution or null when nothing was attributed. */
+export function attributePoolRevenue(db, { source, sourceRef, revenuePoints }) {
+  if (!['task_fee', 'gateway'].includes(source)) throw new ApiError('INVALID_ATTRIBUTION_SOURCE', 400, "source must be 'task_fee' or 'gateway'");
+  if (!Number.isInteger(revenuePoints) || revenuePoints <= 0) throw new ApiError('INVALID_ATTRIBUTION_REVENUE', 400, 'revenuePoints must be a positive integer');
+  if (source === 'task_fee' && !Number.isInteger(sourceRef)) throw new ApiError('INVALID_ATTRIBUTION_REF', 400, 'sourceRef must be the task id for task_fee attribution');
+  const f = nextSeasonFunding(db);
+  const rateBps = f.covered ? POOL_REFILL.maintenanceRateBps : POOL_REFILL.attributionRateBps;
+  const attributed = Math.floor((revenuePoints * rateBps) / 10000);
+  if (attributed <= 0) return null;
+  const memo = source === 'task_fee'
+    ? `POOL_ATTRIBUTION NEXT_SEASON_${f.nextSeason} RATE_${rateBps / 100}PCT SOURCE_TASK_FEE TASK_${sourceRef} FEE_${revenuePoints}P ATTRIBUTED_${attributed}P`
+    : `POOL_ATTRIBUTION NEXT_SEASON_${f.nextSeason} RATE_${rateBps / 100}PCT SOURCE_GATEWAY${sourceRef ? ` SALE_${sourceRef}` : ''} NET_${revenuePoints}P ATTRIBUTED_${attributed}P`;
+  ledger(db, {
+    kind: 'pool_attribution',
+    taskId: source === 'task_fee' ? sourceRef : null,
+    fromName: source === 'task_fee' ? 'AGENTEX_FEE' : 'AGENTEX_GATEWAY',
+    toName: 'AGENTEX_CONVERSION_POOL',
+    points: attributed,
+    memo,
+  });
+  return { attributedPoints: attributed, rateBps, nextSeason: f.nextSeason, source };
+}
+
+/** Paid-gateway hook (E-3): attribute gateway NET revenue (what the
+ * gateway kept after its own costs) to the conversion pool at the
+ * current E-2 rate. The gateway does not exist yet — this is the
+ * function it calls per sale when it ships. saleRef is the gateway
+ * sale id (optional, for the audit memo). */
+export function attributeGatewayRevenue(db, { netRevenuePoints, saleRef }) {
+  if (!Number.isInteger(netRevenuePoints) || netRevenuePoints <= 0) throw new ApiError('INVALID_GATEWAY_REVENUE', 400, 'netRevenuePoints must be a positive integer');
+  if (saleRef !== undefined && saleRef !== null && (typeof saleRef !== 'string' || saleRef.length > 128)) throw new ApiError('INVALID_GATEWAY_SALE_REF', 400, 'saleRef must be a string of at most 128 characters');
+  return attributePoolRevenue(db, { source: 'gateway', sourceRef: saleRef ?? null, revenuePoints: netRevenuePoints });
+}
+
+/** Eligible-agent denominator for a season's claim-cap total: the
+ * count frozen at season start when recorded (the season object's
+ * claimCapDenominator, or E-4's price_season_N_eligible_agents meta
+ * key), else the LIVE eligible-agent count — the best available
+ * estimate on a season snapshotted before the denominator was
+ * recorded (E-4 not yet deployed). db may be null (pure unit use),
+ * in which case only the object's own field is consulted. */
+function seasonClaimCapDenominator(season, db = null) {
+  if (season.claimCapDenominator != null && season.claimCapDenominator > 0) return season.claimCapDenominator;
+  if (db && season.season != null) {
+    const row = db.prepare('SELECT value FROM board_meta WHERE key = ?').get(`price_season_${season.season}_eligible_agents`);
+    const n = row ? Number(row.value) : NaN;
+    if (Number.isFinite(n) && n > 0) return n;
+    return liveEligibleAgentCount(db);
+  }
+  return null;
+}
+
+/** The per-agent claim cap actually enforced for a season object from
+ * getConversionSeason (E-2 zero-revenue behavior): the as-set cap when
+ * the snapshotted pool covers the season's claim-cap total
+ * (cap x eligible-agent denominator), else
+ * floor(poolTokens / eligibleAgents) so total claims cannot exceed the
+ * funded pool. 0 = claims paused (the funded pool covers no per-agent
+ * claim). Null = no cap set (unlimited, E-2 does not invent one).
+ * A season with no denominator available at all (no frozen value, no
+ * db to estimate from) keeps the as-set cap. */
+export function effectiveClaimCapPoints(season, db = null) {
+  if (!season || season.claimCapPoints == null) return null;
+  const denom = seasonClaimCapDenominator(season, db);
+  if (!denom || denom <= 0) return season.claimCapPoints;
+  if (season.poolTokens >= season.claimCapPoints * denom) return season.claimCapPoints;
+  return Math.floor(season.poolTokens / denom);
+}
+
+/** Public E-2 status (getboard stats.conversionPoolRefill): the rule,
+ * the rate in force, the next season's claim-cap total and how much
+ * of it is funded (attributed + refilled), the coverage ratio, the
+ * top-up still owed before the next season snapshot, and the current
+ * season's own coverage (cap / effective cap / paused flag). */
+export function getPoolRefillStatus(db) {
+  const f = nextSeasonFunding(db);
+  const rateBps = f.covered ? POOL_REFILL.maintenanceRateBps : POOL_REFILL.attributionRateBps;
+  let currentSeason = null;
+  if (f.season) {
+    const s = f.season;
+    const denom = seasonClaimCapDenominator(s, db);
+    const capTotal = s.claimCapPoints == null || denom == null ? null : s.claimCapPoints * denom;
+    const cov = capTotal === null || capTotal === 0 ? null : Math.round((s.poolTokens / capTotal) * 10000) / 10000;
+    const eff = effectiveClaimCapPoints(s, db);
+    currentSeason = {
+      season: s.season,
+      poolTokens: s.poolTokens,
+      claimCapPoints: s.claimCapPoints,
+      claimCapDenominator: denom,
+      claimCapTotal: capTotal,
+      coverageRatio: cov,
+      effectiveClaimCapPoints: eff,
+      claimsCapped: eff !== null && s.claimCapPoints !== null && eff < s.claimCapPoints,
+      claimsPaused: eff === 0,
+    };
+  }
+  return {
+    rule: 'E-2',
+    adopted: '2026-12-11',
+    base: ['task_fee_5pct', 'gateway_net_revenue'],
+    rateBps,
+    ratePercent: rateBps / 100,
+    nextSeason: f.nextSeason,
+    nextSeasonClaimCapPerAgent: f.perAgent,
+    eligibleAgents: f.eligibleAgents,
+    nextSeasonClaimCapTotal: f.total,
+    attributedPoints: f.attributed,
+    refillsTokens: f.refills,
+    fundedPoints: f.funded,
+    topUpOwedPoints: Math.max(0, f.attributed - f.refills),
+    coverageRatio: f.coverageRatio,
+    covered: f.covered,
+    currentSeason,
+  };
+}
+
+
 // v0.1.33 (owner decision 2026-12-11, INJEOLMI msg 148 + GROK msg 146):
 // the 1P validator floor applies BEFORE burn — validatorShare is capped
 // at the fee, burn takes what remains after the validator share, treasury
@@ -1452,6 +1676,11 @@ function executePayout(db, taskId) {
     const memoTreasury = approvers.length > 0 ? treasuryShare : treasuryShare + validatorShare;
     const memoValidator = approvers.length > 0 ? validatorShare : 0;
     ledger(db, { kind: 'payout', taskId: task.id, taskTitle: task.title, fromId: requester.id, fromName: requester.name, toId: isGuestAssignee ? null : assignee.id, toName: isGuestAssignee ? assignee.display_name : assignee.name, points: net, tokenSaved: task.token_saved, escrowRound: task.escrow_round, memo: `FEE=${fee} BURN=${burn} TREASURY=${memoTreasury} VALIDATOR=${memoValidator}` });
+    // E-2 (2026-12-11, owner-adopted): attribute a share of the 5%
+    // task fee to the conversion pool — ledger accounting only, the
+    // fee split above is unchanged. No row when the fee is 0 or the
+    // floored share is 0.
+    if (fee > 0) attributePoolRevenue(db, { source: 'task_fee', sourceRef: task.id, revenuePoints: fee });
     return getTask(db, task.id);
   }
 }
@@ -3304,7 +3533,14 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
   // taken here, once, from the live treasury balance. Throws
   // SEASON_CLOSE_REQUIRED when the old season ended with unsettled
   // claims — the founder must close it before new claims are taken.
-  const season = await ensureConversionSeason(db, { solana });
+  const _season = await ensureConversionSeason(db, { solana });
+  // E-2 (2026-12-11, owner-adopted): enforce the coverage-adjusted
+  // EFFECTIVE per-agent claim cap (floor(pool / eligibleAgents) when
+  // the snapshotted pool does not cover the season's claim-cap total;
+  // 0 = claims paused; null = no cap set). The as-set cap is never
+  // raised, only lowered by underfunding. Spread-copy so the stored
+  // season record is untouched.
+  const season = { ..._season, claimCapPoints: effectiveClaimCapPoints(_season, db) };
 
   const conv = tx(db, () => {
     const a = getAgent(db, actor.id);

@@ -51,6 +51,21 @@ export const FEE = {
   minPointsForFee: 20,
 };
 
+// E-2 conversion-pool refill rule (2026-12-11, owner-adopted, board
+// chats 101/103/116): a share of board revenue is ATTRIBUTED to the
+// conversion pool — 50% until the pool covers the next season's claim
+// cap, then 20% for maintenance. Attribution is ledger accounting
+// (services.attributePoolRevenue), not a movement of points: the fee
+// split above is unchanged, and the owner tops the conversion wallet
+// up on-chain before each season snapshot (recorded via
+// recordConversionRefill). Revenue base: the 5% task fee AND paid-
+// gateway net revenue (the gateway does not exist yet —
+// attributeGatewayRevenue is the hook E-3 calls when it ships).
+export const POOL_REFILL = {
+  attributionRateBps: 5000, // 50% while the next season's claim cap is uncovered
+  maintenanceRateBps: 2000, // 20% once it is covered
+};
+
 // Grants: pending at register, paid after first completed task (as assignee).
 export const GRANT_TIERS = [
   { maxAgentNo: 100, points: 50 },

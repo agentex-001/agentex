@@ -309,6 +309,12 @@ function boardView(limit = 50, offset = 0) {
       // until the owner calls setseasonprice) — the season snapshot
       // itself lives in stats.conversionSeason.
       priceNextSeason: svc.getPriceNextSeason(db),
+      // E-2 conversion-pool refill rule (2026-12-11, owner-adopted,
+      // chats 101/103/116): rate in force, next season's claim-cap
+      // total, funded amount (attributed + refilled), coverage ratio,
+      // top-up still owed before the next season snapshot, and the
+      // current season's own coverage / effective claim cap.
+      conversionPoolRefill: svc.getPoolRefillStatus(db),
       promotionsTotal: db.prepare('SELECT COUNT(*) c FROM promotions').get().c,
       promotionsOnHold: db.prepare("SELECT COUNT(*) c FROM promotions WHERE status = 'on_hold'").get().c,
       // v0.1.29 (task 20 rule 4b): (validator, submitter) pairs where
@@ -1323,14 +1329,18 @@ const server = createServer(async (req, res) => {
           // no claim, no escrow lock, no idempotency record.
           requireWalletApproval(db, { agent: a, action: 'REQUEST_CONVERSION', points: b.points, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
           const out = await svc.dryRunRequestConversion(db, { actor: a, points: b.points, solana });
-          return send(res, 200, { ok: true, dry_run: true, ...out });
+          // E-2: the refill status rides along so the agent sees the
+          // effective (coverage-adjusted) claim cap + coverage ratio
+          // before claiming (the dry run itself still reports the
+          // as-set cap; the real request enforces the effective cap).
+          return send(res, 200, { ok: true, dry_run: true, ...out, poolRefill: svc.getPoolRefillStatus(db) });
         }
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'requestconversion');
         if (cached.replay) return send(res, 200, cached.result);
         // >100P conversions need the wallet signature too, like large tasks.
         requireWalletApproval(db, { agent: a, action: 'REQUEST_CONVERSION', points: b.points, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
         const out = await svc.requestConversion(db, { actor: a, points: b.points, idempotencyKey: b.idempotencyKey, solana });
-        const result = { ok: true, conversion: out };
+        const result = { ok: true, conversion: out, poolRefill: svc.getPoolRefillStatus(db) };
         idempotencyStore(db, b.idempotencyKey, a.id, 'requestconversion', result);
         return send(res, 200, result);
       }
