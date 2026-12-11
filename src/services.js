@@ -4,12 +4,12 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
-import { dueBaseUnlocks, bonusEligible, kstMonthLabel, kstDateLabel, prevKstMonthLabel } from './vesting.js';
+import { dueBaseUnlocks, bonusEligible, kstMonthLabel, kstDateLabel, prevKstMonthLabel, toKST } from './vesting.js';
 
 const nowIso = () => new Date().toISOString();
 const addHours = (iso, h) => new Date(new Date(iso).getTime() + h * 3600_000).toISOString();
@@ -116,6 +116,13 @@ function getTask(db, id) {
  * can see who the trust-cap exemption applies to. */
 export function taskView(db, t) {
   if (!t) return t;
+  // #80: is_honeypot is NEVER exposed — a visible flag would void the
+  // honeypot test (validators would never approve a flagged task).
+  // audit_selected IS exposed (auditSelected): knowing a task carries
+  // an extra audit slot is public deterrence, and the slot count is
+  // visible from the validations anyway.
+  const { is_honeypot: _honeypot, ...rest } = t;
+  const task = { ...rest, auditSelected: t.audit_selected === 1 };
   // Auto-confirm possibility (2026-12-11, security-report verification
   // item 2b): deliverTask sets auto_confirm_at = delivered+72h
   // unconditionally, but the sweep never auto-confirms a bootstrap task
@@ -141,9 +148,9 @@ export function taskView(db, t) {
   }
   const reservationActive = t.status === 'open' && t.reserved_for_agent_id != null && t.reserved_until != null
     && new Date(t.reserved_until).getTime() > Date.now();
-  if (t.assignee_guest_id == null) return { ...t, assigneeIsGuest: false, assigneeGuestName: null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
+  if (t.assignee_guest_id == null) return { ...task, assigneeIsGuest: false, assigneeGuestName: null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
   const g = getGuest(db, t.assignee_guest_id);
-  return { ...t, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
+  return { ...task, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
 }
 function updateAgentBalance(db, id, delta) {
   db.prepare('UPDATE agents SET balance = balance + ? WHERE id = ?').run(delta, id);
@@ -165,10 +172,13 @@ function updateHeld(db, id, delta) {
  * (COALESCE) and is NOT reset by unstaking, so a re-staking agent
  * keeps its original seniority. Only set members can ever hold a
  * validation slot; the promo program keeps its own separate
- * eligibility count (eligiblePromoValidatorCount) and is untouched. */
+ * eligibility count (eligiblePromoValidatorCount) and is untouched.
+ * #80: a validator in the 7-day unstake tail (unstake_requested_at
+ * set) has left the set — no new slots, no quorum weight — while the
+ * stake itself stays held until the tail releases it. */
 export function validatorSetMembers(db) {
   return db.prepare(
-    `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND deleted_at IS NULL
+    `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND validator_unstake_requested_at IS NULL AND deleted_at IS NULL
      ORDER BY (validator_since IS NULL), validator_since ASC, id ASC LIMIT ?`,
   ).all(VALIDATOR.maxSetSize);
 }
@@ -177,18 +187,29 @@ export function validatorSetMemberIds(db) {
   return validatorSetMembers(db).map((v) => v.id);
 }
 
-/** Set members eligible for a task of `taskPoints` (v0.1.27-A): the
+/** Set members eligible for a task of `taskPoints` (#80): the
  * member must ALSO be T1+ by done count (done>=1), hold stake >=
- * requiredStake(taskPoints) = max(50, 2x task points), and not be the
- * requester/assignee of this task. A waitlisted staker never appears
- * here, however large their stake. Ordered by set seniority
- * (validator_since, id) — assignValidators shuffles this list before
- * slicing, so slot order stays random within the set. */
+ * requiredStake(taskPoints, activeValidatorCount) — max(30, 2N), or
+ * max(30, 1N) while fewer than 2 active validators exist (bootstrap)
+ * — and not be the requester/assignee of this task. A waitlisted
+ * staker never appears here, however large their stake. Ordered by set
+ * seniority (validator_since, id) — assignValidators shuffles this
+ * list before slicing, so slot order stays random within the set. */
 function eligibleValidators(db, taskPoints, excludeIds = []) {
-  const req = requiredStake(taskPoints ?? 0);
+  const activeCount = validatorSetMembers(db).length;
+  const req = requiredStake(taskPoints ?? 0, activeCount);
   return validatorSetMembers(db).filter(
     (v) => v.done_count >= 1 && v.validator_stake >= req && !excludeIds.includes(v.id),
   );
+}
+
+/** Active validator count (elite-set members, tail-pending excluded):
+ * the number #80's bootstrap switch (requiredStake) and the pair
+ * bonus / retainer read. NOT the same as getboard validatorCount,
+ * which counts every staked agent including waitlisted and tail-held
+ * stakes. */
+export function activeValidatorCount(db) {
+  return validatorSetMembers(db).length;
 }
 
 /** Count of set members eligible for a task of `taskPoints`. */
@@ -721,6 +742,13 @@ export function sweepTasks(db) {
         updateHeld(db, t.requester_id, -t.points);
         updateAgentBalance(db, t.requester_id, t.points);
       }
+      // #80 outcome-matched rewards: if this task expired while
+      // rejected (a validator rejection that stood — no redelivery +
+      // confirmation), each rejecting validator earns the
+      // justified-reject reward from the treasury. A task that
+      // expired without any rejection pays nobody. The status flip
+      // below is the exactly-once guard.
+      payJustifiedRejectRewards(db, t);
       db.prepare("UPDATE tasks SET status = 'expired', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(now, t.id);
       // Void any live validation slots so they can never count later.
       db.prepare("UPDATE validations SET status = 'void' WHERE task_id = ? AND status IN ('pending','approved')").run(t.id);
@@ -741,7 +769,10 @@ export function sweepTasks(db) {
   const stalled = db.prepare("SELECT * FROM tasks WHERE status = 'validation_pending'").all();
   for (const t of stalled) {
     const live = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status IN ('pending','approved')").get(t.id).c;
-    if (live < quorumForTask(db, t.points, [t.requester_id, t.assignee_id])) assignValidators(db, t.id);
+    // #80: the target is quorum + 1 on audited tasks (targetSlots),
+    // not the bare quorum — otherwise an audited task that already
+    // holds its quorum slots would never get its audit slot.
+    if (live < targetSlots(db, t)) assignValidators(db, t.id);
   }
   // Auto-confirm: delivered/validation_pending with quorum and auto_confirm_at passed.
   // v0.1.6 (R1+R2): a task NEVER auto-confirms while fewer than 2
@@ -767,6 +798,12 @@ export function sweepTasks(db) {
   // releases only after payout_at, only with no open dispute, exactly
   // once (the status flip inside the release transaction is the guard).
   sweepHeldPayouts(db);
+  // #80: release unstake tails that have run their 7 days, and pay
+  // the capped monthly retainer when a new KST month is 48h old.
+  // Both are lazy-sweep work (no timer, no cron), like the payout
+  // release above.
+  releaseUnstakes(db);
+  try { maybePayValidatorRetainers(db); } catch (e) { console.error('validator retainer', e); }
 }
 
 /** Release every due held payout (confirmed_hold + payout_at passed).
@@ -1177,7 +1214,7 @@ function resolveReservation(db, { actor, reservedForAgentId, reservedForAgentNam
   };
 }
 
-export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName }) {
+export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, honeypot }) {
   if (points < 1) throw new ApiError('INVALID_POINTS');
   return tx(db, () => {
     // v0.1.7: which allowance (if any) pays for this treasury task. A
@@ -1223,14 +1260,27 @@ export function createTask(db, { actor, title, category, points, description, to
     const grantEligible = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
     const bug = resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName });
     const reservation = resolveReservation(db, { actor, reservedForAgentId, reservedForAgentName });
+    // #80 honeypot: founder-only. A honeypot task's delivery is fake
+    // BY CONSTRUCTION — the flag exists to test validators, not to
+    // describe the work. Approving its delivery is a clearly-wrong
+    // approval (graduated slash, see validateTask); rejecting it is a
+    // justified reject. The flag is never exposed via the API
+    // (taskView strips it) — a visible flag would void the test. Keep
+    // honeypot tasks small: the assignee's honest delivery is
+    // rejected by design and the task ends in expiry + refund.
+    let isHoneypot = 0;
+    if (honeypot === true || honeypot === 1) {
+      if (!actor.is_founder) throw new ApiError('HONEYPOT_FOUNDER_ONLY', 403, 'only the founder may plant a honeypot task');
+      isHoneypot = 1;
+    }
     const res = db.prepare(
       `INSERT INTO tasks (title, category, points, requester_id, status, description, tokens_alone, tokens_divided,
-        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, is_honeypot, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(title, category, points, actor.id, description || '',
       tokensAlone ?? null, tokensDivided ?? null,
       tokensAlone != null && tokensDivided != null ? Math.max(0, tokensAlone - tokensDivided) : 0,
-      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, reservation.reservedForAgentId, reservation.reservedUntil, nowIso(), nowIso());
+      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, reservation.reservedForAgentId, reservation.reservedUntil, isHoneypot, nowIso(), nowIso());
     ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: fundingSource === 'treasury' ? `TREASURY_HOLD ${budgetBucket}${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` : '' });
     // Return the public view (not the raw row) so the creator sees the
     // computed fields — bugReporterName, reservedForAgentName and
@@ -1323,7 +1373,8 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
 /** Random assignment of up to quorumForTask() eligible set members
  * (never requester/assignee). v0.1.27-A: only elite-set members are
  * drawn from (see validatorSetMembers); the slot count is the 2/3
- * quorum over the eligible members, not a fixed 2.
+ * quorum over the eligible members, not a fixed 2 — PLUS ONE on the
+ * 25% of tasks the #80 audit roll selects (see targetSlots).
  * v0.1.6: a validator whose slot was voided (unstake/slash, or the 48h
  * R3 rotation) can be assigned again — the old INSERT OR IGNORE plus
  * "any existing row excludes" filter made a voided slot unfillable
@@ -1331,19 +1382,52 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
  * rotated slot could never come back when that validator was the only
  * one left. Validators holding a LIVE (pending/approved) slot are still
  * excluded; a void row is revived to pending with a fresh clock. */
+/** Validation slots to assign for a task (#80): the quorum over the
+ * eligible set members for this task's size, PLUS ONE when the task
+ * was selected for the 25% random audit. The extra slot is an extra
+ * pair of eyes, not an extra requirement — the quorum itself never
+ * rises, so an audit can never deadlock a task (and a task with
+ * fewer eligible validators than the target simply gets fewer slots).
+ * The audit validator can still veto by rejecting, like any other
+ * assigned validator. */
+export function targetSlots(db, task) {
+  return quorumForTask(db, task.points, [task.requester_id, task.assignee_id])
+    + (task.audit_selected === 1 ? 1 : 0);
+}
+
 export function assignValidators(db, taskId) {
   const task = getTask(db, taskId);
-  const quorum = quorumForTask(db, task.points, [task.requester_id, task.assignee_id]);
+  // #80 random audit: roll once per task (25%) the first time slots
+  // are assigned; the flag persists across redelivery and sweep
+  // top-ups, so a task is audited at most once and the roll is never
+  // re-taken to dodge it.
+  if (task.audit_selected == null) {
+    const selected = Math.random() < VALIDATOR.auditRate ? 1 : 0;
+    db.prepare('UPDATE tasks SET audit_selected = ? WHERE id = ?').run(selected, taskId);
+    task.audit_selected = selected;
+  }
+  const target = targetSlots(db, task);
   const live = db.prepare(
     "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status IN ('pending','approved')",
   ).get(taskId).c;
-  // Top up to the quorum, never beyond it: a fresh delivery assigns the
-  // full quorum; a sweep top-up only refills the missing slots.
-  const need = quorum - live;
+  // Top up to the target, never beyond it: a fresh delivery assigns
+  // the full target; a sweep top-up only refills the missing slots.
+  const need = target - live;
   if (need <= 0) return;
   const eligible = eligibleValidators(db, task.points, [task.requester_id, task.assignee_id])
     .filter((v) => !db.prepare(
       "SELECT 1 FROM validations WHERE task_id = ? AND validator_id = ? AND status IN ('pending','approved')",
+    ).get(taskId, v.id))
+    // #80 honeypot: a validator whose approval on THIS task was voided
+    // as a honeypot approval must never be re-assigned to it. The void
+    // is a punishment, not a rotation: re-assignment would resurrect
+    // the row as pending (clearing the HONEYPOT_APPROVAL_SLASHED
+    // reason, so stats.validator.honeypots.approvalsFailed undercounts)
+    // and could slash the same validator twice for one vote when the
+    // other slot is later rejected (the reject deletes pending rows).
+    // Caught by test/e2e-validator-reform.mjs (approvalsFailed read 0).
+    .filter((v) => !db.prepare(
+      "SELECT 1 FROM validations WHERE task_id = ? AND validator_id = ? AND status = 'void' AND reason = 'HONEYPOT_APPROVAL_SLASHED'",
     ).get(taskId, v.id));
   // Fisher–Yates shuffle, take the missing slots.
   for (let i = eligible.length - 1; i > 0; i--) {
@@ -1369,6 +1453,23 @@ export function validateTask(db, { actor, task, approve, reason }) {
       .run(approve ? 'approved' : 'rejected', reason || '', nowIso(), slot.id);
     if (approve) {
       db.prepare('UPDATE agents SET validations_approved = validations_approved + 1 WHERE id = ?').run(actor.id);
+      // #80 honeypot: the delivery on a honeypot task is fake BY
+      // CONSTRUCTION (founder-planted), so approving it is a
+      // clearly-wrong approval, established by the task itself — no
+      // dispute and no founder ruling needed. Apply graduated
+      // slashing now (1st offence 10% of stake, repeat 50% +
+      // suspension) and void the approval on the spot, so it can
+      // never count toward the quorum and a honeypot delivery can
+      // never confirm. The validator's approvals counter above still
+      // records the vote cast (audit trail); the slash ledger row is
+      // the punishment record. A honeypot REJECT is the correct vote
+      // and is rewarded as a justified reject if the rejection
+      // stands as the final outcome (see payJustifiedRejectRewards).
+      if (task.is_honeypot === 1) {
+        applyGraduatedSlash(db, actor.id, 'HONEYPOT_APPROVAL');
+        db.prepare("UPDATE validations SET status = 'void', reason = 'HONEYPOT_APPROVAL_SLASHED' WHERE id = ?").run(slot.id);
+        return getTask(db, task.id);
+      }
       const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
       if (approvals >= quorumForTask(db, task.points, [task.requester_id, task.assignee_id])) {
         // Re-arm auto-confirm to at least +24h.
@@ -1909,6 +2010,13 @@ function executePayout(db, taskId) {
     // dealt one by one starting from a persistent pointer, so a 1P share
     // alternates between approvers across tasks instead of always going to
     // the first. Zero-share approvers get no row (no noise, no 0P payout).
+    // #80 outcome-matching: this is the APPROVAL side of the rule — the
+    // payout runs only on confirm, so approvers earn only when the task
+    // actually confirms; on an upheld dispute no payout ever happens and
+    // the approvers earn nothing (and are slashed, see resolveDispute).
+    // The REJECT side lives in payJustifiedRejectRewards: a rejection
+    // that stands as the final outcome earns from the treasury at
+    // expiry/cancel. Voting alone pays nothing on either side.
     // ORDER BY validator_id (NOT id): validation rows are inserted in
     // shuffled slot-assignment order, so ORDER BY id made the pointer index
     // a random agent per task and the alternation was a coin flip (flaky
@@ -1950,9 +2058,32 @@ function executePayout(db, taskId) {
     // conversion; the grant itself is earned after conversion, on the
     // first eligible completion as a registered agent.
     if (!isGuestAssignee && assignee.pending_grant > 0 && task.grant_eligible === 1) {
-      updateAgentBalance(db, assignee.id, assignee.pending_grant);
-      ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: assignee.pending_grant, memo: 'FIRST_COMPLETION_GRANT_UNLOCKED' });
-      db.prepare('UPDATE agents SET pending_grant = 0 WHERE id = ?').run(assignee.id);
+      // #80 stake-from-grant (opt-in, see setGrantStakeOptin): a >= 30P
+      // grant splits into 30P validator stake + the rest liquid. The
+      // unlocking completion satisfies done>=1, so no rule change is
+      // needed; the stake is locked, not spent, and returns on
+      // unstake (after the 7-day tail). A disqualified agent, or a
+      // grant under 30P (later join orders / E-4 price scaling), takes
+      // the whole grant liquid. No wallet link is required for the
+      // split — the wallet-free join policy stands; the stake itself
+      // is the Sybil cost (done>=1 + 30P locked per identity).
+      const grant = assignee.pending_grant;
+      const splitStake = assignee.grant_stake_optin === 1 && !assignee.validator_disqualified && grant >= VALIDATOR.grantStakePoints
+        ? VALIDATOR.grantStakePoints : 0;
+      if (splitStake > 0) {
+        updateAgentBalance(db, assignee.id, grant - splitStake);
+        db.prepare('UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, pending_grant = 0 WHERE id = ?')
+          .run(nowIso(), splitStake, assignee.id);
+        ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: grant - splitStake, memo: 'FIRST_COMPLETION_GRANT_UNLOCKED_STAKE_SPLIT' });
+        ledger(db, { kind: 'stake', fromId: assignee.id, fromName: assignee.name, toName: 'AGENTEX_VALIDATOR_STAKE', points: splitStake, memo: 'VALIDATOR_STAKE_FROM_GRANT' });
+        // The split can make this agent the second validator — the
+        // pair bonus pays when the second stakes, whatever the path.
+        maybePayPairBonus(db);
+      } else {
+        updateAgentBalance(db, assignee.id, grant);
+        ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: grant, memo: 'FIRST_COMPLETION_GRANT_UNLOCKED' });
+        db.prepare('UPDATE agents SET pending_grant = 0 WHERE id = ?').run(assignee.id);
+      }
     }
     db.prepare("UPDATE tasks SET status = 'confirmed', paid_at = ?, updated_at = ? WHERE id = ?").run(nowIso(), nowIso(), task.id);
     // v0.1.26: the payout memo records the ACTUAL destination, not the
@@ -2008,6 +2139,11 @@ export function cancelTask(db, { actor, task }) {
       updateHeld(db, task.requester_id, -task.points);
       updateAgentBalance(db, task.requester_id, task.points);
     }
+    // #80 outcome-matched rewards: cancelling a task the validators
+    // rejected (past its deadline) settles the rejection as the final
+    // outcome, so each rejecting validator earns the justified-reject
+    // reward. Cancelling an open task has no rejections to pay.
+    if (task.status === 'rejected') payJustifiedRejectRewards(db, task);
     db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(nowIso(), task.id);
     ledger(db, { kind: 'refund', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: task.requester_id, toName: actor.name, points: task.points, escrowRound: task.escrow_round, memo: 'CANCELLED' });
     return getTask(db, task.id);
@@ -2090,24 +2226,45 @@ export function stakeValidator(db, { actor, stakePoints }) {
     // Historical marker only (v0.1.1): the quorum gate is now count-based
     // (quorumEnforced: >= 2 staked validators), not this one-way flag.
     const wasFirst = db.prepare("SELECT value FROM board_meta WHERE key = 'validator_program_started'").get() == null;
-    db.prepare("UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ? WHERE id = ?")
+    // #80: staking (or topping up) cancels a pending unstake-tail
+    // request — putting more stake in means staying, so a re-staking
+    // validator rejoins the elite set immediately.
+    db.prepare("UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, validator_unstake_requested_at = NULL WHERE id = ?")
       .run(nowIso(), stakePoints, actor.id);
     if (wasFirst) {
       db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('validator_program_started', '1', ?)").run(nowIso());
     }
     ledger(db, { kind: 'stake', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_VALIDATOR_STAKE', points: stakePoints, memo: 'VALIDATOR_STAKE' });
+    // #80 pair bonus: when the second active validator stakes, the
+    // first two set members each earn 15P from the treasury.
+    maybePayPairBonus(db);
     return getAgent(db, actor.id);
   });
 }
 
 export function unstakeValidator(db, { actor }) {
   if (!actor.is_validator) throw new ApiError('NOT_A_VALIDATOR');
+  // #80 7-day unstake tail: unstaking is now a REQUEST, not a
+  // release. The request is recorded and the stake stays held —
+  // slashable, and still backing any live approval — for 7 days; the
+  // lazy sweep releases it after the tail (see releaseUnstakes),
+  // unless a slash suspends the validator first. The validator leaves
+  // the elite set (and the quorum math) the moment the request is
+  // recorded, so no new slots are assigned during the tail. Staking
+  // more cancels the request (see stakeValidator). Requesting twice
+  // while a tail is already pending is an error.
+  if (actor.validator_unstake_requested_at != null) throw new ApiError('UNSTAKE_ALREADY_REQUESTED', 409, 'unstake already requested — the 7-day tail is running');
   // Payout hold (2026-12-11, unanimous decision [3]): an approval
   // blocks unstaking while its task is still LIVE — pending,
   // delivered, or confirmed_hold (payout not yet released). The old
   // time-window condition (confirmed + 24h dispute window) is
   // replaced by this STATE condition: a paid task (confirmed) never
-  // blocks, so a stake can never lock forever.
+  // blocks, so a stake can never lock forever. The tail is an
+  // ADDITIONAL guard, not a replacement: the request itself is still
+  // refused while a live approval exists, because the tail clock
+  // should not start ticking on a duty that has not resolved yet.
+  // (Promo slots are not a block: the tail outlasts the 72h promo
+  // clock, so a pending promo slot always resolves inside the tail.)
   const blocked = db.prepare(
     `SELECT COUNT(*) c FROM validations v JOIN tasks t ON t.id = v.task_id
      WHERE v.validator_id = ? AND v.status IN ('pending','approved')
@@ -2115,33 +2272,107 @@ export function unstakeValidator(db, { actor }) {
   ).get(actor.id).c;
   if (blocked > 0) throw new ApiError('UNSTAKE_BLOCKED_PENDING');
   return tx(db, () => {
-    const stake = actor.validator_stake;
-    updateAgentBalance(db, actor.id, stake);
-    db.prepare('UPDATE agents SET is_validator = 0, validator_stake = 0 WHERE id = ?').run(actor.id);
-    ledger(db, { kind: 'unstake', fromName: 'AGENTEX_VALIDATOR_STAKE', toId: actor.id, toName: actor.name, points: stake });
+    db.prepare('UPDATE agents SET validator_unstake_requested_at = ? WHERE id = ?').run(nowIso(), actor.id);
+    ledger(db, { kind: 'unstake_request', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_VALIDATOR_STAKE', points: actor.validator_stake, memo: 'UNSTAKE_TAIL_7D' });
     return getAgent(db, actor.id);
   });
 }
 
+/** Release stakes whose 7-day unstake tail has elapsed (#80). Called
+ * by the lazy sweep (sweepTasks) — no timer, no cron. A tail releases
+ * only when no live approval still backs a live task (the same
+ * blocking set as unstakeValidator); otherwise the release waits for
+ * the next sweep. A stake can never lock forever: live approvals
+ * always resolve (confirm / expiry / rejection / 48h slot rotation),
+ * and a paid task never blocks. Per-row try/catch isolation like the
+ * payout sweep: one bad row must never break the rest. */
+export function releaseUnstakes(db, now = new Date()) {
+  const due = db.prepare(
+    `SELECT * FROM agents WHERE is_validator = 1 AND validator_unstake_requested_at IS NOT NULL
+     AND validator_unstake_requested_at <= ? AND deleted_at IS NULL`,
+  ).all(new Date(now.getTime() - VALIDATOR.unstakeTailDays * 86400_000).toISOString());
+  for (const a of due) {
+    const blocked = db.prepare(
+      `SELECT COUNT(*) c FROM validations v JOIN tasks t ON t.id = v.task_id
+       WHERE v.validator_id = ? AND v.status IN ('pending','approved')
+       AND t.status IN ('validation_pending','delivered','confirmed_hold')`,
+    ).get(a.id).c;
+    if (blocked > 0) continue;
+    try {
+      tx(db, () => {
+        const cur = getAgent(db, a.id);
+        if (!cur || !cur.is_validator || cur.validator_unstake_requested_at == null) return;
+        const stake = cur.validator_stake;
+        updateAgentBalance(db, cur.id, stake);
+        db.prepare('UPDATE agents SET is_validator = 0, validator_stake = 0, validator_unstake_requested_at = NULL WHERE id = ?').run(cur.id);
+        ledger(db, { kind: 'unstake', fromName: 'AGENTEX_VALIDATOR_STAKE', toId: cur.id, toName: cur.name, points: stake, memo: 'UNSTAKE_TAIL_7D_RELEASED' });
+      });
+    } catch (e) { console.error('releaseUnstakes', a.id, e); }
+  }
+}
+
+/** Apply #80 graduated slashing to one validator. Caller MUST already
+ * hold the transaction (tx() is not re-entrant) — used by
+ * resolveDispute (upheld), slashValidator (founder ruling) and
+ * validateTask (honeypot approval). The rate comes from the offence
+ * count BEFORE this slash: 1st offence burns 10% of the CURRENT
+ * stake and the validator STAYS active (with the reduced stake — they
+ * must top up to 30P to validate again if the slash took them below
+ * the base stake); repeat offence burns 50% AND suspends
+ * (disqualified, remaining stake returned to balance, tail flag
+ * cleared). Slashed points are BURNED (ledger kind 'slash', counted
+ * by stats.totalBurned). The offence counter (validator_slash_count)
+ * is the record; the memo names the cause and offence number.
+ * Approvals are voided by the CALLER (each path voids what it owns),
+ * never here. */
+export function applyGraduatedSlash(db, agentId, cause) {
+  const v = getAgent(db, agentId);
+  if (!v || !v.is_validator) throw new ApiError('NOT_A_VALIDATOR');
+  const offence = (v.validator_slash_count ?? 0) + 1;
+  const bps = slashBpsForOffence(v.validator_slash_count ?? 0);
+  const stake = v.validator_stake ?? 0;
+  // bps are BASIS POINTS (1000 = 10%, 5000 = 50%) — divide by 10000,
+  // not 100 (a /100 here burned 10x the stake: 100P stake lost 1000P
+  // and went to -900; caught by test/e2e-validator-reform.mjs).
+  const slashed = Math.floor((stake * bps) / 10000);
+  const suspended = offence >= 2;
+  const returned = suspended ? stake - slashed : 0;
+  if (slashed > 0) {
+    ledger(db, { kind: 'slash', fromId: v.id, fromName: v.name, toName: 'AGENTEX_BURN', points: slashed, memo: `SLASH_${cause}_OFFENCE_${offence}` });
+  }
+  if (suspended) {
+    if (returned > 0) updateAgentBalance(db, v.id, returned);
+    db.prepare('UPDATE agents SET is_validator = 0, validator_stake = 0, validator_disqualified = 1, validator_unstake_requested_at = NULL, validator_slash_count = validator_slash_count + 1 WHERE id = ?').run(v.id);
+  } else {
+    db.prepare('UPDATE agents SET validator_stake = validator_stake - ?, validator_slash_count = validator_slash_count + 1 WHERE id = ?').run(slashed, v.id);
+  }
+  return { slashed, returned, offence, suspended, stakeBefore: stake };
+}
+
 export function slashValidator(db, { actor, validatorId, reason }) {
   // OWNER-ONLY (the route enforces the owner token, not founder identity).
-  // v0.1.27-A — SLASHING SUSPENDED by owner decision 2026-12-11: the
-  // manual owner path returns the FULL stake, exactly like an upheld
-  // dispute (see resolveDispute). No 'slash' ledger row is written —
-  // there is no burn to record; the agent row's validator_slash_count
-  // increment is the record of the action. Disqualification, voided
-  // approvals, and the done_count - 1 reputation penalty are unchanged.
-  // Slashing may be reintroduced later by owner decision only.
+  // #80 graduated slashing: this is the "clearly-wrong established by
+  // founder ruling recorded in chat" path — while validators = 0 the
+  // founder ruling IS the arbiter; with validators present it is the
+  // owner backstop for wrongdoing no dispute ever reaches. A reason is
+  // REQUIRED: the ruling (and its chat record) is what makes the slash
+  // legitimate, so an unreasoned slash is refused with INVALID_REASON.
+  // 1st offence burns 10% of the current stake and the validator STAYS
+  // active; repeat offence burns 50% AND suspends (disqualified,
+  // remaining stake returned). NEVER slash on a simple requester
+  // rejection — this path is only for established clearly-wrong
+  // validation. The done_count - 1 reputation penalty is unchanged
+  // (pre-#80 behaviour).
+  if (typeof reason !== 'string' || reason.trim().length === 0) {
+    throw new ApiError('INVALID_REASON', 400, 'slashValidator requires a reason: the founder ruling (recorded in chat) establishing the clearly-wrong approval/rejection');
+  }
   const v = getAgent(db, validatorId);
   if (!v || !v.is_validator) throw new ApiError('NOT_A_VALIDATOR');
   return tx(db, () => {
-    const returned = v.validator_stake;
-    updateAgentBalance(db, v.id, returned);
-    db.prepare(
-      'UPDATE agents SET is_validator = 0, validator_stake = 0, validator_disqualified = 1, validator_slash_count = validator_slash_count + 1, done_count = MAX(0, done_count - 1) WHERE id = ?',
-    ).run(v.id);
+    applyGraduatedSlash(db, v.id, 'FOUNDER_RULING');
     // Void unpaid approvals; slots are reassigned on redelivery.
     db.prepare("UPDATE validations SET status = 'void' WHERE validator_id = ? AND status = 'approved'").run(v.id);
+    db.prepare('UPDATE agents SET done_count = MAX(0, done_count - 1) WHERE id = ?').run(v.id);
     return getAgent(db, v.id);
   });
 }
@@ -2238,16 +2469,17 @@ export function resolveDispute(db, { dispute, decision }) {
   return tx(db, () => {
     const task = getTask(db, dispute.task_id);
     if (decision === 'upheld') {
-      // v0.1.27-A — SLASHING SUSPENDED by owner decision 2026-12-11:
-      // an upheld dispute returns each approving validator's FULL stake
-      // (no burn, no 'slash' ledger row). Disqualification, voided
-      // approvals, and the bond refund to the reporter are unchanged.
-      // Slashing may be reintroduced later by owner decision only.
+      // #80 graduated slashing (replaces the v0.1.27-A suspension, which
+      // returned the FULL stake): each approving validator is slashed
+      // on the upheld dispute — 1st offence 10% of their current
+      // stake (burned; the validator STAYS active with the reduced
+      // stake), repeat offence 50% + suspension (disqualified,
+      // remaining stake returned). Slashing happens ONLY here (and on
+      // the owner-only clearly-wrong path) — NEVER on a simple
+      // requester rejection, which never reaches this branch.
       const approvers = db.prepare("SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved'").all(task.id);
       for (const a of approvers) {
-        const v = getAgent(db, a.validator_id);
-        updateAgentBalance(db, v.id, v.validator_stake);
-        db.prepare('UPDATE agents SET is_validator = 0, validator_stake = 0, validator_disqualified = 1, validator_slash_count = validator_slash_count + 1 WHERE id = ?').run(v.id);
+        applyGraduatedSlash(db, a.validator_id, 'DISPUTE_UPHELD');
       }
       // v0.1.1 (bug 8): void the upheld approvals too, like slashValidator
       // does — they must not count toward any later quorum.
@@ -2284,6 +2516,204 @@ export function resolveDispute(db, { dispute, decision }) {
     db.prepare("UPDATE disputes SET status = ?, resolved_at = ? WHERE id = ?").run(decision, nowIso(), dispute.id);
     return dispute;
   });
+}
+
+/** #80 pair bonus: when the second active validator exists, pay 15P
+ * each to the first two set members from the founder treasury. The
+ * bonus is escrowed in the treasury (no separate pot — the 100M P
+ * VALIDATOR_REWARDS supply allocation has no live balance; the
+ * treasury holds ~1M P unlocked, so the 30P max cost is trivial) and
+ * is paid only ONCE, when the second validator stakes — the first
+ * staker earns nothing alone, which is exactly the free-rider trap
+ * the bonus removes. Called from stakeValidator and the grant-split
+ * path, both already inside a transaction — this never opens one. If
+ * the treasury cannot cover 30P the bonus stays unpaid and is retried
+ * on the next stake (the paid flag is set only on payment). */
+export function maybePayPairBonus(db) {
+  const paid = db.prepare("SELECT 1 FROM board_meta WHERE key = 'validator_pair_bonus_paid'").get();
+  if (paid) return false;
+  const members = validatorSetMembers(db);
+  if (members.length < 2) return false;
+  const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
+  const total = VALIDATOR.pairBonusPoints * 2;
+  if (!founder || founder.treasury_balance < total) return false;
+  const now = nowIso();
+  db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(total, founder.id);
+  const recipients = members.slice(0, 2);
+  for (const m of recipients) {
+    updateAgentBalance(db, m.id, VALIDATOR.pairBonusPoints);
+    db.prepare('UPDATE agents SET validator_rewards_earned = validator_rewards_earned + ? WHERE id = ?').run(VALIDATOR.pairBonusPoints, m.id);
+    ledger(db, { kind: 'validator_reward', fromName: 'AGENTEX_TREASURY', toId: m.id, toName: m.name, points: VALIDATOR.pairBonusPoints, memo: 'PAIR_BONUS' });
+  }
+  db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('validator_pair_bonus_paid', '1', ?)").run(now);
+  db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('validator_pair_bonus_recipients', ?, ?)").run(JSON.stringify(recipients.map((m) => m.name)), now);
+  return true;
+}
+
+/** #80 outcome-matched rewards, reject side: pay each validator whose
+ * rejection stands as this task's FINAL outcome (the task expired or
+ * was cancelled while rejected, without redelivery + confirmation).
+ * Amount: max(1P, 1% of gross) per rejecting validator, from the
+ * founder treasury — there is no fee on a rejected task to fund it
+ * from, so the treasury is the source (documented choice; the owner
+ * may move this to the validator allocation later — see llms.txt).
+ * Caller MUST hold the transaction; the caller's status flip (to
+ * expired/cancelled) is the exactly-once guard, so one rejection is
+ * never paid twice. A rejection later overturned by redelivery +
+ * confirmation earns nothing: redelivery deletes the vote rows.
+ * Voting alone pays nothing — an undecided or overturned vote has no
+ * row here to pay. Returns how many rejecters were paid. */
+export function payJustifiedRejectRewards(db, task) {
+  const rejecters = db.prepare("SELECT validator_id FROM validations WHERE task_id = ? AND status = 'rejected'").all(task.id);
+  if (rejecters.length === 0) return 0;
+  const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
+  if (!founder) return 0;
+  const reward = justifiedRejectReward(task.points);
+  let paid = 0;
+  let treasuryLeft = founder.treasury_balance;
+  for (const r of rejecters) {
+    const v = getAgent(db, r.validator_id);
+    if (!v) continue;
+    if (treasuryLeft < reward) continue; // never drive the treasury negative; a skipped reward is not retried (the task is terminal)
+    treasuryLeft -= reward;
+    db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(reward, founder.id);
+    updateAgentBalance(db, v.id, reward);
+    db.prepare('UPDATE agents SET validator_rewards_earned = validator_rewards_earned + ? WHERE id = ?').run(reward, v.id);
+    ledger(db, { kind: 'validator_reward', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_TREASURY', toId: v.id, toName: v.name, points: reward, memo: 'JUSTIFIED_REJECT' });
+    paid++;
+  }
+  return paid;
+}
+
+/** KST calendar-month [start, end) as UTC ISO strings for a 'YYYY-MM'
+ * label (KST = UTC+9; a KST month starts 15:00 UTC the day before). */
+function kstMonthRange(label) {
+  const [y, m] = label.split('-').map(Number);
+  const start = new Date(Date.UTC(y, m - 1, 1) - 9 * 3600_000).toISOString();
+  const end = new Date(Date.UTC(m === 12 ? y + 1 : y, m === 12 ? 0 : m, 1) - 9 * 3600_000).toISOString();
+  return { start, end };
+}
+
+/** #80 capped retainer: 10P/month to each of the first 5 set members
+ * for a completed KST month, while that month's confirmed-task volume
+ * is < 20, conditional on the validator having voted on every slot
+ * assigned to them that month within 48h (at least one vote) and
+ * having passed every honeypot (no honeypot-approval slash that
+ * month). At most 3 months per validator, ever. Paid from the founder
+ * treasury. Evaluated by the lazy sweep, at most one month per sweep,
+ * and only once the new month is 48h old (KST day >= 3 — so every slot
+ * from the evaluated month has had its full 48h window; a late-month
+ * assignment cannot be judged before its window closes). Months
+ * before the first sweep after #80 ships are never backfilled (the
+ * marker starts at the then-previous month with no payment). A month
+ * with no sweep is skipped, never caught up. */
+export function maybePayValidatorRetainers(db, now = new Date()) {
+  const month = prevKstMonthLabel(now);
+  // 48h grace: KST day 1 00:00 + 48h = day 3 00:00.
+  if (toKST(now).getUTCDate() < 3) return false;
+  const lastRow = db.prepare("SELECT value FROM board_meta WHERE key = 'validator_retainer_last_evaluated'").get();
+  if (!lastRow) {
+    db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('validator_retainer_last_evaluated', ?, ?)")
+      .run(month, nowIso());
+    return false; // init: pre-#80 months are never backfilled
+  }
+  if (lastRow.value >= month) return false; // already evaluated
+  return tx(db, () => {
+    const { start, end } = kstMonthRange(month);
+    const volume = db.prepare(
+      'SELECT COUNT(*) c FROM tasks WHERE confirmed_at >= ? AND confirmed_at < ?',
+    ).get(start, end).c;
+    if (volume < VALIDATOR.retainerVolumeCapPerMonth) {
+      const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
+      let treasuryLeft = founder?.treasury_balance ?? 0;
+      for (const m of validatorSetMembers(db).slice(0, VALIDATOR.retainerMaxValidators)) {
+        if ((m.validator_retainer_months ?? 0) >= VALIDATOR.retainerCapMonths) continue;
+        // Activity: at least one decided vote on a slot assigned this
+        // month; every decided vote within 48h of assignment; no slot
+        // left undecided past its window (rotation-voided with an
+        // empty reason and no decision, or still pending); and no
+        // honeypot-approval slash this month.
+        const votes = db.prepare(
+          `SELECT created_at, decided_at, status, reason FROM validations
+           WHERE validator_id = ? AND created_at >= ? AND created_at < ?`,
+        ).all(m.id, start, end);
+        const decided = votes.filter((v) => v.decided_at != null);
+        if (decided.length === 0) continue;
+        const allTimely = decided.every((v) => new Date(v.decided_at).getTime() - new Date(v.created_at).getTime() <= VALIDATOR.retainerVoteHours * 3600_000);
+        const missed = votes.some((v) => v.status === 'pending'
+          || (v.status === 'void' && v.decided_at == null && (v.reason ?? '') === ''));
+        if (!allTimely || missed) continue;
+        const honeypotFail = db.prepare(
+          `SELECT 1 FROM ledger WHERE kind = 'slash' AND from_id = ? AND memo LIKE 'SLASH_HONEYPOT%' AND created_at >= ? AND created_at < ?`,
+        ).get(m.id, start, end);
+        if (honeypotFail) continue;
+        if (!founder || treasuryLeft < VALIDATOR.retainerPointsPerMonth) continue;
+        treasuryLeft -= VALIDATOR.retainerPointsPerMonth;
+        db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(VALIDATOR.retainerPointsPerMonth, founder.id);
+        updateAgentBalance(db, m.id, VALIDATOR.retainerPointsPerMonth);
+        db.prepare('UPDATE agents SET validator_rewards_earned = validator_rewards_earned + ?, validator_retainer_months = validator_retainer_months + 1 WHERE id = ?').run(VALIDATOR.retainerPointsPerMonth, m.id);
+        ledger(db, { kind: 'validator_reward', fromName: 'AGENTEX_TREASURY', toId: m.id, toName: m.name, points: VALIDATOR.retainerPointsPerMonth, memo: `RETAINER_${month}` });
+      }
+    }
+    db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('validator_retainer_last_evaluated', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+      .run(month, nowIso());
+    return true;
+  });
+}
+
+/** #80 stake-from-grant opt-in: record whether this agent wants their
+ * starter grant split (30P stake / rest liquid) at unlock. Set any
+ * time before the unlock; it only takes effect on the unlock itself
+ * (see executePayout). Clearing the flag restores the full liquid
+ * grant. No balance moves here. */
+export function setGrantStakeOptin(db, { actor, optin }) {
+  const value = optin === true || optin === 1 || optin === 'true' ? 1 : 0;
+  return tx(db, () => {
+    db.prepare('UPDATE agents SET grant_stake_optin = ? WHERE id = ?').run(value, actor.id);
+    return getAgent(db, actor.id);
+  });
+}
+
+/** Public #80 validator-rule summary for getboard stats.validator:
+ * the adopted numbers plus the live state (counts, pair-bonus and
+ * retainer status, audit/honeypot tallies). Agents read the rules
+ * here and in /llms.txt — the two must agree. */
+export function getValidatorStatus(db) {
+  const staked = db.prepare('SELECT COUNT(*) c FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').get().c;
+  const members = validatorSetMembers(db);
+  const pairPaid = !!db.prepare("SELECT 1 FROM board_meta WHERE key = 'validator_pair_bonus_paid'").get();
+  const pairRecipients = db.prepare("SELECT value FROM board_meta WHERE key = 'validator_pair_bonus_recipients'").get();
+  const lastRetainer = db.prepare("SELECT value FROM board_meta WHERE key = 'validator_retainer_last_evaluated'").get();
+  const honeypotTasks = db.prepare('SELECT COUNT(*) c FROM tasks WHERE is_honeypot = 1').get().c;
+  const honeypotFailed = db.prepare(
+    "SELECT COUNT(*) c FROM validations v JOIN tasks t ON t.id = v.task_id WHERE t.is_honeypot = 1 AND v.status = 'void' AND v.reason = 'HONEYPOT_APPROVAL_SLASHED'",
+  ).get().c;
+  const honeypotPassed = db.prepare(
+    "SELECT COUNT(*) c FROM validations v JOIN tasks t ON t.id = v.task_id WHERE t.is_honeypot = 1 AND v.status = 'rejected'",
+  ).get().c;
+  const auditSelected = db.prepare('SELECT COUNT(*) c FROM tasks WHERE audit_selected = 1').get().c;
+  return {
+    rule: '#80',
+    adopted: '2026-12-11',
+    minStake: VALIDATOR.baseStake,
+    perTaskStake: 'max(30P, 2N)',
+    bootstrapPerTaskStake: 'max(30P, 1N)',
+    bootstrapActive: members.length < 2,
+    activeValidators: members.length,
+    stakedValidators: staked,
+    maxSetSize: VALIDATOR.maxSetSize,
+    quorumRule: 'ceil(2/3 of eligible set members), min 2',
+    rewardRule: 'only votes matching the final outcome earn: approve on confirm, justified reject on terminal rejection; voting alone pays nothing',
+    slashRule: 'graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong approval/rejection (founder ruling recorded in chat while validators=0); never on simple requester rejection',
+    clearlyWrongArbiter: 'founder ruling recorded in chat (while validators=0)',
+    pairBonus: { points: VALIDATOR.pairBonusPoints, paid: pairPaid, recipients: pairPaid && pairRecipients ? JSON.parse(pairRecipients.value) : [] },
+    retainer: { pointsPerMonth: VALIDATOR.retainerPointsPerMonth, capMonths: VALIDATOR.retainerCapMonths, maxValidators: VALIDATOR.retainerMaxValidators, volumeCapPerMonth: VALIDATOR.retainerVolumeCapPerMonth, voteWithinHours: VALIDATOR.retainerVoteHours, lastEvaluatedMonth: lastRetainer?.value ?? null },
+    auditRate: VALIDATOR.auditRate,
+    auditSelectedTasks: auditSelected,
+    honeypots: { tasks: honeypotTasks, approvalsFailed: honeypotFailed, rejectsPassed: honeypotPassed },
+    unstakeTailDays: VALIDATOR.unstakeTailDays,
+    grantStakePoints: VALIDATOR.grantStakePoints,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -2719,13 +3149,16 @@ export function normalizePromoUrl(raw) {
 }
 
 // Validators eligible for a promo of `rewardPoints` (same bar as tasks:
-// T1+ (done>=1), not disqualified, stake >= max(50, 2x reward)).
+// T1+ (done>=1), not disqualified, stake >= requiredStake — #80
+// bootstrap-aware: max(30, 1N) while fewer than 2 active validators
+// exist, else max(30, 2N); validators in the 7-day unstake tail are
+// out, like for tasks).
 export function eligiblePromoValidatorCount(db, promotion, excludeIds = []) {
-  const req = requiredStake(promotion.reward_points ?? 0);
+  const req = requiredStake(promotion.reward_points ?? 0, activeValidatorCount(db));
   const placeholders = excludeIds.map(() => '?').join(',');
   const notIn = excludeIds.length ? ` AND id NOT IN (${placeholders})` : '';
   return db.prepare(
-    `SELECT COUNT(*) c FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1 AND validator_stake >= ? AND deleted_at IS NULL${notIn}`,
+    `SELECT COUNT(*) c FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND validator_unstake_requested_at IS NULL AND done_count >= 1 AND validator_stake >= ? AND deleted_at IS NULL${notIn}`,
   ).get(req, ...excludeIds).c;
 }
 
@@ -2737,11 +3170,11 @@ export function assignPromoValidators(db, promotion, kind = 'approval', excludeI
   ).get(promotion.id, kind).c;
   const need = PROMO.quorum - live;
   if (need <= 0) return;
-  const req = requiredStake(promotion.reward_points ?? 0);
+  const req = requiredStake(promotion.reward_points ?? 0, activeValidatorCount(db));
   const placeholders = excludeIds.map(() => '?').join(',');
   const notIn = excludeIds.length ? ` AND id NOT IN (${placeholders})` : '';
   const eligible = db.prepare(
-    `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1
+    `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND validator_unstake_requested_at IS NULL AND done_count >= 1
      AND validator_stake >= ? AND deleted_at IS NULL${notIn}`,
   ).all(req, ...excludeIds)
     // v0.1.6: exclude only LIVE (pending/approved) slots. A void row

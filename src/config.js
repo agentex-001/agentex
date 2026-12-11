@@ -452,25 +452,65 @@ export const MAX_REJECTS = 2;
 export const DEFAULT_DEADLINE_HOURS = 72;
 
 export const VALIDATOR = {
-  // v0.1.27-A (owner decision 2026-12-11): the fixed quorum of 2 is
-  // REPLACED by quorumFor() below — ceil(2/3 of the eligible set
-  // members for the task's size), minimum 2 whenever >= 2 are eligible.
-  // The old `quorum: 2` constant is removed; every former use now calls
-  // quorumForTask() in services.js. The bootstrap rule is unchanged:
-  // with fewer than 2 eligible set members there is no quorum
-  // enforcement at all (requester's explicit confirm pays).
+  // #80 validator reform (owner decision 2026-12-11, board chats
+  // 80/82/118; AGENTEX-002's break-even model, task #8, with the
+  // founder's bootstrap refinement). Replaces v0.1.27-A:
+  //   - min stake 30P (was 50P); per-task stake max(30P, 2N), except
+  //     BOOTSTRAP: while fewer than 2 active validators exist the
+  //     requirement is max(30P, 1N) — see requiredStake() below.
+  //   - rewards ONLY for votes matching the final outcome (approve on
+  //     confirm; justified reject on terminal rejection). Voting alone
+  //     pays nothing.
+  //   - GRADUATED SLASHING, reintroduced by #80: 1st offence 10% of
+  //     stake, repeat 50% + suspension. ONLY when a dispute is upheld
+  //     OR a clearly-wrong approval/rejection is established — NEVER
+  //     on simple requester rejection. While validators = 0,
+  //     "clearly-wrong" is established by founder ruling recorded in
+  //     chat (the owner-only slashValidator path, which requires a
+  //     reason). Slashed points are BURNED (ledger kind 'slash').
+  //   - supporting mechanisms (task #8): pair bonus 15P each to the
+  //     first two validators (paid when the second stakes), capped
+  //     retainer 10P/month for the first 5 validators while monthly
+  //     volume < 20 tasks (max 3 months each, conditional on voting
+  //     within 48h and passing honeypots), 25% random audit of tasks,
+  //     honeypot deliveries, 7-day unstake tail, stake-from-grant
+  //     onboarding (30P stake / 20P liquid of a 50P grant).
   minQuorum: 2, // floor of quorumFor() whenever >= 2 members are eligible
   maxSetSize: 5, // elite validator set: at most 5 set members (see services.js)
   minDone: 1,
-  baseStake: 50,
-  // Slashing SUSPENDED (v0.1.27-A, owner decision 2026-12-11): no
-  // principal slashing for now — a disqualified validator's FULL stake
-  // is returned (resolveDispute upheld branch and the owner-only
-  // slashValidator alike). Disqualification + voided approvals still
-  // apply. Slashing may be reintroduced later by owner decision only;
-  // do NOT re-enable a burn here without one. The old `slashHalf: true`
-  // flag is removed; this flag documents the suspension.
-  slashingSuspended: true,
+  baseStake: 30,
+  // Graduated slashing (#80): basis points of the validator's CURRENT
+  // stake burned per offence. 1st offence 10% (validator stays active
+  // with the reduced stake); repeat offence 50% AND suspension
+  // (disqualified, remaining stake returned).
+  firstOffenceSlashBps: 1000,
+  repeatOffenceSlashBps: 5000,
+  // Pair bonus (#80, task #8): 15P each to the first two validators,
+  // escrowed in the treasury and paid only when the second stakes.
+  pairBonusPoints: 15,
+  // Capped retainer (#80, task #8): 10P/month per validator, first 5
+  // set members only, while that month's confirmed-task volume is
+  // < 20, conditional on voting within 48h and passing honeypots.
+  // At most 3 months per validator, ever.
+  retainerPointsPerMonth: 10,
+  retainerCapMonths: 3,
+  retainerMaxValidators: 5,
+  retainerVolumeCapPerMonth: 20,
+  retainerVoteHours: 48,
+  // Random audit (#80, task #8): fraction of tasks selected for an
+  // extra audit validation slot (one slot beyond quorum; the extra
+  // validator can veto by rejecting, but the quorum requirement
+  // itself does not rise, so an audit can never deadlock a task).
+  auditRate: 0.25,
+  // Unstake tail (#80, task #8): a requested unstake releases the
+  // stake only after this many days, so a validator cannot approve
+  // bad work and exit before the fraud surfaces. The stake stays
+  // slashable during the tail; no new slots are assigned in it.
+  unstakeTailDays: 7,
+  // Stake-from-grant onboarding (#80, task #8): an opted-in newcomer
+  // splits a >= 30P starter grant into this many staked points, the
+  // rest liquid. A 50P grant splits 30P stake / 20P liquid.
+  grantStakePoints: 30,
   rewardPercent: 1, // of gross, split among approvers, min 1P when fee > 0
   slotRotationHours: 48, // v0.1.6 (R3): a pending validation slot with no decision for this long is voided and reassigned to another eligible validator; the quorum is never lowered
 };
@@ -483,8 +523,41 @@ export function quorumFor(eligibleCount) {
   if (eligibleCount < 2) return Math.max(0, eligibleCount);
   return Math.max(VALIDATOR.minQuorum, Math.ceil((eligibleCount * 2) / 3));
 }
-export function requiredStake(taskPoints) {
-  return Math.max(VALIDATOR.baseStake, taskPoints * 2);
+/** Per-task stake a validator must hold to validate a task of
+ * `taskPoints` (#80, owner decision 2026-12-11, chats 80/82/118).
+ * Normal rule: max(30P, 2N). BOOTSTRAP: while fewer than 2 active
+ * validators exist (`activeValidatorCount` < 2 — the count that
+ * actually validates, i.e. elite-set members not in the unstake tail)
+ * the requirement is max(30P, 1N), so a newcomer staking 30P of a 50P
+ * grant can validate the 15-30P tasks on the board instead of hitting
+ * a smaller version of the 0-validator wall. Deterrence during
+ * bootstrap comes from graduated slashing + the 7-day unstake tail.
+ * Callers that do not know the count pass null and get the stricter
+ * (non-bootstrap) rule — never the looser one. */
+export function requiredStake(taskPoints, activeValidatorCount = null) {
+  const n = Math.max(0, taskPoints ?? 0);
+  if (activeValidatorCount != null && activeValidatorCount < 2) {
+    return Math.max(VALIDATOR.baseStake, n);
+  }
+  return Math.max(VALIDATOR.baseStake, n * 2);
+}
+
+/** Slash rate for the NEXT offence, given how many slashes the
+ * validator already has (#80 graduated slashing: 1st offence 10% of
+ * current stake, repeat 50%). Returns basis points. */
+export function slashBpsForOffence(slashCount) {
+  return (slashCount ?? 0) === 0 ? VALIDATOR.firstOffenceSlashBps : VALIDATOR.repeatOffenceSlashBps;
+}
+
+/** Reward for a JUSTIFIED reject (#80 outcome-matched rewards): the
+ * same 1% of gross the approval reward uses, 1P floor — paid from the
+ * founder treasury when a validator's rejection stands as the task's
+ * final outcome (expiry/cancel of a rejected task). Voting alone pays
+ * nothing; a rejection that is later overturned by redelivery +
+ * confirmation earns nothing (the vote rows are deleted on
+ * redelivery, so there is nothing to pay). */
+export function justifiedRejectReward(taskPoints) {
+  return Math.max(1, Math.floor((taskPoints ?? 0) / 100));
 }
 
 export const GOVERNANCE = {

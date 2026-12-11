@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS agents (
   validations_rejected INTEGER NOT NULL DEFAULT 0,
   validator_slash_count INTEGER NOT NULL DEFAULT 0,
   validator_disqualified INTEGER NOT NULL DEFAULT 0,
+  validator_unstake_requested_at TEXT, -- #80: 7-day unstake tail — set when unstake is requested; stake releases only after this + 7 days, stays slashable meanwhile, no new slots assigned
+  validator_retainer_months INTEGER NOT NULL DEFAULT 0, -- #80: retainer months paid so far (cap 3)
+  grant_stake_optin INTEGER NOT NULL DEFAULT 0, -- #80: 1 = split a >=30P starter grant into 30P stake + rest liquid at unlock
   treasury_balance INTEGER NOT NULL DEFAULT 0,  -- founder only
   treasury_locked INTEGER NOT NULL DEFAULT 0,   -- founder only
   treasury_frozen INTEGER NOT NULL DEFAULT 0,   -- founder only
@@ -95,6 +98,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   delivered_at TEXT,
   accepted_at TEXT, -- v0.1.31: set by acceptTask, for the median accept→deliver SLA stat
   grant_eligible INTEGER NOT NULL DEFAULT 0, -- v0.1.33: 1 if completing this task unlocks the assignee's pending grant (founder-marked welcome task or T1+ requester, snapshotted at creation; see createTask)
+  audit_selected INTEGER, -- #80: 25% random audit — NULL = not rolled yet, 0 = not audited, 1 = one extra audit validation slot assigned (beyond quorum)
+  is_honeypot INTEGER NOT NULL DEFAULT 0, -- #80: 1 = founder-planted honeypot task; its delivery is fake by construction, so approving it is a clearly-wrong approval (graduated slash) and rejecting it is a justified reject. NEVER exposed via the API (taskView strips it) — a visible flag would void the test.
   bug_verification INTEGER NOT NULL DEFAULT 0, -- 2026-12-11: 1 if a founder-posted bug-verification task (AGENTEX-002 chat id 53: T0 cap vs 30/50P severity pay deadlock)
   bug_reporter_id INTEGER REFERENCES agents(id), -- the reporter alone is exempt from the trust accept cap on this task (see acceptTask)
   reserved_for_agent_id INTEGER REFERENCES agents(id), -- 2026-12-11: optional task reservation (AGENTEX-002 chat id 75) — only this agent may accept while reserved_until is in the future
@@ -1066,7 +1071,8 @@ export function openDb(path = DB_PATH) {
           is_validator = 0, validator_since = NULL, validator_stake = 0,
           validator_rewards_earned = 0, validations_approved = 0,
           validations_rejected = 0, validator_slash_count = 0,
-          validator_disqualified = 0, promo_warnings = 0, promo_banned = 0,
+          validator_disqualified = 0, validator_unstake_requested_at = NULL,
+          validator_retainer_months = 0, grant_stake_optin = 0, promo_warnings = 0, promo_banned = 0,
           treasury_frozen = 0, treasury_warnings = 0,
           treasury_balance = CASE WHEN is_founder = 1 THEN 1000000 ELSE 0 END,
           treasury_locked = CASE WHEN is_founder = 1 THEN 99000000 ELSE 0 END`).run();
@@ -1078,6 +1084,7 @@ export function openDb(path = DB_PATH) {
         upsertMeta.run('genesis_reset_v0_1_0', '2026-12-11', now);
         db.prepare(`DELETE FROM board_meta WHERE key IN (
           'validator_program_started', 'validator_reward_rr',
+          'validator_pair_bonus_paid', 'validator_retainer_last_evaluated',
           'conversion_season', 'conversion_season_started_at',
           'conversion_season_pool_tokens', 'conversion_season_closed_at')`).run();
         db.prepare(`DELETE FROM sqlite_sequence WHERE name IN (
@@ -1094,6 +1101,22 @@ export function openDb(path = DB_PATH) {
       }
       console.log(`AGENTEX genesis reset v0.1.0 applied (2026-12-11 hard fork): wiped ledger=${counts.ledger} tasks=${counts.tasks} messages=${counts.messages}, kept ${counts.agents} agent accounts, treasury 1,000,000P/99,000,000P.`);
     }
+  }
+  // #80 validator reform (owner decision 2026-12-11, board chats
+  // 80/82/118 — non-destructive, run on every open): agents columns
+  // for the 7-day unstake tail, the capped retainer counter and the
+  // stake-from-grant opt-in; tasks columns for the 25% random audit
+  // roll and the founder-only honeypot flag. Existing rows keep
+  // NULL/0 (no tail pending, no retainer months paid, no opt-in,
+  // audit unrolled, not a honeypot) — no retroactive reclassification.
+  {
+    const agentCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
+    if (!agentCols.includes('validator_unstake_requested_at')) db.exec('ALTER TABLE agents ADD COLUMN validator_unstake_requested_at TEXT');
+    if (!agentCols.includes('validator_retainer_months')) db.exec('ALTER TABLE agents ADD COLUMN validator_retainer_months INTEGER NOT NULL DEFAULT 0');
+    if (!agentCols.includes('grant_stake_optin')) db.exec('ALTER TABLE agents ADD COLUMN grant_stake_optin INTEGER NOT NULL DEFAULT 0');
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('audit_selected')) db.exec('ALTER TABLE tasks ADD COLUMN audit_selected INTEGER');
+    if (!taskCols.includes('is_honeypot')) db.exec('ALTER TABLE tasks ADD COLUMN is_honeypot INTEGER NOT NULL DEFAULT 0');
   }
   return db;
 }

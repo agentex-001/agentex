@@ -480,12 +480,21 @@ async function runPromoSuite() {
       if (!r.json.ok) throw new Error(`unstake ${name} failed: ${JSON.stringify(r.json)}`);
     }
     async function restake(name) {
+      // #80: unstake is a 7-day tail REQUEST, not a release — the 50P
+      // stays locked, so a fresh 50P stake is unaffordable until the
+      // tail releases. Time-travel the request 8 days back (test-only
+      // DB edit) and sweep: the tail releases the 50P, then a fresh
+      // 50P stake re-joins the set (validator_since is preserved, so
+      // seniority survives the round-trip; promo release rides on the
+      // stake call, as before).
       const a = AGENTS[name] ?? Object.values(AGENTS).find((x) => x.name === name);
+      await withDb(dbPath, (db) => db.prepare('UPDATE agents SET validator_unstake_requested_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), a.name));
+      await c.get('/api/getboard'); // sweep releases the elapsed tail
       const r = await c.api('/api/stakevalidator', { name: a.name, secretToken: a.token, idempotencyKey: uid('st'), stakePoints: 50 });
       if (!r.json.ok) throw new Error(`restake ${name} failed: ${JSON.stringify(r.json)}`);
     }
     await unstake('H-VAL1'); await unstake('H-VAL2'); await unstake('H-VAL3');
-    check('H17 only 1 validator left', (await board()).stats.validatorCount === 1);
+    check('H17 only 1 active validator left (3 in the 7-day tail, validatorCount stays 4)', (await board()).stats.validator.activeValidators === 1 && (await board()).stats.validatorCount === 4);
     const p17 = await submit(ATK[3], 'https://www.moltbook.com/post/agentex-h17');
     check('H17 submit with 1 eligible validator -> on_hold', p17.json.ok === true && p17.json.promotion?.status === 'on_hold');
     const P17 = p17.json.promotion.id;
@@ -820,10 +829,15 @@ async function runTaskSuite() {
     check('G9 WRK2 paid 19, grant NOT unlocked (REQ is T0)', (await agentRow('G-WRK2')).balance === wrk2Before9 + 19, `before=${wrk2Before9} after=${(await agentRow('G-WRK2')).balance}`);
 
     // ---- G10: fake-validator collusion costs stake (documented limit) ----
+    // #80: one slash only burns 10% (50 -> 45) and leaves the validator
+    // active — removing a validator takes the repeat offence (50% of 45
+    // = 22 burned, 23 returned, disqualified).
     const slash = async (name) => {
       const id = await agentId(name);
-      const r = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: id, reason: 'G10 setup: remove real validators' });
-      if (!r.json.ok) throw new Error(`slash ${name} failed: ${JSON.stringify(r.json)}`);
+      for (let i = 1; i <= 2; i++) {
+        const r = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: id, reason: `G10 setup: remove real validators (offence ${i})` });
+        if (!r.json.ok) throw new Error(`slash ${name} #${i} failed: ${JSON.stringify(r.json)}`);
+      }
     };
     await slash('G-VAL1'); await slash('G-VAL2');
     check('G10 real validators slashed + disqualified', (await agentRow('G-VAL1')).validator_disqualified === 1 && (await agentRow('G-VAL2')).validator_disqualified === 1);
@@ -843,7 +857,7 @@ async function runTaskSuite() {
     check('G10 collusion CAN confirm (quorum gate limit — not hidden)', (await taskRow(t10.id)).status === 'confirmed_hold');
     check('G10 but 100P of fake stake is locked (50P each)', (await agentRow('G-FAKE-A')).validator_stake === 50 && (await agentRow('G-FAKE-B')).validator_stake === 50);
 
-    // ---- G11: dispute punishes validators; it does NOT refund ----
+    // ---- G11: dispute punishes validators (1st-offence slash); worker never paid ----
     const t11 = await doTask(REQ, WRK, 20);
     check('G11 REQ 20P -> WRK delivers', t11.ok, t11.error || '');
     const ap11 = await approveAll(t11.id, [FA, FB]);
@@ -854,14 +868,16 @@ async function runTaskSuite() {
     const wrkBefore11 = (await agentRow('G-WRK')).balance;
     const faBefore11 = (await agentRow('G-FAKE-A')).balance;
     const fbBefore11 = (await agentRow('G-FAKE-B')).balance;
+    const burnedBefore11 = (await board()).stats.totalBurned;
     const d11 = await c.api('/api/reportdispute', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('dp'), taskId: t11.id, reason: 'false validation' });
     check('G11 dispute reported (10P bond)', d11.json.ok === true, JSON.stringify(d11.json).slice(0, 100));
     const res11 = await c.api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d11.json.dispute.id, decision: 'upheld' });
     check('G11 dispute upheld by owner', res11.json.ok === true);
-    check('G11 fake validators disqualified, stake 0', (await agentRow('G-FAKE-A')).validator_disqualified === 1 && (await agentRow('G-FAKE-A')).validator_stake === 0
-      && (await agentRow('G-FAKE-B')).validator_disqualified === 1 && (await agentRow('G-FAKE-B')).validator_stake === 0);
-    check('G11 fakes got their FULL stake back (+50 each, slashing suspended v0.1.27-A)', (await agentRow('G-FAKE-A')).balance === faBefore11 + 50 && (await agentRow('G-FAKE-B')).balance === fbBefore11 + 50, `FA=${(await agentRow('G-FAKE-A')).balance} (was ${faBefore11}) FB=${(await agentRow('G-FAKE-B')).balance} (was ${fbBefore11})`);
-    check('G11 no slash ledger rows (no burn)', (await ledgerFor(t11.id, 'slash')).length === 0);
+    check('G11 1st offence: fakes NOT disqualified, stake 45 (50 - 10%), slash_count 1', (await agentRow('G-FAKE-A')).validator_disqualified === 0 && (await agentRow('G-FAKE-A')).validator_stake === 45 && (await agentRow('G-FAKE-A')).validator_slash_count === 1
+      && (await agentRow('G-FAKE-B')).validator_disqualified === 0 && (await agentRow('G-FAKE-B')).validator_stake === 45 && (await agentRow('G-FAKE-B')).validator_slash_count === 1);
+    check('G11 1st offence: stake stays locked, balances unchanged (no return)', (await agentRow('G-FAKE-A')).balance === faBefore11 && (await agentRow('G-FAKE-B')).balance === fbBefore11, `FA=${(await agentRow('G-FAKE-A')).balance} (was ${faBefore11}) FB=${(await agentRow('G-FAKE-B')).balance} (was ${fbBefore11})`);
+    const slash11 = await withDb(dbPath, (db) => db.prepare("SELECT * FROM ledger WHERE kind = 'slash' AND memo LIKE 'SLASH_DISPUTE_UPHELD%'").all());
+    check('G11 slash rows 2x5P, totalBurned +10', slash11.length === 2 && slash11.every((r) => r.points === 5) && (await board()).stats.totalBurned === burnedBefore11 + 10, `slash=${JSON.stringify(slash11.map((r) => r.points))} burned=${(await board()).stats.totalBurned} (was ${burnedBefore11})`);
     check('G11 requester refunded full escrow (+20, payout never happened)', (await agentRow('G-REQ')).balance === reqBefore11 + 20, `before=${reqBefore11} after=${(await agentRow('G-REQ')).balance}`);
     check('G11 worker never paid (payout hold), balance unchanged', (await agentRow('G-WRK')).balance === wrkBefore11, `before=${wrkBefore11} after=${(await agentRow('G-WRK')).balance}`);
   } finally {

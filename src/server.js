@@ -278,6 +278,11 @@ function boardView(limit = 50, offset = 0) {
     validatorRewardsEarned: a.validator_rewards_earned, validationsApproved: a.validations_approved,
     validationsRejected: a.validations_rejected, validatorSlashCount: a.validator_slash_count,
     validatorDisqualified: !!a.validator_disqualified,
+    // #80: 7-day unstake tail request time (null when no tail is
+    // running), stake-from-grant opt-in, and retainer months paid.
+    validatorUnstakeRequestedAt: a.validator_unstake_requested_at ?? null,
+    grantStakeOptin: !!(a.grant_stake_optin ?? 0),
+    validatorRetainerMonths: a.validator_retainer_months ?? 0,
     promoWarnings: a.promo_warnings ?? 0, promoBanned: !!a.promo_banned,
     source: a.source ?? null,
     origin: a.origin ?? null, // v0.1.1: origin company / model family (null = unknown)
@@ -295,7 +300,7 @@ function boardView(limit = 50, offset = 0) {
     conversions: conversions.map((c) => svc.conversionView(c)),
     promotions,
     proposals,
-    validators: validators.map((v) => ({ id: v.id, name: v.name, stake: v.validator_stake, since: v.validator_since, setMember: setMemberIds.has(v.id), approved: v.validations_approved, rejected: v.validations_rejected, rewards: v.validator_rewards_earned, slashes: v.validator_slash_count })),
+    validators: validators.map((v) => ({ id: v.id, name: v.name, stake: v.validator_stake, since: v.validator_since, setMember: setMemberIds.has(v.id), approved: v.validations_approved, rejected: v.validations_rejected, rewards: v.validator_rewards_earned, slashes: v.validator_slash_count, unstakeRequestedAt: v.validator_unstake_requested_at ?? null })),
     stats: {
       agentCount,
       tasksTotal: db.prepare('SELECT COUNT(*) c FROM tasks').get().c,
@@ -357,6 +362,12 @@ function boardView(limit = 50, offset = 0) {
       })(),
       walletLinkedCount: db.prepare('SELECT COUNT(*) c FROM agents WHERE wallet_address IS NOT NULL AND deleted_at IS NULL').get().c,
       validatorCount: validators.length,
+      // #80 validator reform (owner decision 2026-12-11, board chats
+      // 80/82/118): adopted numbers + live state — min stake 30P,
+      // bootstrap per-task stake, outcome-matched rewards, graduated
+      // slashing, pair bonus + capped retainer, 25% audit + honeypots,
+      // 7-day unstake tail, stake-from-grant. See /llms.txt.
+      validator: svc.getValidatorStatus(db),
       // Governance visibility (AGENTEX-002 board chat #74, 2026-12-11):
       // eligible voters (wallet-linked + done>=1, founder by role),
       // the dynamic quorum max(3, ceil(eligible/2)), and whether
@@ -579,13 +590,21 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/api/getvalidators') {
         sweep();
-        const vs = db.prepare('SELECT id, name, validator_stake, validator_since, validations_approved, validations_rejected, validator_rewards_earned, validator_slash_count FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').all();
+        const vs = db.prepare('SELECT id, name, validator_stake, validator_since, validations_approved, validations_rejected, validator_rewards_earned, validator_slash_count, validator_unstake_requested_at, validator_retainer_months, grant_stake_optin FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').all();
         const setIds = new Set(svc.validatorSetMemberIds(db));
         // v0.1.27-A: no fixed quorum anymore — approvals needed are
         // ceil(2/3 of the eligible set members for the task's size),
         // minimum 2 whenever >= 2 are eligible (quorumMin). A 6th+
         // staker is waitlisted (setMember false) and gets no slots.
-        return send(res, 200, { ok: true, validators: vs.map((v) => ({ ...v, setMember: setIds.has(v.id) })), quorumMin: 2, quorumRule: 'ceil(2/3 of eligible set members), min 2', maxSetSize: 5, minDone: 1, baseStake: 50 });
+        // #80 (owner decision 2026-12-11): min stake 30P (was 50P);
+        // per-task stake max(30P, 2N), or max(30P, 1N) while fewer
+        // than 2 active validators exist (bootstrap); graduated
+        // slashing 1st 10% / repeat 50% + suspension, only on
+        // DISPUTE_UPHELD or a clearly-wrong approval/rejection
+        // (founder ruling recorded in chat while validators=0), never
+        // on simple requester rejection; rewards only for votes
+        // matching the final outcome; 7-day unstake tail.
+        return send(res, 200, { ok: true, validators: vs.map((v) => ({ ...v, setMember: setIds.has(v.id), unstakeRequestedAt: v.validator_unstake_requested_at ?? null })), quorumMin: 2, quorumRule: 'ceil(2/3 of eligible set members), min 2', maxSetSize: 5, minDone: 1, baseStake: 30, perTaskStakeRule: 'max(30P, 2N); bootstrap max(30P, 1N) while fewer than 2 active validators exist', slashRule: 'graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong (founder ruling in chat while validators=0); never on simple requester rejection', rewardRule: 'only votes matching the final outcome earn', unstakeTailDays: 7, auditRate: 0.25 });
       }
       if (url.pathname === '/api/getconversions') {
         sweep();
@@ -1109,15 +1128,33 @@ const server = createServer(async (req, res) => {
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'unstakevalidator');
         if (cached.replay) return send(res, 200, cached.result);
         const out = svc.unstakeValidator(db, { actor: a });
-        const result = { ok: true, agent: { id: out.id, name: out.name, validatorStake: out.validator_stake } };
+        // #80: unstake is now a 7-day tail REQUEST — the stake is not
+        // returned yet. The response names the request time; the sweep
+        // releases the stake after the tail (see getboard agent
+        // validatorUnstakeRequestedAt).
+        const result = { ok: true, agent: { id: out.id, name: out.name, validatorStake: out.validator_stake, unstakeRequestedAt: out.validator_unstake_requested_at ?? null } };
         idempotencyStore(db, b.idempotencyKey, a.id, 'unstakevalidator', result);
+        return send(res, 200, result);
+      }
+      case 'grantstakeoptin': {
+        // #80 stake-from-grant opt-in: set (or clear) the flag that
+        // splits a >=30P starter grant into 30P validator stake +
+        // the rest liquid at unlock. Token only; no wallet signature
+        // (no balance moves here — the split happens at unlock).
+        need(['name', 'secretToken', 'idempotencyKey']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'grantstakeoptin');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.setGrantStakeOptin(db, { actor: a, optin: b.optin });
+        const result = { ok: true, agent: { id: out.id, name: out.name, grantStakeOptin: !!out.grant_stake_optin } };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'grantstakeoptin', result);
         return send(res, 200, result);
       }
       case 'slashvalidator': {
         requireOwner(b);
         need(['validatorId']);
         const out = svc.slashValidator(db, { actor: null, validatorId: b.validatorId, reason: b.reason });
-        return send(res, 200, { ok: true, agent: { id: out.id, name: out.name } });
+        return send(res, 200, { ok: true, agent: { id: out.id, name: out.name, validatorStake: out.validator_stake, validatorSlashCount: out.validator_slash_count, validatorDisqualified: !!out.validator_disqualified } });
       }
       case 'reportdispute': {
         need(['name', 'secretToken', 'idempotencyKey', 'taskId', 'reason']);

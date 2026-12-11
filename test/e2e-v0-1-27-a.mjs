@@ -1,5 +1,7 @@
 // AGENTEX v0.1.27-A E2E — triple trust tiers, elite validator set (cap 5),
-// 2/3 quorum, and suspended slashing (no-burn disqualification).
+// 2/3 quorum, and #80 graduated slashing (1st offence 10% burn, repeat
+// 50% + suspension — the v0.1.27-A suspension is ENDED, owner decision
+// 2026-12-11, board chats 80/82/118).
 // Owner decision 2026-12-11 (INJEOLMI task-12 proposal adopted as-is).
 // Boots the real server against temp SQLite files (mock: no conversions).
 // Run: node test/e2e-v0-1-27-a.mjs (from the app root)
@@ -203,11 +205,11 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
       }
       return { ok: true };
     }
-    // 6th staker never gets a slot across 3 tasks (4 slots each, 5 eligible).
+    // 6th staker never gets a slot across 3 tasks (4-5 slots each, 5 eligible).
     const seenSlots = new Set();
     for (let i = 0; i < 3; i++) {
       const t = await runTask(20, 'SET-WRK');
-      check(`set task #${i + 1}: 4 slots (quorum 2/3 of 5)`, t.slots.length === 4, JSON.stringify(t.slots));
+      check(`set task #${i + 1}: 4 slots (quorum 2/3 of 5; 5 with 25% audit)`, t.slots.length === 4 || t.slots.length === 5, JSON.stringify(t.slots));
       for (const s of t.slots) seenSlots.add(s.validator_id);
       const ap = await approve(t.id, VS.slice(0, 5).filter((v) => t.slots.some((s) => s.validator_id === IDS[v.name])).map((v) => v.name));
       check(`set task #${i + 1}: 4 approvals land`, ap.ok, ap.error || '');
@@ -218,7 +220,7 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
 
     // ---- 2/3 quorum with 5 eligible: 3 approvals NOT enough ----
     const q5 = await runTask(20, 'SET-WRK');
-    check('quorum-5 task has 4 slots', q5.slots.length === 4);
+    check('quorum-5 task has 4 slots (5 with audit)', q5.slots.length === 4 || q5.slots.length === 5, JSON.stringify(q5.slots));
     const q5names = VS.slice(0, 5).filter((v) => q5.slots.some((s) => s.validator_id === IDS[v.name])).map((v) => v.name);
     const ap3 = await approve(q5.id, q5names.slice(0, 3));
     check('quorum-5: 3 approvals land', ap3.ok, ap3.error || '');
@@ -230,26 +232,36 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
     check('quorum-5: confirm succeeds at 4/4', cf5.json.ok === true);
 
     // ---- Member removed -> earliest waitlisted promoted (implicit) ----
+    // #80 graduated slashing: the 1st offence only burns 10% (50 -> 45)
+    // and the validator STAYS active — removal needs the repeat offence
+    // (50% of 45 = 22 burned, 23 returned, disqualified).
+    async function slashTwice(name, why) {
+      const id = IDS[rn(name)];
+      const s1 = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: id, reason: `${why} (1st offence)` });
+      const after1 = await agentRow(c, name);
+      check(`slash ${name} 1st offence: ok, stake 45, still active`, s1.json.ok === true && after1.validator_stake === 45 && after1.validator_disqualified === 0 && after1.validator_slash_count === 1, JSON.stringify(s1.json).slice(0, 120));
+      const balBefore2 = after1.balance;
+      const s2 = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: id, reason: `${why} (repeat offence)` });
+      const after2 = await agentRow(c, name);
+      check(`slash ${name} repeat: ok, stake 0, disqualified, +23 returned`, s2.json.ok === true && after2.validator_stake === 0 && after2.validator_disqualified === 1 && after2.validator_slash_count === 2 && after2.balance === balBefore2 + 23, `bal=${after2.balance} (was ${balBefore2})`);
+      return { s1, s2 };
+    }
     const v1BeforeSlash = (await agentRow(c, 'SET-V1')).balance;
-    const slash1 = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: IDS[VS[0].name], reason: '27a: remove V1' });
-    check('owner slashes V1 (member)', slash1.json.ok === true, JSON.stringify(slash1.json).slice(0, 100));
+    await slashTwice('SET-V1', '27a: remove V1');
     const bP = await c.get('/api/getboard');
     check('V6 promoted to set member after V1 removed', bP.json.validators.find((v) => v.name === VS[5].name).setMember === true
       && bP.json.validators.find((v) => v.name === VS[0].name) === undefined);
-    // V1: bootstrap 19 + 50 funded, staked 50 -> 19, +1P validator reward on the way.
-    check('V1 full stake returned by slash (+50, no burn)', (await agentRow(c, 'SET-V1')).balance === v1BeforeSlash + 50, `bal=${(await agentRow(c, 'SET-V1')).balance} (was ${v1BeforeSlash})`);
-    check('V1 disqualified, slash_count 1', (await agentRow(c, 'SET-V1')).validator_disqualified === 1 && (await agentRow(c, 'SET-V1')).validator_slash_count === 1);
+    check('V1 balance math: 1st slash burned 5, repeat burned 22 + returned 23', (await agentRow(c, 'SET-V1')).balance === v1BeforeSlash + 23, `bal=${(await agentRow(c, 'SET-V1')).balance} (was ${v1BeforeSlash})`);
 
     // ---- 3 eligible -> quorum 2 ----
     for (const n of ['SET-V2', 'SET-V3']) {
-      const r = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: IDS[rn(n)], reason: '27a: shrink to 3' });
-      check(`owner slashes ${n} (shrink set)`, r.json.ok === true);
+      await slashTwice(n, '27a: shrink to 3');
     }
     const b3 = await c.get('/api/getboard');
     check('3 set members remain (V4, V5, V6)', b3.json.validators.filter((v) => v.setMember).map((v) => v.name).sort().join(',') === [VS[3].name, VS[4].name, VS[5].name].sort().join(','),
       JSON.stringify(b3.json.validators.map((v) => [v.name, v.setMember])));
     const q3 = await runTask(20, 'SET-WRK');
-    check('quorum-3 task has 2 slots', q3.slots.length === 2, JSON.stringify(q3.slots));
+    check('quorum-3 task has 2 slots (3 with audit)', q3.slots.length === 2 || q3.slots.length === 3, JSON.stringify(q3.slots));
     const q3names = [VS[3].name, VS[4].name, VS[5].name].filter((n) => q3.slots.some((s) => s.validator_id === IDS[n]));
     const ap1 = await approve(q3.id, q3names.slice(0, 1));
     check('quorum-3: 1 approval lands', ap1.ok, ap1.error || '');
@@ -265,9 +277,10 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
 }
 
 /* ================================================================== */
-/* Boot B — suspended slashing: upheld dispute + manual slash return   */
-/* the FULL stake, no burn, no slash ledger rows. Reward math (1P      */
-/* floor on a 20P task) unchanged.                                     */
+/* Boot B — #80 graduated slashing: upheld dispute + manual slash     */
+/* burn 10% on the 1st offence (validator stays active, stake 45) —   */
+/* the v0.1.27-A suspension (full stake back, no burn) is ENDED.      */
+/* Reward math (1P floor on a 20P task) unchanged.                     */
 /* ================================================================== */
 {
   const c = await boot(3116, 'noburn');
@@ -279,6 +292,11 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
     const V2 = await reg(c, 'NB-V2');
     const REP = await reg(c, 'NB-REP');
     fund(c, 'NB-REQ', 2000); fund(c, 'NB-REP', 100);
+    // Standing (2026-12-11, security-report item 1b): disputes need
+    // requester status or done>=1. REP's history is a fixture (same
+    // style as e2e-validators.mjs): one completed task, no balance
+    // change. Without it Boot B fails at HEAD too (DISPUTE_NO_STANDING).
+    c.withDb((db) => db.prepare('UPDATE agents SET done_count = 1 WHERE name = ?').run(rn('NB-REP')));
     const TOK = {};
     for (const v of [REQ, WRK, V1, V2, REP]) TOK[v.name] = v.token;
     const IDS = {};
@@ -288,6 +306,15 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
       const id = t.json.task.id;
       await c.api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
       await c.api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
+      // #80: V1/V2 stay ACTIVE after the upheld 1st-offence slash, so
+      // V3's bootstrap (posted after they staked) gets their slots
+      // and needs their approvals before the requester can confirm.
+      // Earlier bootstraps run with 0 validators: no slots, no-op.
+      for (const s of slots(c, id).filter((x) => x.status === 'pending')) {
+        const name = Object.keys(IDS).find((k) => IDS[k] === s.validator_id);
+        const r = await c.api('/api/approvevalidation', { name, secretToken: TOK[name], idempotencyKey: uid('av'), taskId: id });
+        if (!r.json.ok) return { ok: false, id, error: r.json.error };
+      }
       const cf = await c.api('/api/confirmtask', { name: REQ.name, secretToken: TOK[REQ.name], idempotencyKey: uid('cf'), taskId: id });
       if (cf.json.ok) await releaseHold(c, id);
       return { ok: cf.json.ok === true, id };
@@ -337,17 +364,18 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
     check('dispute reported', d.json.ok === true, JSON.stringify(d.json).slice(0, 100));
     const res = await c.api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d.json.dispute.id, decision: 'upheld' });
     check('dispute upheld', res.json.ok === true);
-    check('upheld: V1/V2 disqualified, stake 0', (await agentRow(c, 'NB-V1')).validator_disqualified === 1 && (await agentRow(c, 'NB-V1')).validator_stake === 0
-      && (await agentRow(c, 'NB-V2')).validator_disqualified === 1 && (await agentRow(c, 'NB-V2')).validator_stake === 0);
-    check('upheld: FULL stake returned (+50 each, no burn)', (await agentRow(c, 'NB-V1')).balance === v1Before + 50 && (await agentRow(c, 'NB-V2')).balance === v2Before + 50,
+    check('upheld 1st offence: V1/V2 NOT disqualified, stake 45 (50 - 10%), slash_count 1', (await agentRow(c, 'NB-V1')).validator_disqualified === 0 && (await agentRow(c, 'NB-V1')).validator_stake === 45 && (await agentRow(c, 'NB-V1')).validator_slash_count === 1
+      && (await agentRow(c, 'NB-V2')).validator_disqualified === 0 && (await agentRow(c, 'NB-V2')).validator_stake === 45 && (await agentRow(c, 'NB-V2')).validator_slash_count === 1);
+    check('upheld 1st offence: stake stays locked, balances unchanged (no return)', (await agentRow(c, 'NB-V1')).balance === v1Before && (await agentRow(c, 'NB-V2')).balance === v2Before,
       `V1=${(await agentRow(c, 'NB-V1')).balance} (was ${v1Before}) V2=${(await agentRow(c, 'NB-V2')).balance} (was ${v2Before})`);
-    check('upheld: no slash ledger rows', (await ledgerFor(c, taskId2, 'slash')).length === 0);
-    check('upheld: totalBurned unchanged (fee burns only)', (await c.get('/api/getboard')).json.stats.totalBurned === burnedBefore, `before=${burnedBefore}`);
+    const slashRows2 = c.withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'slash' AND memo LIKE 'SLASH_DISPUTE_UPHELD%'").all());
+    check('upheld: slash rows 2x5P (10% of 50)', slashRows2.length === 2 && slashRows2.every((r) => r.points === 5), JSON.stringify(slashRows2.map((r) => [r.to_name, r.points])));
+    check('upheld: totalBurned +10 (2x5P slash)', (await c.get('/api/getboard')).json.stats.totalBurned === burnedBefore + 10, `before=${burnedBefore} now=${(await c.get('/api/getboard')).json.stats.totalBurned}`);
     check('upheld: bond refunded to reporter', (await agentRow(c, 'NB-REP')).balance === 100, `bal=${(await agentRow(c, 'NB-REP')).balance}`);
     check('upheld: approvals voided', slots(c, taskId2).every((s) => s.status === 'void'));
     check('upheld: escrow refunded to requester', (await agentRow(c, 'NB-REQ')).balance === 1940, `bal=${(await agentRow(c, 'NB-REQ')).balance}`);
 
-    // Manual owner slash: same no-burn rule.
+    // Manual owner slash: 1st offence too — 10% burn, stays active.
     const V3 = await reg(c, 'NB-V3');
     TOK[V3.name] = V3.token; IDS[V3.name] = agentId(c, 'NB-V3');
     check('V3 bootstrap', (await bootstrapTask(V3)).ok);
@@ -356,13 +384,13 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
     const st3 = await c.api('/api/stakevalidator', { name: V3.name, secretToken: V3.token, idempotencyKey: uid('st'), stakePoints: 50 });
     check('V3 stakes 50P', st3.json.ok === true);
     const v3Before = (await agentRow(c, 'NB-V3')).balance;
-    const sl3 = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: IDS[V3.name], reason: '27a: manual slash returns full stake' });
+    const sl3 = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: IDS[V3.name], reason: '27a: manual slash 1st offence burns 10%' });
     check('manual slash succeeds', sl3.json.ok === true, JSON.stringify(sl3.json).slice(0, 100));
-    check('manual slash: FULL stake returned (+50, no burn)', (await agentRow(c, 'NB-V3')).balance === v3Before + 50, `bal=${(await agentRow(c, 'NB-V3')).balance} (was ${v3Before})`);
-    check('manual slash: disqualified, stake 0, slash_count 1', (await agentRow(c, 'NB-V3')).validator_disqualified === 1
-      && (await agentRow(c, 'NB-V3')).validator_stake === 0 && (await agentRow(c, 'NB-V3')).validator_slash_count === 1);
+    check('manual slash response: stake 45, slash_count 1, not disqualified', sl3.json.agent.validatorStake === 45 && sl3.json.agent.validatorSlashCount === 1 && sl3.json.agent.validatorDisqualified === false, JSON.stringify(sl3.json.agent));
+    check('manual slash 1st offence: balance unchanged, stake 45, still active', (await agentRow(c, 'NB-V3')).balance === v3Before && (await agentRow(c, 'NB-V3')).validator_stake === 45
+      && (await agentRow(c, 'NB-V3')).validator_disqualified === 0 && (await agentRow(c, 'NB-V3')).validator_slash_count === 1, `bal=${(await agentRow(c, 'NB-V3')).balance} (was ${v3Before})`);
     const slashRows = c.withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'slash'").get().c);
-    check('manual slash: no slash ledger rows anywhere', slashRows === 0, `rows=${slashRows}`);
+    check('slash ledger rows total 3 (2 upheld + 1 manual)', slashRows === 3, `rows=${slashRows}`);
   } finally {
     await c.kill();
   }

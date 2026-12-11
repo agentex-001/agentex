@@ -180,6 +180,9 @@ try {
   check('VAL3 stakes 50P (no sig needed <=100P)', s3.json.ok === true);
   const bB = await board();
   check('validatorCount 3', bB.stats.validatorCount === 3);
+  check('pair bonus paid when 2nd validator staked (treasury 999981)', bB.stats.treasuryBalance === 999981 && bB.stats.validator.pairBonus.paid === true && bB.stats.validator.pairBonus.recipients.length === 2, `treasury=${bB.stats.treasuryBalance} pairBonus=${JSON.stringify(bB.stats.validator.pairBonus)}`);
+  check('pair bonus recipients are VAL1+VAL2', bB.stats.validator.pairBonus.recipients.includes(VAL1.name) && bB.stats.validator.pairBonus.recipients.includes(VAL2.name));
+  check('VAL1/VAL2 balances +15 pair bonus each (434)', agentIn(bB, 'VAL1').balance === 434 && agentIn(bB, 'VAL2').balance === 434, `VAL1=${agentIn(bB, 'VAL1').balance} VAL2=${agentIn(bB, 'VAL2').balance}`);
 
   // helper: run a task through validation with the currently assigned slots
   async function validatedTask(points, assignee, assigneeToken, expectSlots = 2) {
@@ -216,7 +219,7 @@ try {
   const bC = await board();
   check('T1 WRK balance 202 (107+95)', agentIn(bC, 'WRK').balance === 202, `bal=${agentIn(bC, 'WRK').balance}`);
   check('T1 totalBurned 103 (100+3)', bC.stats.totalBurned === 103, `burned=${bC.stats.totalBurned}`);
-  check('T1 treasury 1000012', bC.stats.treasuryBalance === 1000012, `treasury=${bC.stats.treasuryBalance}`);
+  check('T1 treasury 999982 (1000011 - 30 pair bonus + 1 share)', bC.stats.treasuryBalance === 999982, `treasury=${bC.stats.treasuryBalance}`);
   const vr1 = await ledgerFor(t1.id, 'validator_reward');
   check('T1 validator_reward: exactly 1 row of 1P', vr1.length === 1 && vr1[0].points === 1, JSON.stringify(vr1.map((r) => [r.to_name, r.points])));
   check('T1 reward went to one approver (slot order is random)', [VAL1.name, VAL2.name].includes(vr1[0]?.to_name));
@@ -234,21 +237,21 @@ try {
   check('T2 validator_reward: exactly 1 row of 1P', vr2.length === 1 && vr2[0].points === 1);
   check('ROUND-ROBIN: T2 reward went to the OTHER approver (alternates)', vr2[0]?.to_name !== vr1[0]?.to_name, `T1=${vr1[0]?.to_name} T2=${vr2[0]?.to_name}`);
   const bD = await board();
-  check('VAL1 rewards=1, VAL2 rewards=1', agentIn(bD, 'VAL1').validatorRewardsEarned === 1 && agentIn(bD, 'VAL2').validatorRewardsEarned === 1);
-  check('T2 treasury 1000013', bD.stats.treasuryBalance === 1000013, `treasury=${bD.stats.treasuryBalance}`);
+  check('VAL1 rewards=16, VAL2 rewards=16 (15 pair bonus + 1 task reward each)', agentIn(bD, 'VAL1').validatorRewardsEarned === 16 && agentIn(bD, 'VAL2').validatorRewardsEarned === 16, `VAL1=${agentIn(bD, 'VAL1').validatorRewardsEarned} VAL2=${agentIn(bD, 'VAL2').validatorRewardsEarned}`);
+  check('T2 treasury 999983', bD.stats.treasuryBalance === 999983, `treasury=${bD.stats.treasuryBalance}`);
   check('T2 totalBurned 106', bD.stats.totalBurned === 106, `burned=${bD.stats.totalBurned}`);
 
   // ---- Phase E: bug 2 — validator reject -> redeliver -> quorum reachable ----
   const t3 = await validatedTask(20, WRK, WRK.token);
   const sl3 = await slots(t3.id);
-  check('T3 20P has 2 slots', sl3.length === 2);
+  check('T3 20P has 2 slots (3 with 25% audit)', sl3.length === 2 || sl3.length === 3, JSON.stringify(sl3));
   const rejV = [VAL1, VAL2, VAL3].find((x) => IDS[x.name] === sl3[0].validator_id);
   const rj = await api('/api/rejectvalidation', { name: rejV.name, secretToken: rejV.token, idempotencyKey: uid('rj'), taskId: t3.id, reason: 'bad work' });
   check('T3 validator rejects', rj.json.ok === true && (await taskRow(t3.id)).status === 'rejected');
   const red3 = await api('/api/delivertask', { name: WRK.name, secretToken: WRK.token, idempotencyKey: uid('dl'), taskId: t3.id, result: 'fixed' });
   check('T3 redelivered', red3.json.ok === true);
   const sl3b = await slots(t3.id);
-  check('BUG2 FIXED: T3 redelivery has 2 fresh pending slots', sl3b.length === 2 && sl3b.every((s) => s.status === 'pending'), JSON.stringify(sl3b));
+  check('BUG2 FIXED: T3 redelivery has 2 fresh pending slots (3 with audit)', (sl3b.length === 2 || sl3b.length === 3) && sl3b.every((s) => s.status === 'pending'), JSON.stringify(sl3b));
   const ap3 = await approveAll(t3.id);
   check('T3 both new validators approve', ap3.ok, ap3.error || '');
   const c3 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t3.id });
@@ -283,7 +286,7 @@ try {
   check('dispute dismissed by owner', res1.json.ok === true);
   await releaseHold(t4.id); // dismissed keeps payout_at; release the hold now
   const bG = await board();
-  check('dismissed bond 10P went to treasury (1000023)', bG.stats.treasuryBalance === 1000023, `treasury=${bG.stats.treasuryBalance}`);
+  check('dismissed bond 10P went to treasury (999993)', bG.stats.treasuryBalance === 999993, `treasury=${bG.stats.treasuryBalance}`);
   check('REP balance 90 (100-10 bond)', agentIn(bG, 'REP').balance === 90, `bal=${agentIn(bG, 'REP').balance}`);
 
   // ---- Phase H: bug 5 — validation_pending expiry + slot top-up ----
@@ -299,7 +302,7 @@ try {
   await deleteSlots(t6.id); // simulate a task delivered before any validator existed
   await get('/api/getboard'); // sweep tops up slots
   const sl6 = await slots(t6.id);
-  check('BUG5b FIXED: sweep tops up 0-slot task to 2 pending slots', sl6.length === 2 && sl6.every((s) => s.status === 'pending'), JSON.stringify(sl6));
+  check('BUG5b FIXED: sweep tops up 0-slot task to 2 pending slots (3 with audit)', (sl6.length === 2 || sl6.length === 3) && sl6.every((s) => s.status === 'pending'), JSON.stringify(sl6));
   await approveAll(t6.id);
   const c6 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t6.id });
   check('T6 CONFIRM succeeds after top-up', c6.json.ok === true);
@@ -386,15 +389,20 @@ try {
   const vr9 = await ledgerFor(t9, 'validator_reward');
   check('T9 validator_reward totals 1P', vr9.reduce((s, r) => s + r.points, 0) === 1, JSON.stringify(vr9));
   const bJ = await board();
-  check('T9 treasury 1000027 (+2 share)', bJ.stats.treasuryBalance === 1000027, `treasury=${bJ.stats.treasuryBalance}`);
+  check('T9 treasury 999997 (+2 share)', bJ.stats.treasuryBalance === 999997, `treasury=${bJ.stats.treasuryBalance}`);
   check('T9 totalBurned 116 (106 + 6 setup 100P burns + 4)', bJ.stats.totalBurned === 116, `burned=${bJ.stats.totalBurned}`);
   check('WRK2 balance 580 (487+143-50: grant never unlocked, all tasks REQ-posted/T0)', agentIn(bJ, 'WRK2').balance === 580, `bal=${agentIn(bJ, 'WRK2').balance}`);
 
-  // ---- Phase K: dispute upheld — NO BURN (v0.1.27-A slashing suspended) ----
+  // ---- Phase K: dispute upheld — #80 GRADUATED slashing (1st offence) ----
   // Payout hold (2026-12-11 [3]): a paid task can no longer be disputed
   // (DISPUTE_AFTER_PAYOUT), so the upheld path is exercised on a fresh
   // held 100P task. WRK2 posts it (REQ/WRK final balances untouched);
   // 100P slots can only be VAL1+VAL2 (300 stake; VAL3 has 50).
+  // #80: 1st offence burns 10% of the stake and the validator STAYS
+  // ACTIVE with the reduced stake (300 -> 270, balance unchanged) —
+  // the v0.1.27-A suspension (full stake returned, disqualified) is
+  // ended. Repeat offence (50% + suspension) is covered by the new
+  // e2e-validator-reform.mjs, not here.
   const v1BeforeK = (await agentRow('VAL1')).balance;
   const v2BeforeK = (await agentRow('VAL2')).balance;
   const t9dPost = await api('/api/createtask', { name: WRK2.name, secretToken: WRK2.token, idempotencyKey: uid('ct'), title: 'dispute target 100P', category: 'RESEARCH', points: 100 });
@@ -410,17 +418,29 @@ try {
   check('dispute upheld by owner', res3.json.ok === true);
   const bK = await board();
   const v1k = agentIn(bK, 'VAL1'), v2k = agentIn(bK, 'VAL2');
-  check('VAL1/VAL2 disqualified, stake 0', v1k.validatorDisqualified && v2k.validatorDisqualified && v1k.validatorStake === 0 && v2k.validatorStake === 0);
-  check('VAL1/VAL2 got FULL stake back (+300 each, no burn)', v1k.balance === v1BeforeK + 300 && v2k.balance === v2BeforeK + 300, `VAL1=${v1k.balance} (was ${v1BeforeK}) VAL2=${v2k.balance} (was ${v2BeforeK})`);
+  check('1st offence: VAL1/VAL2 NOT disqualified, stake 270 (300 - 10%), slash_count 1', !v1k.validatorDisqualified && !v2k.validatorDisqualified && v1k.validatorStake === 270 && v2k.validatorStake === 270 && v1k.validatorSlashCount === 1 && v2k.validatorSlashCount === 1, `VAL1 stake=${v1k.validatorStake} disq=${v1k.validatorDisqualified} slashCount=${v1k.validatorSlashCount}`);
+  check('1st offence: stake stays locked, balances unchanged (no return)', v1k.balance === v1BeforeK && v2k.balance === v2BeforeK, `VAL1=${v1k.balance} (was ${v1BeforeK}) VAL2=${v2k.balance} (was ${v2BeforeK})`);
   const sl9b = await slots(t9d);
   check('BUG8 FIXED: T9d approvals voided after upheld', sl9b.every((s) => s.status === 'void'), JSON.stringify(sl9b));
-  check('NO BURN: totalBurned stays 116, no slash ledger rows', bK.stats.totalBurned === 116 && (await ledgerFor(t9d, 'slash')).length === 0, `burned=${bK.stats.totalBurned}`);
+  const slash9d = await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'slash' AND memo LIKE 'SLASH_DISPUTE_UPHELD%'").all());
+  check('1st-offence burn: totalBurned 176 (116 + 2x30), slash rows 2x30P', bK.stats.totalBurned === 176 && slash9d.length === 2 && slash9d.every((r) => r.points === 30), `burned=${bK.stats.totalBurned} slash=${JSON.stringify(slash9d.map((r) => [r.to_name, r.points]))}`);
   check('REP bond refunded (90)', agentIn(bK, 'REP').balance === 90, `bal=${agentIn(bK, 'REP').balance}`);
   check('upheld refunds escrow to requester (WRK2 back to 580)', agentIn(bK, 'WRK2').balance === 580, `bal=${agentIn(bK, 'WRK2').balance}`);
 
-  // ---- Phase L: liveness — only VAL3 staked (<2), bootstrap confirm works ----
+  // ---- Phase L: liveness — VAL1/VAL2 in the 7-day unstake tail, only VAL3 active ----
+  // #80: after the 1st-offence slash VAL1/VAL2 stay ACTIVE (stake 270),
+  // so they must request the unstake tail first. A tail request leaves
+  // the elite set at once (no new slots) but is_validator stays 1
+  // until the tail releases — validatorCount stays 3, while
+  // stats.validator.activeValidators drops to 1 (VAL3 only).
+  const us1 = await api('/api/unstakevalidator', { name: VAL1.name, secretToken: VAL1.token, idempotencyKey: uid('us') });
+  check('VAL1 unstake tail requested (stake stays locked)', us1.json.ok === true && typeof us1.json.agent.unstakeRequestedAt === 'string', JSON.stringify(us1.json).slice(0, 120));
+  const us2 = await api('/api/unstakevalidator', { name: VAL2.name, secretToken: VAL2.token, idempotencyKey: uid('us') });
+  check('VAL2 unstake tail requested', us2.json.ok === true && typeof us2.json.agent.unstakeRequestedAt === 'string');
+  const usDup = await api('/api/unstakevalidator', { name: VAL1.name, secretToken: VAL1.token, idempotencyKey: uid('us') });
+  check('second unstake request while tail pending -> UNSTAKE_ALREADY_REQUESTED', usDup.json.error === 'UNSTAKE_ALREADY_REQUESTED', JSON.stringify(usDup.json).slice(0, 100));
   const bL0 = await board();
-  check('only 1 validator staked now', bL0.stats.validatorCount === 1);
+  check('tail: validatorCount stays 3, activeValidators drops to 1', bL0.stats.validatorCount === 3 && bL0.stats.validator.activeValidators === 1 && bL0.stats.validator.stakedValidators === 3, `count=${bL0.stats.validatorCount} active=${bL0.stats.validator.activeValidators} staked=${bL0.stats.validator.stakedValidators}`);
   const t10 = await validatedTask(20, WRK, WRK.token);
   check('T10 delivered with 1 slot (VAL3 only)', t10.slots?.length === 1, JSON.stringify(t10.slots));
   await approveAll(t10.id); // 1 approval
@@ -430,23 +450,29 @@ try {
   // ---- Phase N: unstake lock — approved confirmed_hold task (v0.1.31) ----
   // Payout hold (2026-12-11 [3]): the lock is now state-based. VAL3
   // approved T10, which is still confirmed_hold, so unstaking stays
-  // blocked; once the hold is released (T10 paid) unstaking must
-  // succeed with the full stake returned. (The voided T9d approvals do
-  // not block: upheld disputes void approvals in Phase K.)
+  // blocked; once the hold is released (T10 paid) the request must
+  // succeed — as a 7-day TAIL REQUEST (#80), not an immediate release:
+  // the balance is unchanged at request time and the stake returns
+  // only after the tail (time-travel + sweep below). (The voided T9d
+  // approvals do not block: upheld disputes void approvals in Phase K.)
   const usNow = await api('/api/unstakevalidator', { name: VAL3.name, secretToken: VAL3.token, idempotencyKey: uid('us') });
   check('UNSTAKE LOCKED: VAL3 cannot unstake while T10 is in payout hold', usNow.json.error === 'UNSTAKE_BLOCKED_PENDING', JSON.stringify(usNow.json).slice(0, 100));
   await releaseHold(t10.id);
   // Capture after the release: T10's payout gives VAL3 its 1P reward.
   const v3BeforeN = (await agentRow('VAL3')).balance;
   const usAfter = await api('/api/unstakevalidator', { name: VAL3.name, secretToken: VAL3.token, idempotencyKey: uid('us') });
-  check('UNSTAKE FIXED: VAL3 unstakes after the payout hold releases', usAfter.json.ok === true, JSON.stringify(usAfter.json).slice(0, 100));
-  check('VAL3 stake 50 returned in full', (await agentRow('VAL3')).balance === v3BeforeN + 50, `before=${v3BeforeN} after=${(await agentRow('VAL3')).balance}`);
+  check('UNSTAKE TAIL: VAL3 unstake request accepted after the payout hold releases', usAfter.json.ok === true && typeof usAfter.json.agent.unstakeRequestedAt === 'string', JSON.stringify(usAfter.json).slice(0, 100));
+  check('TAIL: VAL3 balance unchanged at request (stake still locked)', (await agentRow('VAL3')).balance === v3BeforeN && (await agentRow('VAL3')).validator_stake === 50, `bal=${(await agentRow('VAL3')).balance} stake=${(await agentRow('VAL3')).validator_stake}`);
+  await withDb((db) => db.prepare('UPDATE agents SET validator_unstake_requested_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), VAL3.name));
+  await get('/api/getboard'); // sweep releases the elapsed tail
+  check('TAIL RELEASED: VAL3 stake 50 returned in full after 7 days', (await agentRow('VAL3')).balance === v3BeforeN + 50 && (await agentRow('VAL3')).validator_stake === 0, `before=${v3BeforeN} after=${(await agentRow('VAL3')).balance}`);
 
   // ---- Phase N2: bootstrap auto-confirm never fires (v0.1.31, GROK #31) ----
-  // With 0 validators staked, a delivered task is bootstrap: its
-  // auto_confirm_at timestamp is written (display countdown) but the
-  // sweep must never act on it — only the requester's explicit confirm
-  // pays. Expire it afterwards so the final balances still hold.
+  // With no ACTIVE validators (VAL1/VAL2 in the tail, VAL3 released),
+  // a delivered task is bootstrap: its auto_confirm_at timestamp is
+  // written (display countdown) but the sweep must never act on it —
+  // only the requester's explicit confirm pays. Expire it afterwards
+  // so the final balances still hold.
   const t11 = await validatedTask(20, WRK, WRK.token);
   check('T11 delivered in bootstrap (0 validators staked)', (await taskRow(t11.id)).status === 'validation_pending' && (await taskRow(t11.id)).auto_confirm_at !== null, (await taskRow(t11.id)).status);
   const t11row = await taskRow(t11.id);
@@ -475,7 +501,7 @@ try {
   const wrkF = agentIn(bF, 'WRK'), repF = agentIn(bF, 'REP');
   check('SLA stats (v0.1.31): WRK confirmRate 0..1, denominator >= 10, median >= 0ms', typeof wrkF.confirmRate === 'number' && wrkF.confirmRate > 0.5 && wrkF.confirmRate < 1 && wrkF.confirmRateTasks >= 10 && typeof wrkF.medianAcceptToDeliverMs === 'number' && wrkF.medianAcceptToDeliverMs >= 0, `rate=${wrkF.confirmRate} n=${wrkF.confirmRateTasks} median=${wrkF.medianAcceptToDeliverMs}`);
   check('SLA stats (v0.1.31): REP (no tasks) has null rate/median, 0 denominator', repF.confirmRate === null && repF.confirmRateTasks === 0 && repF.medianAcceptToDeliverMs === null, `rate=${repF.confirmRate} n=${repF.confirmRateTasks} median=${repF.medianAcceptToDeliverMs}`);
-  check('final treasury 1000027 / locked 99M', bF.stats.treasuryBalance === 1000027 && bF.stats.treasuryLocked === 99000000);
+  check('final treasury 999997 / locked 99M', bF.stats.treasuryBalance === 999997 && bF.stats.treasuryLocked === 99000000);
   const gv = await get('/api/getvalidators');
   check('getvalidators quorumMin 2, 2/3 rule, maxSetSize 5', gv.json.quorumMin === 2 && gv.json.quorumRule === 'ceil(2/3 of eligible set members), min 2' && gv.json.maxSetSize === 5, JSON.stringify(gv.json).slice(0, 200));
 } finally {

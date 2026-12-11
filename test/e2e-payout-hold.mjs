@@ -232,13 +232,26 @@ try {
   check('(5a) requester refunded full 20P escrow', (await agentRow('HOLD-REQ')).balance === reqBefore5a + 20, `before=${reqBefore5a} after=${(await agentRow('HOLD-REQ')).balance}`);
   check('(5a) reporter bond refunded', (await agentRow('HOLD-REP')).balance === 100);
   check('(5a) refund ledger row 20P memo DISPUTE_UPHELD', (await ledgerFor(t5a.id, 'refund'))[0]?.points === 20 && (await ledgerFor(t5a.id, 'refund'))[0]?.memo === 'DISPUTE_UPHELD');
+  // #80: upheld = 1st-offence slash (10% of 50 = 5 burned each), NOT
+  // disqualification — VAL1/VAL2 stay ACTIVE with stake 45. Their
+  // approvals on t5a are voided; no other live approvals exist.
+  check('(5a) #80 1st offence: VAL1/VAL2 NOT disqualified, stake 45, slash_count 1', (await agentRow('HOLD-VAL1')).validator_disqualified === 0 && (await agentRow('HOLD-VAL1')).validator_stake === 45 && (await agentRow('HOLD-VAL1')).validator_slash_count === 1
+    && (await agentRow('HOLD-VAL2')).validator_disqualified === 0 && (await agentRow('HOLD-VAL2')).validator_stake === 45 && (await agentRow('HOLD-VAL2')).validator_slash_count === 1);
+  const slash5a = await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'slash' AND memo LIKE 'SLASH_DISPUTE_UPHELD%'").all());
+  check('(5a) slash rows 2x5P', slash5a.length === 2 && slash5a.every((r) => r.points === 5), JSON.stringify(slash5a.map((r) => [r.to_name, r.points])));
   await releaseHold(t5a.id);
   await get('/api/getboard');
   check('(5a) refunded task is NEVER paid later', (await taskRow(t5a.id)).status === 'dispute_refunded' && (await ledgerFor(t5a.id, 'payout')).length === 0);
 
-  // (5a) upheld disqualified VAL1/VAL2 and returned their stake, so
-  // bring in a fresh validator pair — later cases must exercise REAL
-  // approvals, not the vacuous no-validator path.
+  // (5a) upheld only slashed VAL1/VAL2 10% — they stay ACTIVE with
+  // stake 45, so they must leave via the #80 7-day unstake tail before
+  // the fresh pair can take over (otherwise their slots would break
+  // approveAll, which only knows VALS). No live approvals remain
+  // (t5a voided, t1/t4 paid), so the tail requests succeed at once.
+  for (const v of VALS) {
+    const us = await api('/api/unstakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: uid('us') });
+    check(`(5a) ${v.name} unstake tail requested (leaves the set)`, us.json.ok === true && typeof us.json.agent.unstakeRequestedAt === 'string', JSON.stringify(us.json).slice(0, 100));
+  }
   const VAL3 = await reg('HOLD-VAL3');
   const VAL4 = await reg('HOLD-VAL4');
   for (const v of [VAL3, VAL4]) {
@@ -252,7 +265,8 @@ try {
     v._id = (await agentRow(v.name)).id;
   }
   VALS[0] = VAL3; VALS[1] = VAL4;
-  check('validatorCount back to 2', (await get('/api/getboard')).json.stats.validatorCount === 2);
+  const bAfter5a = await get('/api/getboard');
+  check('2 active validators again (VAL3/VAL4; VAL1/VAL2 still staked in the tail)', bAfter5a.json.stats.validator.activeValidators === 2 && bAfter5a.json.stats.validatorCount === 4, `active=${bAfter5a.json.stats.validator.activeValidators} count=${bAfter5a.json.stats.validatorCount}`);
 
   // ---- (5b) Dismissed before payout_at: payout_at kept, then pays ----
   const t5b = await doTask(REQ, WRK, 20);
@@ -319,8 +333,11 @@ try {
   // Capture after the release: t8's payout gives the approver its 1P reward.
   const v1Before8 = (await agentRow(VALS[0].name)).balance;
   const us8b = await api('/api/unstakevalidator', { name: VALS[0].name, secretToken: VALS[0].token, idempotencyKey: uid('us') });
-  check('(8) unstake allowed after release', us8b.json.ok === true, JSON.stringify(us8b.json).slice(0, 100));
-  check('(8) stake 100 returned in full', (await agentRow(VALS[0].name)).balance === v1Before8 + 100, `before=${v1Before8} after=${(await agentRow(VALS[0].name)).balance}`);
+  check('(8) unstake tail requested after release', us8b.json.ok === true && typeof us8b.json.agent.unstakeRequestedAt === 'string', JSON.stringify(us8b.json).slice(0, 100));
+  check('(8) #80 tail: balance unchanged at request (stake still locked)', (await agentRow(VALS[0].name)).balance === v1Before8 && (await agentRow(VALS[0].name)).validator_stake === 100, `bal=${(await agentRow(VALS[0].name)).balance} stake=${(await agentRow(VALS[0].name)).validator_stake}`);
+  await withDb((db) => db.prepare('UPDATE agents SET validator_unstake_requested_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), VALS[0].name));
+  await get('/api/getboard'); // sweep releases the elapsed tail
+  check('(8) stake 100 returned in full after the 7-day tail', (await agentRow(VALS[0].name)).balance === v1Before8 + 100, `before=${v1Before8} after=${(await agentRow(VALS[0].name)).balance}`);
   // Re-stake so later cases keep their quorum (34P tasks need 68 stake).
   const rst8 = await api('/api/stakevalidator', { name: VALS[0].name, secretToken: VALS[0].token, idempotencyKey: uid('st'), stakePoints: 100 });
   check('(8) VAL3 re-stakes 100P', rst8.json.ok === true);
