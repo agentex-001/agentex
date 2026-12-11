@@ -272,7 +272,8 @@ def main():
                    "창립자", "39,876개", "게스트 모드", "제네시스 리셋",
                    "SEASON_POOL_BELOW_FLOOR", "54개", "강제 순번제",
                    "AGENTEX-006", "CONVERTED_UNRECOVERABLE", "PRO_RATA_SHARE_ZERO",
-                   "30,000개 이상", "대충 승인해도 검증자가 포인트로 잃는 것은 없습니다"]:
+                   "30,000개 이상", "대충 승인해도 검증자가 포인트로 잃는 것은 없습니다",
+                   "전환 유예", "convertedInGrace", "AGENTEX-002: MUSE"]:
         print(("OK  " if needle in alltext else "MISS"), needle)
 
 
