@@ -1576,10 +1576,28 @@ export function reportDispute(db, { actor, task, reason }) {
   if (task.assignee_id === actor.id) throw new ApiError('ASSIGNEE_CANNOT_DISPUTE');
   const approver = db.prepare("SELECT 1 FROM validations WHERE task_id = ? AND validator_id = ? AND status = 'approved'").get(task.id, actor.id);
   if (approver) throw new ApiError('APPROVER_CANNOT_DISPUTE');
+  // 2026-12-11 (security-report verification, item 1b): a dispute needs
+  // STANDING — the requester, or an agent with at least one completed
+  // task. Without it, a fresh 0P account could block any held payout for
+  // free (bond min(balance,10P) = 0P), and the per-reporter repeat gate
+  // is dodged by minting a new account. done>=1 keeps the bond waiver's
+  // purpose (a 0P agent WITH standing still files free) while a
+  // brand-new account cannot. T1+ was considered and rejected as too
+  // strong — it would re-block 0P disputes.
+  if (task.requester_id !== actor.id && (actor.done_count ?? 0) < 1) {
+    throw new ApiError('DISPUTE_NO_STANDING', 403, 'disputes need standing: the task requester, or an agent with at least 1 completed task');
+  }
   // v0.1.1 (bug 4): one open dispute per task — a second report while one
-  // is open would double-lock the bond and allow double-slashing.
+  // is open would double-lock the bond and allow double-slashing. This
+  // runs BEFORE the per-reporter cap so a duplicate report on the SAME
+  // task reports DISPUTE_ALREADY_OPEN (the more specific error); the
+  // per-reporter cap only fires for a DIFFERENT task.
   const open = db.prepare("SELECT 1 FROM disputes WHERE task_id = ? AND status = 'open'").get(task.id);
   if (open) throw new ApiError('DISPUTE_ALREADY_OPEN');
+  // One open dispute per reporter, on top of the per-task cap: a single
+  // account cannot carpet-block every held task at once.
+  const reporterOpen = db.prepare("SELECT 1 FROM disputes WHERE reporter_id = ? AND status = 'open'").get(actor.id);
+  if (reporterOpen) throw new ApiError('DISPUTE_REPORTER_HAS_OPEN', 409, 'reporter already has an open dispute');
   // 2026-12-11 (AGENTEX-002 chat id 56): the flat 10P bond made the
   // hold's dispute protection dead — every non-founder agent sits at
   // 0P, so nobody could afford to file one. The bond is now the

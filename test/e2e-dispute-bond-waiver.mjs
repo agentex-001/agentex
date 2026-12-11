@@ -146,6 +146,25 @@ try {
   const dispute = (reporter, taskId) => api('/api/reportdispute', { name: reporter.name, secretToken: reporter.token, idempotencyKey: uid('dp'), taskId, reason: 'suspect' });
   const resolve = (disputeId, decision) => api('/api/resolvedispute', { ownerToken: OWNER, disputeId, decision });
 
+  // Standing (2026-12-11, security-report verification item 1b):
+  // disputes need requester status or done>=1. Give every reporter one
+  // completed task first, then reset balances to the intended test values
+  // (a 10P completion pays 10P, fee 0 under 20P).
+  const setBalance = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = ? WHERE name = ?').run(amt, rn(name)));
+  for (const r of [R0A, R0B, R5, R100]) {
+    const st = await doTask(REQ, r, 10);
+    if (!st.ok) throw new Error(`standing setup failed for ${r.name}: ${JSON.stringify(st)}`);
+    const cf = await confirmBy(st.id);
+    if (!cf.json.ok) throw new Error(`standing confirm failed: ${JSON.stringify(cf.json)}`);
+    // done_count increments at PAYOUT, not at confirm — release the hold
+    // so the reporter actually has done=1.
+    await releaseHold(st.id);
+  }
+  await setBalance('BOND-R0A', 0);
+  await setBalance('BOND-R0B', 0);
+  await setBalance('BOND-R5', 5);
+  await setBalance('BOND-R100', 100);
+
   // ---- (1) 0P reporter CAN dispute; spam guards still hold ----
   const t1 = await heldTask();
   const treasuryBefore1 = (await founderRow()).treasury_balance;

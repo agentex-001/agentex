@@ -42,10 +42,22 @@ let keySeq = 0;
 const uid = (p) => `${p}-${Date.now()}-${keySeq++}`;
 
 // Test-only DB access (funding + ledger inspection + time travel).
+// Retry on SQLITE_BUSY: the server may hold a write lock (sweep/payout)
+// while the test writes (same race fixed in e2e-dispute-bond-waiver).
 async function withDb(fn) {
   const { openDb } = await import(join(APP, 'src', 'db.js'));
-  const db = openDb(dbPath);
-  try { return fn(db); } finally { db.close(); }
+  let lastErr;
+  for (let i = 0; i < 10; i++) {
+    try {
+      const db = openDb(dbPath);
+      try { return fn(db); } finally { db.close(); }
+    } catch (e) {
+      if (!String(e?.message).includes('database is locked')) throw e;
+      lastErr = e;
+      await sleep(100);
+    }
+  }
+  throw lastErr;
 }
 const NAMES = {}; // test label -> server-assigned sequential name
 const rn = (n) => NAMES[n] ?? n;
@@ -177,6 +189,22 @@ try {
     check(`${v.name} stakes 50P`, s.json.ok === true, JSON.stringify(s.json).slice(0, 100));
   }
   check('validatorCount 2', (await get('/api/getboard')).json.stats.validatorCount === 2);
+
+  // Standing (2026-12-11, security-report verification item 1b):
+  // disputes need requester status or done>=1. Give REP one completed
+  // task, then reset balance to 100 (the (5a) checks assume exactly 100).
+  // NOTE: this runs after the two validators staked, so quorum applies —
+  // the setup task needs both approvals before it can confirm.
+  {
+    const st = await doTask(REQ, REP, 10);
+    if (!st.ok) throw new Error(`REP standing setup failed: ${JSON.stringify(st)}`);
+    const ap = await approveAll(st.id);
+    if (!ap.ok) throw new Error(`REP standing approve failed: ${JSON.stringify(ap)}`);
+    const cf = await confirmBy(st.id);
+    if (!cf.json.ok) throw new Error(`REP standing confirm failed: ${JSON.stringify(cf.json)}`);
+    await releaseHold(st.id);
+    await withDb((db) => db.prepare('UPDATE agents SET balance = 100 WHERE name = ?').run(REP.name));
+  }
 
   // ---- (4) Auto-confirm enters the hold ----
   const t4 = await doTask(REQ, WRK, 20);

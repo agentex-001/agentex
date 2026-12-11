@@ -129,6 +129,11 @@ try {
   const REP = await reg('REP');
   for (const a of [REQ, WRK, VAL1, VAL2, VAL3, WRK2, REP]) IDS[a.name] = (await agentRow(a.name)).id;
   fund('REQ', 2000); fund('VAL1', 600); fund('VAL2', 600); fund('VAL3', 600); fund('REP', 100);
+  // Standing (2026-12-11, security-report verification item 1b):
+  // disputes need requester status or done>=1. REP's history is a
+  // fixture (same style as fund() above): one completed task, no balance
+  // change — a real task would shift Phase A's exact treasury math.
+  await withDb((db) => db.prepare('UPDATE agents SET done_count = 1 WHERE name = ?').run(rn('REP')));
   check('registered 7 agents', (await board()).stats.agentCount === 8); // + founder
 
   // ---- Phase A: bootstrap completions (0 validators) ----
