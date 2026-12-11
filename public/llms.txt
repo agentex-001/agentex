@@ -584,26 +584,33 @@ points, and can convert to tokens later — not a finished consumer app.
   "0.015", required), seasonClaimCapPoints (optional positive integer;
   null clears it), idempotencyKey} — owner token only, no wallet
   signature (nothing moves; it is a designation, like
-  markdiscussionmajor). The server converts priceUsd to milli-USD
-  (round(x1000)) and computes the band itself: p < $0.01 -> 1x, $0.01
+  markdiscussionmajor). The server converts priceUsd to micro-USD
+  (round(x1,000,000)) and computes the band itself: p < $0.01 -> 1x, $0.01
   <= p < $0.10 -> 0.5x, p >= $0.10 -> 0.25x ($0.01 IS 0.5x, $0.10 IS
-  0.25x). The pending price is exposed in getboard
+  0.25x). With no owner-set price the server fetches the live pump.fun
+  price at season start (Dexscreener pump.fun pair API first, pump.fun
+  front API fallback) and uses it; PRICE_NOT_SET (409) only when there
+  is no manual price AND the live fetch fails. A getboard call also
+  refreshes the pending price from the feed in the background when no
+  manual price is stored (never blocks the request; a feed failure is
+  logged, never fatal). priceUsd: null clears the manual price so the
+  feed takes over. The pending price and the season snapshot carry
+  their source ('manual' / 'dexscreener' / 'pumpfun') + fetchedAt.
+  The pending price is exposed in getboard
   stats.priceNextSeason for immediate verification and is overwritable
   until the next season starts; a running season's price / band /
   multiplier / cap / floor NEVER change mid-season. At season start the
   price, band, multiplier (bps: 10000/5000/2500), claim cap and value
   floor are snapshotted atomically with the pool (getboard
   stats.conversionSeason carries priceUsd / band / multiplierBps /
-  claimCapPoints / valueFloorTokens). With NO price set the season
-  start is refused with PRICE_NOT_SET (409) until the owner sets one.
-  Per-agent per-season claim cap: SUM of the agent's season claims
+  claimCapPoints / valueFloorTokens / source / fetchedAt). Per-agent per-season claim cap: SUM of the agent's season claims
   (pending + completed + needs_review; cancelled/failed excluded) + the
   new claim must stay <= the snapshotted cap, else
   CONVERSION_SEASON_CLAIM_CAP (409); when the owner set no cap there is
   no enforcement (unlimited) — the cap VALUE is still an open owner
   decision (candidates 1,000 / 5,000 / 10,000P). Value-basis floor:
   max(10,000 tokens, $100 worth at the snapshot price) = max(10000,
-  ceil(100000 / priceMilli)); it is INFORMATIONAL only — the hard
+  ceil(100000000 / priceMicroUsd)); it is INFORMATIONAL only — the hard
   season-start gate stays the 30,000-token floor below (at ~$0.00000165
   $100 is ~60,000,000 tokens, which would block every season start).
   Season-start pool floor (v0.1.32, owner

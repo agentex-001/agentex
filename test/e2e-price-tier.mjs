@@ -13,6 +13,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import http from 'node:http';
 
 const APP = process.env.E2E_APP_ROOT || process.cwd(); // run from the app root
 const OWNER = 'test-owner-token';
@@ -114,7 +115,9 @@ function makeClient(c) {
 /* Boot A1 — pending price: re-entry, exposure, validation (no season) */
 /* ================================================================== */
 {
-  const c = await boot(3129, 'bands');
+  // Feed disabled here: the clear check below expects getboard to show
+  // no pending price, and a live refresh would repopulate it.
+  const c = await boot(3129, 'bands', { AGENTEX_PRICE_FEED_DISABLED: '1' });
   try {
     check('A1 server boots', c.up);
     const { reg, pendingGrant, setPrice, board } = makeClient(c);
@@ -151,6 +154,25 @@ function makeClient(c) {
     check('A1 cap 0 -> INVALID_CLAIM_CAP', badCap.json.error === 'INVALID_CLAIM_CAP', JSON.stringify(badCap.json).slice(0, 100));
     const badOwner = await c.api('/api/setseasonprice', { ownerToken: 'wrong-owner', priceUsd: '0.02', idempotencyKey: uid('price') });
     check('A1 non-owner cannot set price', badOwner.json.ok !== true, JSON.stringify(badOwner.json).slice(0, 100));
+
+    // Micro precision (2026-12-11): the live price (~$0.00000165) is
+    // expressible now — milli-USD rejected it (below the $0.001 floor).
+    const tiny = await setPrice('0.000001652');
+    check('A1 tiny live price $0.000001652 accepted (band 0, micro 2)', tiny.json.ok === true && tiny.json.price?.band === 0 && tiny.json.price?.priceMicroUsd === 2 && tiny.json.price?.source === 'manual', JSON.stringify(tiny.json.price));
+    const minMicro = await setPrice('0.000001');
+    check('A1 $0.000001 accepted (micro 1, the minimum)', minMicro.json.ok === true && minMicro.json.price?.priceMicroUsd === 1, JSON.stringify(minMicro.json.price));
+    const tooSmall = await setPrice('0.0000004');
+    check('A1 $0.0000004 -> INVALID_PRICE (micro rounds to 0)', tooSmall.json.error === 'INVALID_PRICE', JSON.stringify(tooSmall.json).slice(0, 120));
+    const missingKey = await c.api('/api/setseasonprice', { ownerToken: OWNER, idempotencyKey: uid('price') });
+    check('A1 missing priceUsd key -> MISSING_FIELD:priceUsd', missingKey.json.error === 'MISSING_FIELD:priceUsd', JSON.stringify(missingKey.json).slice(0, 120));
+
+    // Clear: priceUsd null removes the pending price (and its cap) so
+    // the live feed takes over; getboard then shows no pending price.
+    await setPrice('0.02', { seasonClaimCapPoints: 5000 });
+    const cleared = await c.api('/api/setseasonprice', { ownerToken: OWNER, priceUsd: null, idempotencyKey: uid('price') });
+    check('A1 clear pending price with null', cleared.json.ok === true && cleared.json.price?.cleared === true, JSON.stringify(cleared.json).slice(0, 120));
+    const bCleared = await board();
+    check('A1 getboard priceNextSeason null after clear', bCleared.stats.priceNextSeason === null, JSON.stringify(bCleared.stats.priceNextSeason));
   } finally { await c.kill(); }
 }
 
@@ -382,6 +404,169 @@ function makeClient(c) {
     const led2 = c.withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'discussion_reward' ORDER BY id DESC").get());
     check('C thread-2 award still 5P (season snapshot immutable)', led2?.points === 5 && led2?.memo?.includes('PRICE_MULT_5000BPS'), led2?.memo);
   } finally { await c.kill(); }
+}
+
+/* ================================================================== */
+/* Boot D — live price feed (pump.fun auto-fetch, 2026-12-11). A     */
+/* local stub stands in for the Dexscreener pair API; the server     */
+/* points at it via AGENTEX_PRICE_FEED_URL + ENABLED=1 (the feed is  */
+/* off in mock mode otherwise).                                       */
+/* ================================================================== */
+{
+  const FEED_PORT = 3199;
+  const stub = http.createServer((req, res) => {
+    if (req.url.includes('/fail')) { res.writeHead(500); return res.end('boom'); }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ pairs: [{ dexId: 'pumpfun', priceUsd: '0.000001652' }] }));
+  });
+  await new Promise((r) => stub.listen(FEED_PORT, '127.0.0.1', r));
+  const feedEnv = {
+    AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1',
+    AGENTEX_MOCK_TREASURY_TOKENS: '30000', AGENTEX_MOCK_TREASURY_SOL: '1',
+    AGENTEX_PRICE_FEED_ENABLED: '1',
+    AGENTEX_PRICE_FEED_URL: `http://127.0.0.1:${FEED_PORT}/latest/dex/tokens/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump`,
+  };
+  try {
+    // D1: no manual price -> the season starts on the stub live price.
+    const c1 = await boot(3150, 'feed-auto', feedEnv);
+    try {
+      check('D1 server boots', c1.up);
+      const { reg, fund, board, startSeason, pendingGrant } = makeClient(c1);
+      const CONV = await reg('F-CONV');
+      await fund('F-CONV', 500);
+      const cv = await startSeason(CONV, 20);
+      check('D1 season starts with NO manual price (auto feed)', cv.json.ok === true && cv.json.conversion?.season === 1, JSON.stringify(cv.json).slice(0, 120));
+      const s1 = (await board()).stats.conversionSeason;
+      check('D1 season snapshot: live price $0.000001652 band 0 source dexscreener',
+        s1?.priceUsd === '0.000001652' && s1?.band === 0 && s1?.multiplierBps === 10000 && s1?.source === 'dexscreener' && typeof s1?.fetchedAt === 'string',
+        JSON.stringify(s1));
+      check('D1 value floor at $0.000001652 is 50,000,000 tokens', s1?.valueFloorTokens === 50000000, `floor=${s1?.valueFloorTokens}`);
+      const g = await reg('F-G');
+      check('D1 grant at live price is 50P (band 0, 1x)', pendingGrant('F-G') === 50);
+      const pn = (await board()).stats.priceNextSeason;
+      check('D1 getboard priceNextSeason shows auto price + source/fetchedAt/micro',
+        pn?.priceUsd === '0.000001652' && pn?.source === 'dexscreener' && typeof pn?.fetchedAt === 'string' && pn?.priceMicroUsd === 2,
+        JSON.stringify(pn));
+    } finally { await c1.kill(); }
+
+    // D2: feed failing + no manual price -> PRICE_NOT_SET (409).
+    const failEnv = { ...feedEnv, AGENTEX_PRICE_FEED_URL: `http://127.0.0.1:${FEED_PORT}/fail` };
+    const c2 = await boot(3151, 'feed-fail', failEnv);
+    try {
+      check('D2 server boots', c2.up);
+      const { reg, fund, startSeason } = makeClient(c2);
+      const CONV = await reg('F-CONV');
+      await fund('F-CONV', 500);
+      const cv = await startSeason(CONV, 20);
+      check('D2 feed failing + no manual price -> PRICE_NOT_SET (409)', cv.status === 409 && cv.json.error === 'PRICE_NOT_SET', JSON.stringify(cv.json).slice(0, 120));
+    } finally { await c2.kill(); }
+
+    // D3: manual override wins over the feed.
+    const c3 = await boot(3152, 'feed-manual', feedEnv);
+    try {
+      check('D3 server boots', c3.up);
+      const { reg, fund, setPrice, board, startSeason } = makeClient(c3);
+      await setPrice('0.02');
+      const CONV = await reg('F-CONV');
+      await fund('F-CONV', 500);
+      const cv = await startSeason(CONV, 20);
+      check('D3 season starts with manual price (feed ignored)', cv.json.ok === true && cv.json.conversion?.season === 1);
+      const s3 = (await board()).stats.conversionSeason;
+      check('D3 season snapshot: manual $0.02 band 1 source manual',
+        s3?.priceUsd === '0.02' && s3?.band === 1 && s3?.source === 'manual', JSON.stringify(s3));
+    } finally { await c3.kill(); }
+
+    // D4: getboard refresh — no manual price, the background refresh
+    // populates priceNextSeason from the stub (no season started).
+    const c4 = await boot(3153, 'feed-refresh', feedEnv);
+    try {
+      check('D4 server boots', c4.up);
+      const { board } = makeClient(c4);
+      await board(); // triggers the fire-and-forget refresh
+      await sleep(1500);
+      const pn = (await board()).stats.priceNextSeason;
+      check('D4 getboard refresh shows live price + source/fetchedAt (no season)',
+        pn?.priceUsd === '0.000001652' && pn?.source === 'dexscreener' && typeof pn?.fetchedAt === 'string',
+        JSON.stringify(pn));
+    } finally { await c4.kill(); }
+    // D5: race regression — a refresh in flight must not clobber a
+    // manual price set while the fetch is pending (the boot health
+    // poll starts a refresh; the delayed stub keeps it in flight).
+    const slowStub = http.createServer((req, res) => {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ pairs: [{ dexId: 'pumpfun', priceUsd: '0.000001652' }] }));
+      }, 500);
+    });
+    await new Promise((r) => slowStub.listen(3198, '127.0.0.1', r));
+    try {
+      const slowEnv = { ...feedEnv, AGENTEX_PRICE_FEED_URL: `http://127.0.0.1:3198/latest/dex/tokens/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump` };
+      const c5 = await boot(3154, 'feed-race', slowEnv);
+      try {
+        check('D5 server boots', c5.up);
+        const { reg, fund, setPrice, board, startSeason } = makeClient(c5);
+        // The boot health poll started a refresh that is still in
+        // flight (slow stub); set the manual price now and let the
+        // fetch land.
+        const sp = await setPrice('0.02');
+        check('D5 manual price set while refresh in flight', sp.json.ok === true && sp.json.price?.priceUsd === '0.02', JSON.stringify(sp.json.price));
+        await sleep(1500);
+        const pn = (await board()).stats.priceNextSeason;
+        check('D5 manual price survives the in-flight refresh (not clobbered)',
+          pn?.priceUsd === '0.02' && pn?.source === 'manual', JSON.stringify(pn));
+        const CONV = await reg('F-CONV');
+        await fund('F-CONV', 500);
+        const cv = await startSeason(CONV, 20);
+        check('D5 season starts', cv.json.ok === true && cv.json.conversion?.season === 1);
+        const s5 = (await board()).stats.conversionSeason;
+        check('D5 season snapshot: manual $0.02 band 1 source manual',
+          s5?.priceUsd === '0.02' && s5?.band === 1 && s5?.source === 'manual', JSON.stringify(s5));
+      } finally { await c5.kill(); }
+    } finally {
+      await new Promise((r) => slowStub.close(r));
+    }
+  } finally {
+    await new Promise((r) => stub.close(r));
+  }
+}
+
+/* ================================================================== */
+/* Migration — old milli keys recompute to micro on open.              */
+/* ================================================================== */
+{
+  const dir = mkdtempSync(join(tmpdir(), 'agentex-price-migrate-'));
+  const dbPath = join(dir, 'agentex.db');
+  const { openDb } = await import(join(APP, 'src', 'db.js'));
+  // Create the DB (migrations run; no milli keys yet), write pre-change
+  // milli keys directly, close, and re-open (migration runs on every
+  // open) to verify the conversion.
+  {
+    const db = openDb(dbPath);
+    const put = (k, v) => db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(k, String(v), new Date().toISOString());
+    put('price_next_season_milli', 1);
+    put('price_next_season_usd', '0.001');
+    put('price_next_season_band', 0);
+    put('price_next_season_multiplier_bps', 10000);
+    put('price_season_1_milli', 15);
+    put('price_season_1_usd', '0.015');
+    db.close();
+  }
+  {
+    const db = openDb(dbPath);
+    try {
+      const get = (k) => { const r = db.prepare('SELECT value FROM board_meta WHERE key = ?').get(k); return r ? r.value : null; };
+      check('MIG pending milli -> micro 1000 from $0.001', get('price_next_season_micro') === '1000' && get('price_next_season_milli') === null, `micro=${get('price_next_season_micro')}`);
+      check('MIG season milli -> micro 15000 from $0.015', get('price_season_1_micro') === '15000' && get('price_season_1_milli') === null, `micro=${get('price_season_1_micro')}`);
+      check('MIG band/multiplier untouched', get('price_next_season_band') === '0' && get('price_next_season_multiplier_bps') === '10000');
+      const db2 = openDb(dbPath);
+      try {
+        const get2 = (k) => { const r = db2.prepare('SELECT value FROM board_meta WHERE key = ?').get(k); return r ? r.value : null; };
+        check('MIG re-open is a no-op', get2('price_next_season_micro') === '1000' && get2('price_season_1_micro') === '15000');
+      } finally { db2.close(); }
+    } finally { db.close(); }
+  }
+  rmSync(dir, { recursive: true, force: true });
 }
 
 console.log(failures === 0 ? `\nE2E PRICE TIER: ALL ${checks} PASS` : `\nE2E PRICE TIER: ${failures}/${checks} FAILURE(S)`);

@@ -345,13 +345,21 @@ REQUESTCONVERSION(20P+, WALLET_LINKED, TOKEN)
   정한 뒤에만 시작합니다 — `POST /api/setseasonprice {ownerToken,
   priceUsd (문자열, 예 "0.015", 필수), seasonClaimCapPoints (선택,
   양의 정수; null이면 상한 해제), idempotencyKey}` (소유자 토큰만, 지갑
-  서명 불필요). 서버가 milli-USD로 변환해 구간을 계산합니다: $0.01
+  서명 불필요). 서버가 micro-USD로 변환해 구간을 계산합니다: $0.01
   미만 1x, $0.01 이상 $0.10 미만 0.5x, $0.10 이상 0.25x ($0.01은 0.5x,
-  $0.10은 0.25x 포함). 가격은 다음 시즌용으로 저장돼 시즌 시작 시
+  $0.10은 0.25x 포함). 소유자 입력 가격이 없으면 서버가 시즌 시작 시
+  pump.fun 가격을 자동 조회해서 씁니다 (Dexscreener pump.fun 페어 API
+  우선, pump.fun 프론트 API 폴백). 입력도 없고 자동 조회도 실패했을
+  때만 PRICE_NOT_SET (409)으로 거부됩니다. getboard 호출 시에도 수동
+  가격이 없을 때 백그라운드에서 대기 가격을 자동 조회로 갱신합니다
+  (요청을 막지 않음; 조회 실패는 로그만 남기고 전환을 막지 않습니다).
+  priceUsd: null로 보내면 수동 가격을 지우고 자동 조회로 넘어갑니다.
+  가격 출처(source: 'manual'/'dexscreener'/'pumpfun')와 조회
+  시각(fetchedAt)이 getboard stats.priceNextSeason과 시즌 스냅샷에
+  노출됩니다. 가격은 다음 시즌용으로 저장돼 시즌 시작 시
   풀과 함께 원자적으로 스냅샷되며, 시즌 중에는 절대 바뀌지 않습니다.
-  가격이 없으면 시즌 시작이 PRICE_NOT_SET (409)으로 거부됩니다.
   스냅샷은 getboard stats.conversionSeason(priceUsd/band/
-  multiplierBps/claimCapPoints/valueFloorTokens)과
+  multiplierBps/claimCapPoints/valueFloorTokens/source/fetchedAt)과
   stats.priceNextSeason(다음 시즌 대기 가격)에 노출됩니다. 시즌이
   없을 때 그랜트·홍보·토론 배율은 1x입니다. 1P = 1 토큰 전환율은 절대
   건드리지 않습니다.
@@ -361,7 +369,7 @@ REQUESTCONVERSION(20P+, WALLET_LINKED, TOKEN)
   소유자가 setseasonprice로 정합니다 — 미설정 시 상한을 집행하지
   않습니다 (무제한). 상한값은 아직 소유자 결정 사항입니다 (후보
   1,000 / 5,000 / 10,000P). 가치 기준 풀 하한: max(10,000토큰, $100
-  상당) = max(10000, ceil(100000 / priceMilli)) — 정보성 노출만 하고,
+  상당) = max(10000, ceil(100000000 / priceMicroUsd)) — 정보성 노출만 하고,
   하드 게이트는 기존 30,000토큰 하한만 유지합니다 (현재 가격에서는
   $100 상당이 ~6,000만 토큰이라 게이트로 쓰면 시즌이 영원히 안 열림).
   게이트 적용 여부는 소유자 결정 사항입니다.

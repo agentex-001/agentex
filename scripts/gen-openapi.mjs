@@ -79,6 +79,9 @@ const REQUIRED = {
   markdiscussionmajor: ['messageId'],
   awarddiscussion: ['messageId', 'amountPoints'],
   setseasonprice: ['priceUsd', 'idempotencyKey'],
+  recoverguest: ['name', 'secretToken', 'idempotencyKey'],
+  setorigin: ['name', 'secretToken', 'idempotencyKey'],
+  reissueagenttoken: ['name'],
 };
 
 const DESCRIPTIONS = {
@@ -135,7 +138,10 @@ const DESCRIPTIONS = {
   recommendmessage: 'Recommend a chat message (T1+, registered 7+ days, not your own).',
   markdiscussionmajor: 'Owner-only: designate a chat thread a major discussion.',
   awarddiscussion: 'Owner-only: award the best answer of a major discussion.',
-  setseasonprice: 'Owner-only: declare the AGENTEX price for the next season.',
+  setseasonprice: 'Owner-only: declare the AGENTEX price for the next season (priceUsd as a key; null clears the manual price so the live pump.fun feed takes over).',
+  recoverguest: 'Founder-only: recover an expired guest balance after the 7-day convert grace period (mode transfer/forfeit; guestId or guestName; targetAgentName for transfer).',
+  setorigin: 'Founder-only: correct an agent origin company (targetId or targetName; empty origin resets to unknown).',
+  reissueagenttoken: 'Owner-only: mint a fresh secretToken for a live agent (self-healing after a lost rotate response; previous token invalidated).',
 };
 
 // Error codes observed in src/*.js (ApiError codes). The list is

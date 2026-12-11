@@ -614,6 +614,45 @@ export function openDb(path = DB_PATH) {
       )`).run();
     }
   }
+  // Price micro-USD migration (2026-12-11, same patch as the live-feed
+  // integration): the pending price and season snapshots used to store
+  // milli-USD (round(priceUsd * 1000)), which cannot express the live
+  // price (~$0.00000165, below the $0.001 milli floor). Recompute
+  // micro-USD (round(priceUsd * 1e6)) from the stored priceUsd string
+  // — the source of truth — and rename the keys. Band / multiplier
+  // meta values are unchanged by the unit change (thresholds scale
+  // proportionally), so they are left alone. A milli key is deleted
+  // only once its micro replacement exists (or was just written), so
+  // a bad row never loses its price. Runs only while a *_milli key
+  // still exists.
+  {
+    const metaGet = (key) => { const r = db.prepare('SELECT value FROM board_meta WHERE key = ?').get(key); return r ? r.value : null; };
+    const metaSet = (key, value) => db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(key, String(value), new Date().toISOString());
+    const metaDel = (key) => db.prepare('DELETE FROM board_meta WHERE key = ?').run(key);
+    const toMicro = (usdStr, milliVal) => {
+      const n = Number(usdStr);
+      if (Number.isFinite(n) && n > 0) return Math.round(n * 1e6);
+      const m = Number(milliVal);
+      return Number.isFinite(m) && m > 0 ? m * 1000 : null;
+    };
+    const convertKey = (milliKey, usdKey) => {
+      const milliVal = metaGet(milliKey);
+      if (milliVal === null) return;
+      const microKey = milliKey.replace(/_milli$/, '_micro');
+      if (metaGet(microKey) === null) {
+        const micro = toMicro(metaGet(usdKey), milliVal);
+        if (micro === null || micro < 1) return; // keep the milli key: never lose a price
+        metaSet(microKey, micro);
+      }
+      metaDel(milliKey);
+    };
+    convertKey('price_next_season_milli', 'price_next_season_usd');
+    for (const { key } of db.prepare("SELECT key FROM board_meta WHERE key LIKE 'price_season_%_milli'").all()) {
+      const season = key.slice('price_season_'.length, -('_milli'.length));
+      convertKey(key, `price_season_${season}_usd`);
+    }
+  }
   // v0.1.28 migrations (non-destructive, run on every open):
   // 1) H1 — idempotency keys were globally unique by `key` alone
   // (pre-v0.1.28 table: `key TEXT PRIMARY KEY`). Rebuild the table

@@ -138,6 +138,12 @@ function sweep() {
 async function sweepAsync() {
   sweep();
   try { await svc.settleDelayedPromoPayouts(db, fetchPromoVerdict); } catch (e) { console.error('settleDelayedPromoPayouts', e); }
+  // Live price refresh (2026-12-11): when no MANUAL pending price is
+  // stored, keep the pending price fresh from the pump.fun feed so
+  // getboard always shows a current price with its source + fetchedAt.
+  // Fire-and-forget on purpose — a feed outage must never slow a
+  // request (maybeRefreshPendingPrice never throws; failures log).
+  svc.maybeRefreshPendingPrice(db).catch((e) => console.error('pricefeed refresh', e));
 }
 
 // Promo URL liveness probe (v0.1.4, reference signal ONLY): GET the URL
@@ -1538,16 +1544,22 @@ const server = createServer(async (req, res) => {
         // exposed in getboard stats.priceNextSeason for immediate
         // verification and is overwritable until the next season
         // starts). Body: {ownerToken, priceUsd (string, e.g. "0.015",
-        // required), seasonClaimCapPoints (optional positive integer;
-        // null clears the cap), idempotencyKey (required)}.
+        // required as a KEY — null CLEARS the pending price so the
+        // live feed takes over, see services.maybeRefreshPendingPrice),
+        // seasonClaimCapPoints (optional positive integer; null clears
+        // the cap), idempotencyKey (required)}. Micro-USD precision:
+        // the live price (~$0.00000165) is expressible, unlike milli.
         requireOwner(b);
-        need(['priceUsd', 'idempotencyKey']);
+        need(['idempotencyKey']);
+        if (!('priceUsd' in b)) throw new ApiError('MISSING_FIELD:priceUsd', 400);
         // Owner actions have no agent row: agent_id 0 is the owner
         // pseudo-id for idempotency scoping (NULL never matches `=`).
         const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'setseasonprice');
         if (cached.replay) return send(res, 200, cached.result);
         const out = svc.setSeasonPrice(db, { priceUsd: b.priceUsd, seasonClaimCapPoints: b.seasonClaimCapPoints });
-        const result = { ok: true, price: out, note: 'PENDING_FOR_NEXT_SEASON — applies when the next season starts; the running season (if any) is unchanged' };
+        const result = out?.cleared
+          ? { ok: true, price: out, note: 'PENDING_PRICE_CLEARED — the live pump.fun feed now provides the next-season price (getboard stats.priceNextSeason shows its source + fetchedAt); the owner may set a manual price again at any time' }
+          : { ok: true, price: out, note: 'PENDING_FOR_NEXT_SEASON — applies when the next season starts; the running season (if any) is unchanged' };
         idempotencyStore(db, b.idempotencyKey, 0, 'setseasonprice', result);
         return send(res, 200, result);
       }

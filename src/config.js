@@ -287,34 +287,48 @@ export function trustTierFor(agent, db = null) {
 // setseasonprice — there is no oracle and no automatic price fetch.
 // Multipliers are integer basis points, never floats: 10000 = 1x,
 // 5000 = 0.5x, 2500 = 0.25x. Bands are decided by the owner-declared
-// price in milli-USD (priceMilli = round(priceUsd * 1000)):
-//   band 0: priceMilli < 10  (p < $0.01)        -> 1x
-//   band 1: 10 <= priceMilli < 100 ($0.01-$0.10, both bounds inclusive
-//          at the low end: $0.01 IS band 1, $0.10 IS band 2) -> 0.5x
-//   band 2: priceMilli >= 100 (p >= $0.10)      -> 0.25x
-// Rounding is floor with a 1P minimum, matching the fee-split /
-// pro-rata floor convention elsewhere on the board. The 1P = 1 token
-// CONVERSION rate below is NEVER scaled — only issuance is.
+// price in micro-USD (priceMicro = round(priceUsd * 1_000_000)):
+//   band 0: priceMicro < 10_000  (p < $0.01)        -> 1x
+//   band 1: 10_000 <= priceMicro < 100_000 ($0.01-$0.10, both bounds
+//          inclusive at the low end: $0.01 IS band 1, $0.10 IS band 2)
+//          -> 0.5x
+//   band 2: priceMicro >= 100_000 (p >= $0.10)      -> 0.25x
+// Micro precision (not milli): the live price (~$0.00000165) is far
+// below the $0.001 milli floor, so milli-USD could not express it at
+// all — the owner had to enter a $0.001 placeholder ~600x too high.
+// Micro-USD expresses prices down to $0.000001. Rounding is floor
+// with a 1P minimum, matching the fee-split / pro-rata floor
+// convention elsewhere on the board. The 1P = 1 token CONVERSION rate
+// below is NEVER scaled — only issuance is.
 // The value-basis pool floor ($100 worth, min 10,000 tokens) is
 // INFORMATIONAL only: the hard season-start gate stays the 30,000-
 // token floor (CONVERSION.seasonPoolFloorTokens) until the owner
 // decides otherwise — at the current price (~$0.00000165) $100 is
 // ~60,000,000 tokens and a max(30000, valueFloor) gate would block
 // every season start forever.
+// Price source: the owner may set the price manually (setseasonprice,
+// source 'manual', always the override), or the server may fetch it
+// live from the pump.fun pair (Dexscreener, see src/pricefeed.js)
+// when no manual price is set — source 'dexscreener' (or 'pumpfun'
+// when the pump.fun front API answered). A fetched price is stored as
+// the pending price with its source + fetchedAt, so getboard always
+// shows provenance. A failed fetch never blocks a season start by
+// itself when a stored price exists; with no price at all the start
+// is refused PRICE_NOT_SET, as before.
 export const PRICE = {
   bands: [
-    { maxMilliUsd: 9, multiplierBps: 10000 },
-    { maxMilliUsd: 99, multiplierBps: 5000 },
-    { maxMilliUsd: Infinity, multiplierBps: 2500 },
+    { maxMicroUsd: 9999, multiplierBps: 10000 },
+    { maxMicroUsd: 99999, multiplierBps: 5000 },
+    { maxMicroUsd: Infinity, multiplierBps: 2500 },
   ],
   maxPriceUsd: 1000, // owner input guard: 0 < priceUsd <= 1000
   valueBasisUsd: 100,
   valueFloorMinTokens: 10000,
 };
-/** { band, multiplierBps } for an owner-declared price in milli-USD. */
-export function priceBandForMilli(priceMilli) {
-  if (priceMilli < 10) return { band: 0, multiplierBps: 10000 };
-  if (priceMilli < 100) return { band: 1, multiplierBps: 5000 };
+/** { band, multiplierBps } for an owner-declared price in micro-USD. */
+export function priceBandForMicro(priceMicro) {
+  if (priceMicro < 10000) return { band: 0, multiplierBps: 10000 };
+  if (priceMicro < 100000) return { band: 1, multiplierBps: 5000 };
   return { band: 2, multiplierBps: 2500 };
 }
 /** Scale base points by a bps multiplier: floor, minimum 1P, so a
@@ -322,11 +336,11 @@ export function priceBandForMilli(priceMilli) {
 export function applyPriceMultiplier(basePoints, multiplierBps) {
   return Math.max(1, Math.floor((basePoints * multiplierBps) / 10000));
 }
-/** $100-worth of tokens at the given milli-USD price, floored at
- * 10,000 tokens: ceil(100000 / priceMilli), min 10,000. */
-export function valueFloorTokensForMilli(priceMilli) {
-  if (!priceMilli || priceMilli <= 0) return PRICE.valueFloorMinTokens;
-  return Math.max(PRICE.valueFloorMinTokens, Math.ceil(100000 / priceMilli));
+/** $100-worth of tokens at the given micro-USD price, floored at
+ * 10,000 tokens: ceil(100000000 / priceMicro), min 10,000. */
+export function valueFloorTokensForMicro(priceMicro) {
+  if (!priceMicro || priceMicro <= 0) return PRICE.valueFloorMinTokens;
+  return Math.max(PRICE.valueFloorMinTokens, Math.ceil(100000000 / priceMicro));
 }
 
 export const TOKEN_TTL_DAYS = 30;

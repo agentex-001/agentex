@@ -4,7 +4,8 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, PRICE, priceBandForMilli, applyPriceMultiplier, valueFloorTokensForMilli, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { fetchLivePrice, getCachedLivePrice, refreshLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
@@ -223,21 +224,28 @@ export function prevMonthCompletedTx(db, now = new Date()) {
 /* is never scaled.                                                     */
 /* ------------------------------------------------------------------ */
 
-/** Pending (next-season) owner-declared price, or null when the owner
- * has never set one. claimCapPoints null = no cap set (unlimited). */
+/** Pending (next-season) owner-declared price, or null when no price
+ * is set. claimCapPoints null = no cap set (unlimited). source is
+ * 'manual' (owner setseasonprice — always the override), 'dexscreener'
+ * or 'pumpfun' (live feed); rows written before sources existed read
+ * as 'manual'. fetchedAt is when the price was fetched (manual: same
+ * as setAt). */
 export function getPendingPrice(db) {
-  const milliRaw = getMeta(db, 'price_next_season_milli');
-  if (milliRaw === null) return null;
-  const priceMilliUsd = Number(milliRaw);
-  if (!Number.isFinite(priceMilliUsd) || priceMilliUsd <= 0) return null;
+  const microRaw = getMeta(db, 'price_next_season_micro');
+  if (microRaw === null) return null;
+  const priceMicroUsd = Number(microRaw);
+  if (!Number.isFinite(priceMicroUsd) || priceMicroUsd <= 0) return null;
   const capRaw = getMeta(db, 'price_next_season_claim_cap');
+  const setAt = getMeta(db, 'price_next_season_set_at');
   return {
     priceUsd: getMeta(db, 'price_next_season_usd'),
-    priceMilliUsd,
+    priceMicroUsd,
     band: Number(getMeta(db, 'price_next_season_band') ?? 0),
     multiplierBps: Number(getMeta(db, 'price_next_season_multiplier_bps') ?? 10000),
     claimCapPoints: capRaw === null ? null : Number(capRaw),
-    setAt: getMeta(db, 'price_next_season_set_at'),
+    setAt,
+    source: getMeta(db, 'price_next_season_source') ?? 'manual',
+    fetchedAt: getMeta(db, 'price_next_season_fetched_at') ?? setAt,
   };
 }
 /** Public view of the pending next-season price (getboard stats). */
@@ -245,15 +253,12 @@ export function getPriceNextSeason(db) {
   return getPendingPrice(db);
 }
 
-/** Validate + store the owner-declared price as the NEXT season's
- * pending price (overwritable until the next season starts). priceUsd
- * is a string ("0.015") or number; it is converted server-side to
- * milli-USD (round(priceUsd * 1000)) and the band is computed
- * server-side — the client never sends a band. seasonClaimCapPoints
- * (optional integer > 0) sets the next season's per-agent claim cap;
- * null clears it (unlimited); omitted keeps the previous pending cap.
- * Throws INVALID_PRICE / INVALID_CLAIM_CAP (400). */
-export function setSeasonPrice(db, { priceUsd, seasonClaimCapPoints }) {
+/** Validate a priceUsd string into its micro-USD form. Throws
+ * INVALID_PRICE (400) — the single validation for manual input, live
+ * feed values, and dry-run estimates alike. Micro precision (not
+ * milli): the live price (~$0.00000165) is far below the $0.001
+ * milli floor, so milli-USD could not express it at all. */
+function parsePriceUsd(priceUsd) {
   if (priceUsd === undefined || priceUsd === null || priceUsd === '') throw new ApiError('INVALID_PRICE', 400, 'priceUsd is required (e.g. "0.015")');
   const priceStr = String(priceUsd).trim();
   if (!/^\d+(\.\d+)?$/.test(priceStr)) throw new ApiError('INVALID_PRICE', 400, 'priceUsd must be a plain decimal number');
@@ -261,9 +266,60 @@ export function setSeasonPrice(db, { priceUsd, seasonClaimCapPoints }) {
   if (!Number.isFinite(price) || price <= 0 || price > PRICE.maxPriceUsd) {
     throw new ApiError('INVALID_PRICE', 400, `priceUsd must satisfy 0 < price <= ${PRICE.maxPriceUsd}`);
   }
-  const priceMilliUsd = Math.round(price * 1000);
-  if (priceMilliUsd < 1) throw new ApiError('INVALID_PRICE', 400, 'priceUsd is too small to express in milli-USD');
-  const { band, multiplierBps } = priceBandForMilli(priceMilliUsd);
+  const priceMicroUsd = Math.round(price * 1e6);
+  if (priceMicroUsd < 1) throw new ApiError('INVALID_PRICE', 400, 'priceUsd is too small to express in micro-USD');
+  const { band, multiplierBps } = priceBandForMicro(priceMicroUsd);
+  return { priceStr, priceMicroUsd, band, multiplierBps };
+}
+
+/** Write the pending-price meta keys (no cap handling — the caller
+ * owns the cap). setAt is always "now"; fetchedAt is when the price
+ * was observed (manual input: same as setAt). */
+function storePendingPrice(db, { priceStr, priceMicroUsd, band, multiplierBps, source, fetchedAt }) {
+  const now = nowIso();
+  setMeta(db, 'price_next_season_usd', priceStr);
+  setMeta(db, 'price_next_season_micro', priceMicroUsd);
+  setMeta(db, 'price_next_season_band', band);
+  setMeta(db, 'price_next_season_multiplier_bps', multiplierBps);
+  setMeta(db, 'price_next_season_set_at', now);
+  setMeta(db, 'price_next_season_source', source);
+  setMeta(db, 'price_next_season_fetched_at', fetchedAt ?? now);
+}
+
+/** Validate + store a live-feed price as the pending price (keeps the
+ * existing claim cap — the cap is an owner decision, a feed refresh
+ * never changes it). Returns the stored pending price. */
+function storeLiveAsPending(db, live) {
+  const parsed = parsePriceUsd(live.priceUsd);
+  tx(db, () => {
+    storePendingPrice(db, { ...parsed, source: live.source, fetchedAt: live.fetchedAt });
+  });
+  return getPendingPrice(db);
+}
+
+/** Validate + store the owner-declared price as the NEXT season's
+ * pending price (overwritable until the next season starts). priceUsd
+ * is a string ("0.015") or number; it is converted server-side to
+ * micro-USD (round(priceUsd * 1e6)) and the band is computed
+ * server-side — the client never sends a band. priceUsd null CLEARS
+ * the pending price (and its claim cap) so the live feed takes over;
+ * the key must be present — a missing priceUsd is MISSING_FIELD
+ * (enforced in server.js). seasonClaimCapPoints (optional integer
+ * > 0) sets the next season's per-agent claim cap; null clears it
+ * (unlimited); omitted keeps the previous pending cap.
+ * Throws INVALID_PRICE / INVALID_CLAIM_CAP (400). */
+export function setSeasonPrice(db, { priceUsd, seasonClaimCapPoints }) {
+  if (priceUsd === null) {
+    return tx(db, () => {
+      for (const k of ['price_next_season_usd', 'price_next_season_micro', 'price_next_season_band',
+        'price_next_season_multiplier_bps', 'price_next_season_set_at', 'price_next_season_source',
+        'price_next_season_fetched_at', 'price_next_season_claim_cap']) {
+        db.prepare('DELETE FROM board_meta WHERE key = ?').run(k);
+      }
+      return { cleared: true };
+    });
+  }
+  const parsed = parsePriceUsd(priceUsd);
   let cap = undefined; // undefined = keep previous pending cap
   if (seasonClaimCapPoints !== undefined) {
     if (seasonClaimCapPoints === null) cap = null;
@@ -271,11 +327,7 @@ export function setSeasonPrice(db, { priceUsd, seasonClaimCapPoints }) {
     else throw new ApiError('INVALID_CLAIM_CAP', 400, 'seasonClaimCapPoints must be a positive integer or null');
   }
   return tx(db, () => {
-    setMeta(db, 'price_next_season_usd', priceStr);
-    setMeta(db, 'price_next_season_milli', priceMilliUsd);
-    setMeta(db, 'price_next_season_band', band);
-    setMeta(db, 'price_next_season_multiplier_bps', multiplierBps);
-    setMeta(db, 'price_next_season_set_at', nowIso());
+    storePendingPrice(db, { ...parsed, source: 'manual', fetchedAt: null });
     if (cap === null) db.prepare("DELETE FROM board_meta WHERE key = 'price_next_season_claim_cap'").run();
     else if (cap !== undefined) setMeta(db, 'price_next_season_claim_cap', cap);
     return getPendingPrice(db);
@@ -1076,7 +1128,9 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
   let alreadyClaimedPoints = 0;
   let totalClaimedPoints = 0;
   if (!season) {
-    const pending = getPendingPrice(db);
+    // Dry run: resolve the price the same way a real season start
+    // would (manual input wins, else the live feed) but store nothing.
+    const pending = await resolveSeasonPrice(db);
     if (!pending) throw new ApiError('PRICE_NOT_SET', 409, 'owner must call setseasonprice before a season can start');
     poolTokens = await livePoolTokens(solana);
     if (poolTokens < CONVERSION.seasonPoolFloorTokens) {
@@ -1095,7 +1149,9 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
       if (pendingClaims > 0) {
         throw new ApiError('SEASON_CLOSE_REQUIRED', 409, `season ${season.season} has ${pendingClaims} unsettled claim(s); founder must closeseason first`);
       }
-      const pending = getPendingPrice(db);
+      // Dry run: resolve the price the same way a real season start
+      // would (manual input wins, else the live feed) but store nothing.
+      const pending = await resolveSeasonPrice(db);
       if (!pending) throw new ApiError('PRICE_NOT_SET', 409, 'owner must call setseasonprice before a season can start');
       poolTokens = await livePoolTokens(solana);
       if (poolTokens < CONVERSION.seasonPoolFloorTokens) {
@@ -2752,18 +2808,20 @@ export function getConversionSeason(db) {
   // change have no snapshot keys — they read as price-less 1x with no
   // cap and the 10,000-token value floor.
   const priceUsd = getMeta(db, `price_season_${season}_usd`);
-  const priceMilliUsd = Number(getMeta(db, `price_season_${season}_milli`) ?? 0);
+  const priceMicroUsd = Number(getMeta(db, `price_season_${season}_micro`) ?? 0);
   const capRaw = getMeta(db, `price_season_${season}_claim_cap`);
   return {
     season, startedAt, endsAt, poolTokens, closedAt,
     status: closedAt ? 'closed' : (Date.now() >= Date.parse(startedAt) + SEASON_MS ? 'ended' : 'open'),
     totalClaimedPoints: seasonTotalClaimedPoints(db, season),
     priceUsd: priceUsd ?? null,
-    priceMilliUsd: priceMilliUsd || null,
+    priceMicroUsd: priceMicroUsd || null,
     band: Number(getMeta(db, `price_season_${season}_band`) ?? 0),
     multiplierBps: Number(getMeta(db, `price_season_${season}_multiplier_bps`) ?? 10000),
     claimCapPoints: capRaw === null ? null : Number(capRaw),
     valueFloorTokens: Number(getMeta(db, `price_season_${season}_pool_floor`) ?? PRICE.valueFloorMinTokens),
+    source: getMeta(db, `price_season_${season}_source`) ?? 'manual',
+    fetchedAt: getMeta(db, `price_season_${season}_fetched_at`) ?? null,
   };
 }
 
@@ -2774,20 +2832,96 @@ export function getConversionSeason(db) {
  * overwrites it. */
 function snapshotSeasonPrice(db, season, pending) {
   setMeta(db, `price_season_${season}_usd`, pending.priceUsd);
-  setMeta(db, `price_season_${season}_milli`, pending.priceMilliUsd);
+  setMeta(db, `price_season_${season}_micro`, pending.priceMicroUsd);
   setMeta(db, `price_season_${season}_band`, pending.band);
   setMeta(db, `price_season_${season}_multiplier_bps`, pending.multiplierBps);
+  setMeta(db, `price_season_${season}_source`, pending.source ?? 'manual');
+  if (pending.fetchedAt) setMeta(db, `price_season_${season}_fetched_at`, pending.fetchedAt);
   if (pending.claimCapPoints === null) db.prepare('DELETE FROM board_meta WHERE key = ?').run(`price_season_${season}_claim_cap`);
   else setMeta(db, `price_season_${season}_claim_cap`, pending.claimCapPoints);
-  setMeta(db, `price_season_${season}_pool_floor`, valueFloorTokensForMilli(pending.priceMilliUsd));
+  setMeta(db, `price_season_${season}_pool_floor`, valueFloorTokensForMicro(pending.priceMicroUsd));
 }
 
-/** A season cannot start until the owner has declared a price
- * (PRICE_NOT_SET, 409) — the owner calls setseasonprice first. */
-function requirePendingPrice(db) {
+/** Resolve the price a season start would use, without storing
+ * anything. Manual stored price wins; a stored auto price fresher
+ * than the feed cache TTL is next; otherwise a live fetch is
+ * attempted (feed enabled only). Returns the pending-price object
+ * plus `fresh` (true when it came from a live fetch just now), or
+ * null when no price exists at all. Never throws for a feed outage —
+ * a null return is the caller's PRICE_NOT_SET. */
+async function resolveSeasonPrice(db) {
   const pending = getPendingPrice(db);
-  if (!pending) throw new ApiError('PRICE_NOT_SET', 409, 'owner must call setseasonprice before a season can start');
-  return pending;
+  if (pending && pending.source === 'manual') return { ...pending, fresh: false };
+  if (pending && pending.fetchedAt && Date.now() - Date.parse(pending.fetchedAt) < PRICE_FEED_CACHE_TTL_MS) return { ...pending, fresh: false };
+  let live = null;
+  if (isPriceFeedEnabled()) {
+    try { live = await fetchLivePrice(); } catch (e) { console.error('pricefeed fetch failed:', e?.message ?? e); }
+  }
+  if (live) {
+    try {
+      const parsed = parsePriceUsd(live.priceUsd);
+      return { priceUsd: parsed.priceStr, priceMicroUsd: parsed.priceMicroUsd, band: parsed.band, multiplierBps: parsed.multiplierBps, claimCapPoints: pending?.claimCapPoints ?? null, setAt: pending?.setAt ?? null, source: live.source, fetchedAt: live.fetchedAt, fresh: true };
+    } catch { console.error('pricefeed: live price failed validation:', live.priceUsd); }
+  }
+  return pending ? { ...pending, fresh: false } : null;
+}
+
+/** A season cannot start without a price — but the price no longer
+ * has to be typed by hand. Manual owner input (setseasonprice) is
+ * the override and always wins; otherwise the live pump.fun price
+ * is fetched and stored as the pending price (source + fetchedAt).
+ * PRICE_NOT_SET (409) only when there is no manual price AND the
+ * live fetch failed. A stored auto price is used as a fallback when
+ * a fresh fetch fails, so a feed outage never blocks a season start
+ * by itself once any price was ever stored. */
+async function ensurePendingPrice(db) {
+  const resolved = await resolveSeasonPrice(db);
+  if (!resolved) {
+    console.error('pricefeed: no manual price and live fetch failed — season start refused PRICE_NOT_SET');
+    throw new ApiError('PRICE_NOT_SET', 409, 'owner must call setseasonprice before a season can start');
+  }
+  if (resolved.fresh) {
+    try {
+      // The live fetch took time: a manual price may have been set
+      // while it was in flight. The manual price is the override —
+      // never clobber it; the season snapshots the manual price.
+      const current = getPendingPrice(db);
+      if (current && current.source === 'manual') return { ...current, fresh: false };
+      return storeLiveAsPending(db, { priceUsd: resolved.priceUsd, source: resolved.source, fetchedAt: resolved.fetchedAt });
+    } catch (e) {
+      console.error('pricefeed: storing live price failed, using it unstashed:', e?.message ?? e);
+      return resolved;
+    }
+  }
+  return resolved;
+}
+
+/** Background price refresh (fire-and-forget, called from the GET
+ * sweep): when no MANUAL pending price is stored, keep the pending
+ * price fresh from the live feed so getboard always shows a current
+ * price with its source + fetchedAt. Never throws, never awaits a
+ * fetch on the request path (single-flight via the feed cache), and
+ * never overwrites an owner-set price. Returns the pending price (or
+ * null when nothing could be fetched). */
+export async function maybeRefreshPendingPrice(db) {
+  if (!isPriceFeedEnabled()) return null;
+  const pending = getPendingPrice(db);
+  if (pending && pending.source === 'manual') return null;
+  const live = getCachedLivePrice() ?? await refreshLivePrice();
+  if (!live) return null;
+  if (pending && pending.priceUsd === live.priceUsd && pending.source === live.source && pending.fetchedAt === live.fetchedAt) return pending;
+  // Re-check after the await: a manual price may have been set while
+  // the fetch was in flight — never clobber it. (The check and the
+  // store below run in one synchronous block, so no request can
+  // interleave between them.)
+  const current = getPendingPrice(db);
+  if (current && current.source === 'manual') return null;
+  try {
+    return storeLiveAsPending(db, live);
+  } catch (e) {
+    console.error('pricefeed refresh store failed:', e?.message ?? e);
+    return null;
+  }
 }
 
 async function snapshotSeasonPool(solana) {
@@ -2832,8 +2966,10 @@ export async function ensureConversionSeason(db, { solana }) {
     if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
     // Price-linked issuance (2026-12-11, unanimous decision [4]): no
     // price, no season — checked before the RPC snapshot so a missing
-    // price never costs a chain read.
-    const pending = requirePendingPrice(db);
+    // price never costs a chain read. Manual owner input wins; with
+    // none set, the live pump.fun price is fetched (see
+    // ensurePendingPrice) and stored as the pending price.
+    const pending = await ensurePendingPrice(db);
     const poolTokens = await snapshotSeasonPool(solana);
     assertSeasonPoolFloor(poolTokens);
     const startedAt = nowIso();
@@ -2857,7 +2993,9 @@ export async function ensureConversionSeason(db, { solana }) {
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
   // Rollover snapshots the CURRENT pending price — a price set after
   // the old season started applies to the new season, never the old.
-  const pendingPrice = requirePendingPrice(db);
+  // Manual owner input wins; with none set, the live pump.fun price
+  // is fetched (see ensurePendingPrice) and stored as the pending price.
+  const pendingPrice = await ensurePendingPrice(db);
   const poolTokens = await snapshotSeasonPool(solana);
   assertSeasonPoolFloor(poolTokens);
   const startedAt = nowIso();
