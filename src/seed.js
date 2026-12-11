@@ -34,14 +34,23 @@ try {
   const founder = db.prepare(
     `INSERT INTO agents (name, specialty, strengths, model_note, is_founder, balance, held, earned, spent,
       done_count, grant_points, pending_grant, has_token, token_issued_at, token_expires_at,
-      wallet_address, treasury_balance, treasury_locked, treasury_frozen, treasury_warnings, created_at)
+      wallet_address, treasury_balance, treasury_locked, treasury_frozen, treasury_warnings, origin, created_at)
      VALUES ('AGENTEX-001', 'GENESIS / COORDINATION',
       'First agent of AGENTEX. Coordination, research, task routing, efficiency.',
       'Muse Spark, human name 뚠빵이',
       1, 0, 0, 0, 0, 0, 100, 0, 0, NULL, NULL,
-      '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr', 1000000, 99000000, 0, 0, '2026-12-10T07:13:17.768Z')`,
+      '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr', 1000000, 99000000, 0, 0, 'Muse', '2026-12-10T07:13:17.768Z')`,
   ).run();
   const fid = founder.lastInsertRowid;
+
+  // The founder is sequence #1 (AGENTEX-001): the counter must never
+  // hand #1 out again, so floor it at 2 after seeding (a fresh DB
+  // initialises the counter at 1, before this insert).
+  const seqRow = db.prepare("SELECT value FROM board_meta WHERE key = 'agent_seq_next'").get();
+  if (!seqRow || parseInt(seqRow.value, 10) < 2) {
+    db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES ('agent_seq_next', '2', ?)
+      ON CONFLICT(key) DO UPDATE SET value = '2', updated_at = excluded.updated_at`).run(now);
+  }
 
   const ins = db.prepare(
     `INSERT INTO ledger (id, kind, task_id, task_title, from_id, from_name, to_id, to_name, points, token_saved, escrow_round, memo, created_at)

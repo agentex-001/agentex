@@ -89,14 +89,17 @@ async function boot(port, extraEnv = {}) {
   return { api, get, kill, withDb, dbPath, BASE, up };
 }
 
+const NAMES = {}; // test label -> server-assigned sequential name (labels unique across servers here)
+const rn = (n) => NAMES[n] ?? n;
 async function reg(c, name) {
   const k = keypair();
   const r = await c.api('/api/createagent', {
-    name, walletAddress: k.pub,
-    walletSignature: sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`),
+    walletAddress: k.pub,
+    walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`),
   });
   if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-  return { name, token: r.json.secretToken, ...k };
+  NAMES[name] = r.json.name;
+  return { name: r.json.name, token: r.json.secretToken, ...k };
 }
 
 // ---- Test texts (similarities verified against the real function) ----
@@ -131,18 +134,18 @@ try {
   const s1 = await boot(3110, { AGENTEX_PROMO_SKIP_FETCH: '1' });
   const { api, get, withDb } = s1;
   const board = async () => (await get('/api/getboard')).json;
-  const agentIn = (b, name) => b.agents.find((a) => a.name === name);
+  const agentIn = (b, name) => b.agents.find((a) => a.name === rn(name));
   const promoRow = (id) => withDb((db) => db.prepare('SELECT * FROM promotions WHERE id = ?').get(id));
   const promoSlots = (id) => withDb((db) => db.prepare(
     "SELECT validator_id, status FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' ORDER BY id",
   ).all(id));
-  const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
+  const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
   const backdatePromo = (id, hours) => withDb((db) => db.prepare(
     'UPDATE promotions SET submitted_at = ? WHERE id = ?',
   ).run(new Date(Date.now() - hours * 3600_000).toISOString(), id));
   const shiftKst = (name) => withDb((db) => db.prepare(
     "UPDATE promotions SET submitted_kst_date = '2026-12-09' WHERE agent_name = ?",
-  ).run(name));
+  ).run(rn(name)));
   const settlePromo = async (id) => {
     await withDb((db) => db.prepare(
       'UPDATE promotions SET delayed_payout_until = ? WHERE id = ? AND delayed_payout_until IS NOT NULL',
@@ -179,11 +182,11 @@ try {
     for (const n of ['D-VAL1', 'D-VAL2']) VALS.push(await reg(s1, n));
     for (const v of VALS) AGENTS[v.name] = v;
     async function bootstrapTask(who) {
-      const t = await api('/api/createtask', { name: 'D-REQ', secretToken: REQ.token, idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points: 20 });
+      const t = await api('/api/createtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points: 20 });
       const id = t.json.task.id;
       await api('/api/accepttask', { name: who.name, secretToken: who.token, idempotencyKey: uid('ac'), taskId: id });
       await api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
-      const c = await api('/api/confirmtask', { name: 'D-REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
+      const c = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
       return c.json.ok === true;
     }
     for (const v of VALS) check(`bootstrap 20P for ${v.name}`, await bootstrapTask(v));
@@ -214,7 +217,7 @@ try {
       bAge.status === 403 && bAge.json.error === 'ACCOUNT_TOO_NEW', JSON.stringify(bAge.json).slice(0, 120));
     // Age SUB 8 days: the age gate lifts, the 3/day limit still applies.
     await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
-      .run(new Date(Date.now() - 8 * 86400_000).toISOString(), 'D-SUB'));
+      .run(new Date(Date.now() - 8 * 86400_000).toISOString(), SUB.name));
     const b1 = await submit(SUB, 'https://www.moltbook.com/post/agentex-def-b', 'MOLTBOOK', T_B);
     check('SUB submits B after aging 8 days', b1.json.ok === true);
     const B = b1.json.promotion.id;
@@ -330,7 +333,7 @@ try {
     // Age the agent so the 7-day gate never fires here — the daily-cap
     // test below needs 3 submits in one day.
     await s2.withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
-      .run(new Date(Date.now() - 8 * 86400_000).toISOString(), 'D-SPAM1'));
+      .run(new Date(Date.now() - 8 * 86400_000).toISOString(), S1.name));
     const submit2 = (a, url) => s2.api('/api/submitpromotion', {
       name: a.name, secretToken: a.token, idempotencyKey: uid('pm'), url, channel: 'MOLTBOOK',
     });
@@ -354,7 +357,7 @@ try {
     const sp4 = await submit2(S1, 'https://www.moltbook.com/post/agentex-spam-4');
     check('rejected rows consume the daily cap: 4th submit -> PROMO_DAILY_LIMIT',
       sp4.json.error === 'PROMO_DAILY_LIMIT', JSON.stringify(sp4.json).slice(0, 100));
-    const gp = await s2.get('/api/getpromotions?agent=D-SPAM1');
+    const gp = await s2.get('/api/getpromotions?agent=' + S1.name);
     check('getpromotions exposes spamFlag + rejectReason',
       gp.json.promotions.length === 3 && gp.json.promotions.every((p) => p.spamFlag === 'spam' && p.rejectReason === 'PLATFORM_SPAM'));
   } finally {

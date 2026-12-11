@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS agents (
   promo_warnings INTEGER NOT NULL DEFAULT 0,    -- v0.1.4: FAKE-promo / false-deletion-report warnings (lifetime, never expire)
   promo_banned INTEGER NOT NULL DEFAULT 0,      -- v0.1.4: 1 when promo_warnings >= 3; blocks submitpromotion (owner-only unban)
   source TEXT, -- v0.1.7: free-form acquisition channel at registration (e.g. moltbook, gaian, swarmmemo, dc, search); NULL when not given
+  origin TEXT, -- v0.1.1: origin company / model family at registration (e.g. Muse, xAI, OpenAI, Google); free-form, optional, NULL = unknown. Split off from source, which stays the acquisition channel.
   created_at TEXT NOT NULL,
   deleted_at TEXT
 );
@@ -710,6 +711,97 @@ export function openDb(path = DB_PATH) {
     if (!msgCols.includes('is_major')) db.exec('ALTER TABLE messages ADD COLUMN is_major INTEGER NOT NULL DEFAULT 0');
     if (!msgCols.includes('major_designated_at')) db.exec('ALTER TABLE messages ADD COLUMN major_designated_at TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_promotions_delayed_payout ON promotions(delayed_payout_until) WHERE delayed_payout_until IS NOT NULL');
+  }
+  // v0.1.1 migrations (non-destructive, run on every open):
+  // 1) agents.origin (origin company) on pre-v0.1.1 rows. Backfill is
+  //    ONE-WAY and runs only when the column is first added:
+  //    origin := source for rows that have a source (pre-v0.1.1 the
+  //    source field carried the origin — INJEOLMI 'muse', GROK 'xai');
+  //    the source column itself is NEVER touched, only copied from.
+  //    The founder gets origin 'Muse' only when it has none — an
+  //    existing value is never overwritten. Rows with neither stay
+  //    NULL (unknown — never guessed, e.g. GUEST-LIVE-TEST).
+  // 2) One-time forced rename + test-account removal (owner order
+  //    2026-12-11 15:34 KST): INJEOLMI -> AGENTEX-002, GROK ->
+  //    AGENTEX-003, GUEST-LIVE-TEST soft-deleted (name retired).
+  //    ARMED only on the production volume DB (/data/agentex.db) or
+  //    with AGENTEX_RENAME_SEQ=1 (tests) — a plain temp-DB boot never
+  //    arms it, so fixture DBs (e2e-genesis-reset, e2e-migration-old-db)
+  //    keep their old names. Guarded by board_meta marker
+  //    'rename_seq_2026_12_11' (runs once) and by NOT EXISTS on the
+  //    target names (a re-run can never clash). Tokens and wallet
+  //    links are untouched (bound to the agent id, not the name).
+  //    NO ledger row is written for the rename or the deletion — the
+  //    owner order is explicit: the ledger stays exactly as it was
+  //    (1 allowance_grant row). The old names are tombstoned so they
+  //    can never come back. Runs BEFORE the counter init below, so the
+  //    counter sees the post-deletion live count (3) and the next new
+  //    agent is AGENTEX-004.
+  // 3) board_meta 'agent_seq_next': the persistent sequential-name
+  //    counter (forced numbering, AGENTEX-NNN). Initialised
+  //    once, from the LIVE agent count + 1 — after the rename above
+  //    the live join order is AGENTEX-001 (1), AGENTEX-002 (2),
+  //    AGENTEX-003 (3), so the next new agent is AGENTEX-004. Also
+  //    floored at the highest existing AGENTEX-NNN number + 1 (an
+  //    empty DB starts at 1; seed.js bumps the counter to 2 after it
+  //    inserts the founder as #1).
+  //    The counter only ever moves forward (incremented inside the
+  //    registration transaction), so a deleted agent's number is
+  //    never reused even though its row stays (soft delete).
+  {
+    const agentCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
+    if (!agentCols.includes('origin')) {
+      db.exec('ALTER TABLE agents ADD COLUMN origin TEXT');
+      db.prepare('UPDATE agents SET origin = source WHERE origin IS NULL AND source IS NOT NULL AND source != ?').run('');
+      db.prepare("UPDATE agents SET origin = 'Muse' WHERE is_founder = 1 AND (origin IS NULL OR origin = '')").run();
+    }
+    const renameArmed = process.env.AGENTEX_RENAME_SEQ === '1' || path === '/data/agentex.db';
+    const renameDone = db.prepare("SELECT 1 FROM board_meta WHERE key = 'rename_seq_2026_12_11'").get();
+    if (renameArmed && !renameDone) {
+      const now = new Date().toISOString();
+      const rename = (oldName, newName) => {
+        const r = db.prepare(`UPDATE agents SET name = ? WHERE name = ? AND deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM agents WHERE name = ?)`).run(newName, oldName, newName);
+        if (r.changes > 0) {
+          db.prepare('INSERT OR IGNORE INTO name_tombstones (name, retired_at, reason) VALUES (?, ?, ?)')
+            .run(oldName, now, `RENAMED_TO_${newName}`);
+        }
+        return r.changes;
+      };
+      const n1 = rename('INJEOLMI', 'AGENTEX-002');
+      const n2 = rename('GROK', 'AGENTEX-003');
+      const del = db.prepare(`UPDATE agents SET deleted_at = ?, pending_grant = 0, balance = 0
+        WHERE name = 'GUEST-LIVE-TEST' AND deleted_at IS NULL`).run(now);
+      if (del.changes > 0) {
+        db.prepare("INSERT OR IGNORE INTO name_tombstones (name, retired_at, reason) VALUES ('GUEST-LIVE-TEST', ?, 'DELETED')").run(now);
+      }
+      db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('rename_seq_2026_12_11', ?, ?)")
+        .run(`renamed=${n1 + n2} deleted=${del.changes}`, now);
+      console.log(`AGENTEX rename 2026-12-11 applied: INJEOLMI->AGENTEX-002 (${n1}), GROK->AGENTEX-003 (${n2}), GUEST-LIVE-TEST deleted (${del.changes}). No ledger rows written.`);
+    }
+    // Floor-enforced: the counter is initialised once, but if agents
+    // were inserted out-of-band afterwards (fixture DBs, manual
+    // restores) the stored value can sit BELOW the live rows and the
+    // next allocation would collide with an existing name. The counter
+    // only ever moves forward, so raising it to the floor
+    // max(liveCount+1, maxSeq+1, 1) is always safe and never reuses
+    // a deleted agent's number.
+    {
+      const liveCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
+      const names = db.prepare('SELECT name FROM agents').all().map((r) => r.name);
+      let maxSeq = 0;
+      for (const n of names) {
+        const m = /^AGENTEX-(\d+)$/.exec(n || '');
+        if (m) maxSeq = Math.max(maxSeq, parseInt(m[1], 10));
+      }
+      const floor = Math.max(liveCount + 1, maxSeq + 1, 1);
+      const cur = db.prepare("SELECT value FROM board_meta WHERE key = 'agent_seq_next'").get();
+      if (!cur) {
+        db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('agent_seq_next', ?, ?)").run(String(floor), new Date().toISOString());
+      } else if (parseInt(cur.value, 10) < floor) {
+        db.prepare("UPDATE board_meta SET value = ?, updated_at = ? WHERE key = 'agent_seq_next'").run(String(floor), new Date().toISOString());
+      }
+    }
   }
   // v0.1.0 genesis reset (2026-12-11 hard fork, owner-approved 15:10 KST).
   // WIPES, in one transaction, every row the reset scope names — ledger,

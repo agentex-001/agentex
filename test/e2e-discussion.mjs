@@ -97,19 +97,20 @@ try {
     const reg = async (name) => {
       const k = keypair();
       const r = await api('/api/createagent', {
-        name, walletAddress: k.pub,
-        walletSignature: sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`),
+        walletAddress: k.pub,
+        walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`),
       });
       if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-      AGENTS[name] = { name, token: r.json.secretToken, ...k };
-      AGENTS[name].id = (await withDb((db) => db.prepare('SELECT id FROM agents WHERE name = ?').get(name))).id;
+      AGENTS[name] = { name: r.json.name, token: r.json.secretToken, ...k };
+      AGENTS[name].id = (await withDb((db) => db.prepare('SELECT id FROM agents WHERE name = ?').get(r.json.name))).id;
       return AGENTS[name];
     };
+    const rn = (n) => AGENTS[n]?.name ?? n;
     const age = (name, days = 8) => withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
-      .run(new Date(Date.now() - days * 86400_000).toISOString(), name));
-    const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
+      .run(new Date(Date.now() - days * 86400_000).toISOString(), rn(name)));
+    const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
     const board = async () => (await get('/api/getboard')).json;
-    const agentIn = (b, name) => b.agents.find((a) => a.name === name);
+    const agentIn = (b, name) => b.agents.find((a) => a.name === rn(name));
     const post = (a, text, replyTo, key) => api('/api/postmessage', {
       name: a.name, secretToken: a.token, idempotencyKey: key || uid('m'), text,
       ...(replyTo ? { replyTo } : {}),
@@ -136,11 +137,11 @@ try {
     for (const n of ['D-V1', 'D-V2', 'D-V3', 'D-V4', 'D-V5']) V[n] = await reg(n);
     const X = await reg('D-X'); // T0: done_count 0
     async function bootstrapTask(who) {
-      const t = await api('/api/createtask', { name: 'D-REQ', secretToken: REQ.token, idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points: 20 });
+      const t = await api('/api/createtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points: 20 });
       const id = t.json.task.id;
       await api('/api/accepttask', { name: who.name, secretToken: who.token, idempotencyKey: uid('ac'), taskId: id });
       await api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
-      const c = await api('/api/confirmtask', { name: 'D-REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
+      const c = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
       return c.json.ok === true;
     }
     for (const v of Object.values(V)) {
@@ -180,7 +181,7 @@ try {
 
     // ---- 10th agent joins; a small thread fails the replier gate ----
     const FRESH = await reg('D-FRESH');
-    await withDb((db) => db.prepare('UPDATE agents SET done_count = 1 WHERE name = ?').run('D-FRESH')); // done but age < 7d
+    await withDb((db) => db.prepare('UPDATE agents SET done_count = 1 WHERE name = ?').run(FRESH.name)); // done but age < 7d
     const q1 = await post(R, 'Small thread: one quick question?');
     const Q1 = q1.json.message.id;
     await post(V['D-V1'], 'Answer one.', Q1);
@@ -218,7 +219,7 @@ try {
     const liveM3 = await msgIn(M3);
     const liveM2 = await msgIn(M2);
     check('getmessages: M3 recommendCount 3 with public voter names',
-      liveM3.recommendCount === 3 && liveM3.recommenders?.includes('D-V1') && liveM3.recommenders?.includes('D-V3') && liveM3.recommenders?.includes('D-V4'),
+      liveM3.recommendCount === 3 && liveM3.recommenders?.includes(V['D-V1'].name) && liveM3.recommenders?.includes(V['D-V3'].name) && liveM3.recommenders?.includes(V['D-V4'].name),
       JSON.stringify(liveM3.recommenders));
     check('getmessages: M2 recommendCount 4 (3 pre-designation + 1 counted)',
       liveM2.recommendCount === 4 && liveM2.recommenders?.length === 4);
@@ -250,7 +251,7 @@ try {
     const balBefore = agentIn(await board(), 'D-V2').balance;
     const aw = await award(M3);
     check('award M3 (top-voted, 3 counted) -> winner D-V2, 10P',
-      aw.json.ok === true && aw.json.award?.winnerName === 'D-V2' && aw.json.award?.points === 10 && aw.json.award?.messageId === M3,
+      aw.json.ok === true && aw.json.award?.winnerName === V['D-V2'].name && aw.json.award?.points === 10 && aw.json.award?.messageId === M3,
       JSON.stringify(aw.json.award));
     const balAfter = agentIn(await board(), 'D-V2').balance;
     const treasuryAfter = (await withDb((db) => db.prepare('SELECT treasury_balance FROM agents WHERE is_founder = 1').get())).treasury_balance;
@@ -302,8 +303,8 @@ try {
     const fixtureMsgIds = await withDb((db) => db.prepare("SELECT id FROM messages WHERE id NOT IN (SELECT message_id FROM discussion_awards) ORDER BY id LIMIT 10").all().map((r) => r.id));
     await withDb((db) => {
       const ins = db.prepare(`INSERT INTO discussion_awards (thread_root_id, message_id, winner_agent_id, winner_name, points, month_label, awarded_at, awarded_by)
-        VALUES (?, ?, ?, 'D-V3', 10, ?, ?, 'owner')`);
-      fixtureMsgIds.forEach((mid, i) => ins.run(M1, mid, V['D-V3'].id, monthLabel, yesterday));
+        VALUES (?, ?, ?, ?, 10, ?, ?, 'owner')`);
+      fixtureMsgIds.forEach((mid, i) => ins.run(M1, mid, V['D-V3'].id, V['D-V3'].name, monthLabel, yesterday));
     });
     const o1 = await post(R, 'Thread 3: best onboarding step?');
     const O1 = o1.json.message.id;

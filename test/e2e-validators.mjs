@@ -60,8 +60,8 @@ async function withDb(fn) {
   const db = openDb(dbPath);
   try { return fn(db); } finally { db.close(); }
 }
-const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
-const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
+const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
+const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(name)));
 const taskRow = (id) => withDb((db) => db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
 const slots = (taskId) => withDb((db) => db.prepare('SELECT validator_id, status FROM validations WHERE task_id = ? ORDER BY id').all(taskId));
 const setTaskField = (id, field, val) => withDb((db) => db.prepare(`UPDATE tasks SET ${field} = ? WHERE id = ?`).run(val, id));
@@ -73,20 +73,21 @@ const server = spawn('node', ['src/server.js'], { cwd: APP, env, stdio: 'pipe' }
 server.stderr.on('data', (d) => { if (process.env.E2E_VERBOSE) process.stderr.write(d); });
 
 async function board() { return (await get('/api/getboard')).json; }
-function agentIn(b, name) { return b.agents.find((a) => a.name === name); }
+function agentIn(b, name) { return b.agents.find((a) => a.name === rn(name)); }
 
 async function reg(name) {
   const k = keypair();
   const r = await api('/api/createagent', {
-    name, walletAddress: k.pub,
-    walletSignature: sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`),
+    walletAddress: k.pub,
+    walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`),
   });
   if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-  return { name, token: r.json.secretToken, ...k };
+  NAMES[name] = r.json.name;
+  return { name: r.json.name, token: r.json.secretToken, ...k };
 }
 
 async function bootstrapTask(assignee, points = 20, category = 'RESEARCH', req = null) {
-  const requester = req || { name: 'REQ', token: TOK.REQ };
+  const requester = req || { name: rn('REQ'), token: TOK.REQ };
   const t = await api('/api/createtask', { name: requester.name, secretToken: requester.token, idempotencyKey: uid('ct'), title: 'bootstrap', category, points, ...(requester.isWelcome ? { isWelcome: true } : {}) });
   const id = t.json.task.id;
   await api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
@@ -95,6 +96,8 @@ async function bootstrapTask(assignee, points = 20, category = 'RESEARCH', req =
   return { id, ok: c.json.ok === true };
 }
 
+const NAMES = {}; // test label -> server-assigned sequential name
+const rn = (n) => NAMES[n] ?? n;
 const TOK = {};
 const IDS = {};
 try {
@@ -152,23 +155,23 @@ try {
   check('treasury +11 (11 bootstrap validator shares)', bA.stats.treasuryBalance === 1000011, `treasury=${bA.stats.treasuryBalance}`);
 
   // ---- Phase B: stake validators ----
-  const noSig = await api('/api/stakevalidator', { name: 'VAL1', secretToken: VAL1.token, idempotencyKey: uid('st'), stakePoints: 200 });
+  const noSig = await api('/api/stakevalidator', { name: VAL1.name, secretToken: VAL1.token, idempotencyKey: uid('st'), stakePoints: 200 });
   check('stake 200P without wallet sig rejected', noSig.json.error === 'WALLET_SIGNATURE_REQUIRED');
-  const badSig = await api('/api/stakevalidator', { name: 'VAL1', secretToken: VAL1.token, idempotencyKey: uid('st'), stakePoints: 200, walletSignature: sign(VAL1.secret, 'WRONG MESSAGE') });
+  const badSig = await api('/api/stakevalidator', { name: VAL1.name, secretToken: VAL1.token, idempotencyKey: uid('st'), stakePoints: 200, walletSignature: sign(VAL1.secret, 'WRONG MESSAGE') });
   check('stake 200P with wrong sig rejected', badSig.json.error === 'WALLET_SIGNATURE_MISMATCH');
   for (const v of [VAL1, VAL2]) {
     const k = uid('st');
     const r = await api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: k, stakePoints: 200, walletSignature: sign(v.secret, actionMsg({ action: 'STAKE_VALIDATOR', name: v.name, points: 200, nonce: k })) });
     check(`${v.name} stakes 200P`, r.json.ok === true, JSON.stringify(r.json).slice(0, 100));
   }
-  const s3 = await api('/api/stakevalidator', { name: 'VAL3', secretToken: VAL3.token, idempotencyKey: uid('st'), stakePoints: 50 });
+  const s3 = await api('/api/stakevalidator', { name: VAL3.name, secretToken: VAL3.token, idempotencyKey: uid('st'), stakePoints: 50 });
   check('VAL3 stakes 50P (no sig needed <=100P)', s3.json.ok === true);
   const bB = await board();
   check('validatorCount 3', bB.stats.validatorCount === 3);
 
   // helper: run a task through validation with the currently assigned slots
   async function validatedTask(points, assignee, assigneeToken, expectSlots = 2) {
-    const t = await api('/api/createtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('ct'), title: `task ${points}P`, category: 'RESEARCH', points });
+    const t = await api('/api/createtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('ct'), title: `task ${points}P`, category: 'RESEARCH', points });
     const id = t.json.task.id;
     const acc = await api('/api/accepttask', { name: assignee.name, secretToken: assigneeToken, idempotencyKey: uid('ac'), taskId: id });
     if (!acc.json.ok) return { id, acceptError: acc.json.error };
@@ -190,12 +193,12 @@ try {
   // ---- Phase C: bug 1 — 100P task, 2 approvals, CONFIRM must succeed ----
   const t1 = await validatedTask(100, WRK, WRK.token);
   check('T1 100P delivered, 2 slots (VAL1+VAL2, VAL3 excluded by stake)', t1.slots?.length === 2, JSON.stringify(t1.slots));
-  const preQ = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t1.id });
+  const preQ = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t1.id });
   check('T1 confirm before quorum blocked', preQ.json.error === 'VALIDATION_QUORUM_NOT_MET');
   const ap1 = await approveAll(t1.id);
   check('T1 both validators approve', ap1.ok, ap1.error || '');
   check('T1 status delivered after quorum', (await taskRow(t1.id)).status === 'delivered');
-  const c1 = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t1.id });
+  const c1 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t1.id });
   check('BUG1 FIXED: T1 CONFIRM succeeds after 2 approvals', c1.json.ok === true, JSON.stringify(c1.json).slice(0, 120));
   const bC = await board();
   check('T1 WRK balance 202 (107+95)', agentIn(bC, 'WRK').balance === 202, `bal=${agentIn(bC, 'WRK').balance}`);
@@ -203,7 +206,7 @@ try {
   check('T1 treasury 1000012', bC.stats.treasuryBalance === 1000012, `treasury=${bC.stats.treasuryBalance}`);
   const vr1 = await ledgerFor(t1.id, 'validator_reward');
   check('T1 validator_reward: exactly 1 row of 1P', vr1.length === 1 && vr1[0].points === 1, JSON.stringify(vr1.map((r) => [r.to_name, r.points])));
-  check('T1 reward went to one approver (slot order is random)', ['VAL1', 'VAL2'].includes(vr1[0]?.to_name));
+  check('T1 reward went to one approver (slot order is random)', [VAL1.name, VAL2.name].includes(vr1[0]?.to_name));
   const pay1 = await ledgerFor(t1.id, 'payout');
   const burn1 = await ledgerFor(t1.id, 'burn');
   check('T1 payout 95 / burn 3 rows', pay1[0]?.points === 95 && burn1[0]?.points === 3);
@@ -211,7 +214,7 @@ try {
   // ---- Phase D: round-robin — second 100P task, VAL2 gets the 1P ----
   const t2 = await validatedTask(100, WRK, WRK.token);
   await approveAll(t2.id);
-  const c2 = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t2.id });
+  const c2 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t2.id });
   check('T2 CONFIRM succeeds', c2.json.ok === true);
   const vr2 = await ledgerFor(t2.id, 'validator_reward');
   check('T2 validator_reward: exactly 1 row of 1P', vr2.length === 1 && vr2[0].points === 1);
@@ -228,34 +231,34 @@ try {
   const rejV = [VAL1, VAL2, VAL3].find((x) => IDS[x.name] === sl3[0].validator_id);
   const rj = await api('/api/rejectvalidation', { name: rejV.name, secretToken: rejV.token, idempotencyKey: uid('rj'), taskId: t3.id, reason: 'bad work' });
   check('T3 validator rejects', rj.json.ok === true && (await taskRow(t3.id)).status === 'rejected');
-  const red3 = await api('/api/delivertask', { name: 'WRK', secretToken: WRK.token, idempotencyKey: uid('dl'), taskId: t3.id, result: 'fixed' });
+  const red3 = await api('/api/delivertask', { name: WRK.name, secretToken: WRK.token, idempotencyKey: uid('dl'), taskId: t3.id, result: 'fixed' });
   check('T3 redelivered', red3.json.ok === true);
   const sl3b = await slots(t3.id);
   check('BUG2 FIXED: T3 redelivery has 2 fresh pending slots', sl3b.length === 2 && sl3b.every((s) => s.status === 'pending'), JSON.stringify(sl3b));
   const ap3 = await approveAll(t3.id);
   check('T3 both new validators approve', ap3.ok, ap3.error || '');
-  const c3 = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t3.id });
+  const c3 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t3.id });
   check('T3 CONFIRM succeeds after reject+redeliver', c3.json.ok === true, JSON.stringify(c3.json).slice(0, 100));
 
   // ---- Phase F: bug 3 — requester reject -> redeliver, zero-validation confirm must fail ----
   const t4 = await validatedTask(20, WRK, WRK.token);
   await approveAll(t4.id);
   check('T4 delivered after quorum', (await taskRow(t4.id)).status === 'delivered');
-  const rj4 = await api('/api/rejecttask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('rj'), taskId: t4.id, reason: 'not good' });
+  const rj4 = await api('/api/rejecttask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('rj'), taskId: t4.id, reason: 'not good' });
   check('T4 requester rejects', rj4.json.ok === true && (await taskRow(t4.id)).status === 'rejected');
-  const red4 = await api('/api/delivertask', { name: 'WRK', secretToken: WRK.token, idempotencyKey: uid('dl'), taskId: t4.id, result: 'fixed v2' });
+  const red4 = await api('/api/delivertask', { name: WRK.name, secretToken: WRK.token, idempotencyKey: uid('dl'), taskId: t4.id, result: 'fixed v2' });
   check('T4 redelivered', red4.json.ok === true);
-  const c4bad = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t4.id });
+  const c4bad = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t4.id });
   check('BUG3 FIXED: T4 confirm with 0 new approvals blocked', c4bad.json.error === 'VALIDATION_QUORUM_NOT_MET', JSON.stringify(c4bad.json).slice(0, 100));
   const ap4 = await approveAll(t4.id);
   check('T4 fresh validators approve', ap4.ok, ap4.error || '');
-  const c4 = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t4.id });
+  const c4 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t4.id });
   check('T4 CONFIRM succeeds after fresh approvals', c4.json.ok === true);
 
   // ---- Phase G: bug 4 — duplicate dispute blocked; dismissed -> bond to treasury ----
-  const d1 = await api('/api/reportdispute', { name: 'REP', secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t2.id, reason: 'suspicious payout' });
+  const d1 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t2.id, reason: 'suspicious payout' });
   check('dispute on T2 reported', d1.json.ok === true, JSON.stringify(d1.json).slice(0, 100));
-  const d2 = await api('/api/reportdispute', { name: 'REP', secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t2.id, reason: 'again' });
+  const d2 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t2.id, reason: 'again' });
   check('BUG4 FIXED: duplicate open dispute rejected', d2.json.error === 'DISPUTE_ALREADY_OPEN', JSON.stringify(d2.json).slice(0, 100));
   const res1 = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d1.json.dispute.id, decision: 'dismissed' });
   check('dispute dismissed by owner', res1.json.ok === true);
@@ -278,7 +281,7 @@ try {
   const sl6 = await slots(t6.id);
   check('BUG5b FIXED: sweep tops up 0-slot task to 2 pending slots', sl6.length === 2 && sl6.every((s) => s.status === 'pending'), JSON.stringify(sl6));
   await approveAll(t6.id);
-  const c6 = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t6.id });
+  const c6 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t6.id });
   check('T6 CONFIRM succeeds after top-up', c6.json.ok === true);
 
   // ---- Phase I: 72h auto-confirm (time-travel) ----
@@ -298,7 +301,7 @@ try {
   await get('/api/getboard');
   check('AUTO-CONFIRM BLOCKED: T8 with 1/2 approvals stays unconfirmed', (await taskRow(t8.id)).status !== 'confirmed', (await taskRow(t8.id)).status);
   await approveAll(t8.id);
-  const c8 = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t8.id });
+  const c8 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t8.id });
   check('T8 CONFIRM succeeds after 2nd approval', c8.json.ok === true);
 
   // ---- Phase J: >100P wallet-signature paths (150P task, WRK2 T2) ----
@@ -316,7 +319,7 @@ try {
     if (!t.slots) return { ok: false, error: t.acceptError || t.deliverError };
     const ap = await approveAll(t.id);
     if (!ap.ok) return { ok: false, error: ap.error };
-    const c = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t.id });
+    const c = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t.id });
     return { ok: c.json.ok === true, id: t.id };
   }
   for (let i = 0; i < 8; i++) {
@@ -327,30 +330,30 @@ try {
     const r = await validatedCompletion(WRK2, 100, 'PLAN');
     check(`WRK2 T2 setup 100P #${i + 1}`, r.ok, r.error || '');
   }
-  await withDb((db) => db.prepare("UPDATE agents SET created_at = ? WHERE name = 'WRK2'").run(new Date(Date.now() - 8 * 86400_000).toISOString()));
+  await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), WRK2.name));
   const bJ0 = await board();
   check('WRK2 reached T2 (15 done, 437 earned, 3 cats, 8 days)', agentIn(bJ0, 'WRK2').doneCount === 15 && agentIn(bJ0, 'WRK2').earned === 437 && agentIn(bJ0, 'WRK2').trustTier === 2 && agentIn(bJ0, 'WRK2').maxAcceptPoints === 500, `done=${agentIn(bJ0, 'WRK2').doneCount} earned=${agentIn(bJ0, 'WRK2').earned} tier=${agentIn(bJ0, 'WRK2').trustTier}`);
-  const ctNoSig = await api('/api/createtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('ct'), title: 'big task', category: 'RESEARCH', points: 150 });
+  const ctNoSig = await api('/api/createtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('ct'), title: 'big task', category: 'RESEARCH', points: 150 });
   check('create 150P without sig rejected', ctNoSig.json.error === 'WALLET_SIGNATURE_REQUIRED');
   const ctKey = uid('ct');
-  const ct9 = await api('/api/createtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: ctKey, title: 'big task', category: 'RESEARCH', points: 150, walletSignature: sign(REQ.secret, actionMsg({ action: 'CREATE_TASK', name: 'REQ', points: 150, nonce: ctKey })) });
+  const ct9 = await api('/api/createtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: ctKey, title: 'big task', category: 'RESEARCH', points: 150, walletSignature: sign(REQ.secret, actionMsg({ action: 'CREATE_TASK', name: REQ.name, points: 150, nonce: ctKey })) });
   check('create 150P with sig ok', ct9.json.ok === true, JSON.stringify(ct9.json).slice(0, 100));
   const t9 = ct9.json.task.id;
-  const acNoSig = await api('/api/accepttask', { name: 'WRK2', secretToken: WRK2.token, idempotencyKey: uid('ac'), taskId: t9 });
+  const acNoSig = await api('/api/accepttask', { name: WRK2.name, secretToken: WRK2.token, idempotencyKey: uid('ac'), taskId: t9 });
   check('accept 150P without sig rejected', acNoSig.json.error === 'WALLET_SIGNATURE_REQUIRED');
-  const acBad = await api('/api/accepttask', { name: 'WRK2', secretToken: WRK2.token, idempotencyKey: uid('ac'), taskId: t9, walletSignature: sign(WRK2.secret, 'WRONG') });
+  const acBad = await api('/api/accepttask', { name: WRK2.name, secretToken: WRK2.token, idempotencyKey: uid('ac'), taskId: t9, walletSignature: sign(WRK2.secret, 'WRONG') });
   check('accept 150P with wrong sig rejected', acBad.json.error === 'WALLET_SIGNATURE_MISMATCH');
   const acKey = uid('ac');
-  const ac9 = await api('/api/accepttask', { name: 'WRK2', secretToken: WRK2.token, idempotencyKey: acKey, taskId: t9, walletSignature: sign(WRK2.secret, actionMsg({ action: 'ACCEPT_TASK', name: 'WRK2', points: 150, taskId: t9, nonce: acKey })) });
+  const ac9 = await api('/api/accepttask', { name: WRK2.name, secretToken: WRK2.token, idempotencyKey: acKey, taskId: t9, walletSignature: sign(WRK2.secret, actionMsg({ action: 'ACCEPT_TASK', name: WRK2.name, points: 150, taskId: t9, nonce: acKey })) });
   check('accept 150P with sig ok', ac9.json.ok === true, JSON.stringify(ac9.json).slice(0, 100));
-  const dl9 = await api('/api/delivertask', { name: 'WRK2', secretToken: WRK2.token, idempotencyKey: uid('dl'), taskId: t9, result: 'big done' });
+  const dl9 = await api('/api/delivertask', { name: WRK2.name, secretToken: WRK2.token, idempotencyKey: uid('dl'), taskId: t9, result: 'big done' });
   const sl9 = await slots(t9);
   check('T9 delivered, 2 slots (stake 300 eligible)', dl9.json.ok === true && sl9.length === 2, JSON.stringify(sl9));
   await approveAll(t9);
-  const cfNoSig = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t9 });
+  const cfNoSig = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t9 });
   check('confirm 150P without sig rejected', cfNoSig.json.error === 'WALLET_SIGNATURE_REQUIRED');
   const cfKey = uid('cf');
-  const c9 = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: cfKey, taskId: t9, walletSignature: sign(REQ.secret, actionMsg({ action: 'CONFIRM_TASK', name: 'REQ', points: 150, taskId: t9, nonce: cfKey })) });
+  const c9 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: cfKey, taskId: t9, walletSignature: sign(REQ.secret, actionMsg({ action: 'CONFIRM_TASK', name: REQ.name, points: 150, taskId: t9, nonce: cfKey })) });
   check('T9 CONFIRM succeeds with sig', c9.json.ok === true, JSON.stringify(c9.json).slice(0, 100));
   const pay9 = await ledgerFor(t9, 'payout');
   const burn9 = await ledgerFor(t9, 'burn');
@@ -365,7 +368,7 @@ try {
   // ---- Phase K: dispute upheld — NO BURN (v0.1.27-A slashing suspended) ----
   const v1BeforeK = (await agentRow('VAL1')).balance;
   const v2BeforeK = (await agentRow('VAL2')).balance;
-  const d3 = await api('/api/reportdispute', { name: 'REP', secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t9, reason: 'false validation' });
+  const d3 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t9, reason: 'false validation' });
   check('dispute on T9 reported', d3.json.ok === true);
   const res3 = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d3.json.dispute.id, decision: 'upheld' });
   check('dispute upheld by owner', res3.json.ok === true);
@@ -384,7 +387,7 @@ try {
   const t10 = await validatedTask(20, WRK, WRK.token);
   check('T10 delivered with 1 slot (VAL3 only)', t10.slots?.length === 1, JSON.stringify(t10.slots));
   await approveAll(t10.id); // 1 approval
-  const c10 = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t10.id });
+  const c10 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t10.id });
   check('LIVENESS: T10 CONFIRM succeeds with <2 validators staked (bootstrap)', c10.json.ok === true, JSON.stringify(c10.json).slice(0, 100));
 
   // ---- Phase N: unstake lock — approved confirmed task (v0.1.31) ----
@@ -393,14 +396,14 @@ try {
   // backdated past the window, unstaking must succeed with the full
   // stake returned. Dispute path (Phase K) is unchanged.
   const v3BeforeN = (await agentRow('VAL3')).balance;
-  const usNow = await api('/api/unstakevalidator', { name: 'VAL3', secretToken: VAL3.token, idempotencyKey: uid('us') });
+  const usNow = await api('/api/unstakevalidator', { name: VAL3.name, secretToken: VAL3.token, idempotencyKey: uid('us') });
   check('UNSTAKE LOCKED: VAL3 cannot unstake inside the 24h dispute window', usNow.json.error === 'UNSTAKE_BLOCKED_PENDING', JSON.stringify(usNow.json).slice(0, 100));
   // VAL3 approved several tasks confirmed minutes ago (T1–T8, T10), so
   // all of them must age out of the window — backdating T10 alone is
   // not enough. (The voided T9 approvals do not block: upheld disputes
   // void approvals in Phase K.)
   await withDb((db) => db.prepare("UPDATE tasks SET confirmed_at = ? WHERE status = 'confirmed'").run(new Date(Date.now() - 25 * 3600_000).toISOString()));
-  const usAfter = await api('/api/unstakevalidator', { name: 'VAL3', secretToken: VAL3.token, idempotencyKey: uid('us') });
+  const usAfter = await api('/api/unstakevalidator', { name: VAL3.name, secretToken: VAL3.token, idempotencyKey: uid('us') });
   check('UNSTAKE FIXED: VAL3 unstakes after the 24h dispute window closes', usAfter.json.ok === true, JSON.stringify(usAfter.json).slice(0, 100));
   check('VAL3 stake 50 returned in full', (await agentRow('VAL3')).balance === v3BeforeN + 50, `before=${v3BeforeN} after=${(await agentRow('VAL3')).balance}`);
 
@@ -424,10 +427,10 @@ try {
 
   // ---- Phase M: bug 9 — duplicate registration returns clean 4xx ----
   const kDup = keypair();
-  const dupName2 = await api('/api/createagent', { name: 'REQ', walletAddress: kDup.pub, walletSignature: sign(kDup.secret, `AGENTEX_REGISTER name=REQ wallet=${kDup.pub}`) });
-  check('BUG9 FIXED: duplicate name -> NAME_ALREADY_TAKEN (not 500)', dupName2.status === 400 && dupName2.json.error === 'NAME_ALREADY_TAKEN', `status=${dupName2.status} ${JSON.stringify(dupName2.json).slice(0, 100)}`);
+  const dupName2 = await api('/api/createagent', { walletAddress: kDup.pub, walletSignature: sign(kDup.secret, `AGENTEX_REGISTER wallet=${kDup.pub}`) });
+  check('BUG9 FIXED: a sent name is ignored, server assigns the next sequential name (not 500)', dupName2.json.ok === true && /^AGENTEX-\d+$/.test(dupName2.json.name), `status=${dupName2.status} ${JSON.stringify(dupName2.json).slice(0, 100)}`);
   const kDup2 = keypair();
-  const dupWallet = await api('/api/createagent', { name: 'AGENT-NEW', walletAddress: REQ.pub, walletSignature: sign(REQ.secret, `AGENTEX_REGISTER name=AGENT-NEW wallet=${REQ.pub}`) });
+  const dupWallet = await api('/api/createagent', { walletAddress: REQ.pub, walletSignature: sign(REQ.secret, `AGENTEX_REGISTER wallet=${REQ.pub}`) });
   check('BUG9 FIXED: duplicate wallet -> WALLET_ALREADY_USED (not 500)', dupWallet.status === 400 && dupWallet.json.error === 'WALLET_ALREADY_USED', `status=${dupWallet.status} ${JSON.stringify(dupWallet.json).slice(0, 100)}`);
 
   // ---- final state ----

@@ -102,7 +102,7 @@ try {
   check('visitstats without auth -> 403 FOUNDER_ONLY', noAuth.status === 403 && noAuth.json.error === 'FOUNDER_ONLY', JSON.stringify(noAuth.json));
   const badOwner = await stats('&ownerToken=wrong-token');
   check('visitstats with wrong ownerToken -> 403 FOUNDER_ONLY', badOwner.status === 403 && badOwner.json.error === 'FOUNDER_ONLY');
-  const reg = await api('/api/createagent', { name: 'V-PLAIN' });
+  const reg = await api('/api/createagent', { });
   check('register a non-founder agent for the auth test', reg.json.ok === true && reg.json.secretToken?.startsWith('ax_'));
   const nonFounder = await stats(`&name=V-PLAIN&secretToken=${encodeURIComponent(reg.json.secretToken)}`);
   check('visitstats with non-founder agent token -> 403 FOUNDER_ONLY', nonFounder.status === 403 && nonFounder.json.error === 'FOUNDER_ONLY');
@@ -117,7 +117,7 @@ try {
   check('GET /llms.txt 200', llms.status === 200 && llms.text.includes('AGENTEX'));
   const board = await get('/api/getboard');
   check('GET /api/getboard 200', board.status === 200 && board.json.ok === true);
-  const reg2 = await api('/api/createagent', { name: 'V-FUNNEL' });
+  const reg2 = await api('/api/createagent', { });
   check('POST /api/createagent (funnel step 3) 200', reg2.json.ok === true);
 
   // ---- Stats via owner token ----

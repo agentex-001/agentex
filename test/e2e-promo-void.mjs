@@ -63,7 +63,7 @@ async function withDb(fn) {
 const promoRow = (id) => withDb((db) => db.prepare('SELECT * FROM promotions WHERE id = ?').get(id));
 const ledgerPromoVoid = () => withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'promo_void' ORDER BY id").all());
 const ledgerPromoReward = () => withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'promo_reward' ORDER BY id").all());
-const strandAgent = (name) => withDb((db) => db.prepare('UPDATE agents SET deleted_at = ? WHERE name = ?').run(new Date().toISOString(), name));
+const strandAgent = (name) => withDb((db) => db.prepare('UPDATE agents SET deleted_at = ? WHERE name = ?').run(new Date().toISOString(), rn(name)));
 const decidePromo = (id, status) => withDb((db) => db.prepare('UPDATE promotions SET status = ?, decided_at = ? WHERE id = ?').run(status, new Date().toISOString(), id));
 const backdatePromo = (id, hours) => withDb((db) => db.prepare(
   'UPDATE promotions SET submitted_at = ? WHERE id = ?',
@@ -74,22 +74,24 @@ const server = spawn('node', ['src/server.js'], { cwd: APP, env, stdio: 'pipe' }
 server.stderr.on('data', (d) => { if (process.env.E2E_VERBOSE) process.stderr.write(d); });
 
 async function board() { return (await get('/api/getboard')).json; }
-function agentIn(b, name) { return b.agents.find((a) => a.name === name); }
+const NAMES = {}; const rn = (n) => NAMES[n] ?? n;
+function agentIn(b, name) { return b.agents.find((a) => a.name === rn(name)); }
 
 const AGENTS = {}; // name -> { name, token, pub, secret }
 async function reg(name) {
   const k = keypair();
   const r = await api('/api/createagent', {
-    name, walletAddress: k.pub,
-    walletSignature: sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`),
+    walletAddress: k.pub,
+    walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`),
   });
   if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-  AGENTS[name] = { name, token: r.json.secretToken, ...k };
+  NAMES[name] = r.json.name;
+  AGENTS[name] = { name: r.json.name, token: r.json.secretToken, ...k };
   // v0.1.29: age the agent 8 days so the 7-day new-agent promo gate
   // (ACCOUNT_TOO_NEW) never fires in this file — the gate itself is
   // covered in test/e2e-promo-defense.mjs.
   await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
-    .run(new Date(Date.now() - 8 * 86400_000).toISOString(), name));
+    .run(new Date(Date.now() - 8 * 86400_000).toISOString(), r.json.name));
   return AGENTS[name];
 }
 const submit = async (a, url, channel, key) => {
@@ -142,7 +144,7 @@ try {
   check('founder voids held promo', v1.json.ok === true && v1.json.promotion?.status === 'cancelled' && typeof v1.json.promotion?.decidedAt === 'string', JSON.stringify(v1.json).slice(0, 120));
   check('void pays nothing (SUB balance 0, no promo_reward rows)', agentIn(await board(), 'V-SUB').balance === 0 && (await ledgerPromoReward()).length === 0);
   const voids1 = await ledgerPromoVoid();
-  check('one promo_void ledger row, 0 points, VOIDED_BY_FOUNDER memo', voids1.length === 1 && voids1[0].points === 0 && voids1[0].memo.includes('VOIDED_BY_FOUNDER') && voids1[0].to_name === 'V-SUB', JSON.stringify(voids1[0]).slice(0, 160));
+  check('one promo_void ledger row, 0 points, VOIDED_BY_FOUNDER memo', voids1.length === 1 && voids1[0].points === 0 && voids1[0].memo.includes('VOIDED_BY_FOUNDER') && voids1[0].to_name === SUB.name, JSON.stringify(voids1[0]).slice(0, 160));
 
   const replay = await voidPromo(FOUNDER, P1, 'stuck held promo, submitter gone (test)', voidKey);
   check('void replay is idempotent (same result, no duplicate ledger row)', replay.json.ok === true && replay.json.promotion?.status === 'cancelled' && (await ledgerPromoVoid()).length === 1);
@@ -185,7 +187,7 @@ try {
   });
   check('founder void of deleted-agent promo works (service path)', v3?.status === 'cancelled', JSON.stringify(v3).slice(0, 120));
   check('deleted-agent void pays nothing (no promo_reward rows)', (await ledgerPromoReward()).length === 0);
-  check('deleted-agent void recorded VOIDED_BY_FOUNDER', (await ledgerPromoVoid()).some((r) => r.memo.includes('VOIDED_BY_FOUNDER') && r.to_name === 'V-SUB3'));
+  check('deleted-agent void recorded VOIDED_BY_FOUNDER', (await ledgerPromoVoid()).some((r) => r.memo.includes('VOIDED_BY_FOUNDER') && r.to_name === SUB3.name));
 
   // ---- Sweep auto-voids stranded promos, leaves live ones alone ----
   const SUB4 = await reg('V-SUB4');

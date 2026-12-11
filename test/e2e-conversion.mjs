@@ -61,10 +61,12 @@ async function withDb(fn) {
   const db = openDb(dbPath);
   try { return fn(db); } finally { db.close(); }
 }
-const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
-const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
+const NAMES = {}; // test label -> server-assigned sequential name
+const rn = (n) => NAMES[n] ?? n;
+const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
+const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(name)));
 const convRow = (id) => withDb((db) => db.prepare('SELECT * FROM conversions WHERE id = ?').get(id));
-const setWallet = (name, wallet) => withDb((db) => db.prepare('UPDATE agents SET wallet_address = ? WHERE name = ?').run(wallet, name));
+const setWallet = (name, wallet) => withDb((db) => db.prepare('UPDATE agents SET wallet_address = ? WHERE name = ?').run(wallet, rn(name)));
 const setSeasonStart = (iso) => withDb((db) => db.prepare("UPDATE board_meta SET value = ? WHERE key = 'conversion_season_started_at'").run(iso));
 
 let server = null;
@@ -107,11 +109,12 @@ async function kill() {
 async function reg(name) {
   const k = keypair();
   const r = await api('/api/createagent', {
-    name, walletAddress: k.pub,
-    walletSignature: sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`),
+    walletAddress: k.pub,
+    walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`),
   });
   if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-  return { name, token: r.json.secretToken, ...k };
+  NAMES[name] = r.json.name;
+  return { name: r.json.name, token: r.json.secretToken, ...k };
 }
 const reqConv = (a, points, key) => api('/api/requestconversion', { name: a.name, secretToken: a.token, idempotencyKey: key, points });
 const reqConvSigned = (a, points, key) => api('/api/requestconversion', {
@@ -154,11 +157,11 @@ try {
   check('>100P without wallet signature rejected', noSig.json.error === 'WALLET_SIGNATURE_REQUIRED');
   const tooBig = await reqConvSigned(A, 1000, uid('cv'));
   check('insufficient balance rejected', tooBig.json.error === 'INSUFFICIENT_BALANCE');
-  const wrongTok = await api('/api/requestconversion', { name: 'CONV-A', secretToken: 'ax_wrong', idempotencyKey: uid('cv'), points: 20 });
+  const wrongTok = await api('/api/requestconversion', { name: A.name, secretToken: 'ax_wrong', idempotencyKey: uid('cv'), points: 20 });
   check('wrong token rejected', wrongTok.status === 401);
   const savedWallet = A.pub;
   await setWallet('CONV-A', null);
-  const noWallet = await api('/api/requestconversion', { name: 'CONV-A', secretToken: A.token, idempotencyKey: uid('cv'), points: 20 });
+  const noWallet = await api('/api/requestconversion', { name: A.name, secretToken: A.token, idempotencyKey: uid('cv'), points: 20 });
   check('no linked wallet rejected', noWallet.json.error === 'WALLET_NOT_LINKED');
   await setWallet('CONV-A', savedWallet);
 
@@ -179,7 +182,7 @@ try {
   check('season ends ~90d after start', Math.abs(Date.parse(b1.json.stats.conversionSeason.endsAt) - Date.parse(b1.json.stats.conversionSeason.startedAt) - 90 * 86400000) < 5000);
 
   // Idempotency replay: same key returns the same claim, no double lock.
-  const replay = await api('/api/requestconversion', { name: 'CONV-A', secretToken: A.token, idempotencyKey: 'k-conv-1', points: 20 });
+  const replay = await api('/api/requestconversion', { name: A.name, secretToken: A.token, idempotencyKey: 'k-conv-1', points: 20 });
   check('idempotency replay same claim', replay.json.conversion?.id === convId1);
   check('no double deduction on replay', (await agentRow('CONV-A')).balance === 80 && (await agentRow('CONV-A')).held === 20);
 
@@ -187,8 +190,8 @@ try {
   const aIdForHist = (await agentRow('CONV-A')).id;
   await withDb((db) => db.prepare(
     `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, tx_signature, idempotency_key, requested_at, season)
-     VALUES (?, 'CONV-A', 5, ?, 'completed', 'old_sig_hist', 'k-hist-1', ?, NULL)`,
-  ).run(aIdForHist, A.pub, new Date().toISOString()));
+     VALUES (?, ?, 5, ?, 'completed', 'old_sig_hist', 'k-hist-1', ?, NULL)`,
+  ).run(aIdForHist, A.name, A.pub, new Date().toISOString()));
   const histId = await withDb((db) => db.prepare("SELECT id FROM conversions WHERE idempotency_key = 'k-hist-1'").get().id);
 
   // B claims 80 in the same season, then cancels before close (refund).
@@ -232,7 +235,7 @@ try {
   check('historical pre-season row untouched by close', (await convRow(histId))?.status === 'completed' && (await convRow(histId))?.season === null && (await convRow(histId))?.tx_signature === 'old_sig_hist');
 
   // Read paths.
-  const list1 = await get('/api/getconversions?agent=CONV-A');
+  const list1 = await get('/api/getconversions?agent=' + A.name);
   check('getconversions lists A claims + historical row', list1.json.ok === true && list1.json.conversions.length === 2 && list1.json.conversions.every((c) => typeof c.season !== 'undefined'));
   const listS1 = await get('/api/getconversions?season=1');
   check('getconversions?season=1 lists season-1 rows only', listS1.json.ok === true && listS1.json.conversions.length === 3 && listS1.json.conversions.every((c) => c.season === 1));

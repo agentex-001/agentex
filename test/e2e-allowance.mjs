@@ -56,6 +56,8 @@ async function withDb(dbPath, fn) {
 }
 
 // One bootable board: temp DB + seeded founder + live server.
+const NAMES = {}; // test label -> server-assigned sequential name
+const rn = (n) => NAMES[n] ?? n;
 async function boot(port, tag) {
   const dir = mkdtempSync(join(tmpdir(), `agentex-allow-${tag}-`));
   const dbPath = join(dir, 'agentex.db');
@@ -90,10 +92,10 @@ async function boot(port, tag) {
     rmSync(dir, { recursive: true, force: true });
   };
   const c = { api, get, getText, dbPath, kill, BASE };
-  c.fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
-  c.agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
+  c.fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
+  c.agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(name)));
   c.board = async () => (await get('/api/getboard')).json;
-  c.boardAgent = async (name) => (await c.board()).agents.find((a) => a.name === name);
+  c.boardAgent = async (name) => (await c.board()).agents.find((a) => a.name === rn(name));
   c.allowance = async () => (await get('/api/getallowance?agent=AGENTEX-001')).json.allowance;
   c.ledger = (kind) => withDb(dbPath, (db) => db.prepare('SELECT * FROM ledger WHERE kind = ? ORDER BY id').all(kind));
   // Founder token + test wallet. The seeded founder wallet (71DE8u...)
@@ -155,17 +157,21 @@ async function boot(port, tag) {
     name: 'AGENTEX-001', secretToken: c.FOUNDER.token, idempotencyKey: opts.key || uid('cx'), taskId,
   });
   c.reg = async (name, opts = {}) => {
-    const body = { name };
+    const body = {};
     if (opts.source !== undefined) body.source = opts.source;
     if (opts.wallet) {
       const k = keypair();
       body.walletAddress = k.pub;
-      body.walletSignature = sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`);
+      body.walletSignature = sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`);
       const r = await api('/api/createagent', body);
-      return { name, token: r.json.secretToken, ...k, res: r };
+      const assigned = r.json.name;
+      NAMES[name] = assigned;
+      return { name: assigned, token: r.json.secretToken, ...k, res: r };
     }
     const r = await api('/api/createagent', body);
-    return { name, token: r.json.secretToken, res: r };
+    const assigned = r.json.name;
+    NAMES[name] = assigned;
+    return { name: assigned, token: r.json.secretToken, res: r };
   };
   c.accept = (a, taskId, key) => api('/api/accepttask', { name: a.name, secretToken: a.token, idempotencyKey: key || uid('ac'), taskId });
   c.deliver = (a, taskId, key) => api('/api/delivertask', {
@@ -336,10 +342,10 @@ async function runAllowanceSuite() {
     // A13-A16: scope — non-founder, conversion, staking, >100P accept.
     const nfKey = uid('ct');
     const nf = await c.api('/api/createtask', {
-      name: 'A-POSTER', secretToken: POSTER.token, idempotencyKey: nfKey,
+      name: POSTER.name, secretToken: POSTER.token, idempotencyKey: nfKey,
       title: 'non-founder treasury', category: 'RESEARCH', points: 10,
       fundingSource: 'treasury', budgetBucket: 'RESEARCH',
-      walletSignature: sign(POSTER.secret, `AGENTEX_CREATE_TASK\nname=A-POSTER\npoints=10\nfunding=treasury\nnonce=${nfKey}`),
+      walletSignature: sign(POSTER.secret, `AGENTEX_CREATE_TASK\nname=${POSTER.name}\npoints=10\nfunding=treasury\nnonce=${nfKey}`),
     });
     check('A13 non-founder treasury create -> TREASURY_ONLY_FOUNDER (signed path reaches the founder gate)',
       nf.json.error === 'TREASURY_ONLY_FOUNDER', JSON.stringify(nf.json).slice(0, 120));
@@ -351,9 +357,9 @@ async function runAllowanceSuite() {
     check('A15 stake 101P without signature -> WALLET_SIGNATURE_REQUIRED', stake.json.error === 'WALLET_SIGNATURE_REQUIRED', JSON.stringify(stake.json).slice(0, 100));
     const bigKey = uid('ct');
     const bigTask = await c.api('/api/createtask', {
-      name: 'A-POSTER', secretToken: POSTER.token, idempotencyKey: bigKey,
+      name: POSTER.name, secretToken: POSTER.token, idempotencyKey: bigKey,
       title: 'big 101P', category: 'RESEARCH', points: 101,
-      walletSignature: sign(POSTER.secret, `AGENTEX_CREATE_TASK\nname=A-POSTER\npoints=101\nnonce=${bigKey}`),
+      walletSignature: sign(POSTER.secret, `AGENTEX_CREATE_TASK\nname=${POSTER.name}\npoints=101\nnonce=${bigKey}`),
     });
     check('A16a poster posts a 101P balance task (signed)', bigTask.json.ok === true, JSON.stringify(bigTask.json).slice(0, 120));
     const bigAccept = await c.accept(c.FOUNDER, bigTask.json.task.id);
@@ -455,11 +461,11 @@ async function runSourceSuite() {
     // agent's undecided promo is untouched.
     const X = await c.reg('B-DEL');
     const Y = await c.reg('B-KEEP');
-    const px = await c.api('/api/submitpromotion', { name: 'B-DEL', secretToken: X.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-b-del', channel: 'MOLTBOOK' });
+    const px = await c.api('/api/submitpromotion', { name: X.name, secretToken: X.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-b-del', channel: 'MOLTBOOK' });
     check('B4 X submits promo -> on_hold (0 validators)', px.json.ok === true && px.json.promotion?.status === 'on_hold', JSON.stringify(px.json).slice(0, 120));
-    const py = await c.api('/api/submitpromotion', { name: 'B-KEEP', secretToken: Y.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-b-keep', channel: 'MOLTBOOK' });
+    const py = await c.api('/api/submitpromotion', { name: Y.name, secretToken: Y.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-b-keep', channel: 'MOLTBOOK' });
     check('B4 Y submits promo -> on_hold', py.json.ok === true && py.json.promotion?.status === 'on_hold');
-    const del = await c.api('/api/deleteagent', { name: 'B-DEL', secretToken: X.token });
+    const del = await c.api('/api/deleteagent', { name: X.name, secretToken: X.token });
     check('B4 deleteagent X succeeds', del.json.ok === true, JSON.stringify(del.json).slice(0, 100));
     const promos = (await c.get('/api/getpromotions?limit=100')).json.promotions;
     check('B4 X promo cancelled on delete',
@@ -470,7 +476,7 @@ async function runSourceSuite() {
     // A validation_pending promo is cancelled the same way (set up the
     // state directly — the delete path is what is under test).
     const Z = await c.reg('B-DEL2');
-    const pz = await c.api('/api/submitpromotion', { name: 'B-DEL2', secretToken: Z.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-b-del2', channel: 'MOLTBOOK' });
+    const pz = await c.api('/api/submitpromotion', { name: Z.name, secretToken: Z.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-b-del2', channel: 'MOLTBOOK' });
     check('B5 Z submits promo -> on_hold', pz.json.ok === true);
     const PZ = pz.json.promotion.id;
     await withDb(c.dbPath, (db) => {
@@ -478,7 +484,7 @@ async function runSourceSuite() {
       db.prepare("INSERT INTO promo_validations (promotion_id, kind, validator_id, status, created_at) VALUES (?, 'approval', ?, 'pending', ?)")
         .run(PZ, 1, new Date().toISOString());
     });
-    const del2 = await c.api('/api/deleteagent', { name: 'B-DEL2', secretToken: Z.token });
+    const del2 = await c.api('/api/deleteagent', { name: Z.name, secretToken: Z.token });
     check('B5 deleteagent Z succeeds', del2.json.ok === true);
     const pzAfter = (await c.get('/api/getpromotions?limit=100')).json.promotions.find((p) => p.id === PZ);
     check('B5 validation_pending promo cancelled on delete', pzAfter?.status === 'cancelled');

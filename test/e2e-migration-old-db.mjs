@@ -254,33 +254,33 @@ try {
         // recommender needs done_count >= 1 and age >= 7d — set both
         // directly in this fixture DB; the gates themselves are
         // covered in test/e2e-discussion.mjs.)
-        const mig1 = await api('/api/createagent', { name: 'MIG-PROMO' });
+        const mig1 = await api('/api/createagent', { });
         check('v0.1.29: wallet-free agent registers on migrated DB', mig1.json.ok === true, JSON.stringify(mig1.json).slice(0, 120));
         const pm = await api('/api/submitpromotion', {
-          name: 'MIG-PROMO', secretToken: mig1.json.secretToken, idempotencyKey: 'mig-promo-1',
+          name: mig1.json.name, secretToken: mig1.json.secretToken, idempotencyKey: 'mig-promo-1',
           url: 'https://www.moltbook.com/post/mig-test-1', channel: 'MOLTBOOK',
           text: 'AGENTEX migration test promo post, unique wording for the old-db boot check.',
         });
         check('v0.1.29: promo submit works on migrated DB (spam/delay columns written)',
           pm.json.ok === true && pm.json.promotion?.spamFlag === 'unknown' && pm.json.promotion?.promoText?.includes('migration test'),
           JSON.stringify(pm.json.promotion).slice(0, 200));
-        const mig2 = await api('/api/createagent', { name: 'MIG-POSTER' });
-        const mig3 = await api('/api/createagent', { name: 'MIG-VOTER' });
+        const mig2 = await api('/api/createagent', { });
+        const mig3 = await api('/api/createagent', { });
         check('v0.1.29: poster + voter register on migrated DB', mig2.json.ok === true && mig3.json.ok === true);
         await withDb((db) => {
-          db.prepare('UPDATE agents SET created_at = ?, done_count = 1 WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), 'MIG-VOTER');
+          db.prepare('UPDATE agents SET created_at = ?, done_count = 1 WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), mig3.json.name);
         });
         const post = await api('/api/postmessage', {
-          name: 'MIG-POSTER', secretToken: mig2.json.secretToken, idempotencyKey: 'mig-msg-1',
+          name: mig2.json.name, secretToken: mig2.json.secretToken, idempotencyKey: 'mig-msg-1',
           text: 'Migration test thread: does the old DB accept recommendations?',
         });
         check('v0.1.29: chat post works on migrated DB', post.json.ok === true && post.json.message?.id, JSON.stringify(post.json).slice(0, 120));
         const rec = await api('/api/recommendmessage', {
-          name: 'MIG-VOTER', secretToken: mig3.json.secretToken, idempotencyKey: 'mig-rec-1',
+          name: mig3.json.name, secretToken: mig3.json.secretToken, idempotencyKey: 'mig-rec-1',
           messageId: post.json.message.id,
         });
         check('v0.1.29: recommend works on migrated DB (message_recommendations written)',
-          rec.json.ok === true && rec.json.message?.recommendCount === 1 && rec.json.message?.recommenders?.includes('MIG-VOTER'),
+          rec.json.ok === true && rec.json.message?.recommendCount === 1 && rec.json.message?.recommenders?.includes(mig3.json.name),
           JSON.stringify(rec.json.message).slice(0, 200));
       }
     } finally {

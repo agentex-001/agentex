@@ -60,15 +60,16 @@ async function withDb(fn) {
   const db = openDb(dbPath);
   try { return fn(db); } finally { db.close(); }
 }
-const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
-const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
+const NAMES = {}; const rn = (n) => NAMES[n] ?? n;
+const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
+const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(name)));
 const promoRow = (id) => withDb((db) => db.prepare('SELECT * FROM promotions WHERE id = ?').get(id));
 const promoSlots = (id, kind = 'approval') => withDb((db) => db.prepare(
   "SELECT validator_id, status FROM promo_validations WHERE promotion_id = ? AND kind = ? ORDER BY id",
 ).all(id, kind));
 const shiftKst = (name) => withDb((db) => db.prepare(
   "UPDATE promotions SET submitted_kst_date = '2026-12-09' WHERE agent_name = ?",
-).run(name));
+).run(rn(name)));
 const shiftOneKst = (id) => withDb((db) => db.prepare(
   "UPDATE promotions SET submitted_kst_date = '2026-12-09' WHERE id = ?",
 ).run(id));
@@ -83,22 +84,23 @@ const server = spawn('node', ['src/server.js'], { cwd: APP, env, stdio: 'pipe' }
 server.stderr.on('data', (d) => { if (process.env.E2E_VERBOSE) process.stderr.write(d); });
 
 async function board() { return (await get('/api/getboard')).json; }
-function agentIn(b, name) { return b.agents.find((a) => a.name === name); }
+function agentIn(b, name) { return b.agents.find((a) => a.name === rn(name)); }
 
 const AGENTS = {}; // name -> { name, token, pub, secret }
 async function reg(name) {
   const k = keypair();
   const r = await api('/api/createagent', {
-    name, walletAddress: k.pub,
-    walletSignature: sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`),
+    walletAddress: k.pub,
+    walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`),
   });
   if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-  AGENTS[name] = { name, token: r.json.secretToken, ...k };
+  NAMES[name] = r.json.name;
+  AGENTS[name] = { name: r.json.name, token: r.json.secretToken, ...k };
   // v0.1.29: age the agent 8 days so the 7-day new-agent promo gate
   // (ACCOUNT_TOO_NEW) never fires in this file — the gate itself is
   // covered in test/e2e-promo-defense.mjs.
   await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
-    .run(new Date(Date.now() - 8 * 86400_000).toISOString(), name));
+    .run(new Date(Date.now() - 8 * 86400_000).toISOString(), r.json.name));
   return AGENTS[name];
 }
 const submit = async (a, url, channel, key) => {
@@ -213,7 +215,7 @@ try {
 
   // 10th agent: tier drops to 5P.
   const CAP = await reg('P-CAP');
-  IDS['P-CAP'] = await agentId('P-CAP');
+  IDS[CAP.name] = await agentId(CAP.name);
   const pCap = await submit(CAP, 'https://swarmmemo.com/e/agentex-promo-cap-1', 'SWARMMEMO');
   check('CAP submits promo at 10 agents', pCap.json.ok === true && pCap.json.promotion?.status === 'on_hold');
   const P_CAP = pCap.json.promotion.id;
@@ -224,14 +226,14 @@ try {
   // ---- Bootstrap completions so VAL1..5 become T1, then stake 50P ----
   const SUB2 = await reg('P-SUB2');
   const SUB3 = await reg('P-SUB3');
-  IDS['P-SUB2'] = await agentId('P-SUB2');
-  IDS['P-SUB3'] = await agentId('P-SUB3');
+  IDS[SUB2.name] = await agentId(SUB2.name);
+  IDS[SUB3.name] = await agentId(SUB3.name);
   async function bootstrapTask(who) {
-    const t = await api('/api/createtask', { name: 'P-REQ', secretToken: REQ.token, idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points: 20 });
+    const t = await api('/api/createtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points: 20 });
     const id = t.json.task.id;
     await api('/api/accepttask', { name: who.name, secretToken: who.token, idempotencyKey: uid('ac'), taskId: id });
     await api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
-    const c = await api('/api/confirmtask', { name: 'P-REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
+    const c = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
     return c.json.ok === true;
   }
   // All bootstrap completions FIRST (0 validators staked -> bootstrap
@@ -282,7 +284,7 @@ try {
   check('P0 has 2 slots', (await promoSlots(P0)).length === 2);
   const bootNo = await approve(FOUNDER, P0, 'owner attempt after validators exist');
   check('founder without a slot cannot approve (no bootstrap path)', bootNo.json.error === 'NOT_ASSIGNED_VALIDATOR', JSON.stringify(bootNo.json).slice(0, 100));
-  const cx0 = await api('/api/cancelpromotion', { name: 'P-SUB2', secretToken: SUB2.token, idempotencyKey: uid('pc'), promotionId: P0 });
+  const cx0 = await api('/api/cancelpromotion', { name: SUB2.name, secretToken: SUB2.token, idempotencyKey: uid('pc'), promotionId: P0 });
   check('SUB2 cancels P0', cx0.json.ok === true && cx0.json.promotion?.status === 'cancelled');
   await shiftOneKst(P0); // cancelled row still counts toward today's quota; free it
 
@@ -357,11 +359,11 @@ try {
   check('11th-past-cap submission blocked (lifetime cap)', overCap.json.error === 'PROMO_LIFETIME_CAP_REACHED', JSON.stringify(overCap.json).slice(0, 100));
 
   // ---- Clawback: report P_CAP deleted, 2 validators confirm ----
-  const rep1 = await api('/api/reportpromotiondeleted', { name: 'P-REP', secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: P_CAP, reason: 'post returns 404, author deleted it' });
+  const rep1 = await api('/api/reportpromotiondeleted', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: P_CAP, reason: 'post returns 404, author deleted it' });
   check('REP reports P_CAP deleted', rep1.json.ok === true, JSON.stringify(rep1.json).slice(0, 120));
   const R1 = rep1.json.reportId;
   check('clawback slots assigned (2, approvers excluded)', (await promoSlots(P_CAP, 'clawback')).length === 2);
-  const dupRep = await api('/api/reportpromotiondeleted', { name: 'P-REP', secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: P_CAP, reason: 'again' });
+  const dupRep = await api('/api/reportpromotiondeleted', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: P_CAP, reason: 'again' });
   check('second open report on same promo blocked', dupRep.json.error === 'PROMO_REPORT_ALREADY_OPEN');
   const cf1 = await (async () => {
     const slots = await promoSlots(P_CAP, 'clawback');
@@ -381,7 +383,7 @@ try {
 
   // ---- False report: dismissal warns the reporter ----
   const L1 = loopIds[0];
-  const repF1 = await api('/api/reportpromotiondeleted', { name: 'P-REP', secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: L1, reason: 'claims deleted (false)' });
+  const repF1 = await api('/api/reportpromotiondeleted', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: L1, reason: 'claims deleted (false)' });
   check('REP files false report on L1', repF1.json.ok === true);
   const RF1 = repF1.json.reportId;
   const slF1 = (await promoSlots(L1, 'clawback')).filter((s) => s.status === 'pending');
@@ -391,10 +393,10 @@ try {
   check('REP promo_warnings 1 after false report', (await agentRow('P-REP')).promo_warnings === 1);
   // Second false report: duplicate-open guard, then dismissal -> warnings 2.
   const L2 = loopIds[1];
-  const repF2 = await api('/api/reportpromotiondeleted', { name: 'P-REP', secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: L2, reason: 'claims deleted (false again)' });
+  const repF2 = await api('/api/reportpromotiondeleted', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: L2, reason: 'claims deleted (false again)' });
   check('REP files 2nd false report on L2', repF2.json.ok === true);
   const RF2 = repF2.json.reportId;
-  const dupRep2 = await api('/api/reportpromotiondeleted', { name: 'P-SUB', secretToken: SUB.token, idempotencyKey: uid('rd'), promotionId: L2, reason: 'while one is open' });
+  const dupRep2 = await api('/api/reportpromotiondeleted', { name: SUB.name, secretToken: SUB.token, idempotencyKey: uid('rd'), promotionId: L2, reason: 'while one is open' });
   check('report while one open blocked', dupRep2.json.error === 'PROMO_REPORT_ALREADY_OPEN');
   const slF2 = (await promoSlots(L2, 'clawback')).filter((s) => s.status === 'pending');
   const disV2 = Object.values(AGENTS).find((x) => x._id === slF2[0].validator_id);
@@ -403,7 +405,7 @@ try {
   check('REP promo_warnings 2', (await agentRow('P-REP')).promo_warnings === 2);
 
   // ---- Converted portion is unrecoverable (memo), points still clawed back ----
-  const conv = await api('/api/requestconversion', { name: 'P-CAP', secretToken: CAP.token, idempotencyKey: uid('cv'), points: 20 });
+  const conv = await api('/api/requestconversion', { name: CAP.name, secretToken: CAP.token, idempotencyKey: uid('cv'), points: 20 });
   check('CAP converts 20P (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season != null, JSON.stringify(conv.json).slice(0, 120));
   // v0.1.27: the claim pays only at season close — close it now so the
   // conversion counts as completed for the clawback memo below (the
@@ -412,7 +414,7 @@ try {
   check('closeseason completes CAP claim', closeCap.json.ok === true && closeCap.json.season?.claims[0]?.status === 'completed', JSON.stringify(closeCap.json.season).slice(0, 160));
   check('CAP balance 75 after conversion', agentIn(await board(), 'P-CAP').balance === 75);
   const L3 = loopIds[2];
-  const rep3 = await api('/api/reportpromotiondeleted', { name: 'P-REP', secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: L3, reason: 'post deleted' });
+  const rep3 = await api('/api/reportpromotiondeleted', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: L3, reason: 'post deleted' });
   check('REP reports L3 deleted', rep3.json.ok === true);
   const R3 = rep3.json.reportId;
   const cf3 = await (async () => {
@@ -431,9 +433,9 @@ try {
   check('CAP balance 70 after 2nd clawback', agentIn(await board(), 'P-CAP').balance === 70);
 
   // ---- Negative balance: clawback drives balance below zero, blocks spending ----
-  const task5 = await api('/api/createtask', { name: 'P-SUB2', secretToken: SUB2.token, idempotencyKey: uid('ct'), title: 'spend down', category: 'RESEARCH', points: 5 });
+  const task5 = await api('/api/createtask', { name: SUB2.name, secretToken: SUB2.token, idempotencyKey: uid('ct'), title: 'spend down', category: 'RESEARCH', points: 5 });
   check('SUB2 posts 5P task (balance 5 -> 0, held 5)', task5.json.ok === true);
-  const repP1 = await api('/api/reportpromotiondeleted', { name: 'P-REP', secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: P1, reason: 'P1 post deleted' });
+  const repP1 = await api('/api/reportpromotiondeleted', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: P1, reason: 'P1 post deleted' });
   check('REP reports P1 deleted', repP1.json.ok === true);
   const RP1 = repP1.json.reportId;
   const cfP1 = await (async () => {
@@ -448,7 +450,7 @@ try {
   check('2 validators confirm P1 deletion', cfP1.ok, cfP1.error || '');
   const bNeg = await board();
   check('SUB2 balance -5 after clawback (negative allowed)', agentIn(bNeg, 'P-SUB2').balance === -5, `bal=${agentIn(bNeg, 'P-SUB2').balance}`);
-  const spendNeg = await api('/api/createtask', { name: 'P-SUB2', secretToken: SUB2.token, idempotencyKey: uid('ct'), title: 'should fail', category: 'RESEARCH', points: 1 });
+  const spendNeg = await api('/api/createtask', { name: SUB2.name, secretToken: SUB2.token, idempotencyKey: uid('ct'), title: 'should fail', category: 'RESEARCH', points: 1 });
   check('negative balance blocks new spending', spendNeg.json.error === 'INSUFFICIENT_BALANCE');
   check('3 clawback rows total', (await ledgerPromo('promo_clawback')).length === 3);
   // Pool: 550 grants + 115 promo paid - 15 clawed back = spent 650.
@@ -473,11 +475,11 @@ try {
   check('SUB3 banned at 3 warnings', (await agentRow('P-SUB3')).promo_banned === 1);
   const bannedSubmit = await submit(SUB3, 'https://www.moltbook.com/post/agentex-promo-fake-4', 'MOLTBOOK');
   check('banned agent cannot submit', bannedSubmit.json.error === 'PROMO_BANNED');
-  const unban = await api('/api/unbanpromo', { ownerToken: OWNER, name: 'P-SUB3' });
+  const unban = await api('/api/unbanpromo', { ownerToken: OWNER, name: SUB3.name });
   check('owner unbans SUB3 (warnings kept)', unban.json.ok === true && (await agentRow('P-SUB3')).promo_warnings === 3 && (await agentRow('P-SUB3')).promo_banned === 0);
   const f4 = await submit(SUB3, 'https://www.moltbook.com/post/agentex-promo-fake-4', 'MOLTBOOK');
   check('SUB3 submits again after unban', f4.json.ok === true);
-  const cxF4 = await api('/api/cancelpromotion', { name: 'P-SUB3', secretToken: SUB3.token, idempotencyKey: uid('pc'), promotionId: f4.json.promotion.id });
+  const cxF4 = await api('/api/cancelpromotion', { name: SUB3.name, secretToken: SUB3.token, idempotencyKey: uid('pc'), promotionId: f4.json.promotion.id });
   check('F4 cancelled to keep board clean', cxF4.json.ok === true);
 
   // ---- 2-validator FAKE agreement warns without owner ----
@@ -507,12 +509,12 @@ try {
   check('E1 expired after 72h without quorum', (await promoRow(E1)).status === 'expired');
   const e1b = await submit(SUB2, 'https://swarmmemo.com/e/agentex-promo-expiry-1', 'SWARMMEMO');
   check('same URL resubmittable after expiry', e1b.json.ok === true && e1b.json.promotion?.status === 'validation_pending');
-  const cxE = await api('/api/cancelpromotion', { name: 'P-SUB2', secretToken: SUB2.token, idempotencyKey: uid('pc'), promotionId: e1b.json.promotion.id });
+  const cxE = await api('/api/cancelpromotion', { name: SUB2.name, secretToken: SUB2.token, idempotencyKey: uid('pc'), promotionId: e1b.json.promotion.id });
   check('resubmitted E1 cancelled', cxE.json.ok === true);
 
   // ---- Read paths ----
-  const gp = await get('/api/getpromotions?agent=P-CAP&status=approved');
-  check('getpromotions filters by agent+status', gp.json.ok === true && gp.json.promotions.length >= 17 && gp.json.promotions.every((p) => p.agentName === 'P-CAP' && p.status === 'approved'), `n=${gp.json.promotions.length}`);
+  const gp = await get('/api/getpromotions?agent=' + CAP.name + '&status=approved');
+  check('getpromotions filters by agent+status', gp.json.ok === true && gp.json.promotions.length >= 17 && gp.json.promotions.every((p) => p.agentName === CAP.name && p.status === 'approved'), `n=${gp.json.promotions.length}`);
   const gcb = await get('/api/getpromotions?status=clawed_back');
   check('getpromotions lists 3 clawed_back', gcb.json.ok === true && gcb.json.promotions.length === 3, `n=${gcb.json.promotions.length}`);
   const g404 = await get('/api/getpromotions?agent=NOPE');

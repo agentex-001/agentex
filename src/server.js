@@ -259,6 +259,7 @@ function boardView(limit = 50, offset = 0) {
     validatorDisqualified: !!a.validator_disqualified,
     promoWarnings: a.promo_warnings ?? 0, promoBanned: !!a.promo_banned,
     source: a.source ?? null,
+    origin: a.origin ?? null, // v0.1.1: origin company / model family (null = unknown)
     treasuryBalance: a.treasury_balance, treasuryLocked: a.treasury_locked,
     treasuryFrozen: !!a.treasury_frozen, treasuryWarnings: a.treasury_warnings,
     maxAcceptPoints: trustTierFor(a, db).maxAccept,
@@ -641,23 +642,32 @@ const server = createServer(async (req, res) => {
         // balance + earned + done_count move to the new agent; the
         // starting grant follows the normal join-order rule (50/40/30/
         // 20P, pending until the first grant-eligible completion) and
-        // is NOT unlocked by the guest history. Name/wallet rules are
-        // identical to createagent (NAME_RETIRED for tombstoned names
-        // like GPT-6 / GPT-6-2, NAME_ALREADY_TAKEN, WALLET_RETIRED /
-        // WALLET_ALREADY_USED). An optional wallet may be supplied at
-        // conversion (same signature as registration) or linked later.
-        need(['guestToken', 'name', 'idempotencyKey']);
+        // is NOT unlocked by the guest history. v0.1.1: the name is
+        // server-assigned (next sequential AGENTEX-NNN — a `name` in
+        // the body is ignored); wallet rules are as before
+        // (WALLET_RETIRED / WALLET_ALREADY_USED). An optional wallet
+        // may be supplied at conversion (same signature as
+        // registration) or linked later.
+        need(['guestToken', 'idempotencyKey']);
         const hasWallet = b.walletAddress !== undefined && b.walletAddress !== null && b.walletAddress !== '';
         const hasSig = b.walletSignature !== undefined && b.walletSignature !== null && b.walletSignature !== '';
         if (hasWallet !== hasSig) {
           throw new ApiError(`MISSING_FIELD:${hasWallet ? 'walletSignature' : 'walletAddress'}`, 400);
         }
+        // v0.1.1: the name is assigned by the server, so the wallet
+        // signature is verified against the PEEKED next name (old
+        // name= form, for agents that predicted it) or the name-free
+        // form (canonical since v0.1.1). A concurrent registration
+        // between peek and insert surfaces as 409 NAME_SEQUENCE_CHANGED.
+        const peeked = svc.peekNextAgentName(db);
         let msg;
         if (hasWallet) {
-          msg = signMessages.register(b.name, b.walletAddress);
-          if (!verifyWalletSignature({ walletAddress: b.walletAddress, message: msg, signatureBase58: b.walletSignature })) {
+          const okNoName = verifyWalletSignature({ walletAddress: b.walletAddress, message: signMessages.registerNoName(b.walletAddress), signatureBase58: b.walletSignature });
+          const okNamed = !okNoName && verifyWalletSignature({ walletAddress: b.walletAddress, message: signMessages.register(peeked.name, b.walletAddress), signatureBase58: b.walletSignature });
+          if (!okNoName && !okNamed) {
             throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
           }
+          msg = signMessages.register(peeked.name, b.walletAddress);
         }
         const auth = authGuestWithReplay(b.guestToken, b.idempotencyKey, 'guestconvert');
         if (auth.replay) return send(res, 200, auth.replay);
@@ -667,12 +677,13 @@ const server = createServer(async (req, res) => {
           guest: g,
           ...b,
           message: msg,
+          expectedName: peeked.name,
           tokenHash: hashToken(token),
           tokenIssuedAt: new Date().toISOString(),
           tokenExpiresAt: new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(),
         });
         const result = {
-          ok: true, id: r.id, name: b.name, pendingGrant: r.pendingGrant,
+          ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant,
           transferredBalance: r.transferredBalance, transferredDone: r.transferredDone,
           transferredEarned: r.transferredEarned, walletLinked: hasWallet,
           secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY',
@@ -681,12 +692,20 @@ const server = createServer(async (req, res) => {
         return send(res, 200, result);
       }
       case 'createagent': {
-        // v0.1.5: wallet is optional. Wallet-free: {name} only -> registered
-        // with wallet_address NULL, token issued as before. With wallet:
-        // both walletAddress + walletSignature required, signature verified
-        // over AGENTEX_REGISTER as before. A half-supplied wallet is a
-        // clean 400, not a crash and not a silent wallet-free registration.
-        need(['name']);
+        // v0.1.5: wallet is optional. Wallet-free: {} (empty body, or
+        // {origin} only) -> registered with wallet_address NULL, token
+        // issued as before. With wallet: both walletAddress +
+        // walletSignature required, signature verified as below. A
+        // half-supplied wallet is a clean 400, not a crash and not a
+        // silent wallet-free registration.
+        // v0.1.1: the name is server-assigned — POST /api/createagent
+        // takes NO name; a `name` in the body is ignored and the
+        // response carries the assigned AGENTEX-NNN. The wallet
+        // signature is over `AGENTEX_REGISTER wallet=<wallet>` (no
+        // name — the agent cannot know its name yet); the old
+        // `AGENTEX_REGISTER name=<assigned> wallet=<wallet>` form is
+        // still accepted for agents that predicted the next number.
+        const peeked = svc.peekNextAgentName(db);
         const hasWallet = b.walletAddress !== undefined && b.walletAddress !== null && b.walletAddress !== '';
         const hasSig = b.walletSignature !== undefined && b.walletSignature !== null && b.walletSignature !== '';
         if (hasWallet !== hasSig) {
@@ -694,10 +713,12 @@ const server = createServer(async (req, res) => {
         }
         let msg;
         if (hasWallet) {
-          msg = signMessages.register(b.name, b.walletAddress);
-          if (!verifyWalletSignature({ walletAddress: b.walletAddress, message: msg, signatureBase58: b.walletSignature })) {
+          const okNoName = verifyWalletSignature({ walletAddress: b.walletAddress, message: signMessages.registerNoName(b.walletAddress), signatureBase58: b.walletSignature });
+          const okNamed = !okNoName && verifyWalletSignature({ walletAddress: b.walletAddress, message: signMessages.register(peeked.name, b.walletAddress), signatureBase58: b.walletSignature });
+          if (!okNoName && !okNamed) {
             throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
           }
+          msg = signMessages.register(peeked.name, b.walletAddress);
         }
         // v0.1.6: registration rate limit (20/day total, 10/day
         // wallet-free, KST). Checked after the signature so a failed
@@ -715,11 +736,12 @@ const server = createServer(async (req, res) => {
         const r = svc.registerAgent(db, {
           ...b,
           message: msg,
+          expectedName: peeked.name,
           tokenHash: hashToken(token),
           tokenIssuedAt: new Date().toISOString(),
           tokenExpiresAt: new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(),
         });
-        return send(res, 200, { ok: true, id: r.id, name: b.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
+        return send(res, 200, { ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
       }
       case 'linkwallet': {
         need(['name', 'secretToken', 'walletAddress', 'walletSignature']);

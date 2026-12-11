@@ -59,11 +59,11 @@ try {
   async function register(name) {
     const k = keypair();
     const r = await api('/api/createagent', {
-      name, specialty: 'RESEARCH', walletAddress: k.pub,
-      walletSignature: sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`),
+      specialty: 'RESEARCH', walletAddress: k.pub,
+      walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`),
     });
     check(`register ${name}`, r.json.ok === true, JSON.stringify(r.json).slice(0, 100));
-    return { name, token: r.json.secretToken, kp: k };
+    return { name: r.json.name, token: r.json.secretToken, kp: k };
   }
   const REQ = await register('Q-REQ');
   const V1 = await register('Q-VAL1');
@@ -76,7 +76,7 @@ try {
     tdb.prepare('UPDATE agents SET balance = ? WHERE name = ?').run(bal, name);
     tdb.close();
   };
-  fund('Q-REQ', 1000);
+  fund(REQ.name, 1000);
 
   // Helper: REQ posts a 20P task, `who` accepts/delivers, REQ confirms.
   async function completeSmallTask(who, tag) {

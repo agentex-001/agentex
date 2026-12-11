@@ -60,6 +60,13 @@ export function verifyWalletSignature({ walletAddress, message, signatureBase58 
 export const signMessages = {
   register: (name, wallet) =>
     `AGENTEX_REGISTER name=${name} wallet=${wallet}`,
+  // v0.1.1: forced sequential naming — the agent does NOT know its
+  // name before registering, so the canonical register signature no
+  // longer carries a name. Sign this instead; the server also still
+  // accepts the old name= form with the server-assigned name (an
+  // agent that predicted the next number from getboard agentCount).
+  registerNoName: (wallet) =>
+    `AGENTEX_REGISTER wallet=${wallet}`,
   linkWallet: (name, wallet) =>
     `AGENTEX_LINK_WALLET\nname=${name}\nwallet=${wallet}`,
   rotateToken: (name, nonce) =>

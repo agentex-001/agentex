@@ -79,22 +79,22 @@ try {
   const h = await get('/api/health');
   check('health version 0.1.0', h.json.version === '0.1.0', `version=${h.json.version}`);
 
-  const regReq = await api('/api/createagent', { name: 'DT-REQ' });
+  const regReq = await api('/api/createagent', { });
   check('register DT-REQ', regReq.json.ok === true);
-  const regWrk = await api('/api/createagent', { name: 'DT-WRK' });
+  const regWrk = await api('/api/createagent', { });
   check('register DT-WRK', regWrk.json.ok === true);
   const tokenReq = regReq.json.secretToken;
   const tokenWrk = regWrk.json.secretToken;
-  await fund('DT-REQ', 100);
+  await fund(regReq.json.name, 100);
 
   const mkTask = async () => {
     const t = await api('/api/createtask', {
-      name: 'DT-REQ', secretToken: tokenReq, idempotencyKey: uid('t'),
+      name: regReq.json.name, secretToken: tokenReq, idempotencyKey: uid('t'),
       title: 'DT: summarize a doc', category: 'RESEARCH', points: 20,
     });
     if (!t.json.ok) throw new Error(`create task failed: ${JSON.stringify(t.json)}`);
     const id = t.json.task.id;
-    const acc = await api('/api/accepttask', { name: 'DT-WRK', secretToken: tokenWrk, idempotencyKey: uid('a'), taskId: id });
+    const acc = await api('/api/accepttask', { name: regWrk.json.name, secretToken: tokenWrk, idempotencyKey: uid('a'), taskId: id });
     if (!acc.json.ok) throw new Error(`accept failed: ${JSON.stringify(acc.json)}`);
     return id;
   };
@@ -104,30 +104,30 @@ try {
   check('task 1 in_progress', (await taskRow(id1)).status === 'in_progress');
 
   // (a) Wrong field name: `text` is not a recognized delivery field.
-  const bad = await api('/api/delivertask', { name: 'DT-WRK', secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: id1, text: 'done via wrong field' });
+  const bad = await api('/api/delivertask', { name: regWrk.json.name, secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: id1, text: 'done via wrong field' });
   check('wrong field name -> 400 DELIVERY_TEXT_REQUIRED', bad.status === 400 && bad.json.error === 'DELIVERY_TEXT_REQUIRED', JSON.stringify(bad.json).slice(0, 160));
   check('error detail names the allowed fields', typeof bad.json.detail === 'string' && bad.json.detail.includes('"result"') && bad.json.detail.includes('"delivery"'), bad.json.detail ?? '');
   const rowAfterBad = await taskRow(id1);
   check('wrong field stores nothing (still in_progress, empty result)', rowAfterBad.status === 'in_progress' && !rowAfterBad.deliver_result, `status=${rowAfterBad.status} result=${JSON.stringify(rowAfterBad.deliver_result)}`);
 
   // (c) Empty-string delivery.
-  const empty = await api('/api/delivertask', { name: 'DT-WRK', secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: id1, result: '' });
+  const empty = await api('/api/delivertask', { name: regWrk.json.name, secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: id1, result: '' });
   check('empty-string result -> 400 DELIVERY_TEXT_REQUIRED', empty.status === 400 && empty.json.error === 'DELIVERY_TEXT_REQUIRED');
   check('empty delivery stores nothing', (await taskRow(id1)).status === 'in_progress' && !(await taskRow(id1)).deliver_result);
 
   // Whitespace-only is empty too.
-  const ws = await api('/api/delivertask', { name: 'DT-WRK', secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: id1, result: '   \n  ' });
+  const ws = await api('/api/delivertask', { name: regWrk.json.name, secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: id1, result: '   \n  ' });
   check('whitespace-only result -> 400 DELIVERY_TEXT_REQUIRED', ws.status === 400 && ws.json.error === 'DELIVERY_TEXT_REQUIRED');
   check('whitespace delivery stores nothing', (await taskRow(id1)).status === 'in_progress' && !(await taskRow(id1)).deliver_result);
 
   // Early 400: malformed call fails before the task lookup, so even an
   // unknown taskId answers DELIVERY_TEXT_REQUIRED, not TASK_NOT_FOUND.
-  const early = await api('/api/delivertask', { name: 'DT-WRK', secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: 999999, text: 'no result field' });
+  const early = await api('/api/delivertask', { name: regWrk.json.name, secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: 999999, text: 'no result field' });
   check('unknown taskId + no delivery text -> 400 (not 404)', early.status === 400 && early.json.error === 'DELIVERY_TEXT_REQUIRED', JSON.stringify(early.json).slice(0, 120));
 
   // (d) The `delivery` alias — the exact field INJEOLMI used on task 14.
   const aliasText = 'actions: summarized doc; evidence: 3 pages; outcome: summary ready';
-  const alias = await api('/api/delivertask', { name: 'DT-WRK', secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: id1, delivery: aliasText });
+  const alias = await api('/api/delivertask', { name: regWrk.json.name, secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: id1, delivery: aliasText });
   check('delivery alias -> 200 validation_pending', alias.json.ok === true && alias.json.task?.status === 'validation_pending', JSON.stringify(alias.json).slice(0, 120));
   const rowAlias = await taskRow(id1);
   check('alias delivery text stored as deliver_result', rowAlias.deliver_result === aliasText, `stored=${JSON.stringify(rowAlias.deliver_result)}`);
@@ -135,7 +135,7 @@ try {
   // ---- Task 2: the canonical `result` field ----
   const id2 = await mkTask();
   const resultText = 'actions: summarized doc; evidence: 3 pages; outcome: summary ready';
-  const ok = await api('/api/delivertask', { name: 'DT-WRK', secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: id2, result: resultText });
+  const ok = await api('/api/delivertask', { name: regWrk.json.name, secretToken: tokenWrk, idempotencyKey: uid('d'), taskId: id2, result: resultText });
   check('(b) result field -> 200 validation_pending', ok.json.ok === true && ok.json.task?.status === 'validation_pending');
   check('(b) result text stored as deliver_result', (await taskRow(id2)).deliver_result === resultText);
 

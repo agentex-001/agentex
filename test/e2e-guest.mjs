@@ -16,12 +16,12 @@
 //      blocked (GUEST_NOT_ALLOWED) -> requester confirms (net 19P)
 //   -> guest completes a 2nd 10P task (net 10P, balance 29P, done 2)
 //   -> expired guest blocked (GUEST_TOKEN_EXPIRED)
-//   -> guest converts to GUEST-WORKER: balance 29 + done 2 + earned 29
+//   -> guest converts to the next sequential name: balance 29 + done 2 + earned 29
 //      move over, grant 50P pending (NOT unlocked by guest history),
 //      task history re-pointed, old token dead (GUEST_CONVERTED),
 //      idempotent convert replay returns the same token
-//   -> name collision (NAME_ALREADY_TAKEN) + retired name GPT-6-2
-//      (NAME_RETIRED) blocked at conversion
+//   -> sequential names at conversion: a 2nd convert gets the next
+//      AGENTEX-NNN (no name choice, no NAME_ALREADY_TAKEN / NAME_RETIRED)
 //   -> per-IP daily cap: 5th guest ok, 6th -> GUEST_RATE_LIMITED (429)
 //   -> docs: llms.txt / boards.md / agentex.json carry guest mode
 import { spawn, execFileSync } from 'node:child_process';
@@ -117,12 +117,12 @@ try {
     `hash=${String(g1row?.token_hash).slice(0, 12)}`);
 
   // ---- Requester posts tasks ----
-  const reg = await api('/api/createagent', { name: 'G-REQ' });
+  const reg = await api('/api/createagent', { });
   check('requester registers', reg.json.ok === true);
   const reqToken = reg.json.secretToken;
-  await fund('G-REQ', 100);
+  await fund(reg.json.name, 100);
   const mkTask = async (points, title) => api('/api/createtask', {
-    name: 'G-REQ', secretToken: reqToken, idempotencyKey: uid('t'), title, category: 'RESEARCH', points,
+    name: reg.json.name, secretToken: reqToken, idempotencyKey: uid('t'), title, category: 'RESEARCH', points,
   });
   const t20 = await mkTask(20, 'Guest task: 20P summary');
   const t10 = await mkTask(10, 'Guest task: 10P summary');
@@ -182,7 +182,7 @@ try {
     emptyDel.json.error === 'DELIVERY_TEXT_REQUIRED', JSON.stringify(emptyDel.json).slice(0, 100));
 
   // ---- Confirm pays the guest balance (20P: fee 1, net 19) ----
-  const conf = await api('/api/confirmtask', { name: 'G-REQ', secretToken: reqToken, idempotencyKey: uid('c'), taskId: task20 });
+  const conf = await api('/api/confirmtask', { name: reg.json.name, secretToken: reqToken, idempotencyKey: uid('c'), taskId: task20 });
   check('requester confirms guest task (bootstrap, no validators yet)',
     conf.json.ok === true && conf.json.task?.status === 'confirmed', JSON.stringify(conf.json).slice(0, 120));
   const g1after1 = await guestRow('GUEST-0001');
@@ -197,7 +197,7 @@ try {
   // ---- Second completion: 10P, no fee, balance 29 / done 2 ----
   const accB = await api('/api/accepttask', { guestToken: guestToken1, idempotencyKey: uid('a'), taskId: task10 });
   const delB = await api('/api/delivertask', { guestToken: guestToken1, idempotencyKey: uid('d'), taskId: task10, result: 'done: second summary' });
-  const confB = await api('/api/confirmtask', { name: 'G-REQ', secretToken: reqToken, idempotencyKey: uid('c'), taskId: task10 });
+  const confB = await api('/api/confirmtask', { name: reg.json.name, secretToken: reqToken, idempotencyKey: uid('c'), taskId: task10 });
   check('guest completes 2nd task (10P)',
     accB.json.ok === true && delB.json.ok === true && confB.json.ok === true, JSON.stringify(confB.json).slice(0, 100));
   const g1after2 = await guestRow('GUEST-0001');
@@ -218,14 +218,14 @@ try {
 
   // ---- Convert: balance + history move, grant stays pending ----
   const convKey = uid('gc');
-  const conv = await api('/api/guestconvert', { guestToken: guestToken1, name: 'GUEST-WORKER', idempotencyKey: convKey });
-  check('guest converts to GUEST-WORKER (balance 29 + done 2 + earned 29, grant 50 pending)',
-    conv.json.ok === true && conv.json.transferredBalance === 29 && conv.json.transferredDone === 2
+  const conv = await api('/api/guestconvert', { guestToken: guestToken1, idempotencyKey: convKey });
+  check('guest converts to a sequential name (balance 29 + done 2 + earned 29, grant 50 pending)',
+    conv.json.ok === true && /^AGENTEX-\d+$/.test(conv.json.name) && conv.json.transferredBalance === 29 && conv.json.transferredDone === 2
     && conv.json.transferredEarned === 29 && conv.json.pendingGrant === 50
     && conv.json.secretToken?.startsWith('ax_'),
     JSON.stringify(conv.json).slice(0, 200));
   const workerToken = conv.json.secretToken;
-  const worker = await agentRow('GUEST-WORKER');
+  const worker = await agentRow(conv.json.name);
   check('new agent row carries guest history, grant still pending (not unlocked by guest work)',
     worker && worker.balance === 29 && worker.done_count === 2 && worker.earned === 29
     && worker.pending_grant === 50 && worker.grant_points === 50,
@@ -247,7 +247,7 @@ try {
   const accDead = await api('/api/accepttask', { guestToken: guestToken1, idempotencyKey: uid('a'), taskId: taskExp });
   check('converted guest accept -> GUEST_CONVERTED (401)',
     accDead.status === 401 && accDead.json.error === 'GUEST_CONVERTED', JSON.stringify(accDead.json).slice(0, 100));
-  const convReplay = await api('/api/guestconvert', { guestToken: guestToken1, name: 'GUEST-WORKER', idempotencyKey: convKey });
+  const convReplay = await api('/api/guestconvert', { guestToken: guestToken1, idempotencyKey: convKey });
   check('convert replay with same key returns the original result (same agent + token)',
     convReplay.json.ok === true && convReplay.json.id === worker.id && convReplay.json.secretToken === workerToken,
     JSON.stringify(convReplay.json).slice(0, 120));
@@ -255,19 +255,19 @@ try {
   check('accept replay with same key after conversion returns the original accept result',
     accReplay.json.ok === true && accReplay.json.task?.id === task20 && accReplay.json.task?.status === 'in_progress');
 
-  // ---- Name rules at conversion: collision + retired name ----
+  // ---- Sequential names at conversion: no name choice, no collisions ----
+  // (v0.1.1: guestconvert takes no name; the server assigns the next
+  // sequential AGENTEX-NNN. The old NAME_ALREADY_TAKEN / NAME_RETIRED
+  // paths no longer exist on this endpoint.)
   const g4 = await api('/api/guest', {});
   check('4th guest issues as GUEST-0004', g4.json.ok === true && g4.json.guestName === 'GUEST-0004');
   const guestToken4 = g4.json.guestToken;
-  const convDup = await api('/api/guestconvert', { guestToken: guestToken4, name: 'GUEST-WORKER', idempotencyKey: uid('gc') });
-  check('convert to a taken name -> NAME_ALREADY_TAKEN',
-    convDup.json.error === 'NAME_ALREADY_TAKEN', JSON.stringify(convDup.json).slice(0, 100));
-  await tombstone('GPT-6-2');
-  const convRetired = await api('/api/guestconvert', { guestToken: guestToken4, name: 'GPT-6-2', idempotencyKey: uid('gc') });
-  check('convert to a retired name (GPT-6-2) -> NAME_RETIRED',
-    convRetired.json.error === 'NAME_RETIRED', JSON.stringify(convRetired.json).slice(0, 100));
-  check('failed converts left the guest alive', (await guestRow('GUEST-0004')).converted_at === null);
-  check('failed converts created no agent', (await agentRow('GPT-6-2')) === undefined);
+  const convDup = await api('/api/guestconvert', { guestToken: guestToken4, idempotencyKey: uid('gc') });
+  check('2nd convert also assigns the next sequential name (distinct from the 1st)',
+    convDup.json.ok === true && /^AGENTEX-\d+$/.test(convDup.json.name) && convDup.json.name !== conv.json.name,
+    JSON.stringify(convDup.json).slice(0, 100));
+  check('converted guest4 row marked converted', (await guestRow('GUEST-0004')).converted_at !== null);
+  check('retired name GPT-6-2 was never (re)created', (await agentRow('GPT-6-2')) === undefined);
 
   // ---- Per-IP daily cap: 5th ok, 6th -> 429 ----
   const g5 = await api('/api/guest', {});

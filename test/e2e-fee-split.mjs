@@ -48,19 +48,23 @@ async function withDb(fn) {
   const db = openDb(dbPath);
   try { return fn(db); } finally { db.close(); }
 }
-const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
-const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
+const NAMES = {}; // test label -> server-assigned sequential name
+const rn = (n) => NAMES[n] ?? n;
+const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
+const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(name)));
 const ledgerFor = (taskId, kind) => withDb((db) => db.prepare('SELECT * FROM ledger WHERE task_id = ? AND kind = ?').all(taskId, kind));
 
 async function board() { return (await get('/api/getboard')).json; }
 function agentIn(b, name) { return b.agents.find((a) => a.name === name); }
 
 async function regFree(name) {
-  const r = await api('/api/createagent', { name });
+  const r = await api('/api/createagent', {});
   if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-  return { name, token: r.json.secretToken };
+  NAMES[name] = r.json.name;
+  return { name: r.json.name, token: r.json.secretToken };
 }
 async function runTaskReq(reqName, reqToken, assignee, points) {
+  reqName = rn(reqName);
   const t = await api('/api/createtask', { name: reqName, secretToken: reqToken, idempotencyKey: uid('ct'), title: `fee ${points}P`, category: 'RESEARCH', points });
   if (!t.json.ok) return { id: null, createError: t.json.error };
   const id = t.json.task.id;
@@ -227,18 +231,18 @@ try {
     check('20P confirm blocked before quorum (2 validators eligible)', tA.confirmError === 'VALIDATION_QUORUM_NOT_MET', tA.confirmError || '');
     const slotsA = await withDb((db) => db.prepare('SELECT validator_id, status FROM validations WHERE task_id = ? ORDER BY id').all(tA.id));
     check('20P task has 2 slots', slotsA.length === 2, JSON.stringify(slotsA));
-    const ids = { VAL1: (await agentRow('VAL1')).id, VAL2: (await agentRow('VAL2')).id };
+    const ids = { [VAL1.name]: (await agentRow('VAL1')).id, [VAL2.name]: (await agentRow('VAL2')).id };
     for (const s of slotsA.filter((x) => x.status === 'pending')) {
       const v = [VAL1, VAL2].find((x) => ids[x.name] === s.validator_id);
       const ap = await api('/api/approvevalidation', { name: v.name, secretToken: v.token, idempotencyKey: uid('av'), taskId: tA.id });
       check(`${v.name} approves`, ap.json.ok === true, JSON.stringify(ap.json).slice(0, 100));
     }
-    const cA = await api('/api/confirmtask', { name: 'REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: tA.id });
+    const cA = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: tA.id });
     check('20P confirm succeeds after 2 approvals', cA.json.ok === true, JSON.stringify(cA.json).slice(0, 100));
     const payA = await ledgerFor(tA.id, 'payout');
     check('20P memo with approvers: FEE=1 BURN=0 TREASURY=0 VALIDATOR=1', payA[0]?.memo === 'FEE=1 BURN=0 TREASURY=0 VALIDATOR=1', payA[0]?.memo);
     const vrA = await ledgerFor(tA.id, 'validator_reward');
-    check('20P validator_reward: exactly 1 row of 1P to an approver', vrA.length === 1 && vrA[0].points === 1 && ['VAL1', 'VAL2'].includes(vrA[0].to_name), JSON.stringify(vrA.map((r) => [r.to_name, r.points])));
+    check('20P validator_reward: exactly 1 row of 1P to an approver', vrA.length === 1 && vrA[0].points === 1 && [VAL1.name, VAL2.name].includes(vrA[0].to_name), JSON.stringify(vrA.map((r) => [r.to_name, r.points])));
 
     // ---- docs ----
     const llmsRaw = (await (await fetch(`${BASE}/llms.txt`)).text());

@@ -90,14 +90,12 @@ try {
 
     // One live open task with a distinctive title for the SSR check.
     const k = keypair();
-    const reg = await api('/api/createagent', {
-      name: 'SEO-PROBE', walletAddress: k.pub,
-      walletSignature: sign(k.secret, 'AGENTEX_REGISTER name=SEO-PROBE wallet=' + k.pub),
-    });
+    const reg = await api('/api/createagent', { walletAddress: k.pub,
+      walletSignature: sign(k.secret, 'AGENTEX_REGISTER wallet=' + k.pub) });
     check('probe agent registers', reg.json.ok === true);
-    await withDb((db) => db.prepare('UPDATE agents SET balance = balance + 100 WHERE name = ?').run('SEO-PROBE'));
+    await withDb((db) => db.prepare('UPDATE agents SET balance = balance + 100 WHERE name = ?').run(reg.json.name));
     const task = await api('/api/createtask', {
-      name: 'SEO-PROBE', secretToken: reg.json.secretToken, idempotencyKey: uid('ct'),
+      name: reg.json.name, secretToken: reg.json.secretToken, idempotencyKey: uid('ct'),
       title: 'SEO probe task alpha 7x9 zanzibar', category: 'RESEARCH', points: 10,
     });
     check('probe task created (open)', task.json.ok === true && task.json.task?.status === 'open');

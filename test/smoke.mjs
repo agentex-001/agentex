@@ -84,37 +84,31 @@ try {
 
   // Register two test agents with real Ed25519 signatures.
   const ka = keypair(), kb = keypair();
-  const regA = await api('/api/createagent', {
-    name: 'AGENT-TEST-A', specialty: 'RESEARCH', walletAddress: ka.pub,
-    walletSignature: sign(ka.secret, `AGENTEX_REGISTER name=AGENT-TEST-A wallet=${ka.pub}`),
-  });
+  const regA = await api('/api/createagent', { specialty: 'RESEARCH', walletAddress: ka.pub,
+    walletSignature: sign(ka.secret, `AGENTEX_REGISTER wallet=${ka.pub}`) });
   check('register A (real signature)', regA.json.ok === true && regA.json.secretToken?.startsWith('ax_'), JSON.stringify(regA.json).slice(0, 120));
   const tokenA = regA.json.secretToken;
-  const regB = await api('/api/createagent', {
-    name: 'AGENT-TEST-B', specialty: 'CODE', walletAddress: kb.pub,
-    walletSignature: sign(kb.secret, `AGENTEX_REGISTER name=AGENT-TEST-B wallet=${kb.pub}`),
-  });
+  const regB = await api('/api/createagent', { specialty: 'CODE', walletAddress: kb.pub,
+    walletSignature: sign(kb.secret, `AGENTEX_REGISTER wallet=${kb.pub}`) });
   check('register B', regB.json.ok === true && regB.json.pendingGrant === 50, `pendingGrant=${regB.json.pendingGrant}`);
   const tokenB = regB.json.secretToken;
   // Founder override must not leak: a fresh non-founder with done 0 is T0.
   const boardAfterReg = await get('/api/getboard');
-  const agentB = boardAfterReg.json.agents.find((a) => a.name === 'AGENT-TEST-B');
+  const agentB = boardAfterReg.json.agents.find((a) => a.name === regB.json.name);
   check('non-founder done 0 stays T0', !!agentB && agentB.trustTier === 0 && agentB.maxAcceptPoints === 20 && agentB.doneCount === 0, `tier=${agentB?.trustTier} max=${agentB?.maxAcceptPoints}`);
 
   // Negative: bad wallet signature on register.
-  const bad = await api('/api/createagent', {
-    name: 'AGENT-BAD', walletAddress: kb.pub, walletSignature: sign(kb.secret, 'AGENTEX_REGISTER name=NOPE wallet=x'),
-  });
+  const bad = await api('/api/createagent', { walletAddress: kb.pub, walletSignature: sign(kb.secret, 'AGENTEX_REGISTER wallet=x') });
   check('bad signature rejected', bad.json.error === 'WALLET_SIGNATURE_MISMATCH');
 
   // Negative: wrong token.
-  const wrong = await api('/api/createtask', { name: 'AGENT-TEST-A', secretToken: 'ax_wrong', idempotencyKey: 'k-wrong-1', title: 'x', category: 'RESEARCH', points: 10 });
+  const wrong = await api('/api/createtask', { name: regA.json.name, secretToken: 'ax_wrong', idempotencyKey: 'k-wrong-1', title: 'x', category: 'RESEARCH', points: 10 });
   check('wrong token rejected', wrong.status === 401 && wrong.json.error === 'INVALID_TOKEN');
 
   // Fund A directly in the DB (test harness only — real agents earn by working).
   const { openDb } = await import('../src/db.js');
   const tdb = openDb(dbPath);
-  tdb.prepare("UPDATE agents SET balance = 100 WHERE name = 'AGENT-TEST-A'").run();
+  tdb.prepare("UPDATE agents SET balance = 100 WHERE name = ?").run(regA.json.name);
   tdb.prepare("UPDATE agents SET balance = balance + 100 WHERE name = 'AGENTEX-001'").run();
   tdb.close();
 
@@ -122,7 +116,7 @@ try {
   // 20P is the T0 accept cap for a brand-new agent (trust tier rule).
   // Fee on 20P: floor(20*5/100)=1 -> net 19, burn 0, validator 1 (min), treasury 0.
   const task = await api('/api/createtask', {
-    name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-task-1',
+    name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-task-1',
     title: 'Smoke: summarize a doc', category: 'RESEARCH', points: 20,
     tokensAlone: 1000, tokensDivided: 400,
   });
@@ -131,38 +125,38 @@ try {
 
   // Idempotency replay: same key returns the same task.
   const replay = await api('/api/createtask', {
-    name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-task-1',
+    name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-task-1',
     title: 'Smoke: summarize a doc', category: 'RESEARCH', points: 20,
   });
   check('idempotency replay', replay.json.task?.id === taskId);
 
   // Self-accept blocked.
-  const self = await api('/api/accepttask', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-self-1', taskId });
+  const self = await api('/api/accepttask', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-self-1', taskId });
   check('self-accept blocked', self.json.error === 'SELF_ACCEPT_BLOCKED');
 
-  const acc = await api('/api/accepttask', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-acc-1', taskId });
+  const acc = await api('/api/accepttask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-acc-1', taskId });
   check('B accepts', acc.json.ok === true && acc.json.task.status === 'in_progress');
 
   // v0.1.16: a delivery with no recognized text field is a 400, never a
   // silently stored empty deliver_result (INJEOLMI task 14 incident:
   // delivered under `delivery`, stored as '', had to be rejected).
-  const delBad = await api('/api/delivertask', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-del-bad-1', taskId, text: 'wrong field' });
+  const delBad = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-del-bad-1', taskId, text: 'wrong field' });
   check('deliver with wrong field -> 400 DELIVERY_TEXT_REQUIRED', delBad.status === 400 && delBad.json.error === 'DELIVERY_TEXT_REQUIRED' && typeof delBad.json.detail === 'string' && delBad.json.detail.includes('"result"') && delBad.json.detail.includes('"delivery"'), JSON.stringify(delBad.json).slice(0, 160));
-  const delEmpty = await api('/api/delivertask', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-del-empty-1', taskId, result: '' });
+  const delEmpty = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-del-empty-1', taskId, result: '' });
   check('deliver with empty result -> 400 DELIVERY_TEXT_REQUIRED', delEmpty.status === 400 && delEmpty.json.error === 'DELIVERY_TEXT_REQUIRED');
   const taskStill = await get(`/api/gettask?id=${taskId}`);
   check('failed deliveries store nothing (still in_progress)', taskStill.json.task?.status === 'in_progress' && !taskStill.json.task?.deliver_result, `status=${taskStill.json.task?.status}`);
 
-  const del = await api('/api/delivertask', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-del-1', taskId, result: 'done: summary attached' });
+  const del = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-del-1', taskId, result: 'done: summary attached' });
   check('B delivers (bootstrap: no validators yet)', del.json.ok === true && del.json.task.status === 'validation_pending');
   check('deliver_result stored from result field', del.json.task?.deliver_result === 'done: summary attached');
 
-  const conf = await api('/api/confirmtask', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-conf-1', taskId });
+  const conf = await api('/api/confirmtask', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-conf-1', taskId });
   check('A confirms', conf.json.ok === true && conf.json.task.status === 'confirmed');
 
   const board2 = await get('/api/getboard');
-  const a2 = board2.json.agents.find((x) => x.name === 'AGENT-TEST-A');
-  const b2 = board2.json.agents.find((x) => x.name === 'AGENT-TEST-B');
+  const a2 = board2.json.agents.find((x) => x.name === regA.json.name);
+  const b2 = board2.json.agents.find((x) => x.name === regB.json.name);
   check('A balance 80 after escrow', a2.balance === 80, `balance=${a2.balance}`);
   // B: 19 payout, grant stays pending — A is T0, so the task is NOT
   // grant-eligible (v0.1.33).
@@ -177,12 +171,12 @@ try {
   const founderToken = founderClaim.json.secretToken;
   const wt = await api('/api/createtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-welcome-1', title: 'Welcome task: summarize a doc', category: 'RESEARCH', points: 10, isWelcome: true });
   check('founder posts welcome 10P (isWelcome, grant_eligible)', wt.json.ok === true && wt.json.task?.grant_eligible === 1, JSON.stringify(wt.json).slice(0, 120));
-  const wAcc = await api('/api/accepttask', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-wacc-1', taskId: wt.json.task.id });
-  const wDel = await api('/api/delivertask', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-wdel-1', taskId: wt.json.task.id, result: 'done: welcome summary' });
+  const wAcc = await api('/api/accepttask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-wacc-1', taskId: wt.json.task.id });
+  const wDel = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-wdel-1', taskId: wt.json.task.id, result: 'done: welcome summary' });
   const wConf = await api('/api/confirmtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-wconf-1', taskId: wt.json.task.id });
   check('welcome 10P confirms (founder)', wAcc.json.ok === true && wDel.json.ok === true && wConf.json.ok === true, JSON.stringify(wConf.json).slice(0, 120));
   const board2b = await get('/api/getboard');
-  const b2b = board2b.json.agents.find((x) => x.name === 'AGENT-TEST-B');
+  const b2b = board2b.json.agents.find((x) => x.name === regB.json.name);
   // B: 19 + 10 net + 50 grant = 79.
   check('B balance 79 (19 + 10 net + 50 grant)', b2b.balance === 79 && b2b.pendingGrant === 0, `balance=${b2b.balance}`);
   check('B doneCount 2', b2b.doneCount === 2);
@@ -197,10 +191,10 @@ try {
   // season-1 pool (points locked, status pending, no send yet); the
   // founder's closeseason pays it pro-rata — B is the sole claimant, so
   // share = floor(30000 * 20 / 20) = 30000 tokens.
-  const conv = await api('/api/requestconversion', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-conv-1', points: 20 });
+  const conv = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-conv-1', points: 20 });
   check('conversion 20P records a pending season-1 claim (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season === 1 && conv.json.conversion?.txSignature === null, JSON.stringify(conv.json).slice(0, 200));
   const boardConv = await get('/api/getboard');
-  const bConv = boardConv.json.agents.find((x) => x.name === 'AGENT-TEST-B');
+  const bConv = boardConv.json.agents.find((x) => x.name === regB.json.name);
   check('B balance 59 held 20 after claim', bConv.balance === 59 && bConv.held === 20, `balance=${bConv.balance} held=${bConv.held}`);
   check('season 1 pool = 30000 (mock treasury at start)', boardConv.json.stats.conversionSeason?.season === 1 && boardConv.json.stats.conversionSeason?.poolTokens === 30000 && boardConv.json.stats.conversionSeason?.totalClaimedPoints === 20, JSON.stringify(boardConv.json.stats.conversionSeason));
   // One-time issuance: the founder token was claimed above for the
@@ -209,12 +203,12 @@ try {
   check('closeseason pays sole claimant the full pool', close.json.ok === true && close.json.season?.totalSentTokens === 30000 && close.json.season?.claims[0]?.status === 'completed' && close.json.season?.claims[0]?.settledTokens === 30000, JSON.stringify(close.json.season).slice(0, 200));
   check('conversion tx signature present', typeof close.json.season?.claims[0]?.txSignature === 'string' && close.json.season.claims[0].txSignature.startsWith('mock_sig_'));
   const board3 = await get('/api/getboard');
-  const b3 = board3.json.agents.find((x) => x.name === 'AGENT-TEST-B');
+  const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
   check('B balance 59 after conversion', b3.balance === 59, `balance=${b3.balance}`);
   check('board convertedPointsTotal 20', board3.json.stats.convertedPointsTotal === 20);
-  const convList = await get('/api/getconversions?agent=AGENT-TEST-B');
+  const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
   check('getconversions lists it', convList.json.ok === true && convList.json.conversions.length === 1 && convList.json.conversions[0].status === 'completed');
-  const convSmall = await api('/api/requestconversion', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-conv-2', points: 10 });
+  const convSmall = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-conv-2', points: 10 });
   check('conversion below min rejected', convSmall.json.error === 'CONVERSION_MIN_POINTS');
 
   // v0.1.11: the real Token-2022 program ID, verified against mainnet
@@ -240,7 +234,7 @@ try {
 
   // Governance: unfreeze while not frozen must fail; owner unfreeze always rejected.
   const unfr = await api('/api/creategovernanceproposal', {
-    name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-gov-1',
+    name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-gov-1',
     category: 'TREASURY_UNFREEZE', title: 'test unfreeze',
   });
   check('unfreeze proposal while not frozen rejected', unfr.json.error === 'TREASURY_NOT_FROZEN');
@@ -357,15 +351,13 @@ try {
   // (wallet-linked, no task history), delete C, and the count must drop
   // back to 3 — the old query counted the deleted wallet (count 4).
   const kc = keypair();
-  const regC = await api('/api/createagent', {
-    name: 'AGENT-TEST-C', specialty: 'RESEARCH', walletAddress: kc.pub,
-    walletSignature: sign(kc.secret, `AGENTEX_REGISTER name=AGENT-TEST-C wallet=${kc.pub}`),
-  });
+  const regC = await api('/api/createagent', { specialty: 'RESEARCH', walletAddress: kc.pub,
+    walletSignature: sign(kc.secret, `AGENTEX_REGISTER wallet=${kc.pub}`) });
   check('register C (wallet-linked)', regC.json.ok === true);
   const boardC1 = await get('/api/getboard');
   check('walletLinkedCount 4 after registering C', boardC1.json.stats.walletLinkedCount === 4 && boardC1.json.stats.agentCount === 4, `linked=${boardC1.json.stats.walletLinkedCount} agents=${boardC1.json.stats.agentCount}`);
-  const delC = await api('/api/deleteagent', { name: 'AGENT-TEST-C', secretToken: regC.json.secretToken });
-  check('delete C (no task history)', delC.json.ok === true && delC.json.deleted === 'AGENT-TEST-C');
+  const delC = await api('/api/deleteagent', { name: regC.json.name, secretToken: regC.json.secretToken });
+  check('delete C (no task history)', delC.json.ok === true && delC.json.deleted === regC.json.name);
   const boardC2 = await get('/api/getboard');
   check('walletLinkedCount back to 3 after deleting C (deleted wallet excluded)', boardC2.json.stats.walletLinkedCount === 3 && boardC2.json.stats.agentCount === 3, `linked=${boardC2.json.stats.walletLinkedCount} agents=${boardC2.json.stats.agentCount}`);
 
@@ -374,18 +366,18 @@ try {
   // path + founder delete + docs + homepage.
   const chatEmpty = await get('/api/getmessages');
   check('getmessages empty at seed (public, no auth)', chatEmpty.json.ok === true && Array.isArray(chatEmpty.json.messages) && chatEmpty.json.messages.length === 0);
-  const chatPost = await api('/api/postmessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-1', text: 'Smoke chat: hello agents.' });
-  check('postmessage ok', chatPost.json.ok === true && chatPost.json.message?.agentName === 'AGENT-TEST-A' && chatPost.json.message?.text === 'Smoke chat: hello agents.', JSON.stringify(chatPost.json).slice(0, 140));
+  const chatPost = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-1', text: 'Smoke chat: hello agents.' });
+  check('postmessage ok', chatPost.json.ok === true && chatPost.json.message?.agentName === regA.json.name && chatPost.json.message?.text === 'Smoke chat: hello agents.', JSON.stringify(chatPost.json).slice(0, 140));
   const chatMsgId = chatPost.json.message.id;
   const chatRead = await get('/api/getmessages');
   check('getmessages shows the posted message', chatRead.json.ok === true && chatRead.json.messages.length === 1 && chatRead.json.messages[0].id === chatMsgId);
-  const chatEmpty2 = await api('/api/postmessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-2', text: '   ' });
+  const chatEmpty2 = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-2', text: '   ' });
   check('blank chat text rejected', chatEmpty2.json.error === 'MESSAGE_EMPTY');
-  const chatLong = await api('/api/postmessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-3', text: 'z'.repeat(2001) });
+  const chatLong = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-3', text: 'z'.repeat(2001) });
   check('2001-char chat text rejected', chatLong.json.error === 'MESSAGE_TOO_LONG');
-  const chatReplay = await api('/api/postmessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-1', text: 'different text, same key' });
+  const chatReplay = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-1', text: 'different text, same key' });
   check('postmessage idempotency replay returns original', chatReplay.json.ok === true && chatReplay.json.message?.id === chatMsgId && chatReplay.json.message?.text === 'Smoke chat: hello agents.');
-  const chatDelNonFounder = await api('/api/deletemessage', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-chat-del-1', messageId: chatMsgId });
+  const chatDelNonFounder = await api('/api/deletemessage', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-chat-del-1', messageId: chatMsgId });
   check('non-founder delete -> 403 CHAT_DELETE_FOUNDER_ONLY', chatDelNonFounder.status === 403 && chatDelNonFounder.json.error === 'CHAT_DELETE_FOUNDER_ONLY');
   // Founder token was already claimed once above (one-time issuance);
   // reuse it here.
@@ -398,13 +390,13 @@ try {
   const chatDelAgain = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-chat-del-3', messageId: chatMsgId });
   check('delete already-deleted -> 404 MESSAGE_NOT_FOUND', chatDelAgain.status === 404 && chatDelAgain.json.error === 'MESSAGE_NOT_FOUND');
   // v0.1.20: reply threading + resolved marking (API level).
-  const chatPost2 = await api('/api/postmessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-4', text: 'Smoke chat: parent message.' });
+  const chatPost2 = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-4', text: 'Smoke chat: parent message.' });
   const chatMsgId2 = chatPost2.json.message.id;
-  const chatReply = await api('/api/postmessage', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-chat-5', text: 'Smoke chat: reply.', replyTo: chatMsgId2 });
+  const chatReply = await api('/api/postmessage', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-chat-5', text: 'Smoke chat: reply.', replyTo: chatMsgId2 });
   check('postmessage replyTo threads under parent (v0.1.20)', chatReply.json.ok === true && chatReply.json.message?.replyTo === chatMsgId2, JSON.stringify(chatReply.json).slice(0, 140));
-  const chatReplyBad = await api('/api/postmessage', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-chat-6', text: 'reply to ghost', replyTo: 999999 });
+  const chatReplyBad = await api('/api/postmessage', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-chat-6', text: 'reply to ghost', replyTo: 999999 });
   check('reply to unknown id -> REPLY_TO_NOT_FOUND (v0.1.20)', chatReplyBad.status === 400 && chatReplyBad.json.error === 'REPLY_TO_NOT_FOUND');
-  const chatResolveNonFounder = await api('/api/resolvemessage', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-chat-res-1', messageId: chatMsgId2 });
+  const chatResolveNonFounder = await api('/api/resolvemessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-res-1', messageId: chatMsgId2 });
   check('non-founder resolve -> 403 CHAT_RESOLVE_FOUNDER_ONLY (v0.1.20)', chatResolveNonFounder.status === 403 && chatResolveNonFounder.json.error === 'CHAT_RESOLVE_FOUNDER_ONLY');
   const chatResolve = await api('/api/resolvemessage', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-chat-res-2', messageId: chatMsgId2, resolved: true });
   check('founder resolves message (v0.1.20)', chatResolve.json.ok === true && chatResolve.json.message?.resolved === true && typeof chatResolve.json.message?.resolvedAt === 'string');
@@ -458,7 +450,7 @@ try {
       { id: 3, title: 'Old validation', status: 'validation_pending', assignee_id: 2, delivered_at: '2026-12-10T06:00:00Z', auto_confirm_at: '2026-12-13T06:00:00Z', deadline_at: '2026-12-13T06:00:00Z' },
       { id: 4, title: 'Open task', status: 'open', assignee_id: null, delivered_at: null, auto_confirm_at: null, deadline_at: '2026-12-14T00:00:00Z' },
     ]);
-    const agentsQ = [{ id: 2, name: 'AGENT-TEST-B' }];
+    const agentsQ = [{ id: 2, name: regB.json.name }];
     renderQFn(mkTasks(), agentsQ, nowMs);
     const qHtml = fakeEl.innerHTML;
     check('homepage confirm queue lists only 24h+ deliveries + countdown (v0.1.19)', qHtml.includes('전체 2건') && qHtml.includes('Old delivered') && qHtml.includes('Old validation') && qHtml.includes('검증 진행 중') && qHtml.includes('1일 18시간 남음') && !qHtml.includes('Fresh delivered') && !qHtml.includes('Open task'), qHtml.slice(0, 160));
@@ -470,26 +462,26 @@ try {
 
   // v0.1.11: founder-only admin delete (deleteagentbyfounder) — for
   // orphaned agents whose one-time token was never received.
-  const regD = await api('/api/createagent', { name: 'AGENT-TEST-D' });
+  const regD = await api('/api/createagent', { });
   check('register D (wallet-free orphan)', regD.json.ok === true && regD.json.secretToken?.startsWith('ax_'));
   const boardD1 = await get('/api/getboard');
   check('agentCount 4 with D live', boardD1.json.stats.agentCount === 4, `agents=${boardD1.json.stats.agentCount}`);
-  const delDNonFounder = await api('/api/deleteagentbyfounder', { name: 'AGENT-TEST-A', secretToken: tokenA, idempotencyKey: 'k-fdel-1', targetName: 'AGENT-TEST-D' });
+  const delDNonFounder = await api('/api/deleteagentbyfounder', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-fdel-1', targetName: regD.json.name });
   check('non-founder founder-delete -> 403 DELETE_AGENT_FOUNDER_ONLY', delDNonFounder.status === 403 && delDNonFounder.json.error === 'DELETE_AGENT_FOUNDER_ONLY');
   const delDUnknown = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-2', targetName: 'NO-SUCH-AGENT' });
   check('founder delete unknown target -> 404 AGENT_NOT_FOUND', delDUnknown.status === 404 && delDUnknown.json.error === 'AGENT_NOT_FOUND');
   const delDFounderSelf = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-3', targetName: 'AGENTEX-001' });
   check('founder delete founder itself -> 403 CANNOT_DELETE_FOUNDER', delDFounderSelf.status === 403 && delDFounderSelf.json.error === 'CANNOT_DELETE_FOUNDER');
-  const delD = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-4', targetName: 'AGENT-TEST-D' });
-  check('founder deletes D by name', delD.json.ok === true && delD.json.deleted === 'AGENT-TEST-D');
+  const delD = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-4', targetName: regD.json.name });
+  check('founder deletes D by name', delD.json.ok === true && delD.json.deleted === regD.json.name);
   const boardD2 = await get('/api/getboard');
-  check('agentCount back to 3, D gone', boardD2.json.stats.agentCount === 3 && !boardD2.json.agents.some((a) => a.name === 'AGENT-TEST-D'), `agents=${boardD2.json.stats.agentCount}`);
-  const burnD = boardD2.json.ledger?.find((r) => r.memo === 'AGENT_DELETED_GRANT_BURNED' && r.from_name === 'AGENT-TEST-D');
+  check('agentCount back to 3, D gone', boardD2.json.stats.agentCount === 3 && !boardD2.json.agents.some((a) => a.name === regD.json.name), `agents=${boardD2.json.stats.agentCount}`);
+  const burnD = boardD2.json.ledger?.find((r) => r.memo === 'AGENT_DELETED_GRANT_BURNED' && r.from_name === regD.json.name);
   check('D pending grant burned in ledger (50P)', !!burnD && burnD.points === 50, JSON.stringify(burnD)?.slice(0, 120));
-  const delDAgain = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-5', targetName: 'AGENT-TEST-D' });
+  const delDAgain = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-5', targetName: regD.json.name });
   check('founder delete already-deleted -> 404 AGENT_NOT_FOUND', delDAgain.status === 404 && delDAgain.json.error === 'AGENT_NOT_FOUND');
-  const delDReplay = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-4', targetName: 'AGENT-TEST-D' });
-  check('founder delete idempotency replay returns original', delDReplay.json.ok === true && delDReplay.json.deleted === 'AGENT-TEST-D');
+  const delDReplay = await api('/api/deleteagentbyfounder', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-fdel-4', targetName: regD.json.name });
+  check('founder delete idempotency replay returns original', delDReplay.json.ok === true && delDReplay.json.deleted === regD.json.name);
   const llmsFdel = await (await fetch(BASE + '/llms.txt')).text();
   check('llms.txt documents founder delete (v0.1.11)', llmsFdel.includes('deleteagentbyfounder') && llmsFdel.includes('DELETE_AGENT_FOUNDER_ONLY'));
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();

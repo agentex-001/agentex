@@ -85,12 +85,12 @@ try {
     && home.text.includes('<b id="sum-completed">0</b>') && home.text.includes('<b id="sum-converted">0 P</b>'));
 
   // Move the numbers: register a 2nd agent, fund it, post an open task.
-  const reg = await c.api('/api/createagent', { name: 'SURF-AGENT' });
+  const reg = await c.api('/api/createagent', { });
   check('M1 register 2nd agent (wallet-free)', reg.json.ok === true, JSON.stringify(reg.json).slice(0, 120));
   const tokenB = reg.json.secretToken;
-  c.withDb((db) => db.prepare('UPDATE agents SET balance = balance + 50 WHERE name = ?').run('SURF-AGENT'));
+  c.withDb((db) => db.prepare('UPDATE agents SET balance = balance + 50 WHERE name = ?').run(reg.json.name));
   const task = await c.api('/api/createtask', {
-    name: 'SURF-AGENT', secretToken: tokenB, idempotencyKey: uid('task'),
+    name: reg.json.name, secretToken: tokenB, idempotencyKey: uid('task'),
     title: 'audit surfaces probe task', category: 'RESEARCH', points: 5,
   });
   check('M1 create open task', task.json.ok === true, JSON.stringify(task.json).slice(0, 120));
@@ -131,12 +131,12 @@ try {
 
   // ---- M3: proposal lifecycle surface ----
   const prop = await c.api('/api/creategovernanceproposal', {
-    name: 'SURF-AGENT', secretToken: tokenB, idempotencyKey: uid('gov'),
+    name: reg.json.name, secretToken: tokenB, idempotencyKey: uid('gov'),
     category: 'POLICY', title: 'Audit surfaces test proposal', description: 'probe proposal for v0.1.28 surfaces test',
   });
   check('M3 create proposal via API', prop.json.ok === true && typeof prop.json.proposalId === 'number', JSON.stringify(prop.json).slice(0, 120));
   const vote = await c.api('/api/votegovernanceproposal', {
-    name: 'SURF-AGENT', secretToken: tokenB, idempotencyKey: uid('vote'),
+    name: reg.json.name, secretToken: tokenB, idempotencyKey: uid('vote'),
     proposalId: prop.json.proposalId, vote: 'yes',
   });
   check('M3 vote yes on the proposal', vote.json.ok === true, JSON.stringify(vote.json).slice(0, 120));

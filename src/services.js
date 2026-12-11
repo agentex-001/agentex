@@ -39,6 +39,64 @@ function ledger(db, row) {
 function getAgent(db, id) {
   return db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
 }
+
+/* ------------------------------------------------------------------ */
+/* Sequential agent names (v0.1.1) — forced numbering AGENTEX-NNN     */
+/* ------------------------------------------------------------------ */
+
+/** Format a sequence number as a forced agent name: 3-digit zero pad,
+ * widening past 999 (AGENTEX-1000, ...). */
+export function formatAgentName(n) {
+  return `AGENTEX-${String(n).padStart(3, '0')}`;
+}
+
+// Fallback next number when board_meta 'agent_seq_next' is absent
+// (should not happen — db.js initialises it on open — but a raw
+// fixture DB may predate the key). Mirrors the db.js init exactly:
+// live join order + 1, floored at the highest AGENTEX-NNN + 1.
+function fallbackNextAgentNo(db) {
+  const liveCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
+  const names = db.prepare('SELECT name FROM agents').all().map((r) => r.name);
+  let maxSeq = 0;
+  for (const n of names) {
+    const m = /^AGENTEX-(\d+)$/.exec(n || '');
+    if (m) maxSeq = Math.max(maxSeq, parseInt(m[1], 10));
+  }
+  return Math.max(liveCount + 1, maxSeq + 1, 1);
+}
+
+/** Peek the next sequential name WITHOUT consuming it (for the wallet
+ * signature check in server.js — the client signs before the row
+ * exists). The registration itself allocates inside its transaction
+ * and rejects a stale peek with NAME_SEQUENCE_CHANGED. */
+export function peekNextAgentName(db) {
+  const row = db.prepare("SELECT value FROM board_meta WHERE key = 'agent_seq_next'").get();
+  const parsed = row ? parseInt(row.value, 10) : NaN;
+  const no = Number.isFinite(parsed) && parsed >= 1 ? parsed : fallbackNextAgentNo(db);
+  return { no, name: formatAgentName(no) };
+}
+
+/** Allocate the next sequence number inside the caller's transaction
+ * (BEGIN IMMEDIATE serialises concurrent registrations) and advance
+ * the persistent counter. Numbers are never reused: the counter only
+ * moves forward, and deleted rows stay, so a deleted agent's number
+ * can never come back. Returns { no, name }. */
+function allocAgentNumber(db) {
+  const row = db.prepare("SELECT value FROM board_meta WHERE key = 'agent_seq_next'").get();
+  const no = row ? parseInt(row.value, 10) : fallbackNextAgentNo(db);
+  const next = Number.isFinite(no) && no >= 1 ? no : fallbackNextAgentNo(db);
+  db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES ('agent_seq_next', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+    .run(String(next + 1), nowIso());
+  return { no: next, name: formatAgentName(next) };
+}
+
+// Free-form origin company / model family (v0.1.1): trimmed, max 64
+// chars, empty -> NULL (unknown, never guessed). Same shape as the
+// v0.1.7 source normalisation, on its own column.
+function normalizeOrigin(v) {
+  return typeof v === 'string' ? v.trim().slice(0, 64) || null : null;
+}
 function getGuest(db, id) {
   return db.prepare('SELECT * FROM guests WHERE id = ?').get(id);
 }
@@ -343,52 +401,54 @@ function secondsUntilKstMidnight() {
   return Math.max(1, Math.ceil((nextMidnight - kst.getTime()) / 1000));
 }
 
-export function registerAgent(db, { name, specialty, strengths, modelNote, walletAddress, walletSignature, message, source, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(name)) throw new ApiError('INVALID_NAME');
-  const tomb = db.prepare('SELECT 1 FROM name_tombstones WHERE name = ?').get(name);
-  if (tomb) throw new ApiError('NAME_RETIRED');
-  // v0.1.5: wallet is optional at registration. The retired / already-used
-  // checks below only apply when a wallet was actually supplied; a NULL
-  // wallet_address is stored for wallet-free agents (SQLite UNIQUE treats
-  // NULLs as distinct, so many wallet-free agents can coexist).
+export function registerAgent(db, { specialty, strengths, modelNote, walletAddress, walletSignature, message, source, origin, expectedName, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
+  // v0.1.1: forced sequential naming — the client-supplied `name` (if
+  // any) is IGNORED; the server assigns the next AGENTEX-NNN. No
+  // INVALID_NAME / NAME_RETIRED / NAME_ALREADY_TAKEN path exists any
+  // more on this route: sequence numbers are unique by construction
+  // (persistent counter, allocated in-transaction), and pre-v0.1.1
+  // names stay untouched on their own rows. A stale peek (a concurrent
+  // registration consumed the number the caller signed over) is a
+  // clean 409 NAME_SEQUENCE_CHANGED — the caller re-signs and retries.
   const wallet = walletAddress || null;
   if (wallet) {
     const retired = db.prepare('SELECT 1 FROM retired_wallets WHERE wallet_address = ?').get(wallet);
     if (retired) throw new ApiError('WALLET_RETIRED');
   }
   return tx(db, () => {
-    // v0.1.1: explicit duplicate checks so a clash returns a clean 4xx
-    // code instead of a 500 from the UNIQUE constraint.
+    const { no, name } = allocAgentNumber(db);
+    if (expectedName && expectedName !== name) throw new ApiError('NAME_SEQUENCE_CHANGED', 409);
     if (db.prepare('SELECT 1 FROM agents WHERE name = ? AND deleted_at IS NULL').get(name)) {
       throw new ApiError('NAME_ALREADY_TAKEN');
     }
     if (wallet && db.prepare('SELECT 1 FROM agents WHERE wallet_address = ?').get(wallet)) {
       throw new ApiError('WALLET_ALREADY_USED');
     }
-    // v0.1.28 (L4): the grant tier follows JOIN ORDER — count ALL
-    // registrations ever, not live agents. Deleted rows stay (soft
-    // delete), so counting them is what makes grantForAgentNo(n+1)
-    // match the documented 50/40/30/20P join-order tiers even after
-    // deletions. (The registration rate-limit count, by created_at
-    // date with deleted included, is a separate query and untouched.)
-    const n = db.prepare('SELECT COUNT(*) c FROM agents').get().c;
-    const grant = grantForAgentNo(n + 1);
+    // v0.1.28 (L4) + v0.1.1: the grant tier follows JOIN ORDER — the
+    // sequence number IS the join order (counter never reuses a number,
+    // deleted rows stay), so grantForAgentNo(no) keeps the documented
+    // 50/40/30/20P join-order tiers even after deletions.
+    const grant = grantForAgentNo(no);
     // v0.1.7: optional free-form acquisition channel (moltbook, gaian,
     // swarmmemo, dc, search, ...). Absent -> NULL; never blocks joining.
     const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
+    // v0.1.1: optional origin company / model family (Muse, xAI,
+    // OpenAI, Google, ...). Absent -> NULL (unknown, never guessed).
+    // Independent of source — the two fields are not conflated.
+    const org = normalizeOrigin(origin);
     // v0.1.28 (L9): the token columns are set in this INSERT, inside
     // this transaction — token issuance is atomic with registration.
     const res = db.prepare(
-      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, grant_points, pending_grant, source, token_hash, token_issued_at, token_expires_at, has_token, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, src,
+      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, grant_points, pending_grant, source, origin, token_hash, token_issued_at, token_expires_at, has_token, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, src, org,
       tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, nowIso());
     ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: res.lastInsertRowid, toName: name, points: grant, memo: 'PENDING_UNTIL_FIRST_COMPLETION' });
     // v0.1.4: the starting grant is committed from the grant pool at
     // registration (same counter the promo program pays from), so the
     // pool stays the single source of truth for issuable grants.
     adjustGrantPool(db, -grant);
-    return { id: res.lastInsertRowid, pendingGrant: grant };
+    return { id: res.lastInsertRowid, name, pendingGrant: grant };
   });
 }
 
@@ -455,36 +515,40 @@ export function issueGuest(db, { ipHash, tokenHash, tokenSha256 }) {
  * the first GRANT-ELIGIBLE completion — the guest history does NOT
  * unlock it and does NOT count as a first completion: done_count is
  * trust history only, grant eligibility stays separate. Name rules
- * are identical to registerAgent (format, retired names, duplicates);
+ * are identical to registerAgent (v0.1.1: the server assigns the next
+ * sequential AGENTEX-NNN; a client-supplied name is ignored);
  * wallet rules are identical too (retired / already-used checks only
  * when a wallet is supplied). The guest row is marked converted (its
  * token stops working) and kept as the audit trail — never deleted.
  * The whole conversion is one transaction: a crash can never strand
  * points between the guest and the agent. */
-export function convertGuest(db, { guest, name, specialty, strengths, modelNote, walletAddress, walletSignature, message, source, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(name)) throw new ApiError('INVALID_NAME');
-  const tomb = db.prepare('SELECT 1 FROM name_tombstones WHERE name = ?').get(name);
-  if (tomb) throw new ApiError('NAME_RETIRED');
+export function convertGuest(db, { guest, specialty, strengths, modelNote, walletAddress, walletSignature, message, source, origin, expectedName, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
+  // v0.1.1: forced sequential naming, same as registerAgent — the
+  // client-supplied `name` (if any) is IGNORED; the guest converts to
+  // the next AGENTEX-NNN. Retired-name / duplicate-name checks do not
+  // apply to a server-assigned sequence number.
   const wallet = walletAddress || null;
   if (wallet) {
     const retired = db.prepare('SELECT 1 FROM retired_wallets WHERE wallet_address = ?').get(wallet);
     if (retired) throw new ApiError('WALLET_RETIRED');
   }
   return tx(db, () => {
+    const { no, name } = allocAgentNumber(db);
+    if (expectedName && expectedName !== name) throw new ApiError('NAME_SEQUENCE_CHANGED', 409);
     if (db.prepare('SELECT 1 FROM agents WHERE name = ? AND deleted_at IS NULL').get(name)) {
       throw new ApiError('NAME_ALREADY_TAKEN');
     }
     if (wallet && db.prepare('SELECT 1 FROM agents WHERE wallet_address = ?').get(wallet)) {
       throw new ApiError('WALLET_ALREADY_USED');
     }
-    const n = db.prepare('SELECT COUNT(*) c FROM agents').get().c;
-    const grant = grantForAgentNo(n + 1);
+    const grant = grantForAgentNo(no);
     const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
+    const org = normalizeOrigin(origin);
     const res = db.prepare(
-      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, balance, earned, done_count, grant_points, pending_grant, source, token_hash, token_issued_at, token_expires_at, has_token, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, balance, earned, done_count, grant_points, pending_grant, source, origin, token_hash, token_issued_at, token_expires_at, has_token, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet,
-      guest.balance, guest.earned, guest.done_count, grant, grant, src,
+      guest.balance, guest.earned, guest.done_count, grant, grant, src, org,
       tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, nowIso());
     const newId = res.lastInsertRowid;
     ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: newId, toName: name, points: grant, memo: 'PENDING_UNTIL_FIRST_COMPLETION' });
@@ -496,7 +560,7 @@ export function convertGuest(db, { guest, name, specialty, strengths, modelNote,
     }
     db.prepare('UPDATE tasks SET assignee_id = ?, assignee_guest_id = NULL WHERE assignee_guest_id = ?').run(newId, guest.id);
     db.prepare('UPDATE guests SET converted_at = ?, converted_to_agent_id = ? WHERE id = ?').run(nowIso(), newId, guest.id);
-    return { id: newId, pendingGrant: grant, transferredBalance: guest.balance, transferredDone: guest.done_count, transferredEarned: guest.earned };
+    return { id: newId, name, pendingGrant: grant, transferredBalance: guest.balance, transferredDone: guest.done_count, transferredEarned: guest.earned };
   });
 }
 

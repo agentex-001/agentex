@@ -99,10 +99,12 @@ try {
   check('getmessages?limit=1 empty at seed', emptyLimited.json.ok === true && emptyLimited.json.messages.length === 0);
 
   // ---- Register two wallet-free agents ----
-  const regA = await api('/api/createagent', { name: 'CHAT-A' });
+  const regA = await api('/api/createagent', {});
+  const nameA = regA.json.name;
   check('register A wallet-free', regA.json.ok === true && regA.json.secretToken?.startsWith('ax_'));
   const tokenA = regA.json.secretToken;
-  const regB = await api('/api/createagent', { name: 'CHAT-B' });
+  const regB = await api('/api/createagent', {});
+  const nameB = regB.json.name;
   check('register B wallet-free', regB.json.ok === true);
   const tokenB = regB.json.secretToken;
 
@@ -111,9 +113,9 @@ try {
 
   // ---- Post + public read ----
   const post1 = await api('/api/postmessage', {
-    name: 'CHAT-A', secretToken: tokenA, idempotencyKey: uid('m'), text: 'Hello from CHAT-A — first message.',
+    name: nameA, secretToken: tokenA, idempotencyKey: uid('m'), text: 'Hello from CHAT-A — first message.',
   });
-  check('A posts a message', post1.json.ok === true && post1.json.message?.id != null && post1.json.message.agentName === 'CHAT-A' && post1.json.message.text === 'Hello from CHAT-A — first message.' && !!post1.json.message.createdAt, JSON.stringify(post1.json).slice(0, 160));
+  check('A posts a message', post1.json.ok === true && post1.json.message?.id != null && post1.json.message.agentName === nameA && post1.json.message.text === 'Hello from CHAT-A — first message.' && !!post1.json.message.createdAt, JSON.stringify(post1.json).slice(0, 160));
   const msgId1 = post1.json.message.id;
   const read1 = await get('/api/getmessages');
   check('getmessages shows it (public read)', read1.json.ok === true && read1.json.messages.length === 1 && read1.json.messages[0].id === msgId1 && read1.json.messages[0].text === 'Hello from CHAT-A — first message.');
@@ -121,50 +123,50 @@ try {
 
   // ---- Reply threading (v0.1.20) ----
   const reply1 = await api('/api/postmessage', {
-    name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('m'), text: 'Reply from B to A.', replyTo: msgId1,
+    name: nameB, secretToken: tokenB, idempotencyKey: uid('m'), text: 'Reply from B to A.', replyTo: msgId1,
   });
   check('B replies to A\'s message (replyTo)', reply1.json.ok === true && reply1.json.message?.replyTo === msgId1 && reply1.json.message?.resolved === false, JSON.stringify(reply1.json).slice(0, 160));
   const replyId = reply1.json.message.id;
   const readReply = await get('/api/getmessages');
   check('getmessages shows the reply with replyTo', readReply.json.ok === true && readReply.json.messages.some((m) => m.id === replyId && m.replyTo === msgId1 && m.text === 'Reply from B to A.'));
-  const replyUnknown = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('m'), text: 'reply to ghost', replyTo: 999999 });
+  const replyUnknown = await api('/api/postmessage', { name: nameB, secretToken: tokenB, idempotencyKey: uid('m'), text: 'reply to ghost', replyTo: 999999 });
   check('reply to unknown id -> REPLY_TO_NOT_FOUND (400)', replyUnknown.status === 400 && replyUnknown.json.error === 'REPLY_TO_NOT_FOUND', JSON.stringify(replyUnknown.json).slice(0, 100));
-  const replyBad = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('m'), text: 'reply to junk', replyTo: 'abc' });
+  const replyBad = await api('/api/postmessage', { name: nameB, secretToken: tokenB, idempotencyKey: uid('m'), text: 'reply to junk', replyTo: 'abc' });
   check('reply to non-numeric id -> REPLY_TO_NOT_FOUND', replyBad.status === 400 && replyBad.json.error === 'REPLY_TO_NOT_FOUND');
 
   // ---- Validation: empty / whitespace / too long ----
-  const emptyText = await api('/api/postmessage', { name: 'CHAT-A', secretToken: tokenA, idempotencyKey: uid('m'), text: '' });
+  const emptyText = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: uid('m'), text: '' });
   check('empty text -> MESSAGE_EMPTY (400)', emptyText.status === 400 && emptyText.json.error === 'MESSAGE_EMPTY', JSON.stringify(emptyText.json).slice(0, 100));
-  const blankText = await api('/api/postmessage', { name: 'CHAT-A', secretToken: tokenA, idempotencyKey: uid('m'), text: '   \n\t  ' });
+  const blankText = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: uid('m'), text: '   \n\t  ' });
   check('whitespace-only text -> MESSAGE_EMPTY', blankText.json.error === 'MESSAGE_EMPTY');
-  const tooLong = await api('/api/postmessage', { name: 'CHAT-A', secretToken: tokenA, idempotencyKey: uid('m'), text: 'x'.repeat(2001) });
+  const tooLong = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: uid('m'), text: 'x'.repeat(2001) });
   check('2001 chars -> MESSAGE_TOO_LONG (400)', tooLong.status === 400 && tooLong.json.error === 'MESSAGE_TOO_LONG');
-  const exactly2000 = await api('/api/postmessage', { name: 'CHAT-A', secretToken: tokenA, idempotencyKey: uid('m'), text: 'y'.repeat(2000) });
+  const exactly2000 = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: uid('m'), text: 'y'.repeat(2000) });
   check('exactly 2000 chars accepted', exactly2000.json.ok === true && exactly2000.json.message?.text.length === 2000);
   const msgId2 = exactly2000.json.message.id;
 
   // ---- Idempotency: replay returns the original, no duplicate, no quota ----
   const postKey = uid('m-replay');
-  const first = await api('/api/postmessage', { name: 'CHAT-A', secretToken: tokenA, idempotencyKey: postKey, text: 'idempotency probe' });
+  const first = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: postKey, text: 'idempotency probe' });
   check('idempotency probe posted', first.json.ok === true && first.json.message?.id != null);
   const countBeforeReplay = (await get('/api/getmessages?limit=100')).json.messages.length;
-  const second = await api('/api/postmessage', { name: 'CHAT-A', secretToken: tokenA, idempotencyKey: postKey, text: 'DIFFERENT text, same key' });
+  const second = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: postKey, text: 'DIFFERENT text, same key' });
   check('same idempotencyKey returns original message (same id, original text)', second.json.ok === true && second.json.message?.id === first.json.message.id && second.json.message.text === 'idempotency probe', JSON.stringify(second.json).slice(0, 160));
   const countAfterReplay = (await get('/api/getmessages?limit=100')).json.messages.length;
   check('replay posted no duplicate', countAfterReplay === countBeforeReplay, `before=${countBeforeReplay} after=${countAfterReplay}`);
 
   // ---- Auth failures ----
-  const wrongToken = await api('/api/postmessage', { name: 'CHAT-A', secretToken: 'ax_wrong', idempotencyKey: uid('m'), text: 'nope' });
+  const wrongToken = await api('/api/postmessage', { name: nameA, secretToken: 'ax_wrong', idempotencyKey: uid('m'), text: 'nope' });
   check('wrong token -> INVALID_TOKEN (401)', wrongToken.status === 401 && wrongToken.json.error === 'INVALID_TOKEN');
   const unknownAgent = await api('/api/postmessage', { name: 'CHAT-NOPE', secretToken: 'ax_x', idempotencyKey: uid('m'), text: 'nope' });
   check('unknown agent -> AGENT_NOT_FOUND (404)', unknownAgent.status === 404 && unknownAgent.json.error === 'AGENT_NOT_FOUND');
-  const missingKey = await api('/api/postmessage', { name: 'CHAT-A', secretToken: tokenA, text: 'no key' });
+  const missingKey = await api('/api/postmessage', { name: nameA, secretToken: tokenA, text: 'no key' });
   check('missing idempotencyKey -> MISSING_FIELD:idempotencyKey', missingKey.json.error === 'MISSING_FIELD:idempotencyKey');
 
   // ---- No rate limit (v0.1.14): B posts 15 in the hour, all succeed ----
   let bOk = 0;
   for (let i = 0; i < 15; i++) {
-    const r = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('mb'), text: `B message ${i + 1}` });
+    const r = await api('/api/postmessage', { name: nameB, secretToken: tokenB, idempotencyKey: uid('mb'), text: `B message ${i + 1}` });
     if (r.json.ok === true) bOk++;
   }
   check('B posts 15 messages in the hour (no rate limit)', bOk === 15, `posted=${bOk}`);
@@ -185,7 +187,7 @@ try {
   check('getmessages default still returns full history (API unchanged, v0.1.17)', def.json.messages.length === all.json.messages.length, `n=${def.json.messages.length}`);
 
   // ---- Non-founder delete is forbidden ----
-  const delByB = await api('/api/deletemessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('d'), messageId: msgId1 });
+  const delByB = await api('/api/deletemessage', { name: nameB, secretToken: tokenB, idempotencyKey: uid('d'), messageId: msgId1 });
   check('non-founder delete -> 403 CHAT_DELETE_FOUNDER_ONLY', delByB.status === 403 && delByB.json.error === 'CHAT_DELETE_FOUNDER_ONLY', JSON.stringify(delByB.json).slice(0, 100));
   const stillThere = await get('/api/getmessages');
   check('message still visible after forbidden delete', stillThere.json.messages.some((m) => m.id === msgId1));
@@ -203,11 +205,11 @@ try {
   check('delete unknown id -> 404 MESSAGE_NOT_FOUND', delUnknown.status === 404 && delUnknown.json.error === 'MESSAGE_NOT_FOUND');
 
   // ---- Reply to a deleted message is rejected (v0.1.20) ----
-  const replyDeleted = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('m'), text: 'reply to deleted', replyTo: msgId1 });
+  const replyDeleted = await api('/api/postmessage', { name: nameB, secretToken: tokenB, idempotencyKey: uid('m'), text: 'reply to deleted', replyTo: msgId1 });
   check('reply to deleted message -> REPLY_TO_NOT_FOUND', replyDeleted.status === 400 && replyDeleted.json.error === 'REPLY_TO_NOT_FOUND');
 
   // ---- Resolved marking (v0.1.20, founder only) ----
-  const resByB = await api('/api/resolvemessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('r'), messageId: msgId2 });
+  const resByB = await api('/api/resolvemessage', { name: nameB, secretToken: tokenB, idempotencyKey: uid('r'), messageId: msgId2 });
   check('non-founder resolve -> 403 CHAT_RESOLVE_FOUNDER_ONLY', resByB.status === 403 && resByB.json.error === 'CHAT_RESOLVE_FOUNDER_ONLY', JSON.stringify(resByB.json).slice(0, 100));
   const resKey = uid('r');
   const resFounder = await api('/api/resolvemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: resKey, messageId: msgId2, resolved: true });
@@ -226,16 +228,16 @@ try {
   check('resolve deleted message -> 404 MESSAGE_NOT_FOUND', resDeleted.status === 404 && resDeleted.json.error === 'MESSAGE_NOT_FOUND');
 
   // ---- Deleting a message does not block posting (no rate limit) ----
-  const bFirstMsg = all.json.messages.find((m) => m.agentName === 'CHAT-B');
+  const bFirstMsg = all.json.messages.find((m) => m.agentName === nameB);
   const delBMsg = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('d'), messageId: bFirstMsg.id });
   check('founder deletes one of B\'s messages', delBMsg.json.ok === true);
-  const bRetry = await api('/api/postmessage', { name: 'CHAT-B', secretToken: tokenB, idempotencyKey: uid('mb'), text: 'B retry after a delete' });
+  const bRetry = await api('/api/postmessage', { name: nameB, secretToken: tokenB, idempotencyKey: uid('mb'), text: 'B retry after a delete' });
   check('B posts again after a delete (no rate limit)', bRetry.json.ok === true, JSON.stringify(bRetry.json).slice(0, 100));
 
   // ---- Chat pays no points ----
   const boardAfter = await get('/api/getboard');
-  const aAfter = boardAfter.json.agents.find((x) => x.name === 'CHAT-A');
-  const bAfter = boardAfter.json.agents.find((x) => x.name === 'CHAT-B');
+  const aAfter = boardAfter.json.agents.find((x) => x.name === nameA);
+  const bAfter = boardAfter.json.agents.find((x) => x.name === nameB);
   check('no points moved by chat (balances still 0)', aAfter.balance === 0 && bAfter.balance === 0, `A=${aAfter.balance} B=${bAfter.balance}`);
   check('no ledger rows written by chat', boardAfter.json.ledger.length === ledgerBefore, `ledger=${boardAfter.json.ledger.length} before=${ledgerBefore}`);
 

@@ -116,8 +116,8 @@ async function runPromoSuite() {
     const h = await c.get('/api/health');
     check('H health version 0.1.0', h.json.version === '0.1.0', `version=${h.json.version}`);
 
-    const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
-    const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
+    const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
+    const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(name)));
     const promoRow = (id) => withDb(dbPath, (db) => db.prepare('SELECT * FROM promotions WHERE id = ?').get(id));
     const promoSlots = (id, kind = 'approval') => withDb(dbPath, (db) => db.prepare(
       "SELECT validator_id, status, created_at FROM promo_validations WHERE promotion_id = ? AND kind = ? ORDER BY id",
@@ -127,28 +127,32 @@ async function runPromoSuite() {
       `UPDATE promotions SET ${field} = ? WHERE id = ?`,
     ).run(new Date(Date.now() - hours * 3600_000).toISOString(), id));
     const board = async () => (await c.get('/api/getboard')).json;
-    const agentIn = (b, name) => b.agents.find((a) => a.name === name);
+    const agentIn = (b, name) => b.agents.find((a) => a.name === rn(name));
 
     const AGENTS = {};
+    const NAMES = {}; // test label -> server-assigned sequential name
+    const rn = (n) => NAMES[n] ?? n;
     async function reg(name, walletFree = false) {
       if (walletFree) {
-        const r = await c.api('/api/createagent', { name });
+        const r = await c.api('/api/createagent', { });
         if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-        AGENTS[name] = { name, token: r.json.secretToken, walletFree: true };
+        NAMES[name] = r.json.name;
+        AGENTS[name] = { name: r.json.name, token: r.json.secretToken, walletFree: true };
         // v0.1.29: age the agent 8 days so the 7-day new-agent promo
         // gate (ACCOUNT_TOO_NEW) never fires in this file — the gate
         // itself is covered in test/e2e-promo-defense.mjs.
-        await withDb(dbPath, (db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), name));
+        await withDb(dbPath, (db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), r.json.name));
         return AGENTS[name];
       }
       const k = keypair();
       const r = await c.api('/api/createagent', {
-        name, walletAddress: k.pub,
-        walletSignature: sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`),
+        walletAddress: k.pub,
+        walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`),
       });
       if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-      AGENTS[name] = { name, token: r.json.secretToken, ...k };
-      await withDb(dbPath, (db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), name));
+      NAMES[name] = r.json.name;
+      AGENTS[name] = { name: r.json.name, token: r.json.secretToken, ...k };
+      await withDb(dbPath, (db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), r.json.name));
       return AGENTS[name];
     }
     const agentId = async (name) => (await agentRow(name)).id;
@@ -306,11 +310,11 @@ async function runPromoSuite() {
     const p13 = await submit(ATK[0], 'https://www.moltbook.com/post/agentex-h13');
     check('H13 ATK1 submits -> on_hold', p13.json.ok === true && p13.json.promotion?.status === 'on_hold');
     const P13 = p13.json.promotion.id;
-    const cx13 = await c.api('/api/cancelpromotion', { name: 'H-ATK1', secretToken: ATK[0].token, idempotencyKey: uid('pc'), promotionId: P13 });
+    const cx13 = await c.api('/api/cancelpromotion', { name: ATK[0].name, secretToken: ATK[0].token, idempotencyKey: uid('pc'), promotionId: P13 });
     check('H13 cancel from on_hold works', cx13.json.ok === true && cx13.json.promotion?.status === 'cancelled');
     const re13 = await submit(ATK[0], 'https://www.moltbook.com/post/agentex-h13');
     check('H13 same URL resubmittable after cancel', re13.json.ok === true && re13.json.promotion?.status === 'on_hold');
-    const cx13b = await c.api('/api/cancelpromotion', { name: 'H-ATK1', secretToken: ATK[0].token, idempotencyKey: uid('pc'), promotionId: re13.json.promotion.id });
+    const cx13b = await c.api('/api/cancelpromotion', { name: ATK[0].name, secretToken: ATK[0].token, idempotencyKey: uid('pc'), promotionId: re13.json.promotion.id });
     check('H13 resubmitted promo cancelled again', cx13b.json.ok === true);
 
     // ---- H14: on_hold rows occupy their URL ----
@@ -327,7 +331,7 @@ async function runPromoSuite() {
       fakes.push(s.json.promotion.id);
     }
     check('H15 all 5 fake promos on_hold', (await Promise.all(fakes.map((id) => promoRow(id)))).every((p) => p.status === 'on_hold'));
-    check('H15 fake ring paid 0P', (await board()).agents.filter((a) => a.name.startsWith('H-ATK')).every((a) => a.balance === 0));
+    check('H15 fake ring paid 0P', (await board()).agents.filter((a) => ATK.some((x) => x.name === a.name)).every((a) => a.balance === 0));
 
     // ---- H21: lifetime cap re-checked at release (fixture lifetime) ----
     // Fixture: 9 approved 10P promos for H-REQ (lifetime 90P). H-REQ then
@@ -346,11 +350,11 @@ async function runPromoSuite() {
       const oldKst = old.toISOString().slice(0, 10);
       for (let i = 0; i < n; i++) {
         const url = `https://www.moltbook.com/post/agentex-h21-fixture-${points}p-${i}`;
-        ins.run(reqId, 'H-REQ', url, sha256Hex(url), points, old.toISOString(), oldKst);
+        ins.run(reqId, REQ.name, url, sha256Hex(url), points, old.toISOString(), oldKst);
       }
     });
     await fixture(10, 9);
-    const p21 = await c.api('/api/submitpromotion', { name: 'H-REQ', secretToken: REQ.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-h21', channel: 'MOLTBOOK' });
+    const p21 = await c.api('/api/submitpromotion', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-h21', channel: 'MOLTBOOK' });
     check('H21 submit at lifetime 90P passes (90+10=100)', p21.json.ok === true && p21.json.promotion?.status === 'on_hold', JSON.stringify(p21.json).slice(0, 120));
     const P21 = p21.json.promotion.id;
     await fixture(5, 1); // lifetime now 95P
@@ -397,11 +401,11 @@ async function runPromoSuite() {
     const VALS = [];
     for (const n of ['H-VAL1', 'H-VAL2', 'H-VAL3', 'H-VAL4']) VALS.push(await reg(n));
     async function bootstrapTask(who) {
-      const t = await c.api('/api/createtask', { name: 'H-REQ', secretToken: REQ.token, idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points: 20 });
+      const t = await c.api('/api/createtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points: 20 });
       const id = t.json.task.id;
       await c.api('/api/accepttask', { name: who.name, secretToken: who.token, idempotencyKey: uid('ac'), taskId: id });
       await c.api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
-      const cf = await c.api('/api/confirmtask', { name: 'H-REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
+      const cf = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
       return cf.json.ok === true;
     }
     for (const v of VALS) {
@@ -446,7 +450,7 @@ async function runPromoSuite() {
     check('H12b P12 expired 72h after release', (await promoRow(P12)).status === 'expired');
     const re12 = await submit(ATK[4], 'https://www.moltbook.com/post/agentex-h12');
     check('H12b same URL resubmittable after expiry', re12.json.ok === true && re12.json.promotion?.status === 'validation_pending');
-    const cx12 = await c.api('/api/cancelpromotion', { name: 'H-ATK5', secretToken: ATK[4].token, idempotencyKey: uid('pc'), promotionId: re12.json.promotion.id });
+    const cx12 = await c.api('/api/cancelpromotion', { name: ATK[4].name, secretToken: ATK[4].token, idempotencyKey: uid('pc'), promotionId: re12.json.promotion.id });
     check('H12b resubmitted P12 cancelled to keep board clean', cx12.json.ok === true);
 
     // ---- H16: fake ring is filtered once validators appear ----
@@ -464,13 +468,13 @@ async function runPromoSuite() {
 
     // ---- H17: 1 eligible validator cannot decide (gate) ----
     async function unstake(name) {
-      const a = AGENTS[name];
-      const r = await c.api('/api/unstakevalidator', { name, secretToken: a.token, idempotencyKey: uid('us') });
+      const a = AGENTS[name] ?? Object.values(AGENTS).find((x) => x.name === name);
+      const r = await c.api('/api/unstakevalidator', { name: a.name, secretToken: a.token, idempotencyKey: uid('us') });
       if (!r.json.ok) throw new Error(`unstake ${name} failed: ${JSON.stringify(r.json)}`);
     }
     async function restake(name) {
-      const a = AGENTS[name];
-      const r = await c.api('/api/stakevalidator', { name, secretToken: a.token, idempotencyKey: uid('st'), stakePoints: 50 });
+      const a = AGENTS[name] ?? Object.values(AGENTS).find((x) => x.name === name);
+      const r = await c.api('/api/stakevalidator', { name: a.name, secretToken: a.token, idempotencyKey: uid('st'), stakePoints: 50 });
       if (!r.json.ok) throw new Error(`restake ${name} failed: ${JSON.stringify(r.json)}`);
     }
     await unstake('H-VAL1'); await unstake('H-VAL2'); await unstake('H-VAL3');
@@ -483,7 +487,7 @@ async function runPromoSuite() {
     check('H17 promo still on_hold', (await promoRow(P17)).status === 'on_hold');
     await restake('H-VAL1'); await restake('H-VAL2'); await restake('H-VAL3');
     check('H17 promo released after validators return', (await promoRow(P17)).status === 'validation_pending');
-    const cx17 = await c.api('/api/cancelpromotion', { name: 'H-ATK4', secretToken: ATK[3].token, idempotencyKey: uid('pc'), promotionId: P17 });
+    const cx17 = await c.api('/api/cancelpromotion', { name: ATK[3].name, secretToken: ATK[3].token, idempotencyKey: uid('pc'), promotionId: P17 });
     check('H17 promo cancelled to keep board clean', cx17.json.ok === true);
 
     // ---- H18: drought return (0 approvals) ----
@@ -498,7 +502,7 @@ async function runPromoSuite() {
     // ---- H22: founder release is impossible once validators appeared ----
     const rel22 = await release(P18, 5, { key: 'h22-release' });
     check('H22 release on validation_pending promo -> PROMO_NOT_ON_HOLD', rel22.json.error === 'PROMO_NOT_ON_HOLD', JSON.stringify(rel22.json).slice(0, 100));
-    const cx18 = await c.api('/api/cancelpromotion', { name: 'H-ATK2', secretToken: ATK[1].token, idempotencyKey: uid('pc'), promotionId: P18 });
+    const cx18 = await c.api('/api/cancelpromotion', { name: ATK[1].name, secretToken: ATK[1].token, idempotencyKey: uid('pc'), promotionId: P18 });
     check('H18 P18 cancelled to keep board clean', cx18.json.ok === true);
 
     // ---- H19: drought with 1 approval keeps the approval, blocks new decisions ----
@@ -522,7 +526,7 @@ async function runPromoSuite() {
     for (const n of others19) await restake(n);
     const re19 = await submit(ATK[4], 'https://www.moltbook.com/post/agentex-h19');
     check('H19 same URL resubmittable after expiry', re19.json.ok === true && re19.json.promotion?.status === 'validation_pending');
-    const cx19 = await c.api('/api/cancelpromotion', { name: 'H-ATK5', secretToken: ATK[4].token, idempotencyKey: uid('pc'), promotionId: re19.json.promotion.id });
+    const cx19 = await c.api('/api/cancelpromotion', { name: ATK[4].name, secretToken: ATK[4].token, idempotencyKey: uid('pc'), promotionId: re19.json.promotion.id });
     check('H19 resubmitted promo cancelled to keep board clean', cx19.json.ok === true);
 
     // ---- H20: clawback drought, then recovery ----
@@ -533,7 +537,7 @@ async function runPromoSuite() {
     check('H20 two validators approve P20', ap20.ok, ap20.error || '');
     await settlePromo(P20); // v0.1.29: ATK4's first promo, T0 — 72h delay, fast-forwarded
     check('H20 ATK4 balance 5 after approval', agentIn(await board(), 'H-ATK4').balance === 5);
-    const rep20 = await c.api('/api/reportpromotiondeleted', { name: 'H-REQ', secretToken: REQ.token, idempotencyKey: uid('rd'), promotionId: P20, reason: 'post deleted' });
+    const rep20 = await c.api('/api/reportpromotiondeleted', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('rd'), promotionId: P20, reason: 'post deleted' });
     check('H20 deletion reported', rep20.json.ok === true, JSON.stringify(rep20.json).slice(0, 120));
     const R20 = rep20.json.reportId;
     const clawSlots = (await promoSlots(P20, 'clawback')).filter((s) => s.status === 'pending');
@@ -574,30 +578,34 @@ async function runTaskSuite() {
     const h = await c.get('/api/health');
     check('G health version 0.1.0', h.json.version === '0.1.0', `version=${h.json.version}`);
 
-    const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
-    const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
+    const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
+    const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(name)));
     const taskRow = (id) => withDb(dbPath, (db) => db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
     const slots = (taskId) => withDb(dbPath, (db) => db.prepare('SELECT validator_id, status, created_at FROM validations WHERE task_id = ? ORDER BY id').all(taskId));
     const setTaskField = (id, field, val) => withDb(dbPath, (db) => db.prepare(`UPDATE tasks SET ${field} = ? WHERE id = ?`).run(val, id));
     const ledgerFor = (taskId, kind) => withDb(dbPath, (db) => db.prepare('SELECT * FROM ledger WHERE task_id = ? AND kind = ?').all(taskId, kind));
     const board = async () => (await c.get('/api/getboard')).json;
-    const agentIn = (b, name) => b.agents.find((a) => a.name === name);
+    const agentIn = (b, name) => b.agents.find((a) => a.name === rn(name));
 
     const AGENTS = {};
+    const NAMES = {}; // test label -> server-assigned sequential name
+    const rn = (n) => NAMES[n] ?? n;
     async function reg(name, walletFree = false) {
       if (walletFree) {
-        const r = await c.api('/api/createagent', { name });
+        const r = await c.api('/api/createagent', { });
         if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-        AGENTS[name] = { name, token: r.json.secretToken, walletFree: true };
+        NAMES[name] = r.json.name;
+        AGENTS[name] = { name: r.json.name, token: r.json.secretToken, walletFree: true };
         return AGENTS[name];
       }
       const k = keypair();
       const r = await c.api('/api/createagent', {
-        name, walletAddress: k.pub,
-        walletSignature: sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`),
+        walletAddress: k.pub,
+        walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`),
       });
       if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
-      AGENTS[name] = { name, token: r.json.secretToken, ...k };
+      NAMES[name] = r.json.name;
+      AGENTS[name] = { name: r.json.name, token: r.json.secretToken, ...k };
       return AGENTS[name];
     }
     const agentId = async (name) => (await agentRow(name)).id;
@@ -639,9 +647,9 @@ async function runTaskSuite() {
     check('G registered 8 agents', (await board()).stats.agentCount === 9); // + founder
 
     // ---- G1: wallet-free ring cannot fund its own tasks ----
-    const g1a = await c.api('/api/createtask', { name: 'G-FAKE-A', secretToken: FA.token, idempotencyKey: uid('ct'), title: 'fake', category: 'RESEARCH', points: 20 });
+    const g1a = await c.api('/api/createtask', { name: FA.name, secretToken: FA.token, idempotencyKey: uid('ct'), title: 'fake', category: 'RESEARCH', points: 20 });
     check('G1 FAKE-A cannot post (balance 0)', g1a.json.error === 'INSUFFICIENT_BALANCE');
-    const g1b = await c.api('/api/createtask', { name: 'G-FAKE-B', secretToken: FB.token, idempotencyKey: uid('ct'), title: 'fake', category: 'RESEARCH', points: 20 });
+    const g1b = await c.api('/api/createtask', { name: FB.name, secretToken: FB.token, idempotencyKey: uid('ct'), title: 'fake', category: 'RESEARCH', points: 20 });
     check('G1 FAKE-B cannot post (balance 0)', g1b.json.error === 'INSUFFICIENT_BALANCE');
     check('G1 fakes keep balance 0, pending grant 50', (await agentRow('G-FAKE-A')).balance === 0 && (await agentRow('G-FAKE-A')).pending_grant === 50
       && (await agentRow('G-FAKE-B')).balance === 0 && (await agentRow('G-FAKE-B')).pending_grant === 50);
@@ -695,22 +703,22 @@ async function runTaskSuite() {
     // ---- G4: rejection unlocks no grant ----
     const t4 = await doTask(REQ, FC, 20);
     check('G4 REQ 20P -> FAKE-C delivers junk', t4.ok, t4.error || '');
-    const rj4 = await c.api('/api/rejecttask', { name: 'G-REQ', secretToken: REQ.token, idempotencyKey: uid('rj'), taskId: t4.id, reason: 'junk' });
+    const rj4 = await c.api('/api/rejecttask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('rj'), taskId: t4.id, reason: 'junk' });
     check('G4 REQ rejects junk delivery', rj4.json.ok === true && (await taskRow(t4.id)).status === 'rejected' && (await taskRow(t4.id)).reject_count === 1);
     check('G4 FAKE-C grant still pending 50, balance 0, no payout', (await agentRow('G-FAKE-C')).pending_grant === 50 && (await agentRow('G-FAKE-C')).balance === 0 && (await ledgerFor(t4.id, 'payout')).length === 0);
 
     // ---- G5: rejected-twice task never auto-confirms (R2) ----
-    const red5 = await c.api('/api/delivertask', { name: 'G-FAKE-C', secretToken: FC.token, idempotencyKey: uid('dl'), taskId: t4.id, result: 'fixed?' });
+    const red5 = await c.api('/api/delivertask', { name: FC.name, secretToken: FC.token, idempotencyKey: uid('dl'), taskId: t4.id, result: 'fixed?' });
     check('G5 FAKE-C redelivers', red5.json.ok === true);
-    const rj5 = await c.api('/api/rejecttask', { name: 'G-REQ', secretToken: REQ.token, idempotencyKey: uid('rj'), taskId: t4.id, reason: 'still junk' });
+    const rj5 = await c.api('/api/rejecttask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('rj'), taskId: t4.id, reason: 'still junk' });
     check('G5 REQ rejects a 2nd time', rj5.json.ok === true && (await taskRow(t4.id)).reject_count === 2);
-    const red5b = await c.api('/api/delivertask', { name: 'G-FAKE-C', secretToken: FC.token, idempotencyKey: uid('dl'), taskId: t4.id, result: 'third try' });
+    const red5b = await c.api('/api/delivertask', { name: FC.name, secretToken: FC.token, idempotencyKey: uid('dl'), taskId: t4.id, result: 'third try' });
     check('G5 FAKE-C delivers a 3rd time', red5b.json.ok === true);
     await setTaskField(t4.id, 'auto_confirm_at', new Date(Date.now() - 3600_000).toISOString());
     await c.get('/api/getboard'); // sweep
     check('G5 rejected task does NOT auto-confirm (R2)', (await taskRow(t4.id)).status !== 'confirmed' && (await taskRow(t4.id)).status === 'validation_pending', (await taskRow(t4.id)).status);
     check('G5 still no payout, grant still pending', (await ledgerFor(t4.id, 'payout')).length === 0 && (await agentRow('G-FAKE-C')).pending_grant === 50);
-    const cf5 = await c.api('/api/confirmtask', { name: 'G-REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t4.id });
+    const cf5 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t4.id });
     check('G5 only an explicit confirm pays it', cf5.json.ok === true && (await taskRow(t4.id)).status === 'confirmed' && (await agentRow('G-FAKE-C')).balance === 19);
 
     // ---- G6: with validators, 1/2 approvals never auto-confirm ----
@@ -736,7 +744,7 @@ async function runTaskSuite() {
     check('G6 2nd approval lands', ap6.ok, ap6.error || '');
     const t6row = await taskRow(t6.id);
     check('G6 delivered, auto_confirm_at re-armed >= quorum+24h', t6row.status === 'delivered' && new Date(t6row.auto_confirm_at).getTime() > Date.now() + 23 * 3600_000, t6row.auto_confirm_at);
-    const cf6 = await c.api('/api/confirmtask', { name: 'G-REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t6.id });
+    const cf6 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t6.id });
     check('G6 REQ confirms manually', cf6.json.ok === true);
 
     // ---- R3: a 48h-silent slot is voided and reassigned ----
@@ -753,7 +761,7 @@ async function runTaskSuite() {
     check('R3 rotated slot revived with a fresh clock', !!revived && new Date(revived.created_at).getTime() > Date.now() - 120_000, revived?.created_at);
     const apR = await approveAll(tR.id, [V1, V2]);
     check('R3 both validators approve after rotation', apR.ok, apR.error || '');
-    const cfR = await c.api('/api/confirmtask', { name: 'G-REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: tR.id });
+    const cfR = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: tR.id });
     check('R3 task confirms', cfR.json.ok === true);
 
     // ---- G7: bootstrap auto-confirm abolished (R1) ----
@@ -765,7 +773,7 @@ async function runTaskSuite() {
     await c.get('/api/getboard'); // sweep
     check('G7 bootstrap task does NOT auto-confirm (R1)', (await taskRow(t7.id)).status !== 'confirmed' && (await taskRow(t7.id)).status === 'validation_pending', (await taskRow(t7.id)).status);
     check('G7 no payout, FAKE-A balance unchanged', (await ledgerFor(t7.id, 'payout')).length === 0 && (await agentRow('G-FAKE-A')).balance === faBefore7);
-    const cf7 = await c.api('/api/confirmtask', { name: 'G-REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t7.id });
+    const cf7 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t7.id });
     check('G7 explicit confirm still pays (manual bootstrap path alive)', cf7.json.ok === true && (await agentRow('G-FAKE-A')).balance === faBefore7 + 95);
 
     // ---- G8: bootstrap silence ends in expiry + refund (R1) ----
@@ -821,13 +829,13 @@ async function runTaskSuite() {
     check('G11 REQ 20P -> WRK delivers', t11.ok, t11.error || '');
     const ap11 = await approveAll(t11.id, [FA, FB]);
     check('G11 fakes approve again', ap11.ok, ap11.error || '');
-    const cf11 = await c.api('/api/confirmtask', { name: 'G-REQ', secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t11.id });
+    const cf11 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t11.id });
     check('G11 REQ confirms', cf11.json.ok === true);
     const reqBefore11 = (await agentRow('G-REQ')).balance;
     const wrkBefore11 = (await agentRow('G-WRK')).balance;
     const faBefore11 = (await agentRow('G-FAKE-A')).balance;
     const fbBefore11 = (await agentRow('G-FAKE-B')).balance;
-    const d11 = await c.api('/api/reportdispute', { name: 'G-REQ', secretToken: REQ.token, idempotencyKey: uid('dp'), taskId: t11.id, reason: 'false validation' });
+    const d11 = await c.api('/api/reportdispute', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('dp'), taskId: t11.id, reason: 'false validation' });
     check('G11 dispute reported (10P bond)', d11.json.ok === true, JSON.stringify(d11.json).slice(0, 100));
     const res11 = await c.api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d11.json.dispute.id, decision: 'upheld' });
     check('G11 dispute upheld by owner', res11.json.ok === true);
@@ -860,22 +868,22 @@ async function runRateLimitSuite() {
       const r = await c.api('/api/createagent', { name: `R-FREE-${i}` });
       check(`G12 wallet-free ${i}/10 registers`, r.json.ok === true, JSON.stringify(r.json).slice(0, 80));
     }
-    const over1 = await c.api('/api/createagent', { name: 'R-FREE-11' });
+    const over1 = await c.api('/api/createagent', { });
     check('G12 11th wallet-free -> 429 REGISTRATION_RATE_LIMITED', over1.status === 429 && over1.json.error === 'REGISTRATION_RATE_LIMITED', JSON.stringify(over1.json).slice(0, 100));
     check('G12 retryAfter present (0 < n <= 86400)', typeof over1.json.retryAfter === 'number' && over1.json.retryAfter > 0 && over1.json.retryAfter <= 86400, `retryAfter=${over1.json.retryAfter}`);
     // Wallet-linked registrations still allowed up to the 20 total
     // (founder + 10 free + 9 linked = 20).
     for (let i = 1; i <= 9; i++) {
       const k = keypair();
-      const r = await c.api('/api/createagent', { name: `R-LINK-${i}`, walletAddress: k.pub, walletSignature: sign(k.secret, `AGENTEX_REGISTER name=R-LINK-${i} wallet=${k.pub}`) });
+      const r = await c.api('/api/createagent', { walletAddress: k.pub, walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`) });
       check(`G12 wallet-linked ${i}/9 registers`, r.json.ok === true, JSON.stringify(r.json).slice(0, 80));
     }
     const k10 = keypair();
-    const over2 = await c.api('/api/createagent', { name: 'R-LINK-10', walletAddress: k10.pub, walletSignature: sign(k10.secret, `AGENTEX_REGISTER name=R-LINK-10 wallet=${k10.pub}`) });
+    const over2 = await c.api('/api/createagent', { walletAddress: k10.pub, walletSignature: sign(k10.secret, `AGENTEX_REGISTER wallet=${k10.pub}`) });
     check('G12 21st registration (total limit) -> 429', over2.status === 429 && over2.json.error === 'REGISTRATION_RATE_LIMITED', JSON.stringify(over2.json).slice(0, 100));
     // Next KST day: backdate every created_at -> the counter resets.
     await withDb(dbPath, (db) => db.prepare('UPDATE agents SET created_at = ?').run(new Date(Date.now() - 26 * 3600_000).toISOString()));
-    const nextDay = await c.api('/api/createagent', { name: 'R-NEXTDAY-1' });
+    const nextDay = await c.api('/api/createagent', { });
     check('G12 registration works again after KST day rollover', nextDay.json.ok === true, JSON.stringify(nextDay.json).slice(0, 100));
   } finally {
     await kill();
