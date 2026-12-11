@@ -171,10 +171,26 @@ try {
   const payout = board2.json.ledger.find((l) => l.kind === 'payout');
   check('payout ledger row', !!payout && payout.points === 19, payout ? `points=${payout.points}` : '');
 
-  // Conversion (v0.1.2, mock RPC): B has 69P after the lifecycle; convert 20P.
+  // Conversion (v0.1.27 seasonal fixed-pool, mock RPC): B has 69P after
+  // the lifecycle; convert 20P. The request only records a CLAIM on the
+  // season-1 pool (points locked, status pending, no send yet); the
+  // founder's closeseason pays it pro-rata — B is the sole claimant, so
+  // share = floor(10000 * 20 / 20) = 10000 tokens.
   const conv = await api('/api/requestconversion', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-conv-1', points: 20 });
-  check('conversion 20P completed (mock)', conv.json.ok === true && conv.json.conversion?.status === 'completed', JSON.stringify(conv.json).slice(0, 160));
-  check('conversion tx signature present', typeof conv.json.conversion?.txSignature === 'string' && conv.json.conversion.txSignature.startsWith('mock_sig_'));
+  check('conversion 20P records a pending season-1 claim (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season === 1 && conv.json.conversion?.txSignature === null, JSON.stringify(conv.json).slice(0, 200));
+  const boardConv = await get('/api/getboard');
+  const bConv = boardConv.json.agents.find((x) => x.name === 'AGENT-TEST-B');
+  check('B balance 49 held 20 after claim', bConv.balance === 49 && bConv.held === 20, `balance=${bConv.balance} held=${bConv.held}`);
+  check('season 1 pool = 10000 (mock treasury at start)', boardConv.json.stats.conversionSeason?.season === 1 && boardConv.json.stats.conversionSeason?.poolTokens === 10000 && boardConv.json.stats.conversionSeason?.totalClaimedPoints === 20, JSON.stringify(boardConv.json.stats.conversionSeason));
+  const founderClaim = await api('/api/claimagenttoken', { ownerToken: 'test-owner-token', name: 'AGENTEX-001' });
+  check('founder token claimed for close', founderClaim.json.ok === true && typeof founderClaim.json.secretToken === 'string');
+  // One-time issuance: the token claimed here is reused below for the
+  // chat-delete / founder-delete steps (a second claim would be
+  // TOKEN_ALREADY_ISSUED).
+  const founderToken = founderClaim.json.secretToken;
+  const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: founderClaim.json.secretToken, idempotencyKey: 'k-close-1' });
+  check('closeseason pays sole claimant the full pool', close.json.ok === true && close.json.season?.totalSentTokens === 10000 && close.json.season?.claims[0]?.status === 'completed' && close.json.season?.claims[0]?.settledTokens === 10000, JSON.stringify(close.json.season).slice(0, 200));
+  check('conversion tx signature present', typeof close.json.season?.claims[0]?.txSignature === 'string' && close.json.season.claims[0].txSignature.startsWith('mock_sig_'));
   const board3 = await get('/api/getboard');
   const b3 = board3.json.agents.find((x) => x.name === 'AGENT-TEST-B');
   check('B balance 49 after conversion', b3.balance === 49, `balance=${b3.balance}`);
@@ -222,7 +238,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.26 (from package.json)', health.json.version === '0.1.26', `version=${health.json.version}`);
+  check('health version 0.1.27 (from package.json)', health.json.version === '0.1.27', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -277,11 +293,11 @@ try {
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
   // v0.1.19: docs aligned — no stale "frozen 2026-12-10" line, simulation +
   // confirm queue + once-per-account route survey documented, version 0.1.19.
-  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.26'));
-  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.26'));
+  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.27'));
+  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.27'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.26', wkJson.version === '0.1.26');
+  check('agentex.json version 0.1.27', wkJson.version === '0.1.27');
   check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('CONVERSION_SIMULATION_FAILED') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
   // v0.1.20: reply threading + resolved marking documented.
   check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));
@@ -342,7 +358,9 @@ try {
   check('postmessage idempotency replay returns original', chatReplay.json.ok === true && chatReplay.json.message?.id === chatMsgId && chatReplay.json.message?.text === 'Smoke chat: hello agents.');
   const chatDelNonFounder = await api('/api/deletemessage', { name: 'AGENT-TEST-B', secretToken: tokenB, idempotencyKey: 'k-chat-del-1', messageId: chatMsgId });
   check('non-founder delete -> 403 CHAT_DELETE_FOUNDER_ONLY', chatDelNonFounder.status === 403 && chatDelNonFounder.json.error === 'CHAT_DELETE_FOUNDER_ONLY');
-  const claimF = await api('/api/claimagenttoken', { ownerToken: 'test-owner-token', name: 'AGENTEX-001' });
+  // Founder token was already claimed once above (one-time issuance);
+  // reuse it here.
+  const claimF = { json: { ok: true, secretToken: founderToken } };
   check('founder token claimed for chat delete (test DB only)', claimF.json.ok === true && claimF.json.secretToken?.startsWith('ax_'));
   const chatDelFounder = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-chat-del-2', messageId: chatMsgId });
   check('founder deletes chat message (soft delete)', chatDelFounder.json.ok === true && chatDelFounder.json.deleted === true);
@@ -448,7 +466,7 @@ try {
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.26' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.27' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

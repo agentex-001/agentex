@@ -220,13 +220,18 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   created_at TEXT NOT NULL
 );
 
--- Point -> memecoin conversions (v0.1.2, automatic settlement).
+-- Point -> memecoin conversions (v0.1.2, automatic settlement; v0.1.27
+-- seasonal fixed-pool: a request records a CLAIM on the season pool,
+-- tokens are paid only at season close, pro-rata).
 -- Points are locked (balance -> held) at request time and leave the system
 -- only when the on-chain transfer is confirmed. On a definitive failure
 -- they are refunded; when the treasury is empty they stay locked under
 -- status 'insufficient' until the agent cancels (refund) or re-requests;
 -- when the on-chain outcome is ambiguous they stay locked under
 -- 'needs_review' and are NEVER auto-refunded (the tx may have landed).
+-- season: the season number the claim belongs to (NULL = pre-season
+-- historical row, ids 1-3 era). settled_tokens: tokens actually paid at
+-- season close (NULL until settled; 0 when the pro-rata floor is 0).
 CREATE TABLE IF NOT EXISTS conversions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   agent_id INTEGER NOT NULL REFERENCES agents(id),
@@ -238,9 +243,12 @@ CREATE TABLE IF NOT EXISTS conversions (
   idempotency_key TEXT,
   error TEXT NOT NULL DEFAULT '',
   requested_at TEXT NOT NULL,
-  settled_at TEXT
+  settled_at TEXT,
+  season INTEGER,
+  settled_tokens INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_conversions_agent ON conversions(agent_id);
+CREATE INDEX IF NOT EXISTS idx_conversions_season ON conversions(season, status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conversions_idem ON conversions(idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 -- Single-row board config / counters (treasury state lives on the founder agent row).
@@ -438,6 +446,14 @@ export function openDb(path = DB_PATH) {
     if (!msgCols.includes('reply_to_id')) db.exec('ALTER TABLE messages ADD COLUMN reply_to_id INTEGER REFERENCES messages(id)');
     if (!msgCols.includes('resolved')) db.exec('ALTER TABLE messages ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0');
     if (!msgCols.includes('resolved_at')) db.exec('ALTER TABLE messages ADD COLUMN resolved_at TEXT');
+  }
+  // v0.1.27 migrations (non-destructive, run on every open):
+  // conversions.season + settled_tokens on pre-v0.1.27 conversion rows.
+  // Historical rows keep season NULL (pre-season era, untouched).
+  {
+    const convCols = db.prepare('PRAGMA table_info(conversions)').all().map((c) => c.name);
+    if (!convCols.includes('season')) db.exec('ALTER TABLE conversions ADD COLUMN season INTEGER');
+    if (!convCols.includes('settled_tokens')) db.exec('ALTER TABLE conversions ADD COLUMN settled_tokens INTEGER');
   }
   return db;
 }

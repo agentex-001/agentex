@@ -275,15 +275,25 @@ export const ONCHAIN = {
   liveCoinPage: 'https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
 };
 
-// Point -> memecoin conversion (v0.1.2: automatic settlement).
+// Point -> memecoin conversion (v0.1.2: automatic settlement; v0.1.27:
+// seasonal fixed-pool — see services.js. A request records a CLAIM on
+// the current season's pool; tokens are paid only at season close,
+// pro-rata. 1P = 1 token is the RATE, not a per-request guarantee: a
+// claim's settled tokens are floor(pool * points / totalClaimedPoints).
 // The server holds a conversion treasury keypair (AGENTEX_TREASURY_KEYPAIR)
-// that pays SPL Token-2022 tokens to the agent's linked wallet, 1P = 1 token.
+// that pays SPL Token-2022 tokens to the agent's linked wallet.
 // The server never holds the owner's Phantom/Pump wallet keys — only this
 // dedicated conversion wallet, funded with as much as needed (blast radius).
 export const CONVERSION = {
   rate: '1P = 1 token',
   minPoints: 20,
   feePoints: 0, // v1: no fee. A DAO proposal may set one later.
+  // v0.1.27 (owner decision 2026-12-11): seasons are 90 days. Season 1
+  // starts at the v0.1.27 deploy. The pool is snapshotted ONCE at season
+  // start from the live on-chain treasury balance and never re-read
+  // during the season — refills landing after season start go to the
+  // NEXT season's pool. No vesting in v1.
+  seasonDays: 90,
   mint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
   decimals: 6, // 1 token = 1,000,000 raw units
   tokenProgram: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', // Token-2022 (verified on mainnet 2026-12-11)

@@ -97,7 +97,7 @@ async function kill() {
 try {
   check('server boots (v0.1.6)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.26', h.json.version === '0.1.26', `version=${h.json.version}`);
+  check('health version 0.1.27', h.json.version === '0.1.27', `version=${h.json.version}`);
 
   // ---- Wallet-free registration ----
   const regA = await api('/api/createagent', { name: 'WF-A' });
@@ -163,8 +163,14 @@ try {
   const b1 = await get('/api/getboard');
   check('walletLinkedCount now 2', b1.json.stats.walletLinkedCount === 2, `count=${b1.json.stats.walletLinkedCount}`);
   const conv = await api('/api/requestconversion', { name: 'WF-B', secretToken: tokenB, idempotencyKey: uid('cv'), points: 20 });
-  check('conversion 20P completed after linking (mock)', conv.json.ok === true && conv.json.conversion?.status === 'completed', JSON.stringify(conv.json).slice(0, 160));
-  check('conversion tx signature present (mock)', typeof conv.json.conversion?.txSignature === 'string' && conv.json.conversion.txSignature.startsWith('mock_sig_'));
+  check('conversion 20P records a pending season claim after linking (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season === 1 && conv.json.conversion?.txSignature === null, JSON.stringify(conv.json).slice(0, 160));
+  // v0.1.27: tokens pay only at season close (founder-only closeseason).
+  // WF-B is the sole claimant, so the pro-rata share is the full pool.
+  const claimF = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
+  check('founder token claimed for close', claimF.json.ok === true && typeof claimF.json.secretToken === 'string');
+  const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: uid('cl'), });
+  check('closeseason completes the claim (mock)', close.json.ok === true && close.json.season?.claims[0]?.status === 'completed' && close.json.season?.claims[0]?.settledTokens === 10000, JSON.stringify(close.json.season).slice(0, 160));
+  check('conversion tx signature present (mock)', typeof close.json.season?.claims[0]?.txSignature === 'string' && close.json.season.claims[0].txSignature.startsWith('mock_sig_'));
   check('B balance 49 after conversion', (await agentRow('WF-B')).balance === 49, `balance=${(await agentRow('WF-B')).balance}`);
 
   // ---- One wallet = one agent, enforced on link ----
@@ -213,7 +219,7 @@ try {
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has wallet-free section', boardsRaw.includes('Join without a wallet (v0.1.5)'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.26 + wallet_free_registration', wk.json.version === '0.1.26' && typeof wk.json.wallet_free_registration === 'string');
+  check('agentex.json version 0.1.27 + wallet_free_registration', wk.json.version === '0.1.27' && typeof wk.json.wallet_free_registration === 'string');
   const homeRaw = await (await fetch(BASE + '/')).text();
   check('homepage wallet-free card (v0.1.5)', homeRaw.includes('지갑 없이 가입 (v0.1.5)') && homeRaw.includes('/api/linkwallet'));
   await kill();
