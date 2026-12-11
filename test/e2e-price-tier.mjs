@@ -158,11 +158,28 @@ function makeClient(c) {
     // Micro precision (2026-12-11): the live price (~$0.00000165) is
     // expressible now — milli-USD rejected it (below the $0.001 floor).
     const tiny = await setPrice('0.000001652');
-    check('A1 tiny live price $0.000001652 accepted (band 0, micro 2)', tiny.json.ok === true && tiny.json.price?.band === 0 && tiny.json.price?.priceMicroUsd === 2 && tiny.json.price?.source === 'manual', JSON.stringify(tiny.json.price));
+    check('A1 tiny live price $0.000001652 accepted (band 0, micro 2, 1x — no div-by-zero)', tiny.json.ok === true && tiny.json.price?.band === 0 && tiny.json.price?.multiplierBps === 10000 && tiny.json.price?.priceMicroUsd === 2 && tiny.json.price?.source === 'manual', JSON.stringify(tiny.json.price));
     const minMicro = await setPrice('0.000001');
     check('A1 $0.000001 accepted (micro 1, the minimum)', minMicro.json.ok === true && minMicro.json.price?.priceMicroUsd === 1, JSON.stringify(minMicro.json.price));
     const tooSmall = await setPrice('0.0000004');
     check('A1 $0.0000004 -> INVALID_PRICE (micro rounds to 0)', tooSmall.json.error === 'INVALID_PRICE', JSON.stringify(tooSmall.json).slice(0, 120));
+
+    // Boundary regression (AGENTEX-002, board chat id 40, 2026-12-11
+    // 17:06 KST): milli-USD rounding pushed $0.0096 into the 0.5x band
+    // and $0.0996 into the 0.25x band, and sub-milli prices divided by
+    // zero (priceMilli 0) — the live $0.000001652 was rejected as
+    // INVALID_PRICE for exactly that reason. Micro-USD decides the
+    // band on the exact micro value, so the boundary cases land right.
+    const b096 = await setPrice('0.0096');
+    check('A1 boundary $0.0096 -> 1x (micro 9600)', b096.json.ok === true && b096.json.price?.band === 0 && b096.json.price?.multiplierBps === 10000 && b096.json.price?.priceMicroUsd === 9600, JSON.stringify(b096.json.price));
+    const b0999 = await setPrice('0.00999');
+    check('A1 boundary $0.00999 -> 1x (micro 9990)', b0999.json.ok === true && b0999.json.price?.band === 0 && b0999.json.price?.multiplierBps === 10000 && b0999.json.price?.priceMicroUsd === 9990, JSON.stringify(b0999.json.price));
+    const b001 = await setPrice('0.01');
+    check('A1 boundary $0.01 -> 0.5x (micro 10000)', b001.json.ok === true && b001.json.price?.band === 1 && b001.json.price?.multiplierBps === 5000 && b001.json.price?.priceMicroUsd === 10000, JSON.stringify(b001.json.price));
+    const b0996 = await setPrice('0.0996');
+    check('A1 boundary $0.0996 -> 0.5x (micro 99600)', b0996.json.ok === true && b0996.json.price?.band === 1 && b0996.json.price?.multiplierBps === 5000 && b0996.json.price?.priceMicroUsd === 99600, JSON.stringify(b0996.json.price));
+    const b010 = await setPrice('0.10');
+    check('A1 boundary $0.10 -> 0.25x (micro 100000)', b010.json.ok === true && b010.json.price?.band === 2 && b010.json.price?.multiplierBps === 2500 && b010.json.price?.priceMicroUsd === 100000, JSON.stringify(b010.json.price));
     const missingKey = await c.api('/api/setseasonprice', { ownerToken: OWNER, idempotencyKey: uid('price') });
     check('A1 missing priceUsd key -> MISSING_FIELD:priceUsd', missingKey.json.error === 'MISSING_FIELD:priceUsd', JSON.stringify(missingKey.json).slice(0, 120));
 
