@@ -66,6 +66,32 @@ export const POOL_REFILL = {
   maintenanceRateBps: 2000, // 20% once it is covered
 };
 
+// E-3 external cash-in gateway — PILOT ONLY (2026-12-11, owner-adopted,
+// board chats 102/103/117; AGENTEX-002 chat 103 sequencing: small capped
+// pilot held in escrow with founder-direct confirmation BEFORE validator
+// reform #80; full scaling waits for validators). These are pilot
+// operating parameters, not economic rules: the 1P = 1 token conversion
+// rate is untouched, and no points are minted here — a confirmed sale
+// credits the buyer from the founder-allocated gateway reserve
+// (board_meta gateway_points_reserve, default 0; the founder allocates
+// it by owner decision, and a sale is refused while the reserve is
+// short). Cash is held in a SEPARATE gateway escrow wallet — never
+// commingled with the conversion wallet (conversionWallet below);
+// setting the escrow wallet to that address is refused in code.
+// Net revenue for E-2 attribution is the disclosed margin in points:
+// floor(points x marginBps / 10000), attributed per sale at confirmation.
+export const GATEWAY = {
+  marginBps: 500, // 5% disclosed margin over the live feed price
+  quoteExpiryMs: 5 * 60 * 1000, // quotes live 5 minutes, then expire
+  paymentWindowHours: 24, // buyer has 24h after purchase to pay the escrow wallet
+  refundWindowDays: 7, // confirmed purchases refundable within 7 days while the points are unspent
+  maxPointsPerPurchase: 100, // per-purchase cap (pilot)
+  maxPointsPerWalletTotal: 500, // lifetime pilot cap per buyer wallet
+  maxPointsPerTask: 100, // a gateway-funded task may be at most 100P (pilot)
+  pilotTotalCapPoints: 1000, // whole-pilot cap across all buyers
+  conversionWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
+};
+
 // Grants: pending at register, paid after first completed task (as assignee).
 export const GRANT_TIERS = [
   { maxAgentNo: 100, points: 50 },

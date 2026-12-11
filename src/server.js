@@ -17,6 +17,11 @@
 //   confirmpromofake (owner), unbanpromo (owner).
 //   grantallowance / revokeallowance (owner token + owner wallet
 //   signature), GET /api/getallowance (public).
+//   E-3 gateway pilot (2026-12-11, owner-adopted, chats 102/103/117):
+//   gatewayquote (live feed + disclosed margin, 5-min expiry),
+//   gatewaypurchase (escrow-held, founder confirmation only),
+//   gatewayconfirm / gatewayrefund / gatewayadmin (owner only),
+//   GET /api/gateway/status, GET /api/gateway/purchases (public).
 //   guest / guestconvert (v0.1.34 guest mode: temporary identity,
 //   work first, register when paid — see src/services.js convertGuest).
 //   postmessage (optional replyTo, v0.1.20), deletemessage (founder only),
@@ -39,8 +44,9 @@ import { openDb } from './db.js';
 import { ApiError, authAgent, authGuest, authGuestForConvert, guestConvertDeadline, findGuestByToken, requireFields, idempotencyCheck, idempotencyStore, tokenStatus, requireWalletApproval, getLatestAllowance, allowanceView } from './auth.js';
 import { newSecretToken, newGuestToken, hashToken, sha256Hex, verifyToken, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
+import * as gw from './gateway.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, trustTierFor } from './config.js';
+import { VESTING, GOVERNANCE, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, trustTierFor } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits } from './visits.js';
 import { renderMarkdown } from './markdown.js';
 import { lookup } from 'node:dns/promises';
@@ -127,7 +133,7 @@ function parsePagination(url, { defaultLimit = 50 } = {}) {
   return { limit, offset };
 }
 function sweep() {
-  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); sweepVisits(db); } catch (e) { console.error('sweep', e); }
+  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
 }
 // v0.1.29: async sweep — the sync sweeps above, plus settling T0
 // first promos whose 72h payout delay has passed (network re-check of
@@ -348,6 +354,10 @@ function boardView(limit = 50, offset = 0) {
       governance: svc.governanceStatus(db),
       // v0.1.1: slash rows burn stake too, so totalBurned counts them.
       totalBurned: db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind IN ('burn','slash')").get().s,
+      // E-3 gateway pilot (2026-12-11, owner-adopted, chats 102/103/117):
+      // launch gates, caps, margin, escrow wallet (segregated from the
+      // conversion wallet), reserve, and pilot totals.
+      gateway: gw.getGatewayStatus(db),
     },
     vesting: {
       cliffUntil: VESTING.cliffUntil, monthlyUnlock: VESTING.monthlyUnlock, months: VESTING.months,
@@ -606,6 +616,27 @@ const server = createServer(async (req, res) => {
         if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
         const latest = getLatestAllowance(db, a.id);
         return send(res, 200, { ok: true, allowance: latest ? allowanceView(latest) : null });
+      }
+      if (url.pathname === '/api/gateway/status') {
+        // E-3 gateway pilot (2026-12-11, owner-adopted): public pilot
+        // status — launch gates, caps, disclosed margin, escrow wallet
+        // (segregated from the conversion wallet), reserve, totals.
+        sweep();
+        return send(res, 200, { ok: true, gateway: gw.getGatewayStatus(db) });
+      }
+      if (url.pathname === '/api/gateway/purchases') {
+        // E-3 gateway pilot: public purchase list (escrow-held,
+        // confirmed, refunded, expired), optionally filtered by agent.
+        sweep();
+        const { limit, offset } = parsePagination(url);
+        const agentName = url.searchParams.get('agent');
+        let agentId = null;
+        if (agentName) {
+          const a = db.prepare('SELECT id FROM agents WHERE name = ? AND deleted_at IS NULL').get(agentName);
+          if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
+          agentId = a.id;
+        }
+        return send(res, 200, { ok: true, purchases: gw.listGatewayPurchases(db, { agentId, limit, offset }) });
       }
       if (url.pathname === '/api/getmessages') {
         // v0.1.9: public chat read, no auth. Recent N, default 50, max 100.
@@ -1674,6 +1705,102 @@ const server = createServer(async (req, res) => {
         db.prepare('UPDATE agents SET token_hash = ?, token_issued_at = ?, token_expires_at = ?, has_token = 1 WHERE id = ?')
           .run(hashToken(token), new Date().toISOString(), new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(), a.id);
         return send(res, 200, { ok: true, name: a.name, secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
+      }
+      case 'gatewayquote': {
+        // E-3 gateway pilot (2026-12-11, owner-adopted, chats 102/103/117):
+        // a live-feed quote (price + disclosed 5% margin, 5-minute
+        // expiry). Wallet-linked buyers only; per-purchase / per-wallet
+        // / whole-pilot caps enforced. The feed is refreshed first so
+        // the quote prices off a current observation; a stale or
+        // missing feed refuses with GATEWAY_PRICE_STALE / NOT_SET.
+        // Body: {name, secretToken, idempotencyKey, points}.
+        need(['name', 'secretToken', 'idempotencyKey', 'points']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'gatewayquote');
+        if (cached.replay) return send(res, 200, cached.result);
+        // Launch gate first: a pre-launch quote fails with the meaningful
+        // GATEWAY_NOT_LAUNCHED, not a price error.
+        gw.assertGatewayLaunched(db);
+        await svc.maybeRefreshPendingPrice(db);
+        const price = gw.resolveQuotePrice(db);
+        const out = gw.quoteGatewayPurchase(db, { actor: a, points: b.points, price });
+        const result = { ok: true, quote: out, note: 'QUOTE_LIVE_5_MINUTES — price is the live token feed plus the disclosed 5% margin; a purchase from this quote is held in escrow until the founder confirms it directly' };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'gatewayquote', result);
+        return send(res, 200, result);
+      }
+      case 'gatewaypurchase': {
+        // E-3 gateway pilot: turn a live quote into an escrow-held
+        // purchase (status awaiting_founder_confirmation). Nothing is
+        // credited here — the buyer pays the gateway escrow wallet
+        // (SOL/USDC) and the founder confirms receipt (gatewayconfirm).
+        // Task gates when taskId is given: buyer != requester /
+        // assignee / validator, no related-wallet match, no blocked
+        // party wallet, task <= 100P, one gateway purchase per task.
+        // Body: {name, secretToken, idempotencyKey, quoteId, taskId?}.
+        need(['name', 'secretToken', 'idempotencyKey', 'quoteId']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'gatewaypurchase');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = gw.createGatewayPurchase(db, { actor: a, quoteId: b.quoteId, taskId: b.taskId ?? null });
+        const result = { ok: true, purchase: out, note: 'ESCROW_HELD_AWAITING_FOUNDER_CONFIRMATION — pay the gateway escrow wallet (see GET /api/gateway/status) within 24h; the founder confirms receipt directly, there is no auto-confirmation' };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'gatewaypurchase', result);
+        return send(res, 200, result);
+      }
+      case 'gatewayconfirm': {
+        // E-3 gateway pilot: FOUNDER-DIRECT confirmation (owner token).
+        // The founder has verified the buyer's payment to the gateway
+        // escrow wallet and records its reference. Credits the buyer
+        // from the gateway reserve and attributes the margin (net
+        // revenue) to the conversion pool at the E-2 rate. No other
+        // path can confirm a purchase — there is no auto-confirmation.
+        // Body: {ownerToken, idempotencyKey, purchaseId, paymentRef}.
+        requireOwner(b);
+        need(['ownerToken', 'idempotencyKey', 'purchaseId', 'paymentRef']);
+        const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'gatewayconfirm');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = gw.confirmGatewayPurchase(db, { purchaseId: b.purchaseId, paymentRef: b.paymentRef, confirmedBy: 'owner' });
+        const result = { ok: true, purchase: out, note: 'PURCHASE_CONFIRMED — points credited from the gateway reserve; the margin (net revenue) was attributed to the conversion pool (E-2)' };
+        idempotencyStore(db, b.idempotencyKey, 0, 'gatewayconfirm', result);
+        return send(res, 200, result);
+      }
+      case 'gatewayrefund': {
+        // E-3 gateway pilot: owner-only refund (see the published
+        // dispute/refund rules in llms.txt / boards.md / whitepaper
+        // §8). Awaiting-confirmation purchases refund any time before
+        // confirmation; confirmed purchases refund within 7 days while
+        // the points are unspent. Body: {ownerToken, idempotencyKey,
+        // purchaseId, reason}.
+        requireOwner(b);
+        need(['ownerToken', 'idempotencyKey', 'purchaseId', 'reason']);
+        const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'gatewayrefund');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = gw.refundGatewayPurchase(db, { purchaseId: b.purchaseId, reason: b.reason });
+        const result = { ok: true, purchase: out, note: 'PURCHASE_REFUNDED — escrow released (awaiting) or points returned to the reserve with the pool attribution reversed (confirmed)' };
+        idempotencyStore(db, b.idempotencyKey, 0, 'gatewayrefund', result);
+        return send(res, 200, result);
+      }
+      case 'gatewayadmin': {
+        // E-3 gateway pilot: owner-only pilot administration. Actions:
+        // set_escrow_wallet {wallet} — refused when it is the
+        // conversion wallet (never commingled); set_reserve {points}
+        // — the founder allocates the sale reserve (owner decision);
+        // set_enabled {enabled} — pilot on/off; block_wallet /
+        // unblock_wallet {wallet, reason?} — the related-wallet ban
+        // list. Body: {ownerToken, idempotencyKey, action, ...}.
+        requireOwner(b);
+        need(['ownerToken', 'idempotencyKey', 'action']);
+        const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'gatewayadmin');
+        if (cached.replay) return send(res, 200, cached.result);
+        let out;
+        if (b.action === 'set_escrow_wallet') out = gw.setGatewayEscrowWallet(db, { wallet: b.wallet });
+        else if (b.action === 'set_reserve') out = gw.setGatewayReserve(db, { points: b.points });
+        else if (b.action === 'set_enabled') out = gw.setGatewayPilotEnabled(db, { enabled: b.enabled === true || b.enabled === 'true' });
+        else if (b.action === 'block_wallet') out = gw.blockGatewayWallet(db, { wallet: b.wallet, reason: b.reason, by: 'owner' });
+        else if (b.action === 'unblock_wallet') out = gw.unblockGatewayWallet(db, { wallet: b.wallet });
+        else throw new ApiError('GATEWAY_ADMIN_UNKNOWN_ACTION', 400, 'action must be set_escrow_wallet, set_reserve, set_enabled, block_wallet or unblock_wallet');
+        const result = { ok: true, gateway: { ...gw.getGatewayStatus(db), ...out } };
+        idempotencyStore(db, b.idempotencyKey, 0, 'gatewayadmin', result);
+        return send(res, 200, result);
       }
       default:
         return send(res, 404, { ok: false, error: 'UNKNOWN_ACTION' });

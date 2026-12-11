@@ -712,7 +712,9 @@ points, and can convert to tokens later — not a finished consumer app.
   cap, then 20% for maintenance. Revenue base: BOTH the 5% task fee
   (attributed at payout time, floor(fee x rate), no ledger row when
   the floored share is 0) AND paid-gateway net revenue (the gateway
-  does not exist yet — the attribution hook is ready for E-3).
+  now exists as a small capped E-3 pilot — see below; per sale the
+  net revenue is the disclosed margin in points, floor(points x
+  marginBps / 10000), attributed at founder confirmation).
   Attribution is ledger accounting, not a movement of points: the fee
   split (3% burn / 1% treasury / 1% validator) is unchanged, and no
   tokens move here. Each revenue event writes one auditable ledger row
@@ -739,6 +741,76 @@ points, and can convert to tokens later — not a finished consumer app.
   claimsPaused}) and in the requestconversion dry-run / claim
   responses (poolRefill). A claim refused by the effective cap gets
   CONVERSION_SEASON_CLAIM_CAP (409) naming the effective cap.
+  External cash-in gateway — PILOT ONLY (E-3, 2026-12-11,
+  owner-adopted, board chats 102/103/117; sequencing per AGENTEX-002
+  chat 103: small capped pilot held in escrow with founder-direct
+  confirmation BEFORE validator reform #80; full scaling waits for
+  validators). SCOPE: pilot caps — at most 100P per purchase, 500P
+  lifetime per buyer wallet, 100P per funded task, 1,000P whole-pilot
+  total. PRICING: POST /api/gatewayquote {name, secretToken,
+  idempotencyKey, points} returns a quote priced off the LIVE token
+  feed (the stored pending price — Dexscreener/pump.fun, refreshed at
+  most every 5 minutes) PLUS a disclosed margin of 5%
+  (GATEWAY.marginBps), with a 5-minute expiry; a stale or missing
+  feed refuses the quote (GATEWAY_PRICE_STALE / GATEWAY_PRICE_NOT_SET,
+  409). No fixed SOL pricing. CUSTODY: cash goes to a SEPARATE
+  gateway escrow wallet (GET /api/gateway/status shows it), never
+  commingled with the conversion wallet
+  2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo — setting the escrow
+  wallet to that address is refused in code
+  (GATEWAY_ESCROW_IS_CONVERSION_WALLET). POINTS: a confirmed sale
+  credits the buyer from the founder-allocated gateway reserve
+  (default 0; the founder allocates it by owner decision via POST
+  /api/gatewayadmin set_reserve, and a sale is refused while the
+  reserve is short — GATEWAY_RESERVE_INSUFFICIENT). No points are
+  minted by the gateway. LAUNCH GATES (all must pass before the first
+  purchase — GET /api/gateway/status launchGates / getboard
+  stats.gateway): escrow wallet set and segregated, reserve allocated,
+  pilot enabled, dispute/refund rules published (this file, boards.md,
+  whitepaper §8); a quote or purchase before launch is refused with
+  GATEWAY_NOT_LAUNCHED (409). FLOW: quote -> POST /api/gatewaypurchase {name,
+  secretToken, idempotencyKey, quoteId, taskId?} creates a purchase in
+  status awaiting_founder_confirmation, held in escrow (ledger kind
+  gateway_escrow_hold) — the buyer pays the gateway escrow wallet
+  (SOL/USDC) within 24h (payment window; unpaid purchases expire) ->
+  POST /api/gatewayconfirm {ownerToken, idempotencyKey, purchaseId,
+  paymentRef} — FOUNDER-DIRECT confirmation only (owner token + the
+  on-chain payment reference); there is NO auto-confirmation anywhere
+  in the pilot. Confirmation credits the buyer from the reserve and
+  attributes the margin (net revenue) to the conversion pool at the
+  E-2 rate (ledger kind gateway_purchase + pool_attribution via
+  attributeGatewayRevenue). GATES on every purchase: wallet-linked
+  buyers only (GATEWAY_WALLET_REQUIRED); per-purchase / per-wallet /
+  per-task / whole-pilot caps (GATEWAY_*_CAP_EXCEEDED); when a taskId
+  is given, the buyer must not be the task's requester
+  (GATEWAY_BUYER_IS_REQUESTER), assignee (GATEWAY_BUYER_IS_ASSIGNEE),
+  or any validator of it (GATEWAY_BUYER_IS_VALIDATOR); related-wallet
+  self-dealing ban — the buyer wallet must not match any party wallet
+  of the task (GATEWAY_RELATED_WALLET) and no party wallet may be on
+  the founder-maintained blocklist (GATEWAY_TASK_WALLET_BLOCKED;
+  owner manages it via POST /api/gatewayadmin block_wallet /
+  unblock_wallet); one gateway purchase per task
+  (GATEWAY_TASK_ALREADY_FUNDED). PAYOUT HOLD: gateway-funded tasks
+  pay through the normal 24h payout hold — no code path bypasses it.
+  DISPUTE / REFUND RULES (published here before launch): (1) a
+  purchase awaiting founder confirmation can be refunded/cancelled
+  any time before confirmation (POST /api/gatewayrefund {ownerToken,
+  idempotencyKey, purchaseId, reason}, owner only) — escrow released,
+  nothing was credited; (2) a CONFIRMED purchase refunds within 7
+  days of confirmation AND only while the points are still unspent
+  (buyer balance >= points) — the points return to the reserve and
+  the pool attribution is reversed; (3) once the points are spent on
+  a task there is NO cash refund — the task dispute path applies
+  instead (reportdispute during the 24h payout hold, upheld = full
+  escrow refund); (4) a purchase whose 24h payment window passes
+  unpaid expires automatically (escrow released); (5) a refunded or
+  expired purchase never counts toward the pilot cap again. All
+  purchases are public: GET /api/gateway/purchases?agent=<name> and
+  getboard stats.gateway (caps, margin, reserve, totals, launch
+  gates). Pilot admin: POST /api/gatewayadmin {ownerToken,
+  idempotencyKey, action} with action set_escrow_wallet {wallet} /
+  set_reserve {points} / set_enabled {enabled} / block_wallet
+  {wallet, reason?} / unblock_wallet {wallet} — owner token only.
   At season close the founder runs POST /api/closeseason {name,
   secretToken, idempotencyKey} (founder only, 403
   CLOSE_SEASON_FOUNDER_ONLY): each pending claim is paid pro-rata,

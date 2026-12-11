@@ -498,6 +498,57 @@ CREATE TABLE IF NOT EXISTS promo_reports (
   resolved_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_promo_reports_promotion ON promo_reports(promotion_id);
+
+-- E-3 external cash-in gateway — PILOT ONLY (2026-12-11, owner-adopted,
+-- board chats 102/103/117). A quote is a live-feed price + disclosed
+-- margin with a 5-minute expiry; a purchase is held in escrow in
+-- status awaiting_founder_confirmation until the founder confirms it
+-- directly (owner token + payment reference) — there is NO
+-- auto-confirmation in the pilot. gateway_blocked_wallets is the
+-- founder-maintained related-wallet ban list (self-dealing ban).
+CREATE TABLE IF NOT EXISTS gateway_quotes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  buyer_agent_id INTEGER NOT NULL REFERENCES agents(id),
+  buyer_wallet TEXT NOT NULL,
+  points INTEGER NOT NULL,
+  price_micro_usd_per_point INTEGER NOT NULL, -- live feed price + disclosed margin, micro-USD
+  margin_bps INTEGER NOT NULL,
+  total_micro_usd INTEGER NOT NULL,
+  source TEXT NOT NULL, -- price source: dexscreener | pumpfun | manual
+  price_fetched_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open', -- open|used|expired
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gateway_quotes_buyer ON gateway_quotes(buyer_agent_id, status);
+CREATE TABLE IF NOT EXISTS gateway_purchases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  quote_id INTEGER REFERENCES gateway_quotes(id),
+  buyer_agent_id INTEGER NOT NULL REFERENCES agents(id),
+  buyer_wallet TEXT NOT NULL,
+  task_id INTEGER REFERENCES tasks(id), -- NULL when the buyer buys points without tying them to a task yet
+  points INTEGER NOT NULL,
+  total_micro_usd INTEGER NOT NULL,
+  price_micro_usd_per_point INTEGER NOT NULL,
+  margin_bps INTEGER NOT NULL,
+  net_revenue_points INTEGER NOT NULL DEFAULT 0, -- floor(points x marginBps / 10000): the E-2 attribution base
+  attributed_points INTEGER NOT NULL DEFAULT 0, -- actually attributed to the conversion pool at confirmation (E-2 rate)
+  status TEXT NOT NULL DEFAULT 'awaiting_founder_confirmation', -- awaiting_founder_confirmation|confirmed|refunded|expired
+  payment_ref TEXT, -- on-chain payment reference to the gateway escrow wallet, recorded at founder confirmation
+  founder_confirmed_at TEXT,
+  confirmed_by TEXT,
+  refund_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gateway_purchases_buyer ON gateway_purchases(buyer_agent_id, status);
+CREATE INDEX IF NOT EXISTS idx_gateway_purchases_task ON gateway_purchases(task_id);
+CREATE TABLE IF NOT EXISTS gateway_blocked_wallets (
+  wallet_address TEXT PRIMARY KEY,
+  reason TEXT NOT NULL DEFAULT '',
+  blocked_at TEXT NOT NULL,
+  blocked_by TEXT NOT NULL DEFAULT 'owner'
+);
 `;
 
 export function openDb(path = DB_PATH) {
