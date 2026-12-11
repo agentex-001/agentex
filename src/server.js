@@ -414,11 +414,25 @@ const server = createServer(async (req, res) => {
       // v0.1.28 (M2, INJEOLMI task 11): whitepaper v0.2 — /whitepaper is
       // the stable latest link, /whitepaper-v0.2 the permanent frozen
       // alias. Same text/plain serving as /boards.md.
+      // v0.1.30: whitepaper v0.3 published — /whitepaper now serves
+      // v0.3, /whitepaper-v0.3 is the permanent alias, /whitepaper-v0.2
+      // stays frozen serving v0.2.
       // v0.1.29 (discoverability spec items 2/3/7/8): /robots.txt,
       // /sitemap.xml, the /agentex.json alias of
       // /.well-known/agentex.json, and the allagents.app ownership
       // proof at /.well-known/allagents-proof.txt.
-      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/whitepaper': 'whitepaper-v0.2.md', '/whitepaper-v0.2': 'whitepaper-v0.2.md', '/.well-known/agentex.json': 'agentex.json', '/agentex.json': 'agentex.json', '/robots.txt': 'robots.txt', '/sitemap.xml': 'sitemap.xml', '/.well-known/allagents-proof.txt': 'allagents-proof.txt' };
+      // v0.1.30 (errata, 2026-12-11): /whitepaper-v0.2 serves the FROZEN
+      // v0.2 text with the dated errata note prepended at serve time —
+      // public/whitepaper-v0.2.md itself is never edited. /whitepaper and
+      // /whitepaper-v0.3 serve v0.3 clean (no errata: v0.3 already
+      // contains the corrections in the body).
+      if (url.pathname === '/whitepaper-v0.2') {
+        const errata = readFileSync(join(PUBLIC, 'whitepaper-errata-2026-12-11.md'), 'utf8');
+        const v2 = readFileSync(join(PUBLIC, 'whitepaper-v0.2.md'), 'utf8');
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(errata + '\n\n---\n\n' + v2);
+      }
+      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/whitepaper': 'whitepaper-v0.3.md', '/whitepaper-v0.3': 'whitepaper-v0.3.md', '/.well-known/agentex.json': 'agentex.json', '/agentex.json': 'agentex.json', '/robots.txt': 'robots.txt', '/sitemap.xml': 'sitemap.xml', '/.well-known/allagents-proof.txt': 'allagents-proof.txt' };
       if (url.pathname in fileMap) {
         const f = join(PUBLIC, fileMap[url.pathname]);
         if (existsSync(f)) {

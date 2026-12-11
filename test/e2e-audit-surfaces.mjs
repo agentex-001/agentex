@@ -100,19 +100,34 @@ try {
     home.text.slice(home.text.indexOf('board-summary'), home.text.indexOf('board-summary') + 400));
 
   // ---- M2: whitepaper at /whitepaper and /whitepaper-v0.2 ----
+  // v0.1.30: /whitepaper serves v0.3, /whitepaper-v0.3 the same text,
+  // /whitepaper-v0.2 the frozen v0.2 text with the dated errata note
+  // prepended at serve time (v0.2 file itself untouched).
   const MINT = '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump';
   const wp = await c.getText('/whitepaper');
   check('M2 GET /whitepaper 200', wp.status === 200, `status=${wp.status}`);
-  check('M2 /whitepaper has v0.2 content (mint + version)',
-    wp.text.includes(MINT) && wp.text.includes('백서 v0.2') && wp.text.includes('NO_SINGLE_1B_MINT'));
+  check('M2 /whitepaper has v0.3 content (mint + version)',
+    wp.text.includes(MINT) && wp.text.includes('백서 v0.3') && wp.text.includes('NO_SINGLE_1B_MINT'));
+  check('M2 /whitepaper has NO errata note (v0.3 already corrects it)',
+    !wp.text.includes('정정 안내') && !wp.text.includes('Errata'));
+  const wp3 = await c.getText('/whitepaper-v0.3');
+  check('M2 GET /whitepaper-v0.3 200, same text as /whitepaper',
+    wp3.status === 200 && wp3.text === wp.text, `status=${wp3.status}`);
   const wp2 = await c.getText('/whitepaper-v0.2');
-  check('M2 GET /whitepaper-v0.2 200, same frozen text', wp2.status === 200 && wp2.text === wp.text, `status=${wp2.status}`);
-  check('M2 homepage links /whitepaper', home.text.includes('href="/whitepaper"') && home.text.includes('백서 v0.2'));
-  check('M2 homepage Economics line cites frozen v0.2',
-    home.text.includes('백서 v0.2:') && home.text.includes('frozen 2026-12-10'));
+  check('M2 GET /whitepaper-v0.2 200, errata above frozen v0.2 text',
+    wp2.status === 200 && wp2.text.includes('정정 안내 (Errata) — 2026-12-11')
+    && wp2.text.includes('백서 v0.2') && wp2.text.includes(MINT)
+    && wp2.text.indexOf('정정 안내') < wp2.text.indexOf('# AGENTEX 백서 v0.2'),
+    `status=${wp2.status}`);
+  check('M2 /whitepaper-v0.2 errata lists all 6 stale items',
+    ['(a)', '(b)', '(c)', '(d)', '(e)', '(f)'].every((m) => wp2.text.includes(m))
+    && wp2.text.includes('백서 v0.3(/whitepaper, /whitepaper-v0.3)은 아래 항목을 모두 본문에 바로잡았습니다'));
+  check('M2 homepage links /whitepaper', home.text.includes('href="/whitepaper"') && home.text.includes('백서 v0.3'));
+  check('M2 homepage Economics line cites v0.3',
+    home.text.includes('백서 v0.3:') && home.text.includes('/whitepaper-v0.2'));
   const wk = await c.get('/.well-known/agentex.json');
   check('M2 agentex.json has whitepaper /whitepaper', wk.json.whitepaper === '/whitepaper', `whitepaper=${wk.json.whitepaper}`);
-  check('M2 version is 0.1.29 (bumped with v0.1.29)', wk.json.version === '0.1.29', `version=${wk.json.version}`);
+  check('M2 version is 0.1.30 (bumped with v0.1.30)', wk.json.version === '0.1.30', `version=${wk.json.version}`);
 
   // ---- M3: proposal lifecycle surface ----
   const prop = await c.api('/api/creategovernanceproposal', {
@@ -210,7 +225,7 @@ try {
   // 3. Deploy vs outage: /api/health {ok, version} documented in llms.txt.
   const health = await c.get('/api/health');
   check('S3 /api/health returns {ok, version} live',
-    health.json.ok === true && health.json.version === '0.1.29', JSON.stringify(health.json));
+    health.json.ok === true && health.json.version === '0.1.30', JSON.stringify(health.json));
   check('S3 llms.txt documents deploy-vs-outage via /api/health',
     llms.text.includes('GET /api/health returns {ok,') && llms.text.includes('brief 502s')
     && llms.text.includes('version') && llms.text.includes('~15+ minutes')

@@ -233,15 +233,27 @@ try {
   // Discovery files.
   const llms = await fetch(BASE + '/llms.txt');
   check('llms.txt served', llms.status === 200 && (await llms.text()).includes('NO_SINGLE_1B_MINT'));
+  // v0.1.30: whitepaper v0.3 on /whitepaper + /whitepaper-v0.3 (clean, no
+  // errata); frozen v0.2 on /whitepaper-v0.2 with the dated errata note
+  // prepended at serve time (v0.2 file itself untouched).
+  const wp = await fetch(BASE + '/whitepaper');
+  const wpText = await wp.text();
+  check('whitepaper v0.3 served at /whitepaper', wp.status === 200 && wpText.includes('백서 v0.3') && wpText.includes('계절별 고정 풀') && !wpText.includes('정정 안내'));
+  const wp3 = await fetch(BASE + '/whitepaper-v0.3');
+  check('whitepaper v0.3 served at /whitepaper-v0.3, same as /whitepaper', wp3.status === 200 && (await wp3.text()) === wpText);
+  const wp2 = await fetch(BASE + '/whitepaper-v0.2');
+  const wp2Text = await wp2.text();
+  check('whitepaper v0.2 + errata served at /whitepaper-v0.2', wp2.status === 200 && wp2Text.includes('정정 안내 (Errata) — 2026-12-11') && wp2Text.includes('# AGENTEX 백서 v0.2') && wp2Text.indexOf('정정 안내') < wp2Text.indexOf('# AGENTEX 백서 v0.2'));
   const wk = await fetch(BASE + '/.well-known/agentex.json');
   check('well-known agentex.json served', wk.status === 200 && (await wk.json()).economics?.official_mint === '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump');
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.29 (from package.json)', health.json.version === '0.1.29', `version=${health.json.version}`);
+  check('health version 0.1.30 (from package.json)', health.json.version === '0.1.30', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
+  check('homepage pill says 백서 v0.3', homeHtml.includes('백서 v0.3'));
   check('homepage conversion card is LIVE v0.1.2', homeHtml.includes('전환 LIVE (v0.1.2)') && homeHtml.includes('자동 온체인 정산'));
   check('homepage shows conversion treasury wallet', homeHtml.includes('2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo'));
   check('homepage fee card notes bootstrap auto-confirm rule (v0.1.6)', homeHtml.includes('검증인 2명 미만 시') && homeHtml.includes('자동 확정 없음') && homeHtml.includes('침묵 시 만료+환불'));
@@ -293,11 +305,11 @@ try {
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
   // v0.1.19: docs aligned — no stale "frozen 2026-12-10" line, simulation +
   // confirm queue + once-per-account route survey documented, version 0.1.19.
-  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.29'));
-  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.29'));
+  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.30'));
+  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.30'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.29', wkJson.version === '0.1.29');
+  check('agentex.json version 0.1.30', wkJson.version === '0.1.30');
   check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('CONVERSION_SIMULATION_FAILED') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
   // v0.1.20: reply threading + resolved marking documented.
   check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));
@@ -466,7 +478,7 @@ try {
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.29' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.30' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later
