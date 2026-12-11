@@ -2108,20 +2108,41 @@ async function snapshotSeasonPool(solana) {
 }
 
 /**
+ * Season-start pool floor (v0.1.32, owner decision 2026-12-11): a
+ * season starts only if the live on-chain treasury balance is at least
+ * CONVERSION.seasonPoolFloorTokens (30,000 AGENTEX). Below the floor
+ * the request is refused with SEASON_POOL_BELOW_FLOOR (409) and NO
+ * season starts / NO pool is snapshotted — the season start is deferred
+ * until the owner tops the pool up. The check reads the LIVE balance
+ * (snapshotSeasonPool), never a cached value, and runs BEFORE any
+ * season meta is written, so a refused start leaves no trace.
+ */
+function assertSeasonPoolFloor(poolTokens) {
+  if (poolTokens < CONVERSION.seasonPoolFloorTokens) {
+    throw new ApiError('SEASON_POOL_BELOW_FLOOR', 409,
+      `season pool ${poolTokens} tokens is below the ${CONVERSION.seasonPoolFloorTokens}-token season-start floor; season start deferred until the conversion wallet is topped up`);
+  }
+}
+
+/**
  * ensureConversionSeason — return the season a new claim belongs to,
  * starting / rolling over as needed. Snapshots the pool from the live
  * on-chain treasury balance ONLY at season start (never mid-season).
  * Throws SEASON_CLOSE_REQUIRED (409) when the old season ended but
  * still has unsettled 'pending' claims — the founder must closeseason
- * first. Throws CONVERSION_NOT_CONFIGURED when no Solana client is
- * available and a snapshot is needed (an already-open season needs no
- * RPC and returns without touching Solana).
+ * first. Throws SEASON_POOL_BELOW_FLOOR (409) when the live pool at
+ * season start is below the 30,000-token floor (v0.1.32) — the season
+ * start is deferred and no season is recorded. Throws
+ * CONVERSION_NOT_CONFIGURED when no Solana client is available and a
+ * snapshot is needed (an already-open season needs no RPC and returns
+ * without touching Solana).
  */
 export async function ensureConversionSeason(db, { solana }) {
   const cur = getConversionSeason(db);
   if (!cur) {
     if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
     const poolTokens = await snapshotSeasonPool(solana);
+    assertSeasonPoolFloor(poolTokens);
     const startedAt = nowIso();
     tx(db, () => {
       setMeta(db, 'conversion_season', 1);
@@ -2141,6 +2162,7 @@ export async function ensureConversionSeason(db, { solana }) {
   if (pending > 0) throw new ApiError('SEASON_CLOSE_REQUIRED', 409, `season ${cur.season} has ${pending} unsettled claim(s); founder must closeseason first`);
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
   const poolTokens = await snapshotSeasonPool(solana);
+  assertSeasonPoolFloor(poolTokens);
   const startedAt = nowIso();
   const next = cur.season + 1;
   tx(db, () => {

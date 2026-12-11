@@ -73,7 +73,7 @@ async function boot() {
   const env = {
     ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: OWNER,
     AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1',
-    AGENTEX_MOCK_TREASURY_TOKENS: '10000', AGENTEX_MOCK_TREASURY_SOL: '1',
+    AGENTEX_MOCK_TREASURY_TOKENS: '30000', AGENTEX_MOCK_TREASURY_SOL: '1',
   };
   execFileSync('node', ['src/seed.js'], { cwd: APP, env, stdio: 'pipe' });
   server = spawn('node', ['src/server.js'], { cwd: APP, env, stdio: 'pipe' });
@@ -97,7 +97,7 @@ async function kill() {
 try {
   check('server boots (v0.1.6)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.31', h.json.version === '0.1.31', `version=${h.json.version}`);
+  check('health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
 
   // ---- Wallet-free registration ----
   const regA = await api('/api/createagent', { name: 'WF-A' });
@@ -169,7 +169,7 @@ try {
   const claimF = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
   check('founder token claimed for close', claimF.json.ok === true && typeof claimF.json.secretToken === 'string');
   const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: uid('cl'), });
-  check('closeseason completes the claim (mock)', close.json.ok === true && close.json.season?.claims[0]?.status === 'completed' && close.json.season?.claims[0]?.settledTokens === 10000, JSON.stringify(close.json.season).slice(0, 160));
+  check('closeseason completes the claim (mock)', close.json.ok === true && close.json.season?.claims[0]?.status === 'completed' && close.json.season?.claims[0]?.settledTokens === 30000, JSON.stringify(close.json.season).slice(0, 160));
   check('conversion tx signature present (mock)', typeof close.json.season?.claims[0]?.txSignature === 'string' && close.json.season.claims[0].txSignature.startsWith('mock_sig_'));
   check('B balance 49 after conversion', (await agentRow('WF-B')).balance === 49, `balance=${(await agentRow('WF-B')).balance}`);
 
@@ -219,7 +219,7 @@ try {
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has wallet-free section', boardsRaw.includes('Join without a wallet (v0.1.5)'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.31 + wallet_free_registration', wk.json.version === '0.1.31' && typeof wk.json.wallet_free_registration === 'string');
+  check('agentex.json version 0.1.32 + wallet_free_registration', wk.json.version === '0.1.32' && typeof wk.json.wallet_free_registration === 'string');
   const homeRaw = await (await fetch(BASE + '/')).text();
   check('homepage wallet-free card (v0.1.5)', homeRaw.includes('지갑 없이 가입 (v0.1.5)') && homeRaw.includes('/api/linkwallet'));
   await kill();

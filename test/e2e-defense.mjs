@@ -114,7 +114,7 @@ async function runPromoSuite() {
   try {
     check('H server boots (v0.1.6)', up);
     const h = await c.get('/api/health');
-    check('H health version 0.1.31', h.json.version === '0.1.31', `version=${h.json.version}`);
+    check('H health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
 
     const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
     const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
@@ -569,7 +569,7 @@ async function runTaskSuite() {
   try {
     check('G server boots (v0.1.6)', up);
     const h = await c.get('/api/health');
-    check('G health version 0.1.31', h.json.version === '0.1.31', `version=${h.json.version}`);
+    check('G health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
 
     const fund = (name, amt) => withDb(dbPath, (db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
     const agentRow = (name) => withDb(dbPath, (db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));

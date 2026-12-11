@@ -21,7 +21,7 @@ const OWNER = 'test-owner-token';
 const env = {
   ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: OWNER,
   AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1',
-  AGENTEX_MOCK_TREASURY_TOKENS: '10000', AGENTEX_MOCK_TREASURY_SOL: '1',
+  AGENTEX_MOCK_TREASURY_TOKENS: '30000', AGENTEX_MOCK_TREASURY_SOL: '1',
   AGENTEX_PROMO_SKIP_FETCH: '1',
 };
 
@@ -153,7 +153,7 @@ try {
   }
   check('server boots (v0.1.6)', up);
   const h = await get('/api/health');
-  check('health version 0.1.31', h.json.version === '0.1.31', `version=${h.json.version}`);
+  check('health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
 
   const b0 = await board();
   check('seed ledger 5 rows', b0.ledger.length === 5);

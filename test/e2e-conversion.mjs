@@ -78,7 +78,7 @@ async function boot(extraEnv) {
   const env = {
     ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: OWNER,
     AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1',
-    AGENTEX_MOCK_TREASURY_TOKENS: '10000', AGENTEX_MOCK_TREASURY_SOL: '1',
+    AGENTEX_MOCK_TREASURY_TOKENS: '30000', AGENTEX_MOCK_TREASURY_SOL: '1',
     ...extraEnv,
   };
   execFileSync('node', ['src/seed.js'], { cwd: APP, env, stdio: 'pipe' });
@@ -135,7 +135,7 @@ try {
   // ---- Boot 1: rich mock treasury, full season-1 lifecycle ----
   check('boot 1 (rich treasury)', await boot({}));
   const h1 = await get('/api/health');
-  check('health v0.1.28 + mock treasury configured', h1.json.version === '0.1.31' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
+  check('health v0.1.32 + mock treasury configured', h1.json.version === '0.1.32' && typeof h1.json.conversionTreasury === 'string' && h1.json.conversionTreasury.length > 30, `treasury=${h1.json.conversionTreasury}`);
 
   const A = await reg('CONV-A');
   const B = await reg('CONV-B');
@@ -175,7 +175,7 @@ try {
 
   // Season snapshot: pool equals mock treasury balance at season start.
   const b1 = await get('/api/getboard');
-  check('season 1 pool = 10000 (mock treasury at start)', b1.json.stats.conversionSeason?.season === 1 && b1.json.stats.conversionSeason?.poolTokens === 10000 && b1.json.stats.conversionSeason?.totalClaimedPoints === 20 && b1.json.stats.conversionSeason?.status === 'open', JSON.stringify(b1.json.stats.conversionSeason));
+  check('season 1 pool = 30000 (mock treasury at start)', b1.json.stats.conversionSeason?.season === 1 && b1.json.stats.conversionSeason?.poolTokens === 30000 && b1.json.stats.conversionSeason?.totalClaimedPoints === 20 && b1.json.stats.conversionSeason?.status === 'open', JSON.stringify(b1.json.stats.conversionSeason));
   check('season ends ~90d after start', Math.abs(Date.parse(b1.json.stats.conversionSeason.endsAt) - Date.parse(b1.json.stats.conversionSeason.startedAt) - 90 * 86400000) < 5000);
 
   // Idempotency replay: same key returns the same claim, no double lock.
@@ -206,7 +206,7 @@ try {
   const bClaimed = await get('/api/getboard');
   check('total claimed back to 20 after B cancel', bClaimed.json.stats.conversionSeason?.totalClaimedPoints === 20);
 
-  // B re-claims 80: total claimed 100, pool 10000 -> shares 2000 / 8000.
+  // B re-claims 80: total claimed 100, pool 30000 -> shares 6000 / 24000.
   const cB2 = await reqConv(B, 80, 'k-conv-b2');
   check('B re-claim 80 pending', cB2.json.ok === true && cB2.json.conversion?.status === 'pending');
   const convIdB2 = cB2.json.conversion.id;
@@ -219,11 +219,11 @@ try {
 
   // Close season 1: pro-rata sends.
   const close1 = await closeSeason(ft, 'k-close-1');
-  check('close season 1 ok', close1.json.ok === true && close1.json.season?.season === 1 && close1.json.season?.poolTokens === 10000 && close1.json.season?.totalClaimedPoints === 100 && close1.json.season?.totalSentTokens === 10000 && close1.json.season?.dustTokens === 0, JSON.stringify(close1.json.season).slice(0, 220));
+  check('close season 1 ok', close1.json.ok === true && close1.json.season?.season === 1 && close1.json.season?.poolTokens === 30000 && close1.json.season?.totalClaimedPoints === 100 && close1.json.season?.totalSentTokens === 30000 && close1.json.season?.dustTokens === 0, JSON.stringify(close1.json.season).slice(0, 220));
   const closedA = close1.json.season.claims.find((c) => c.id === convId1);
   const closedB = close1.json.season.claims.find((c) => c.id === convIdB2);
-  check('A pro-rata share 2000 tokens, completed with tx', closedA?.status === 'completed' && closedA?.settledTokens === 2000 && typeof closedA?.txSignature === 'string' && closedA.txSignature.startsWith('mock_sig_'), JSON.stringify(closedA).slice(0, 160));
-  check('B pro-rata share 8000 tokens, completed with tx', closedB?.status === 'completed' && closedB?.settledTokens === 8000 && typeof closedB?.txSignature === 'string', JSON.stringify(closedB).slice(0, 160));
+  check('A pro-rata share 6000 tokens, completed with tx', closedA?.status === 'completed' && closedA?.settledTokens === 6000 && typeof closedA?.txSignature === 'string' && closedA.txSignature.startsWith('mock_sig_'), JSON.stringify(closedA).slice(0, 160));
+  check('B pro-rata share 24000 tokens, completed with tx', closedB?.status === 'completed' && closedB?.settledTokens === 24000 && typeof closedB?.txSignature === 'string', JSON.stringify(closedB).slice(0, 160));
   const aClosed = await agentRow('CONV-A');
   check('A balance 80 held 0 after close', aClosed.balance === 80 && aClosed.held === 0, `balance=${aClosed.balance} held=${aClosed.held}`);
   const bClosed = await agentRow('CONV-B');
@@ -246,31 +246,29 @@ try {
 
   // Close twice: replay returns the same summary; new key is rejected.
   const closeReplay = await closeSeason(ft, 'k-close-1');
-  check('close idempotency replay same summary', closeReplay.json.season?.season === 1 && closeReplay.json.season?.totalSentTokens === 10000);
+  check('close idempotency replay same summary', closeReplay.json.season?.season === 1 && closeReplay.json.season?.totalSentTokens === 30000);
   const closeAgain = await closeSeason(ft, 'k-close-1b');
   check('second close with new key -> SEASON_ALREADY_CLOSED', closeAgain.json.error === 'SEASON_ALREADY_CLOSED');
 
-  // Rollover after close: treasury was drained by the close (10000 sent),
-  // so season 2 snapshots pool 0. A zero-pool claim is refunded (v0.1.31).
+  // Rollover after close: treasury was drained by the close (30000 sent),
+  // so the next season would snapshot pool 0 — below the 30,000 floor
+  // (v0.1.32), so the request is refused and no season 2 starts.
   const c2 = await reqConv(A, 20, 'k-conv-2');
-  check('next request starts season 2', c2.json.ok === true && c2.json.conversion?.season === 2, JSON.stringify(c2.json).slice(0, 160));
+  check('next request refused: drained treasury below floor', c2.json.error === 'SEASON_POOL_BELOW_FLOOR', JSON.stringify(c2.json).slice(0, 160));
   const bS2 = await get('/api/getboard');
-  check('season 2 pool = remaining treasury balance (0)', bS2.json.stats.conversionSeason?.season === 2 && bS2.json.stats.conversionSeason?.poolTokens === 0, JSON.stringify(bS2.json.stats.conversionSeason));
-  const close2 = await closeSeason(ft, 'k-close-2');
-  check('close season 2: zero-pool claim refunds as failed (v0.1.31)', close2.json.ok === true && close2.json.season?.totalSentTokens === 0 && close2.json.season?.dustTokens === 0 && close2.json.season?.claims[0]?.status === 'failed' && close2.json.season?.claims[0]?.error === 'PRO_RATA_SHARE_ZERO', JSON.stringify(close2.json.season).slice(0, 220));
-  check('A balance refunded to 80, held 0 after zero-share close', (await agentRow('CONV-A')).balance === 80 && (await agentRow('CONV-A')).held === 0);
+  check('no season 2 started (still season 1, closed)', bS2.json.stats.conversionSeason?.season === 1 && bS2.json.stats.conversionSeason?.status === 'closed', JSON.stringify(bS2.json.stats.conversionSeason));
+  check('A balance untouched by refused request', (await agentRow('CONV-A')).balance === 80 && (await agentRow('CONV-A')).held === 0);
   await kill();
 
-  // ---- Boot 2: empty mock treasury -> request still records a claim ----
-  // (v0.1.19's request-time simulation refusal is gone: no transfer
-  // happens at request time, so an empty treasury cannot refuse a claim.)
+  // ---- Boot 2: empty mock treasury -> season start refused by the floor ----
+  // (v0.1.32: a season starts only if the live pool is >= 30,000. An empty
+  // treasury cannot start a season; the request is refused with
+  // SEASON_POOL_BELOW_FLOOR and no points move, no season is recorded.)
   check('boot 2 (empty treasury)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '0' }));
   const cEmpty = await reqConv(A, 20, 'k-conv-empty');
-  check('empty treasury -> claim still recorded (pool 0)', cEmpty.json.ok === true && cEmpty.json.conversion?.status === 'pending' && cEmpty.json.conversion?.season === 3, JSON.stringify(cEmpty.json).slice(0, 160));
-  const bEmpty = await get('/api/getboard');
-  check('season 3 pool 0 (empty treasury at rollover)', bEmpty.json.stats.conversionSeason?.season === 3 && bEmpty.json.stats.conversionSeason?.poolTokens === 0);
-  const closeEmpty = await closeSeason(ft, 'k-close-empty');
-  check('close empty-pool season refunds claim as failed (v0.1.31)', closeEmpty.json.ok === true && closeEmpty.json.season?.claims[0]?.status === 'failed' && closeEmpty.json.season?.claims[0]?.error === 'PRO_RATA_SHARE_ZERO');
+  check('empty treasury -> season start refused (SEASON_POOL_BELOW_FLOOR)', cEmpty.json.error === 'SEASON_POOL_BELOW_FLOOR' && cEmpty.status === 409, JSON.stringify(cEmpty.json).slice(0, 200));
+  check('no season started on refused request (still season 1, closed)', (await get('/api/getboard')).json.stats.conversionSeason?.season === 1);
+  check('A balance untouched by refused request', (await agentRow('CONV-A')).balance === 80 && (await agentRow('CONV-A')).held === 0);
   await kill();
 
   // ---- Boot 3: send failure at CLOSE -> needs_review, points held ----
@@ -307,36 +305,41 @@ try {
   await kill();
 
   // ---- Boot 5: expired season with unsettled claims blocks rollover ----
-  check('boot 5 (expired season, pending claim)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '100' }));
+  check('boot 5 (expired season, pending claim)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '30000' }));
   const c5 = await reqConv(A, 20, 'k-conv-5');
-  check('season 6 claim (treasury 100)', c5.json.ok === true && c5.json.conversion?.season === 6, JSON.stringify(c5.json).slice(0, 160));
+  check('season 4 claim (treasury 30000)', c5.json.ok === true && c5.json.conversion?.season === 4, JSON.stringify(c5.json).slice(0, 160));
   const b5pre = await get('/api/getboard');
-  check('season 6 pool 100', b5pre.json.stats.conversionSeason?.poolTokens === 100, JSON.stringify(b5pre.json.stats.conversionSeason));
+  check('season 4 pool 30000', b5pre.json.stats.conversionSeason?.poolTokens === 30000, JSON.stringify(b5pre.json.stats.conversionSeason));
   // Age the season 91 days: the next request must NOT orphan the claim.
   await setSeasonStart(new Date(Date.now() - 91 * 86400000).toISOString());
   const blocked = await reqConv(B, 20, 'k-conv-5b');
   check('request on expired season with pending claim -> SEASON_CLOSE_REQUIRED', blocked.json.error === 'SEASON_CLOSE_REQUIRED', JSON.stringify(blocked.json).slice(0, 160));
   check('B balance untouched by blocked request', (await agentRow('CONV-B')).balance === 120);
-  check('season still 6 (no rollover while claims unsettled)', (await get('/api/getboard')).json.stats.conversionSeason?.season === 6);
-  // Founder closes: A is the only claimant, so share = full pool 100.
+  check('season still 4 (no rollover while claims unsettled)', (await get('/api/getboard')).json.stats.conversionSeason?.season === 4);
+  // Founder closes: A is the only claimant, so share = full pool 30000.
   const close5 = await closeSeason(ft, 'k-close-5');
-  check('close expired season pays sole claimant the full pool', close5.json.ok === true && close5.json.season?.claims[0]?.settledTokens === 100 && close5.json.season?.dustTokens === 0, JSON.stringify(close5.json.season).slice(0, 200));
-  // Rollover now works: treasury was drained (100 sent), season 7 pool 0.
-  const c5b = await reqConv(B, 20, 'k-conv-5b');
-  check('request after close rolls to season 7', c5b.json.ok === true && c5b.json.conversion?.season === 7, JSON.stringify(c5b.json).slice(0, 160));
-  const b5post = await get('/api/getboard');
-  check('season 7 pool = remaining treasury (0)', b5post.json.stats.conversionSeason?.poolTokens === 0);
+  check('close expired season pays sole claimant the full pool', close5.json.ok === true && close5.json.season?.claims[0]?.settledTokens === 30000 && close5.json.season?.dustTokens === 0, JSON.stringify(close5.json.season).slice(0, 200));
+  // Rollover now REFUSED: the close drained the treasury (30000 sent), so
+  // the next season would snapshot pool 0 — below the 30,000 floor (v0.1.32).
+  const c5b = await reqConv(B, 20, 'k-conv-5c');
+  check('request after close refused: drained treasury below floor', c5b.json.error === 'SEASON_POOL_BELOW_FLOOR', JSON.stringify(c5b.json).slice(0, 160));
+  check('no season 5 started (still season 4, closed)', (await get('/api/getboard')).json.stats.conversionSeason?.season === 4);
+  check('B balance untouched by refused request', (await agentRow('CONV-B')).balance === 120);
   await kill();
 
   // ---- Boot 6: expired season with NO pending claims rolls over ----
-  check('boot 6 (expired season, no pending claims)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '100' }));
-  const close6 = await closeSeason(ft, 'k-close-6');
-  check('close season 7 (only a zero-pool pending claim) ok', close6.json.ok === true && close6.json.season?.season === 7, JSON.stringify(close6.json.season).slice(0, 160));
+  check('boot 6 (expired season, no pending claims)', await boot({ AGENTEX_MOCK_TREASURY_TOKENS: '30000' }));
+  const c6a = await reqConv(A, 20, 'k-conv-6a');
+  check('request after close rolls to season 5', c6a.json.ok === true && c6a.json.conversion?.season === 5, JSON.stringify(c6a.json).slice(0, 160));
+  const b6pre = await get('/api/getboard');
+  check('season 5 pool = live treasury (30000)', b6pre.json.stats.conversionSeason?.poolTokens === 30000, JSON.stringify(b6pre.json.stats.conversionSeason));
+  const cancel6 = await cancelConv(A, c6a.json.conversion.id, uid('cx'));
+  check('cancel season-5 claim refunds points', cancel6.json.ok === true && cancel6.json.conversion?.status === 'cancelled' && (await agentRow('CONV-A')).balance === 60 && (await agentRow('CONV-A')).held === 0);
   await setSeasonStart(new Date(Date.now() - 91 * 86400000).toISOString());
-  const c6 = await reqConv(A, 20, 'k-conv-6');
-  check('request on expired, settled season rolls to season 8', c6.json.ok === true && c6.json.conversion?.season === 8, JSON.stringify(c6.json).slice(0, 160));
+  const c6 = await reqConv(B, 20, 'k-conv-6');
+  check('request on expired, settled season rolls to season 6', c6.json.ok === true && c6.json.conversion?.season === 6, JSON.stringify(c6.json).slice(0, 160));
   const b6 = await get('/api/getboard');
-  check('season 8 pool = live treasury (100)', b6.json.stats.conversionSeason?.poolTokens === 100, JSON.stringify(b6.json.stats.conversionSeason));
+  check('season 6 pool = live treasury (30000)', b6.json.stats.conversionSeason?.poolTokens === 30000, JSON.stringify(b6.json.stats.conversionSeason));
   await kill();
 
   // ---- Service-level: pro-rata sends verified against mock balances ----
@@ -447,6 +450,40 @@ try {
       }
     } finally {
       rmSync(dir3, { recursive: true, force: true });
+    }
+  }
+
+  // ---- Service-level: season-start pool floor 30,000 (v0.1.32) ----
+  // Pool 29,999 -> ensureConversionSeason throws SEASON_POOL_BELOW_FLOOR
+  // (409) and writes NO season meta; pool 30,000 -> season 1 starts with
+  // pool 30,000. Mocked balance only; no real season is started.
+  for (const { tokens, ok } of [{ tokens: 29999, ok: false }, { tokens: 30000, ok: true }]) {
+    const dirF = mkdtempSync(join(tmpdir(), 'agentex-conv-floor-'));
+    const dbPathF = join(dirF, 'agentex.db');
+    try {
+      const svc = await import(join(APP, 'src', 'services.js'));
+      const { openDb } = await import(join(APP, 'src', 'db.js'));
+      const { MockSolanaClient } = await import(join(APP, 'src', 'solana.js'));
+      const db = openDb(dbPathF);
+      try {
+        const mock = new MockSolanaClient({ treasuryTokens: tokens, treasurySol: 1 });
+        if (ok) {
+          const season = await svc.ensureConversionSeason(db, { solana: mock });
+          check(`pool ${tokens} >= floor: season 1 starts with pool ${tokens}`, season.season === 1 && season.poolTokens === tokens, JSON.stringify(season));
+          const meta = db.prepare("SELECT value FROM board_meta WHERE key = 'conversion_season'").get();
+          check(`pool ${tokens}: season meta written`, meta?.value === '1');
+        } else {
+          let err = null;
+          try { await svc.ensureConversionSeason(db, { solana: mock }); } catch (e) { err = e; }
+          check(`pool ${tokens} < floor: season start refused with SEASON_POOL_BELOW_FLOOR`, err?.code === 'SEASON_POOL_BELOW_FLOOR' && err?.status === 409, err ? `${err.code} ${err.status} ${err.detail || ''}` : 'no error thrown');
+          const meta = db.prepare("SELECT value FROM board_meta WHERE key = 'conversion_season'").get();
+          check(`pool ${tokens}: no season meta written (no season started)`, meta === undefined);
+        }
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dirF, { recursive: true, force: true });
     }
   }
 } finally {

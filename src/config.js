@@ -345,6 +345,13 @@ export const CONVERSION = {
   // re-read during the season — refills landing after season start go to
   // the NEXT season's pool. No vesting in v1.
   seasonDays: 90,
+  // v0.1.32 (owner decision 2026-12-11): season-start pool floor.
+  // A season starts only if the live on-chain conversion-wallet balance
+  // is >= 30,000 AGENTEX; below the floor the request is refused with
+  // SEASON_POOL_BELOW_FLOOR (409) and no season starts / no pool is
+  // snapshotted — the season start is deferred until the owner tops the
+  // pool up manually. One-line change for a future floor revision.
+  seasonPoolFloorTokens: 30000,
   mint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
   decimals: 6, // 1 token = 1,000,000 raw units
   tokenProgram: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', // Token-2022 (verified on mainnet 2026-12-11)

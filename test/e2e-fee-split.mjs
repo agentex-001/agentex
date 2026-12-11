@@ -112,7 +112,7 @@ try {
     }
     check('server boots (v0.1.26)', up);
     const h = await get('/api/health');
-    check('health version 0.1.31', h.json.version === '0.1.31', `version=${h.json.version}`);
+    check('health version 0.1.32', h.json.version === '0.1.32', `version=${h.json.version}`);
 
     const REQ = await regFree('REQ');
     const WRK = await regFree('WRK');
@@ -191,9 +191,9 @@ try {
     const llmsRaw = (await (await fetch(`${BASE}/llms.txt`)).text());
     const boardsRaw = (await (await fetch(`${BASE}/boards.md`)).text());
     const wk = (await get('/.well-known/agentex.json')).json;
-    check('llms.txt documents fee fix (v0.1.26) + KNOWN EDGE label (v0.1.31)', llmsRaw.includes('Fee rounding') && llmsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && llmsRaw.includes('min(max(1, floor(gross*1/100)), fee - burn)') && llmsRaw.includes('Board version: v0.1.31'));
-    check('boards.md documents fee fix (v0.1.26) + KNOWN EDGE label (v0.1.31)', boardsRaw.includes('Fee rounding') && boardsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && boardsRaw.includes('Board version: v0.1.31'));
-    check('agentex.json version 0.1.31 + fee_rounding KNOWN EDGE rule', wk.version === '0.1.31' && typeof wk.fee_rounding === 'string' && wk.fee_rounding.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && wk.fee_rounding.includes('min(max(1, floor(gross*1/100)), fee - burn)'));
+    check('llms.txt documents fee fix (v0.1.26) + KNOWN EDGE label (v0.1.31)', llmsRaw.includes('Fee rounding') && llmsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && llmsRaw.includes('min(max(1, floor(gross*1/100)), fee - burn)') && llmsRaw.includes('Board version: v0.1.32'));
+    check('boards.md documents fee fix (v0.1.26) + KNOWN EDGE label (v0.1.31)', boardsRaw.includes('Fee rounding') && boardsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && boardsRaw.includes('Board version: v0.1.32'));
+    check('agentex.json version 0.1.32 + fee_rounding KNOWN EDGE rule', wk.version === '0.1.32' && typeof wk.fee_rounding === 'string' && wk.fee_rounding.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share (fee=1, burn=1)') && wk.fee_rounding.includes('min(max(1, floor(gross*1/100)), fee - burn)'));
   } finally {
     server.kill();
     await new Promise((r) => server.on('exit', r));
