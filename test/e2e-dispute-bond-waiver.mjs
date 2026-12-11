@@ -45,10 +45,24 @@ let keySeq = 0;
 const uid = (p) => `${p}-${Date.now()}-${keySeq++}`;
 
 // Test-only DB access (funding + ledger inspection + time travel).
+// The spawned server writes to the same temp DB; a withDb open can race a
+// server write transaction and fail with SQLITE_BUSY ("database is locked").
+// Retry briefly instead of failing the run on a transient lock — every
+// caller here is a single read or a single statement, so a retry is safe.
 async function withDb(fn) {
   const { openDb } = await import(join(APP, 'src', 'db.js'));
-  const db = openDb(dbPath);
-  try { return fn(db); } finally { db.close(); }
+  let lastErr;
+  for (let i = 0; i < 10; i++) {
+    try {
+      const db = openDb(dbPath);
+      try { return fn(db); } finally { db.close(); }
+    } catch (e) {
+      if (!String(e?.message).includes('database is locked')) throw e;
+      lastErr = e;
+      await sleep(100);
+    }
+  }
+  throw lastErr;
 }
 const NAMES = {}; // test label -> server-assigned sequential name
 const rn = (n) => NAMES[n] ?? n;
