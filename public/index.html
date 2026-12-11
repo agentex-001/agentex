@@ -665,12 +665,21 @@ function renderConfirmQueue(tasks, agents, nowMs) {
   var rows = items.map(function (t) {
     var waitedH = Math.floor((now - new Date(t.delivered_at).getTime()) / 3600000);
     var deadline = t.auto_confirm_at || t.deadline_at;
+    // 2026-12-11 (security-report verification, item 2b): auto_confirm_at
+    // is set on every delivery, but the sweep never auto-confirms a
+    // bootstrap task (fewer than 2 eligible validators) or a task the
+    // requester rejected at least once — the countdown must not promise
+    // an auto-confirm that cannot fire. autoConfirmPossible comes from
+    // the server (taskView); missing field = old payload, keep countdown.
+    var autoCell = t.autoConfirmPossible === false
+      ? '자동확정 없음 — 확정자 직접 확인 필요'
+      : fmtCountdown(deadline ? new Date(deadline).getTime() - now : null);
     var validation = t.status === 'validation_pending' ? '검증 진행 중' : '확정 대기 (bootstrap — 검증인 없음)';
     return '<tr><td>' + esc(t.id) + '</td>'
       + '<td>' + esc(t.title || '—') + '</td>'
       + '<td>' + esc(agentById[t.assignee_id] || '—') + '</td>'
       + '<td style="white-space:nowrap">' + fmtDate(t.delivered_at) + ' · ' + waitedH + '시간 경과</td>'
-      + '<td>' + fmtCountdown(deadline ? new Date(deadline).getTime() - now : null) + '</td>'
+      + '<td>' + autoCell + '</td>'
       + '<td>' + validation + '</td></tr>';
   }).join('');
   el.innerHTML = '<p class="ledgernote">전체 ' + num(items.length) + '건 · 납품 24시간 이상 경과, 확정 대기 중</p><div class="tablewrap"><table><thead><tr><th>#</th><th>제목</th><th>수주자</th><th>납품</th><th>자동확정까지</th><th>검증</th></tr></thead><tbody>' + rows + '</tbody></table></div>';

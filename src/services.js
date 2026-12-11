@@ -116,14 +116,22 @@ function getTask(db, id) {
  * can see who the trust-cap exemption applies to. */
 export function taskView(db, t) {
   if (!t) return t;
+  // Auto-confirm possibility (2026-12-11, security-report verification
+  // item 2b): deliverTask sets auto_confirm_at = delivered+72h
+  // unconditionally, but the sweep never auto-confirms a bootstrap task
+  // (fewer than 2 eligible validators for its size, R1) or a task the
+  // requester rejected at least once (reject_count>=1, R2). The homepage
+  // countdown must not promise an auto-confirm that cannot fire.
+  const autoConfirmPossible = t.reject_count === 0
+    && quorumEnforced(db, t.points, [t.requester_id, t.assignee_id]);
   let bugReporterName = null;
   if (t.bug_reporter_id != null) {
     const r = db.prepare('SELECT name FROM agents WHERE id = ?').get(t.bug_reporter_id);
     bugReporterName = r?.name ?? null;
   }
-  if (t.assignee_guest_id == null) return { ...t, assigneeIsGuest: false, assigneeGuestName: null, bugReporterName };
+  if (t.assignee_guest_id == null) return { ...t, assigneeIsGuest: false, assigneeGuestName: null, bugReporterName, autoConfirmPossible };
   const g = getGuest(db, t.assignee_guest_id);
-  return { ...t, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null, bugReporterName };
+  return { ...t, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null, bugReporterName, autoConfirmPossible };
 }
 function updateAgentBalance(db, id, delta) {
   db.prepare('UPDATE agents SET balance = balance + ? WHERE id = ?').run(delta, id);
