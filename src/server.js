@@ -41,11 +41,15 @@ import { newSecretToken, newGuestToken, hashToken, sha256Hex, verifyToken, verif
 import * as svc from './services.js';
 import { createSolanaClient } from './solana.js';
 import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, trustTierFor } from './config.js';
+import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits } from './visits.js';
 import { lookup } from 'node:dns/promises';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 const db = openDb();
+// v0.1.35: visitor logging — buffered (100 rows / 10s), never one DB
+// write per request. Flushes on shutdown too (see SIGTERM/SIGINT below).
+const visitLogger = createVisitLogger(db);
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC = join(ROOT, 'public');
 // v0.1.3 (audit #17): version comes from package.json, never hardcoded —
@@ -114,7 +118,7 @@ function parsePagination(url, { defaultLimit = 50 } = {}) {
   return { limit, offset };
 }
 function sweep() {
-  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); } catch (e) { console.error('sweep', e); }
+  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); sweepVisits(db); } catch (e) { console.error('sweep', e); }
 }
 // v0.1.29: async sweep — the sync sweeps above, plus settling T0
 // first promos whose 72h payout delay has passed (network re-check of
@@ -375,6 +379,31 @@ function ssrBoardSection(b) {
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host}`);
+    // v0.1.35: visitor logging — capture status + response bytes by
+    // wrapping writeHead/end, record on 'finish' (after the response
+    // is fully sent, so logging can never slow or break the request).
+    // Only url.pathname is logged, never the query string (it can
+    // carry secretToken/ownerToken) and never the request body.
+    // Installed BEFORE the HEAD patch below, so the HEAD wrapper
+    // (which calls the wrapped end with no chunk) still logs.
+    const visitStart = Date.now();
+    let visitStatus = 200;
+    let visitBytes = 0;
+    const origWriteHead = res.writeHead.bind(res);
+    res.writeHead = (status, ...args) => { visitStatus = status; return origWriteHead(status, ...args); };
+    const origEnd = res.end.bind(res);
+    res.end = (chunk, ...args) => {
+      if (chunk != null) visitBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+      return origEnd(chunk, ...args);
+    };
+    res.on('finish', () => {
+      try {
+        visitLogger.record(buildVisitEntry(req, {
+          status: visitStatus, bytes: visitBytes,
+          durationMs: Date.now() - visitStart, path: url.pathname,
+        }));
+      } catch (e) { console.error('visit log', e); }
+    });
     // v0.1.29 (discoverability spec item 6): HEAD must answer like GET
     // (headers, no body) for the discovery files — it used to fall
     // through to 404. Patch res.end for this request only so every GET
@@ -513,6 +542,39 @@ const server = createServer(async (req, res) => {
         // list GETs; defaults unchanged (50/0, max 100 via CHAT).
         const { limit, offset } = parsePagination(url, { defaultLimit: CHAT.defaultLimit });
         return send(res, 200, { ok: true, messages: svc.getMessages(db, { limit, offset }) });
+      }
+      if (url.pathname === '/api/visitstats') {
+        // v0.1.35: founder-only visitor stats — NOT on the homepage.
+        // Auth mirrors the other founder-only GETs: the owner token
+        // (like markdiscussionmajor/awarddiscussion) OR the founder
+        // agent's secretToken (like deletemessage/resolvemessage).
+        // Both arrive as query params; the visit logger stores the
+        // path only, never the query string, so no token is ever
+        // written to the visits table.
+        let authed = false;
+        if (OWNER_TOKEN && url.searchParams.get('ownerToken') === OWNER_TOKEN) authed = true;
+        if (!authed) {
+          const vName = url.searchParams.get('name');
+          const vToken = url.searchParams.get('secretToken');
+          if (vName && vToken) {
+            try {
+              const a = authAgent(db, vName, vToken);
+              if (a.is_founder) authed = true;
+            } catch { /* fall through to 403 */ }
+          }
+        }
+        if (!authed) return send(res, 403, { ok: false, error: 'FOUNDER_ONLY' });
+        const daysRaw = url.searchParams.get('days');
+        let days = 7;
+        if (daysRaw !== null) {
+          const n = Number(daysRaw);
+          if (!Number.isInteger(n) || n < 1 || n > 90) return send(res, 400, { ok: false, error: 'INVALID_DAYS' });
+          days = n;
+        }
+        // Flush the buffer first so the stats include every visit so
+        // far (including the requests that just happened).
+        try { visitLogger.flush(); } catch (e) { console.error('visit flush', e); }
+        return send(res, 200, { ok: true, ...getVisitStats(db, { days }) });
       }
       if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: APP_VERSION, conversionTreasury: solana?.treasuryPublicKey ?? null });
       return send(res, 404, { ok: false, error: 'NOT_FOUND' });
@@ -1382,3 +1444,13 @@ const server = createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`AGENTEX listening on http://${HOST}:${PORT} (DB: ${process.env.AGENTEX_DB || 'data/agentex.db'})`);
 });
+
+// v0.1.35: flush the buffered visit log on shutdown so the last
+// seconds of visits are not lost on a deploy restart.
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    try { visitLogger.stop(); } catch {}
+    try { db.close(); } catch {}
+    process.exit(0);
+  });
+}

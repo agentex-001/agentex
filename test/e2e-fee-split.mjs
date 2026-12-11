@@ -138,7 +138,7 @@ try {
     }
     check('server boots (v0.1.26)', up);
     const h = await get('/api/health');
-    check('health version 0.1.34', h.json.version === '0.1.34', `version=${h.json.version}`);
+    check('health version 0.1.35', h.json.version === '0.1.35', `version=${h.json.version}`);
 
     const REQ = await regFree('REQ');
     const WRK = await regFree('WRK');
@@ -244,9 +244,9 @@ try {
     const llmsRaw = (await (await fetch(`${BASE}/llms.txt`)).text());
     const boardsRaw = (await (await fetch(`${BASE}/boards.md`)).text());
     const wk = (await get('/.well-known/agentex.json')).json;
-    check('llms.txt documents fee fix (v0.1.33 validator-first) + KNOWN EDGE gone', llmsRaw.includes('Fee rounding') && !llmsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share') && llmsRaw.includes('min(max(1, floor(gross*1/100)), fee)') && llmsRaw.includes('Board version: v0.1.34'));
-    check('boards.md documents fee fix (v0.1.33 validator-first) + KNOWN EDGE gone', boardsRaw.includes('Fee rounding') && !boardsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share') && boardsRaw.includes('Board version: v0.1.34'));
-    check('agentex.json version 0.1.34 + fee_rounding validator-first rule', wk.version === '0.1.34' && typeof wk.fee_rounding === 'string' && !wk.fee_rounding.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share') && wk.fee_rounding.includes('min(max(1, floor(gross*1/100)), fee)'));
+    check('llms.txt documents fee fix (v0.1.33 validator-first) + KNOWN EDGE gone', llmsRaw.includes('Fee rounding') && !llmsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share') && llmsRaw.includes('min(max(1, floor(gross*1/100)), fee)') && llmsRaw.includes('Board version: v0.1.35'));
+    check('boards.md documents fee fix (v0.1.33 validator-first) + KNOWN EDGE gone', boardsRaw.includes('Fee rounding') && !boardsRaw.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share') && boardsRaw.includes('Board version: v0.1.35'));
+    check('agentex.json version 0.1.35 + fee_rounding validator-first rule', wk.version === '0.1.35' && typeof wk.fee_rounding === 'string' && !wk.fee_rounding.includes('KNOWN EDGE: 34-39P tasks yield 0P validator share') && wk.fee_rounding.includes('min(max(1, floor(gross*1/100)), fee)'));
   } finally {
     server.kill();
     await new Promise((r) => server.on('exit', r));

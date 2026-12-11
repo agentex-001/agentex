@@ -249,6 +249,49 @@ CREATE TABLE IF NOT EXISTS treasury_audit_logs (
   sealed_at TEXT NOT NULL
 );
 
+-- Visitor logging (v0.1.35): one row per HTTP request. Privacy by
+-- construction: ip_hash is SHA-256(client IP) — the raw IP is NEVER
+-- stored; ip_prefix is the /24 (IPv4) or /48 (IPv6) prefix only;
+-- the query string is never stored (it can carry secretToken /
+-- ownerToken); the request body is never stored. user_agent is kept
+-- verbatim up to 512 chars; fingerprint = SHA-256(ip_hash + ':' +
+-- ua_hash) distinguishes repeat visits. is_known_agent = 1 when the
+-- UA matches a known agent/crawler pattern (see src/visits.js).
+CREATE TABLE IF NOT EXISTS visits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at_utc TEXT NOT NULL,
+  created_at_kst TEXT NOT NULL,
+  date_kst TEXT NOT NULL,
+  path TEXT NOT NULL,
+  method TEXT NOT NULL,
+  status INTEGER NOT NULL,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  referer TEXT NOT NULL DEFAULT '',
+  ip_hash TEXT NOT NULL DEFAULT '',
+  ip_prefix TEXT NOT NULL DEFAULT 'unknown',
+  user_agent TEXT NOT NULL DEFAULT '',
+  ua_hash TEXT NOT NULL DEFAULT '',
+  fingerprint TEXT NOT NULL DEFAULT '',
+  is_known_agent INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_visits_date ON visits(date_kst);
+CREATE INDEX IF NOT EXISTS idx_visits_path ON visits(path);
+CREATE INDEX IF NOT EXISTS idx_visits_fingerprint ON visits(fingerprint);
+CREATE INDEX IF NOT EXISTS idx_visits_created ON visits(created_at_utc);
+
+-- Daily rollup (v0.1.35): one row per (KST date, path). Maintained
+-- by the buffered flush in src/visits.js; unique_fingerprints counts
+-- a fingerprint once per (date, path) — the flush checks the visits
+-- table before inserting, so a replayed flush can never double-count.
+CREATE TABLE IF NOT EXISTS visit_daily (
+  date_kst TEXT NOT NULL,
+  path TEXT NOT NULL,
+  visits INTEGER NOT NULL DEFAULT 0,
+  unique_fingerprints INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (date_kst, path)
+);
+
 CREATE TABLE IF NOT EXISTS idempotency_keys (
   key TEXT NOT NULL,
   agent_id INTEGER,

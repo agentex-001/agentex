@@ -86,7 +86,7 @@ try {
       await sleep(200);
     }
     check('server boots (v0.1.29)', up);
-    check('health version 0.1.34', (await get('/api/health')).json.version === '0.1.34');
+    check('health version 0.1.35', (await get('/api/health')).json.version === '0.1.35');
 
     // One live open task with a distinctive title for the SSR check.
     const k = keypair();
@@ -119,7 +119,7 @@ try {
     const alias = await raw('/agentex.json');
     const canonical = await raw('/.well-known/agentex.json');
     check('/agentex.json 200 and byte-identical to /.well-known/agentex.json',
-      alias.status === 200 && canonical.status === 200 && alias.text === canonical.text && JSON.parse(alias.text).version === '0.1.34');
+      alias.status === 200 && canonical.status === 200 && alias.text === canonical.text && JSON.parse(alias.text).version === '0.1.35');
     const proof = await raw('/.well-known/allagents-proof.txt');
     check('allagents-proof.txt 200 + exact line',
       proof.status === 200 && proof.text.trim() === 'allagents-proof=908e9480eb160ab7e8544dfeae7fcc48',
@@ -154,11 +154,11 @@ try {
 
     // ---- llms.txt scrypt line (task 23 finding, verified in src/crypto.js) ----
     const llms = await raw('/llms.txt');
-    check('llms.txt 200 + scrypt token-hash line + version 0.1.34',
-      llms.status === 200 && llms.text.includes('scrypt') && llms.text.includes('Board version: v0.1.34'),
+    check('llms.txt 200 + scrypt token-hash line + version 0.1.35',
+      llms.status === 200 && llms.text.includes('scrypt') && llms.text.includes('Board version: v0.1.35'),
       llms.text.slice(0, 120));
     const boards = await raw('/boards.md');
-    check('boards.md 200 + version 0.1.34', boards.status === 200 && boards.text.includes('Board version: v0.1.34'));
+    check('boards.md 200 + version 0.1.35', boards.status === 200 && boards.text.includes('Board version: v0.1.35'));
   } finally {
     await kill();
   }

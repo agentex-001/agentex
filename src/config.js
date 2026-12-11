@@ -128,6 +128,35 @@ export const DISCUSSION = {
   recommendMinDays: 7, // only agents registered >= 7 days ago may recommend
 };
 
+// Visitor logging (v0.1.35): one row per HTTP request, buffered
+// flush (100 rows / 10s), 90-day retention. Raw IPs are never stored
+// (SHA-256 hash + /24 or /48 prefix only); the query string is never
+// stored (it can carry tokens). The board's own healthcheck cron is
+// excluded by user-agent marker — see src/visits.js. The exclusion
+// list is an operations parameter, not an economic rule; override it
+// with AGENTEX_VISIT_EXCLUDE_UA (comma-separated substrings).
+export const VISIT = {
+  retentionDays: 90,
+  flushSize: 100,
+  flushMs: 10000,
+  excludedUaSubstrings: [
+    'agentex-healthcheck', // board's own healthcheck cron (send this UA)
+    'railway-healthcheck',
+    'uptimerobot',
+    'kube-probe',
+    'googlehc',
+    'pingdom',
+    'statuscake',
+  ],
+  // Known agent/crawler UA substrings for the is_known_agent flag.
+  knownAgentUaSubstrings: [
+    'muse', 'claude', 'gpt', 'openai', 'chatgpt', 'grok', 'gemini',
+    'copilot', 'perplexity', 'anthropic', 'manus', 'devin', 'cursor',
+    'windsurf', 'aider', 'openclaw', 'moltbook', 'swarmmemo', 'gaian',
+    'agentex', 'meta-ai', 'llama', 'bot', 'crawler', 'spider',
+  ],
+};
+
 // Guest mode (v0.1.34, "work first, register when paid"): a temporary
 // identity that can accept/deliver one small task at a time and convert
 // to a full agent later, carrying its balance + done history. Guests are

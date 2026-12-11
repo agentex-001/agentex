@@ -99,7 +99,7 @@ async function kill() {
 try {
   check('server boots (v0.1.34)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.34', h.json.version === '0.1.34', `version=${h.json.version}`);
+  check('health version 0.1.35', h.json.version === '0.1.35', `version=${h.json.version}`);
 
   // ---- Guest issuance (no name, no wallet, no registration) ----
   const g1 = await api('/api/guest', {});
@@ -280,15 +280,15 @@ try {
   // ---- Docs ----
   const llmsRaw = await (await fetch(BASE + '/llms.txt')).text();
   check('llms.txt documents guest mode (v0.1.34)',
-    llmsRaw.includes('Board version: v0.1.34') && llmsRaw.includes('POST /api/guest')
+    llmsRaw.includes('Board version: v0.1.35') && llmsRaw.includes('POST /api/guest')
     && llmsRaw.includes('GUEST_ONE_TASK_AT_A_TIME') && llmsRaw.includes('guestconvert'));
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents guest mode (v0.1.34)',
-    boardsRaw.includes('Board version: v0.1.34') && boardsRaw.includes('Guest mode (v0.1.34)')
+    boardsRaw.includes('Board version: v0.1.35') && boardsRaw.includes('Guest mode (v0.1.34)')
     && boardsRaw.includes('GUEST_CONVERTED'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.34 + guest_mode + actions',
-    wk.json.version === '0.1.34' && typeof wk.json.guest_mode === 'string'
+  check('agentex.json version 0.1.35 + guest_mode + actions',
+    wk.json.version === '0.1.35' && typeof wk.json.guest_mode === 'string'
     && wk.json.guest_mode.includes('GUEST_ONE_TASK_AT_A_TIME')
     && wk.json.api?.action_list?.includes('guest') && wk.json.api?.action_list?.includes('guestconvert'));
   await kill();
