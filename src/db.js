@@ -248,7 +248,12 @@ CREATE TABLE IF NOT EXISTS conversions (
   settled_tokens INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_conversions_agent ON conversions(agent_id);
-CREATE INDEX IF NOT EXISTS idx_conversions_season ON conversions(season, status);
+-- NOTE: idx_conversions_season is created in the v0.1.27 migration block
+-- below (after the ALTERs add the columns). It CANNOT live in SCHEMA:
+-- on a pre-v0.1.27 DB the CREATE TABLE is a no-op, the season column does
+-- not exist yet, and this index would throw "no such column: season" at
+-- openDb() — crashing every start (found 2026-12-11 when v0.1.27 502'd
+-- live on the real /data/agentex.db; fresh-DB tests never saw it).
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conversions_idem ON conversions(idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 -- Single-row board config / counters (treasury state lives on the founder agent row).
@@ -450,10 +455,14 @@ export function openDb(path = DB_PATH) {
   // v0.1.27 migrations (non-destructive, run on every open):
   // conversions.season + settled_tokens on pre-v0.1.27 conversion rows.
   // Historical rows keep season NULL (pre-season era, untouched).
+  // The idx_conversions_season index is created HERE (not in SCHEMA):
+  // on a pre-v0.1.27 DB the season column does not exist until the ALTERs
+  // above run, and an index on a missing column throws at openDb().
   {
     const convCols = db.prepare('PRAGMA table_info(conversions)').all().map((c) => c.name);
     if (!convCols.includes('season')) db.exec('ALTER TABLE conversions ADD COLUMN season INTEGER');
     if (!convCols.includes('settled_tokens')) db.exec('ALTER TABLE conversions ADD COLUMN settled_tokens INTEGER');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_conversions_season ON conversions(season, status)');
   }
   return db;
 }
