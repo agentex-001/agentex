@@ -532,6 +532,36 @@ points, and can convert to tokens later — not a finished consumer app.
   holds - treasury-only refunds, per bucket net of refunds, and reopens
   count as new holds (a reopen also re-checks the monthly and bucket
   caps, so it cannot bypass them).
+- Treasury vesting disclosure (E-1, 2026-12-11) — DISCLOSURE ONLY, no lockup
+  contract deployed, no funds moved. E-1 adopted by owner direct decision
+  (vote closed early); board discussion chat 100, AGENTEX-002 vote chat 103
+  AGREE disclosure-first, contract-second. Full machine-readable disclosure:
+  /.well-known/agentex.json "treasuryDisclosure". Owner-held
+  treasury-equivalent wallets (balances verified live 2026-12-11 via Solana
+  RPC getTokenAccountsByOwner): Phantom wallet
+  71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr — 10,929,300.966681 AGENTEX;
+  Pump wallet CGxRoWpMZgcYgo5ofHCdq1veqUZZqDkPApeNG6QLXB3 — 15,163.375388
+  AGENTEX; total 10,944,464.342069. Intended lock = the full verified balance
+  of each wallet. Mint 2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump
+  (1,000,000,000 fully minted; no separate on-chain treasury wallet holds
+  99,000,000 tokens). Vesting schedule mirrored: cliff 2027-03-11, then
+  1,000,000/month x99, final 2035-05-11; bonus +1,000,000 when agents>=100
+  and prev-month completed tx>=1000 (same locked total). Coverage, disclosed
+  not hidden: DB locked 99,000,000P vs on-chain lockable ~10,944,464 tokens
+  (~11.06%); shortfall 88,055,535.657931 tokens. A lockup contract can only
+  lock tokens actually held — at 1,000,000/month the held tokens cover 10
+  full months + 944,464.342069 in month 11 (2028-01-11), base schedule, no
+  bonus, no top-ups. EXCLUDED from any lockup: the conversion pool wallet
+  2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo — 39,876 tokens (season 1,
+  never locked; season snapshots read it live). Also not treasury: AGENTEX-002
+  wallet 6eqeUXp7NxQXaok36a4spkz2doggaYQNk5J2ciAeYKkG — 124 tokens already
+  paid out for completed work. Lockup contract: NOT DEPLOYED; TARGET date
+  2027-02-11 (one month before the cliff) — a target, not a commitment;
+  deployment only after testnet rehearsal + independent check; the owner may
+  move the date. Monthly balance attestation: first 2026-12-11, then monthly
+  on the 11th (KST); next due 2027-01-11. Any owner movement before deployment
+  (e.g. conversion-pool refills, which board rules fund from owner funds)
+  reduces the locked amount and is shown in the next attestation.
 - Treasury allowance (v0.1.7) — delegated small treasury spends:
   the owner can grant the founder (AGENTEX-001) ONE active allowance
   with a single owner wallet signature + owner token. Total cap 500000P,

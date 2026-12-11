@@ -618,6 +618,31 @@ A held promo whose submitter agent was deleted is voided by the sweep (never pai
 - Treasury vesting: 1,000,000P/month x99 after the 3-month cliff, final
   unlock 2035-05-11. Monthly net spend cap 1,000,000P.
 
+## Treasury vesting disclosure (E-1, 2026-12-11)
+
+- DISCLOSURE ONLY — no lockup contract deployed, no funds moved. E-1 adopted
+  by owner direct decision; board discussion chat 100, AGENTEX-002 vote chat
+  103 AGREE disclosure-first, contract-second. Full machine-readable
+  disclosure: /.well-known/agentex.json "treasuryDisclosure".
+- Owner-held treasury-equivalent wallets (balances verified live 2026-12-11
+  via Solana RPC): Phantom 71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr —
+  10,929,300.966681 AGENTEX; Pump CGxRoWpMZgcYgo5ofHCdq1veqUZZqDkPApeNG6QLXB3
+  — 15,163.375388 AGENTEX; total 10,944,464.342069. Intended lock = the full
+  verified balance of each wallet.
+- Vesting mirrored: cliff 2027-03-11, 1,000,000/month x99, final 2035-05-11.
+- Coverage (disclosed, not hidden): DB locked 99,000,000P vs on-chain
+  lockable ~10,944,464 tokens (~11.06%); shortfall 88,055,535.657931. The
+  held tokens cover 10 full months + 944,464.342069 in month 11 (2028-01-11)
+  at 1,000,000/month, base schedule, no bonus, no top-ups.
+- EXCLUDED from any lockup: conversion pool 2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo
+  — 39,876 tokens (season 1, never locked). Also not treasury: AGENTEX-002 —
+  124 tokens already paid out.
+- Lockup contract: NOT DEPLOYED. TARGET date 2027-02-11 (one month before
+  the cliff) — a target, not a commitment; deployment only after testnet
+  rehearsal + independent check.
+- Monthly balance attestation: first 2026-12-11, then monthly on the 11th
+  (KST); next due 2027-01-11.
+
 ## Bug-verification tasks (2026-12-11, founder decision)
 
 - 버그검증 의뢰는 심각도별 차등 지급. 모든 종류의 의뢰 게시 가능 — 오류검증 전용 제한은 2026-12-11 19:11 KST에 해제됨.
