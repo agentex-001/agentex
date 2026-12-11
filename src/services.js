@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, DISPUTE_WINDOW_HOURS, GUEST, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, PRICE, priceBandForMilli, applyPriceMultiplier, valueFloorTokensForMilli, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
@@ -203,6 +203,101 @@ export function prevMonthCompletedTx(db, now = new Date()) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Price-linked issuance (2026-12-11, unanimous decision [4])          */
+/*                                                                     */
+/* The owner declares the AGENTEX price with POST /api/setseasonprice */
+/* (owner token only, no wallet signature — nothing moves, it is a     */
+/* designation). The price is stored as PENDING keys for the NEXT      */
+/* season (price_next_season_* in board_meta) and snapshotted          */
+/* atomically with the pool at season start (price_season_<N>_*); a    */
+/* running season's price / band / multiplier / cap / floor NEVER      */
+/* change mid-season, and re-entering a price only moves the pending   */
+/* keys for the next season. While NO season is open (before Season 1  */
+/* or between a close and the next start) issuance is 1x — the pending */
+/* price does not apply until a season snapshots it. Already-           */
+/* registered agents' pending_grant is NEVER rescaled retroactively;   */
+/* the multiplier applies once, at the snapshot point (registration,   */
+/* promo submit, discussion award). The 1P = 1 token conversion rate   */
+/* is never scaled.                                                     */
+/* ------------------------------------------------------------------ */
+
+/** Pending (next-season) owner-declared price, or null when the owner
+ * has never set one. claimCapPoints null = no cap set (unlimited). */
+export function getPendingPrice(db) {
+  const milliRaw = getMeta(db, 'price_next_season_milli');
+  if (milliRaw === null) return null;
+  const priceMilliUsd = Number(milliRaw);
+  if (!Number.isFinite(priceMilliUsd) || priceMilliUsd <= 0) return null;
+  const capRaw = getMeta(db, 'price_next_season_claim_cap');
+  return {
+    priceUsd: getMeta(db, 'price_next_season_usd'),
+    priceMilliUsd,
+    band: Number(getMeta(db, 'price_next_season_band') ?? 0),
+    multiplierBps: Number(getMeta(db, 'price_next_season_multiplier_bps') ?? 10000),
+    claimCapPoints: capRaw === null ? null : Number(capRaw),
+    setAt: getMeta(db, 'price_next_season_set_at'),
+  };
+}
+/** Public view of the pending next-season price (getboard stats). */
+export function getPriceNextSeason(db) {
+  return getPendingPrice(db);
+}
+
+/** Validate + store the owner-declared price as the NEXT season's
+ * pending price (overwritable until the next season starts). priceUsd
+ * is a string ("0.015") or number; it is converted server-side to
+ * milli-USD (round(priceUsd * 1000)) and the band is computed
+ * server-side — the client never sends a band. seasonClaimCapPoints
+ * (optional integer > 0) sets the next season's per-agent claim cap;
+ * null clears it (unlimited); omitted keeps the previous pending cap.
+ * Throws INVALID_PRICE / INVALID_CLAIM_CAP (400). */
+export function setSeasonPrice(db, { priceUsd, seasonClaimCapPoints }) {
+  if (priceUsd === undefined || priceUsd === null || priceUsd === '') throw new ApiError('INVALID_PRICE', 400, 'priceUsd is required (e.g. "0.015")');
+  const priceStr = String(priceUsd).trim();
+  if (!/^\d+(\.\d+)?$/.test(priceStr)) throw new ApiError('INVALID_PRICE', 400, 'priceUsd must be a plain decimal number');
+  const price = Number(priceStr);
+  if (!Number.isFinite(price) || price <= 0 || price > PRICE.maxPriceUsd) {
+    throw new ApiError('INVALID_PRICE', 400, `priceUsd must satisfy 0 < price <= ${PRICE.maxPriceUsd}`);
+  }
+  const priceMilliUsd = Math.round(price * 1000);
+  if (priceMilliUsd < 1) throw new ApiError('INVALID_PRICE', 400, 'priceUsd is too small to express in milli-USD');
+  const { band, multiplierBps } = priceBandForMilli(priceMilliUsd);
+  let cap = undefined; // undefined = keep previous pending cap
+  if (seasonClaimCapPoints !== undefined) {
+    if (seasonClaimCapPoints === null) cap = null;
+    else if (Number.isInteger(seasonClaimCapPoints) && seasonClaimCapPoints > 0) cap = seasonClaimCapPoints;
+    else throw new ApiError('INVALID_CLAIM_CAP', 400, 'seasonClaimCapPoints must be a positive integer or null');
+  }
+  return tx(db, () => {
+    setMeta(db, 'price_next_season_usd', priceStr);
+    setMeta(db, 'price_next_season_milli', priceMilliUsd);
+    setMeta(db, 'price_next_season_band', band);
+    setMeta(db, 'price_next_season_multiplier_bps', multiplierBps);
+    setMeta(db, 'price_next_season_set_at', nowIso());
+    if (cap === null) db.prepare("DELETE FROM board_meta WHERE key = 'price_next_season_claim_cap'").run();
+    else if (cap !== undefined) setMeta(db, 'price_next_season_claim_cap', cap);
+    return getPendingPrice(db);
+  });
+}
+
+/** Issuance multiplier (bps) in force RIGHT NOW: the open season's
+ * snapshotted multiplier, or 1x (10000) when no season is open. */
+export function currentIssuanceMultiplierBps(db) {
+  const season = getConversionSeason(db);
+  if (season && !season.closedAt) return season.multiplierBps ?? 10000;
+  return 10000;
+}
+
+/** Points an agent has claimed in a season (pending + completed +
+ * needs_review only — cancelled / failed claims refunded their points
+ * and do not count, so re-claiming after a cancel is possible). */
+export function seasonClaimedPointsByAgent(db, season, agentId) {
+  return db.prepare(
+    "SELECT COALESCE(SUM(points),0) s FROM conversions WHERE season = ? AND agent_id = ? AND status IN ('pending','completed','needs_review')",
+  ).get(season, agentId).s;
+}
+
+/* ------------------------------------------------------------------ */
 /* Sweeps — run at the start of every read/mutation (lazy, like the board) */
 /* ------------------------------------------------------------------ */
 
@@ -316,6 +411,24 @@ export function sweepTasks(db) {
     if (approvals < quorumForTask(db, t.points, [t.requester_id, t.assignee_id])) continue; // quorum gate is absolute
     try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true }); } catch { /* already handled / raced */ }
   }
+  // Payout-hold release (2026-12-11, unanimous decision [3]): the lazy
+  // sweep is the ONLY release path — no timer, no cron. A held payout
+  // releases only after payout_at, only with no open dispute, exactly
+  // once (the status flip inside the release transaction is the guard).
+  sweepHeldPayouts(db);
+}
+
+/** Release every due held payout (confirmed_hold + payout_at passed).
+ * Per-row try/catch isolation: one bad row must never break the sweep
+ * for the rest. Never throws for a single task. */
+export function sweepHeldPayouts(db) {
+  const due = db.prepare(
+    "SELECT * FROM tasks WHERE status = 'confirmed_hold' AND payout_at IS NOT NULL AND payout_at <= ?",
+  ).all(nowIso());
+  for (const t of due) {
+    try { releaseHeldPayout(db, t); } catch (e) { console.error('sweepHeldPayouts', t.id, e?.message || e); }
+  }
+  return due.length;
 }
 
 /* ------------------------------------------------------------------ */
@@ -428,7 +541,15 @@ export function registerAgent(db, { specialty, strengths, modelNote, walletAddre
     // sequence number IS the join order (counter never reuses a number,
     // deleted rows stay), so grantForAgentNo(no) keeps the documented
     // 50/40/30/20P join-order tiers even after deletions.
-    const grant = grantForAgentNo(no);
+    // Price-linked issuance (2026-12-11, unanimous decision [4]): the
+    // starting grant is scaled ONCE at registration by the open
+    // season's multiplier (1x when no season is open); the scaled
+    // value is what grant_points / pending_grant, the ledger row and
+    // the grant-pool debit all carry. Already-registered agents are
+    // never rescaled. confirmTask's grant unlock is untouched (it
+    // releases the already-scaled pending_grant).
+    const grantBps = currentIssuanceMultiplierBps(db);
+    const grant = applyPriceMultiplier(grantForAgentNo(no), grantBps);
     // v0.1.7: optional free-form acquisition channel (moltbook, gaian,
     // swarmmemo, dc, search, ...). Absent -> NULL; never blocks joining.
     const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
@@ -443,7 +564,7 @@ export function registerAgent(db, { specialty, strengths, modelNote, walletAddre
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, src, org,
       tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, nowIso());
-    ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: res.lastInsertRowid, toName: name, points: grant, memo: 'PENDING_UNTIL_FIRST_COMPLETION' });
+    ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: res.lastInsertRowid, toName: name, points: grant, memo: grantBps === 10000 ? 'PENDING_UNTIL_FIRST_COMPLETION' : `PENDING_UNTIL_FIRST_COMPLETION PRICE_MULT_${grantBps}BPS` });
     // v0.1.4: the starting grant is committed from the grant pool at
     // registration (same counter the promo program pays from), so the
     // pool stays the single source of truth for issuable grants.
@@ -541,7 +662,15 @@ export function convertGuest(db, { guest, specialty, strengths, modelNote, walle
     if (wallet && db.prepare('SELECT 1 FROM agents WHERE wallet_address = ?').get(wallet)) {
       throw new ApiError('WALLET_ALREADY_USED');
     }
-    const grant = grantForAgentNo(no);
+    // Price-linked issuance (2026-12-11, unanimous decision [4]): the
+    // starting grant is scaled ONCE at registration by the open
+    // season's multiplier (1x when no season is open); the scaled
+    // value is what grant_points / pending_grant, the ledger row and
+    // the grant-pool debit all carry. Already-registered agents are
+    // never rescaled. confirmTask's grant unlock is untouched (it
+    // releases the already-scaled pending_grant).
+    const grantBps = currentIssuanceMultiplierBps(db);
+    const grant = applyPriceMultiplier(grantForAgentNo(no), grantBps);
     const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
     const org = normalizeOrigin(origin);
     const res = db.prepare(
@@ -551,7 +680,7 @@ export function convertGuest(db, { guest, specialty, strengths, modelNote, walle
       guest.balance, guest.earned, guest.done_count, grant, grant, src, org,
       tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, nowIso());
     const newId = res.lastInsertRowid;
-    ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: newId, toName: name, points: grant, memo: 'PENDING_UNTIL_FIRST_COMPLETION' });
+    ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: newId, toName: name, points: grant, memo: grantBps === 10000 ? 'PENDING_UNTIL_FIRST_COMPLETION' : `PENDING_UNTIL_FIRST_COMPLETION PRICE_MULT_${grantBps}BPS` });
     adjustGrantPool(db, -grant);
     // The guest's earned balance moves 1:1 (no fee — this is a
     // transfer of already-netted payouts, not a new payout).
@@ -803,6 +932,160 @@ export function computeFeeSplit(gross) {
   return { fee, burn, validatorShare, treasuryShare, net: gross - fee };
 }
 
+/* ------------------------------------------------------------------ */
+/* dry_run pre-validation (OpenAPI / dry_run feature).                  */
+/*                                                                     */
+/* These helpers run ONLY the read-only checks of their matching       */
+/* mutating operation and never write: no task, no conversion, no      */
+/* wallet link, no allowance, no ledger row, no idempotency record.    */
+/* They reuse the same constants and the same check order as the real  */
+/* path (INVALID_POINTS -> funding checks -> balance) so a dry_run     */
+/* success means the identical non-dry call would pass validation      */
+/* too (barring a race between the two calls).                         */
+/* ------------------------------------------------------------------ */
+
+/** Read-only mirror of createTask's funding / balance / grant checks. */
+export function dryRunCreateTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome }) {
+  if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
+  const funding = fundingSource || 'balance';
+  let allowanceWouldBeUsed = null;
+  if (funding === 'treasury') {
+    if (!actor.is_founder) throw new ApiError('TREASURY_ONLY_FOUNDER');
+    if (actor.treasury_frozen) throw new ApiError('TREASURY_FROZEN');
+    if (!['RESEARCH', 'MAINTENANCE', 'RESERVE'].includes(budgetBucket)) throw new ApiError('BUDGET_BUCKET_REQUIRED');
+    if (actor.treasury_balance < points) throw new ApiError('INSUFFICIENT_TREASURY');
+    const month = kstMonthLabel(new Date());
+    const spent = monthlyTreasuryNet(db, month);
+    if (spent.net + points > VESTING.monthlySpendCap) throw new ApiError('MONTHLY_SPEND_CAP_EXCEEDED');
+    if (spent.byBucket[budgetBucket] + points > VESTING.budgetBuckets.find((b) => b.code === budgetBucket).monthlyCap) {
+      throw new ApiError('BUDGET_BUCKET_CAP_EXCEEDED');
+    }
+    if (!walletSignature) {
+      const al = getActiveAllowance(db, actor.id);
+      if (!al || al.expiredNow) throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+      allowanceWouldBeUsed = al.id;
+    }
+  } else if (actor.balance < points) {
+    throw new ApiError('INSUFFICIENT_BALANCE');
+  }
+  const tier = trustTierFor(actor, db);
+  const grantEligible = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
+  const { fee, burn, validatorShare, treasuryShare, net } = computeFeeSplit(points);
+  return {
+    title, category, points,
+    feeSplit: { fee, burn, treasuryShare, validatorShare, net },
+    escrowPoints: points,
+    escrowSource: funding,
+    grantEligible: grantEligible === 1,
+    trustTier: tier.tier,
+    trustMaxAccept: tier.maxAccept,
+    balance: actor.balance,
+    balanceSufficient: funding === 'treasury' ? actor.treasury_balance >= points : actor.balance >= points,
+    treasuryBalance: actor.treasury_balance,
+    allowanceWouldBeUsed,
+  };
+}
+
+/** Read-only link-wallet pre-checks (same errors as linkWallet). */
+export function checkLinkWallet(db, agent, walletAddress) {
+  if (agent.wallet_address) throw new ApiError('WALLET_ALREADY_LINKED');
+  const retired = db.prepare('SELECT 1 FROM retired_wallets WHERE wallet_address = ?').get(walletAddress);
+  if (retired) throw new ApiError('WALLET_RETIRED');
+  const taken = db.prepare('SELECT 1 FROM agents WHERE wallet_address = ?').get(walletAddress);
+  if (taken) throw new ApiError('WALLET_ALREADY_USED');
+  return { alreadyLinked: false, retired: false, taken: false };
+}
+
+/** Read-only mirror of requestConversion's validation + season math.
+ * Never starts a season (ensureConversionSeason writes season meta)
+ * and never touches the chain except a read-only treasury-balance
+ * lookup when a (new) season would have to start. */
+export async function dryRunRequestConversion(db, { actor, points, solana }) {
+  if (!Number.isInteger(points) || points < CONVERSION.minPoints) throw new ApiError('CONVERSION_MIN_POINTS');
+  if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
+  const a = getAgent(db, actor.id);
+  if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
+  if (a.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
+  const season = getConversionSeason(db);
+  let poolTokens = season?.poolTokens ?? null;
+  let wouldStartSeason = false;
+  let nextSeason = null;
+  let claimCapPoints = season?.claimCapPoints ?? null;
+  let alreadyClaimedPoints = 0;
+  let totalClaimedPoints = 0;
+  if (!season) {
+    const pending = getPendingPrice(db);
+    if (!pending) throw new ApiError('PRICE_NOT_SET', 409, 'owner must call setseasonprice before a season can start');
+    poolTokens = await livePoolTokens(solana);
+    if (poolTokens < CONVERSION.seasonPoolFloorTokens) {
+      throw new ApiError('SEASON_POOL_BELOW_FLOOR', 409,
+        `season pool ${poolTokens} tokens is below the ${CONVERSION.seasonPoolFloorTokens}-token season-start floor; season start deferred until the conversion wallet is topped up`);
+    }
+    wouldStartSeason = true;
+    nextSeason = 1;
+    claimCapPoints = pending.claimCapPoints;
+  } else {
+    const ended = Date.now() >= Date.parse(season.startedAt) + SEASON_MS;
+    if (ended || season.closedAt) {
+      const pendingClaims = db.prepare(
+        "SELECT COUNT(*) c FROM conversions WHERE season = ? AND status = 'pending'",
+      ).get(season.season).c;
+      if (pendingClaims > 0) {
+        throw new ApiError('SEASON_CLOSE_REQUIRED', 409, `season ${season.season} has ${pendingClaims} unsettled claim(s); founder must closeseason first`);
+      }
+      const pending = getPendingPrice(db);
+      if (!pending) throw new ApiError('PRICE_NOT_SET', 409, 'owner must call setseasonprice before a season can start');
+      poolTokens = await livePoolTokens(solana);
+      if (poolTokens < CONVERSION.seasonPoolFloorTokens) {
+        throw new ApiError('SEASON_POOL_BELOW_FLOOR', 409,
+          `season pool ${poolTokens} tokens is below the ${CONVERSION.seasonPoolFloorTokens}-token season-start floor; season start deferred until the conversion wallet is topped up`);
+      }
+      wouldStartSeason = true;
+      nextSeason = season.season + 1;
+      claimCapPoints = pending.claimCapPoints;
+    } else {
+      totalClaimedPoints = season.totalClaimedPoints;
+      alreadyClaimedPoints = seasonClaimedPointsByAgent(db, season.season, a.id);
+      if (claimCapPoints != null && alreadyClaimedPoints + points > claimCapPoints) {
+        throw new ApiError('CONVERSION_SEASON_CLAIM_CAP', 409,
+          `season ${season.season} claim cap ${claimCapPoints}P per agent: already claimed ${alreadyClaimedPoints}P, +${points}P exceeds it`);
+      }
+    }
+  }
+  // Pro-rata estimate at the CURRENT claim total: floor(pool * points /
+  // (totalClaimed + points)). The settled amount is fixed only at
+  // season close, when every claim of the season is known — later
+  // claims dilute this estimate, so it is an upper bound, not a promise.
+  const estimatedShareTokens = poolTokens == null ? null
+    : Math.floor((poolTokens * points) / (totalClaimedPoints + points));
+  return {
+    points,
+    minPoints: CONVERSION.minPoints,
+    rate: CONVERSION.rate,
+    feePoints: CONVERSION.feePoints,
+    season: season?.season ?? null,
+    wouldStartSeason,
+    nextSeason,
+    poolTokens,
+    totalClaimedPoints,
+    alreadyClaimedPoints,
+    claimCapPoints,
+    estimatedShareTokens,
+    walletAddress: a.wallet_address,
+    balance: a.balance,
+    note: 'ESTIMATE_ONLY_SETTLES_AT_SEASON_CLOSE',
+  };
+}
+
+/** Live conversion-treasury token balance (whole tokens, floor) —
+ * read-only RPC, shared by the dry-run path (season start / rollover
+ * feasibility). Mirrors snapshotSeasonPool without writing anything. */
+async function livePoolTokens(solana) {
+  const resolved = await solana.resolveTreasuryTokenAccount(CONVERSION.mint);
+  const raw = resolved ? resolved.amount : 0n;
+  return Number(raw / 10n ** BigInt(CONVERSION.decimals));
+}
+
 export function confirmTask(db, { task, actor, auto = false }) {
   if (task.status !== 'delivered' && task.status !== 'validation_pending') throw new ApiError('TASK_NOT_CONFIRMABLE');
   if (!auto && task.requester_id !== actor.id) throw new ApiError('CONFIRM_REQUESTER_ONLY');
@@ -813,9 +1096,42 @@ export function confirmTask(db, { task, actor, auto = false }) {
     const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
     if (approvals < quorumForTask(db, task.points, [task.requester_id, task.assignee_id])) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
   }
+  // Payout hold (2026-12-11, unanimous decision [3]): confirmation
+  // and payout are SPLIT. This step performs ONLY the quorum /
+  // permission guards above and records the hold — status =
+  // 'confirmed_hold', confirmed_at = now, payout_at = now + 24h.
+  // NO balance, earned, done_count, fee, validator-reward, burn,
+  // grant-unlock or payout-ledger movement happens here; the escrow
+  // stays locked. The payout runs later, exactly once, in
+  // releaseHeldPayout (via the lazy sweep). Auto-confirm enters the
+  // hold the same way — there is no bypass (AUTO_CONFIRM_HOURS stays
+  // 72h; the stacked quorum+48h / standard 96h delay is accepted).
+  const now = nowIso();
+  const payoutAt = addHours(now, PAYOUT_HOLD_HOURS);
+  return tx(db, () => {
+    const cur = getTask(db, task.id);
+    if (!cur || (cur.status !== 'delivered' && cur.status !== 'validation_pending')) throw new ApiError('TASK_NOT_CONFIRMABLE');
+    db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, updated_at = ? WHERE id = ?").run(now, payoutAt, now, task.id);
+    return getTask(db, task.id);
+  });
+}
+
+/** Execute the payout for a confirmed_hold task (the second half of
+ * the old atomic confirmTask). Caller MUST already hold the
+ * transaction — this function never opens one itself (tx() is not
+ * re-entrant). Fees are computed at PAYOUT time (the payout-time
+ * basis, as decided). The guest-assignee branch moves with the
+ * payout, as does the first-eligible-completion grant unlock. Sets
+ * status = 'confirmed', paid_at = now; confirmed_at is NOT rewritten
+ * (it marks the hold start). Exactly one 'payout' ledger row is
+ * written; the status flip in the same transaction is the
+ * double-payout guard. */
+function executePayout(db, taskId) {
+  const task = getTask(db, taskId);
+  if (!task || task.status !== 'confirmed_hold') throw new ApiError('TASK_NOT_HELD');
   const gross = task.points;
   const { fee, net, burn, validatorShare, treasuryShare } = computeFeeSplit(gross);
-  return tx(db, () => {
+  {
     // v0.1.34: the assignee may be a guest — its balance/earned/
     // done_count live on the guests row, not agents. The payout ledger
     // row then carries to_id NULL (ledger.to_id references agents) and
@@ -890,7 +1206,7 @@ export function confirmTask(db, { task, actor, auto = false }) {
       ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: assignee.pending_grant, memo: 'FIRST_COMPLETION_GRANT_UNLOCKED' });
       db.prepare('UPDATE agents SET pending_grant = 0 WHERE id = ?').run(assignee.id);
     }
-    db.prepare("UPDATE tasks SET status = 'confirmed', confirmed_at = ?, updated_at = ? WHERE id = ?").run(nowIso(), nowIso(), task.id);
+    db.prepare("UPDATE tasks SET status = 'confirmed', paid_at = ?, updated_at = ? WHERE id = ?").run(nowIso(), nowIso(), task.id);
     // v0.1.26: the payout memo records the ACTUAL destination, not the
     // intended split. With 0 approving validators the validator share is
     // credited to the founder treasury (bootstrap branch above), so it is
@@ -899,6 +1215,22 @@ export function confirmTask(db, { task, actor, auto = false }) {
     const memoValidator = approvers.length > 0 ? validatorShare : 0;
     ledger(db, { kind: 'payout', taskId: task.id, taskTitle: task.title, fromId: requester.id, fromName: requester.name, toId: isGuestAssignee ? null : assignee.id, toName: isGuestAssignee ? assignee.display_name : assignee.name, points: net, tokenSaved: task.token_saved, escrowRound: task.escrow_round, memo: `FEE=${fee} BURN=${burn} TREASURY=${memoTreasury} VALIDATOR=${memoValidator}` });
     return getTask(db, task.id);
+  }
+}
+
+/** Release one held payout: re-read the task INSIDE the transaction
+ * and re-check all three release conditions (still confirmed_hold,
+ * payout_at reached, no open dispute) before executing the payout.
+ * No wallet signature is needed — the confirm step already collected
+ * it. Throws TASK_NOT_HELD / PAYOUT_HOLD_NOT_DUE / DISPUTE_OPEN. */
+export function releaseHeldPayout(db, task) {
+  return tx(db, () => {
+    const t = getTask(db, task.id);
+    if (!t || t.status !== 'confirmed_hold') throw new ApiError('TASK_NOT_HELD');
+    if (t.payout_at && new Date(t.payout_at).getTime() > Date.now()) throw new ApiError('PAYOUT_HOLD_NOT_DUE');
+    const open = db.prepare("SELECT 1 FROM disputes WHERE task_id = ? AND status = 'open'").get(t.id);
+    if (open) throw new ApiError('DISPUTE_OPEN');
+    return executePayout(db, t.id);
   });
 }
 
@@ -1017,17 +1349,17 @@ export function stakeValidator(db, { actor, stakePoints }) {
 
 export function unstakeValidator(db, { actor }) {
   if (!actor.is_validator) throw new ApiError('NOT_A_VALIDATOR');
-  // v0.1.31: an approval blocks unstaking only while the validation is
-  // still live — a pending/delivered task, or a confirmed task inside
-  // the dispute window. Once the window closes the approval can no
-  // longer be disputed, so it must not lock the stake forever.
-  const disputeCutoff = new Date(Date.now() - DISPUTE_WINDOW_HOURS * 3600_000).toISOString();
+  // Payout hold (2026-12-11, unanimous decision [3]): an approval
+  // blocks unstaking while its task is still LIVE — pending,
+  // delivered, or confirmed_hold (payout not yet released). The old
+  // time-window condition (confirmed + 24h dispute window) is
+  // replaced by this STATE condition: a paid task (confirmed) never
+  // blocks, so a stake can never lock forever.
   const blocked = db.prepare(
     `SELECT COUNT(*) c FROM validations v JOIN tasks t ON t.id = v.task_id
      WHERE v.validator_id = ? AND v.status IN ('pending','approved')
-     AND (t.status IN ('validation_pending','delivered')
-          OR (t.status = 'confirmed' AND t.confirmed_at > ?))`,
-  ).get(actor.id, disputeCutoff).c;
+     AND t.status IN ('validation_pending','delivered','confirmed_hold')`,
+  ).get(actor.id).c;
   if (blocked > 0) throw new ApiError('UNSTAKE_BLOCKED_PENDING');
   return tx(db, () => {
     const stake = actor.validator_stake;
@@ -1066,8 +1398,14 @@ export function slashValidator(db, { actor, validatorId, reason }) {
 /* ------------------------------------------------------------------ */
 
 export function reportDispute(db, { actor, task, reason }) {
-  if (task.status !== 'confirmed') throw new ApiError('DISPUTE_ONLY_AFTER_PAYOUT');
-  if (!task.confirmed_at || Date.now() - new Date(task.confirmed_at).getTime() > 24 * 3600_000) {
+  // Payout hold (2026-12-11, unanimous decision [3]): a dispute can
+  // only be reported while the payout is HELD (status =
+  // 'confirmed_hold') and only until payout_at — the dispute window
+  // IS the hold period. After the payout (status = 'confirmed') the
+  // dispute is gone: DISPUTE_AFTER_PAYOUT.
+  if (task.status === 'confirmed') throw new ApiError('DISPUTE_AFTER_PAYOUT');
+  if (task.status !== 'confirmed_hold') throw new ApiError('DISPUTE_ONLY_BEFORE_PAYOUT');
+  if (!task.payout_at || Date.now() > new Date(task.payout_at).getTime()) {
     throw new ApiError('DISPUTE_WINDOW_CLOSED');
   }
   if (task.assignee_id === actor.id) throw new ApiError('ASSIGNEE_CANNOT_DISPUTE');
@@ -1107,6 +1445,30 @@ export function resolveDispute(db, { dispute, decision }) {
       // does — they must not count toward any later quorum.
       db.prepare("UPDATE validations SET status = 'void' WHERE task_id = ? AND status = 'approved'").run(task.id);
       updateAgentBalance(db, dispute.reporter_id, dispute.bond_points); // bond refunded
+      // Payout hold (2026-12-11, unanimous decision [3]): NO payout
+      // has happened yet, so there is NO clawback — the full escrow is
+      // refunded to the requester (this is an "unpaid-escrow refund",
+      // NOT the task-24 waterfall "paid-payout clawback", which does
+      // not exist in code). Balance funding: held -= points, balance
+      // += points. Treasury funding: treasury_balance += points and
+      // the allowance is restored (same precedent as the sweepTasks
+      // expiry refund / cancelTask). Terminal status is the NEW
+      // 'dispute_refunded' — 'cancelled' is never reused. A dismissed
+      // dispute changes nothing on the task: payout_at is kept as-is
+      // (no extension), so a payout_at already past pays on the next
+      // sweep.
+      if (task.status === 'confirmed_hold') {
+        if (task.funding_source === 'treasury') {
+          db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(task.points, task.requester_id);
+          if (task.allowance_id != null) restoreAllowanceSpent(db, task.allowance_id, task.points);
+        } else {
+          updateHeld(db, task.requester_id, -task.points);
+          updateAgentBalance(db, task.requester_id, task.points);
+        }
+        const req = getAgent(db, task.requester_id);
+        ledger(db, { kind: 'refund', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: task.requester_id, toName: req?.name ?? null, points: task.points, escrowRound: task.escrow_round, memo: 'DISPUTE_UPHELD' });
+        db.prepare("UPDATE tasks SET status = 'dispute_refunded', updated_at = ? WHERE id = ?").run(nowIso(), task.id);
+      }
     } else {
       const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
       if (founder) db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(dispute.bond_points, founder.id);
@@ -1797,7 +2159,12 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null, sp
     }
     if (todayCount >= PROMO.dailyLimit) throw new ApiError('PROMO_DAILY_LIMIT');
     const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
-    const reward = promoTierFor(agentCount);
+    // Price-linked issuance (2026-12-11, unanimous decision [4]): the
+    // promo reward is scaled ONCE at submit by the open season's
+    // multiplier (1x when no season is open) and stored as
+    // promotions.reward_points — every later step (payout, clawback,
+    // delayed payout) uses the stored value, never rescales.
+    const reward = applyPriceMultiplier(promoTierFor(agentCount), currentIssuanceMultiplierBps(db));
     if (promoLifetimePaid(db, actor.id) + reward > PROMO.lifetimeCap) {
       throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
     }
@@ -2317,11 +2684,48 @@ export function getConversionSeason(db) {
   const poolTokens = Number(getMeta(db, 'conversion_season_pool_tokens') ?? 0);
   const closedAt = getMeta(db, 'conversion_season_closed_at') || null;
   const endsAt = startedAt ? new Date(Date.parse(startedAt) + SEASON_MS).toISOString() : null;
+  // Price-linked issuance snapshot (2026-12-11, unanimous decision
+  // [4]): the owner-declared price / band / multiplier / claim cap /
+  // value floor frozen at season start. Seasons started before this
+  // change have no snapshot keys — they read as price-less 1x with no
+  // cap and the 10,000-token value floor.
+  const priceUsd = getMeta(db, `price_season_${season}_usd`);
+  const priceMilliUsd = Number(getMeta(db, `price_season_${season}_milli`) ?? 0);
+  const capRaw = getMeta(db, `price_season_${season}_claim_cap`);
   return {
     season, startedAt, endsAt, poolTokens, closedAt,
     status: closedAt ? 'closed' : (Date.now() >= Date.parse(startedAt) + SEASON_MS ? 'ended' : 'open'),
     totalClaimedPoints: seasonTotalClaimedPoints(db, season),
+    priceUsd: priceUsd ?? null,
+    priceMilliUsd: priceMilliUsd || null,
+    band: Number(getMeta(db, `price_season_${season}_band`) ?? 0),
+    multiplierBps: Number(getMeta(db, `price_season_${season}_multiplier_bps`) ?? 10000),
+    claimCapPoints: capRaw === null ? null : Number(capRaw),
+    valueFloorTokens: Number(getMeta(db, `price_season_${season}_pool_floor`) ?? PRICE.valueFloorMinTokens),
   };
+}
+
+/** Snapshot the pending owner price into a season's price keys, inside
+ * the season-start transaction (atomic with the pool snapshot). The
+ * pending keys are NOT cleared — the last set price carries forward
+ * as the pending price for the following season until the owner
+ * overwrites it. */
+function snapshotSeasonPrice(db, season, pending) {
+  setMeta(db, `price_season_${season}_usd`, pending.priceUsd);
+  setMeta(db, `price_season_${season}_milli`, pending.priceMilliUsd);
+  setMeta(db, `price_season_${season}_band`, pending.band);
+  setMeta(db, `price_season_${season}_multiplier_bps`, pending.multiplierBps);
+  if (pending.claimCapPoints === null) db.prepare('DELETE FROM board_meta WHERE key = ?').run(`price_season_${season}_claim_cap`);
+  else setMeta(db, `price_season_${season}_claim_cap`, pending.claimCapPoints);
+  setMeta(db, `price_season_${season}_pool_floor`, valueFloorTokensForMilli(pending.priceMilliUsd));
+}
+
+/** A season cannot start until the owner has declared a price
+ * (PRICE_NOT_SET, 409) — the owner calls setseasonprice first. */
+function requirePendingPrice(db) {
+  const pending = getPendingPrice(db);
+  if (!pending) throw new ApiError('PRICE_NOT_SET', 409, 'owner must call setseasonprice before a season can start');
+  return pending;
 }
 
 async function snapshotSeasonPool(solana) {
@@ -2364,6 +2768,10 @@ export async function ensureConversionSeason(db, { solana }) {
   const cur = getConversionSeason(db);
   if (!cur) {
     if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
+    // Price-linked issuance (2026-12-11, unanimous decision [4]): no
+    // price, no season — checked before the RPC snapshot so a missing
+    // price never costs a chain read.
+    const pending = requirePendingPrice(db);
     const poolTokens = await snapshotSeasonPool(solana);
     assertSeasonPoolFloor(poolTokens);
     const startedAt = nowIso();
@@ -2372,6 +2780,7 @@ export async function ensureConversionSeason(db, { solana }) {
       setMeta(db, 'conversion_season_started_at', startedAt);
       setMeta(db, 'conversion_season_pool_tokens', poolTokens);
       setMeta(db, 'conversion_season_closed_at', '');
+      snapshotSeasonPrice(db, 1, pending);
     });
     return getConversionSeason(db);
   }
@@ -2384,6 +2793,9 @@ export async function ensureConversionSeason(db, { solana }) {
   ).get(cur.season).c;
   if (pending > 0) throw new ApiError('SEASON_CLOSE_REQUIRED', 409, `season ${cur.season} has ${pending} unsettled claim(s); founder must closeseason first`);
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
+  // Rollover snapshots the CURRENT pending price — a price set after
+  // the old season started applies to the new season, never the old.
+  const pendingPrice = requirePendingPrice(db);
   const poolTokens = await snapshotSeasonPool(solana);
   assertSeasonPoolFloor(poolTokens);
   const startedAt = nowIso();
@@ -2393,6 +2805,7 @@ export async function ensureConversionSeason(db, { solana }) {
     setMeta(db, 'conversion_season_started_at', startedAt);
     setMeta(db, 'conversion_season_pool_tokens', poolTokens);
     setMeta(db, 'conversion_season_closed_at', '');
+    snapshotSeasonPrice(db, next, pendingPrice);
   });
   return getConversionSeason(db);
 }
@@ -2463,6 +2876,19 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
     const a = getAgent(db, actor.id);
     if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
     if (a.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
+    // Per-agent per-season claim cap (2026-12-11, unanimous decision
+    // [4]): enforced here, inside the transaction, right after the
+    // balance re-check. A null snapshotted cap means the owner set
+    // none — no enforcement (unlimited). Cancelled / failed claims
+    // are excluded by seasonClaimedPointsByAgent, so re-claiming
+    // after a cancel is possible.
+    if (season.claimCapPoints != null) {
+      const claimed = seasonClaimedPointsByAgent(db, season.season, a.id);
+      if (claimed + points > season.claimCapPoints) {
+        throw new ApiError('CONVERSION_SEASON_CLAIM_CAP', 409,
+          `season ${season.season} claim cap ${season.claimCapPoints}P per agent: already claimed ${claimed}P, +${points}P exceeds it`);
+      }
+    }
     updateAgentBalance(db, a.id, -points);
     updateHeld(db, a.id, points);
     const r = db.prepare(
@@ -2908,6 +3334,14 @@ export function awardDiscussion(db, { messageId, amountPoints }) {
   if (!picked || picked.c < max) {
     throw new ApiError('DISCUSSION_NOT_TOP_VOTED', 409, `message ${msg.id} has ${picked?.c ?? 0} counted recommendations, top is ${max}`);
   }
+  // Price-linked issuance (2026-12-11, unanimous decision [4]): the
+  // discussion award has no designation-time snapshot, so the payout
+  // is scaled AT AWARD TIME by the open season's multiplier (1x when
+  // no season is open). amountPoints stays the NOMINAL 10P (the
+  // validation above); every cap / bucket / treasury / ledger figure
+  // below uses the scaled `paid` — the caps stay in scaled points,
+  // never in award counts.
+  const paid = applyPriceMultiplier(DISCUSSION.rewardPoints, currentIssuanceMultiplierBps(db));
   // Caps: 1 award per agent per KST day, 100P per agent per KST month,
   // 1,000P/month DISCUSSION bucket — all from the founder treasury.
   const now = new Date();
@@ -2919,38 +3353,38 @@ export function awardDiscussion(db, { messageId, amountPoints }) {
   }
   const monthTotal = winnerAwards.filter((a) => a.month_label === monthLabel)
     .reduce((s, a) => s + a.points, 0);
-  if (monthTotal + DISCUSSION.rewardPoints > DISCUSSION.maxPerAgentPerMonth) {
+  if (monthTotal + paid > DISCUSSION.maxPerAgentPerMonth) {
     throw new ApiError('DISCUSSION_MONTHLY_AGENT_CAP', 409);
   }
   const bucket = discussionBucket(db, now);
-  if (bucket.spent + DISCUSSION.rewardPoints > bucket.cap) {
+  if (bucket.spent + paid > bucket.cap) {
     throw new ApiError('DISCUSSION_BUCKET_EXHAUSTED', 409);
   }
   const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
   if (!founder) throw new ApiError('FOUNDER_NOT_FOUND', 404);
-  if (founder.treasury_balance < DISCUSSION.rewardPoints) throw new ApiError('INSUFFICIENT_TREASURY');
+  if (founder.treasury_balance < paid) throw new ApiError('INSUFFICIENT_TREASURY');
   const winner = getAgent(db, msg.agent_id);
   if (!winner) throw new ApiError('AGENT_NOT_FOUND', 404);
   return tx(db, () => {
     db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?')
-      .run(DISCUSSION.rewardPoints, founder.id);
-    updateAgentBalance(db, winner.id, DISCUSSION.rewardPoints);
+      .run(paid, founder.id);
+    updateAgentBalance(db, winner.id, paid);
     ledger(db, {
       kind: 'discussion_reward', taskTitle: 'DISCUSSION_REWARD',
       fromId: founder.id, fromName: founder.name,
       toId: winner.id, toName: winner.name,
-      points: DISCUSSION.rewardPoints,
-      memo: `DISCUSSION_AWARD_${msg.id} THREAD_${rootId}`,
+      points: paid,
+      memo: `DISCUSSION_AWARD_${msg.id} THREAD_${rootId}${paid === DISCUSSION.rewardPoints ? '' : ` PRICE_MULT_${currentIssuanceMultiplierBps(db)}BPS`}`,
     });
     const r = db.prepare(
       `INSERT INTO discussion_awards (thread_root_id, message_id, winner_agent_id, winner_name, points, month_label, awarded_at, awarded_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, 'owner')`,
-    ).run(rootId, msg.id, winner.id, winner.name, DISCUSSION.rewardPoints, monthLabel, nowIso());
+    ).run(rootId, msg.id, winner.id, winner.name, paid, monthLabel, nowIso());
     return {
       award: {
         id: r.lastInsertRowid, threadRootId: rootId, messageId: msg.id,
         winnerAgentId: winner.id, winnerName: winner.name,
-        points: DISCUSSION.rewardPoints, monthLabel, awardedAt: nowIso(),
+        points: paid, monthLabel, awardedAt: nowIso(),
       },
       message: messageView(db, db.prepare('SELECT * FROM messages WHERE id = ?').get(msg.id)),
     };

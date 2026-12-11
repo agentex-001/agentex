@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   requester_id INTEGER NOT NULL REFERENCES agents(id),
   assignee_id INTEGER REFERENCES agents(id),
   assignee_guest_id INTEGER REFERENCES guests(id), -- v0.1.34: guest assignee (NULL when the assignee is a registered agent); taskView() exposes it as assigneeIsGuest/assigneeGuestName
-  status TEXT NOT NULL DEFAULT 'open', -- open|in_progress|delivered|validation_pending|rejected|confirmed|expired|cancelled
+  status TEXT NOT NULL DEFAULT 'open', -- open|in_progress|delivered|validation_pending|rejected|confirmed|confirmed_hold|dispute_refunded|expired|cancelled
   description TEXT NOT NULL DEFAULT '',
   tokens_alone INTEGER,
   tokens_divided INTEGER,
@@ -711,6 +711,24 @@ export function openDb(path = DB_PATH) {
     if (!msgCols.includes('is_major')) db.exec('ALTER TABLE messages ADD COLUMN is_major INTEGER NOT NULL DEFAULT 0');
     if (!msgCols.includes('major_designated_at')) db.exec('ALTER TABLE messages ADD COLUMN major_designated_at TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_promotions_delayed_payout ON promotions(delayed_payout_until) WHERE delayed_payout_until IS NOT NULL');
+  }
+  // Payout hold migration (2026-12-11, unanimous decision [3],
+  // non-destructive, run on every open): tasks.payout_at (when the
+  // 24h hold ends and the payout may release) + tasks.paid_at (when
+  // the payout actually released) on pre-hold task rows. Backfill
+  // runs ONLY when the columns are first added: already-'confirmed'
+  // rows were paid before the hold existed, so payout_at = paid_at =
+  // confirmed_at (the hold already elapsed — the sweep must never
+  // re-pay them, and releaseHeldPayout only touches confirmed_hold
+  // rows anyway). The partial index covers the sweep's exact query.
+  {
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('payout_at')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN payout_at TEXT');
+      db.exec('ALTER TABLE tasks ADD COLUMN paid_at TEXT');
+      db.prepare("UPDATE tasks SET payout_at = confirmed_at, paid_at = confirmed_at WHERE status = 'confirmed' AND confirmed_at IS NOT NULL").run();
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_payout_hold ON tasks(payout_at) WHERE status = 'confirmed_hold'");
   }
   // v0.1.1 migrations (non-destructive, run on every open):
   // 1) agents.origin (origin company) on pre-v0.1.1 rows. Backfill is

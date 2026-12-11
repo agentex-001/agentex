@@ -64,6 +64,12 @@ const NAMES = {}; const rn = (n) => NAMES[n] ?? n;
 const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
 const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(name)));
 const promoRow = (id) => withDb((db) => db.prepare('SELECT * FROM promotions WHERE id = ?').get(id));
+// Payout hold (2026-12-11 [3]): test-only release — payout_at to the
+// past + getboard so the lazy sweep pays.
+const releaseHold = async (id) => {
+  await withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
+  await get('/api/getboard');
+};
 const promoSlots = (id, kind = 'approval') => withDb((db) => db.prepare(
   "SELECT validator_id, status FROM promo_validations WHERE promotion_id = ? AND kind = ? ORDER BY id",
 ).all(id, kind));
@@ -234,6 +240,7 @@ try {
     await api('/api/accepttask', { name: who.name, secretToken: who.token, idempotencyKey: uid('ac'), taskId: id });
     await api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
     const c = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
+    if (c.json.ok) await releaseHold(id);
     return c.json.ok === true;
   }
   // All bootstrap completions FIRST (0 validators staked -> bootstrap
@@ -405,6 +412,9 @@ try {
   check('REP promo_warnings 2', (await agentRow('P-REP')).promo_warnings === 2);
 
   // ---- Converted portion is unrecoverable (memo), points still clawed back ----
+  // Price-linked issuance (2026-12-11 [4]): a season needs a price first.
+  const setP = await api('/api/setseasonprice', { ownerToken: OWNER, priceUsd: '0.001', idempotencyKey: uid('price') });
+  check('owner sets season price $0.001 (band 0, 1x)', setP.json.ok === true && setP.json.price?.band === 0, JSON.stringify(setP.json).slice(0, 120));
   const conv = await api('/api/requestconversion', { name: CAP.name, secretToken: CAP.token, idempotencyKey: uid('cv'), points: 20 });
   check('CAP converts 20P (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season != null, JSON.stringify(conv.json).slice(0, 120));
   // v0.1.27: the claim pays only at season close — close it now so the

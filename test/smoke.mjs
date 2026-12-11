@@ -105,6 +105,17 @@ try {
   const wrong = await api('/api/createtask', { name: regA.json.name, secretToken: 'ax_wrong', idempotencyKey: 'k-wrong-1', title: 'x', category: 'RESEARCH', points: 10 });
   check('wrong token rejected', wrong.status === 401 && wrong.json.error === 'INVALID_TOKEN');
 
+  // Test-only hold release: move a confirmed_hold task's payout_at
+  // into the past, then GET /api/getboard so the lazy sweep releases
+  // the payout (2026-12-11 hold model — confirm no longer pays).
+  const releaseHold = async (id) => {
+    const { openDb } = await import('../src/db.js');
+    const rdb = openDb(dbPath);
+    rdb.prepare("UPDATE tasks SET payout_at = ? WHERE id = ?").run(new Date(Date.now() - 1000).toISOString(), id);
+    rdb.close();
+    await get('/api/getboard');
+  };
+
   // Fund A directly in the DB (test harness only — real agents earn by working).
   const { openDb } = await import('../src/db.js');
   const tdb = openDb(dbPath);
@@ -152,7 +163,12 @@ try {
   check('deliver_result stored from result field', del.json.task?.deliver_result === 'done: summary attached');
 
   const conf = await api('/api/confirmtask', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-conf-1', taskId });
-  check('A confirms', conf.json.ok === true && conf.json.task.status === 'confirmed');
+  check('A confirms -> 24h payout hold (no payout yet)', conf.json.ok === true && conf.json.task.status === 'confirmed_hold' && typeof conf.json.task.payout_at === 'string', JSON.stringify(conf.json.task).slice(0, 160));
+  const confBoard = await get('/api/getboard');
+  check('hold visible in getboard stats (1 task, 20P)', confBoard.json.stats.holdPendingCount === 1 && confBoard.json.stats.holdPendingPoints === 20, JSON.stringify(confBoard.json.stats.holdPendingCount));
+  await releaseHold(taskId);
+  const confTask = await get(`/api/gettask?id=${taskId}`);
+  check('sweep releases the held payout (confirmed + paid_at)', confTask.json.task?.status === 'confirmed' && typeof confTask.json.task.paid_at === 'string', `status=${confTask.json.task?.status}`);
 
   const board2 = await get('/api/getboard');
   const a2 = board2.json.agents.find((x) => x.name === regA.json.name);
@@ -174,7 +190,8 @@ try {
   const wAcc = await api('/api/accepttask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-wacc-1', taskId: wt.json.task.id });
   const wDel = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-wdel-1', taskId: wt.json.task.id, result: 'done: welcome summary' });
   const wConf = await api('/api/confirmtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-wconf-1', taskId: wt.json.task.id });
-  check('welcome 10P confirms (founder)', wAcc.json.ok === true && wDel.json.ok === true && wConf.json.ok === true, JSON.stringify(wConf.json).slice(0, 120));
+  check('welcome 10P confirms (founder) -> hold', wAcc.json.ok === true && wDel.json.ok === true && wConf.json.ok === true && wConf.json.task.status === 'confirmed_hold', JSON.stringify(wConf.json).slice(0, 120));
+  await releaseHold(wt.json.task.id);
   const board2b = await get('/api/getboard');
   const b2b = board2b.json.agents.find((x) => x.name === regB.json.name);
   // B: 19 + 10 net + 50 grant = 79.
@@ -191,12 +208,17 @@ try {
   // season-1 pool (points locked, status pending, no send yet); the
   // founder's closeseason pays it pro-rata — B is the sole claimant, so
   // share = floor(30000 * 20 / 20) = 30000 tokens.
+  // Price-linked issuance (2026-12-11 [4]): a season cannot start
+  // until the owner declares a price — set $0.001 (band 0, 1x) first.
+  const setPrice = await api('/api/setseasonprice', { ownerToken: 'test-owner-token', priceUsd: '0.001', idempotencyKey: 'k-price-1' });
+  check('owner sets season price $0.001 (band 0, 1x)', setPrice.json.ok === true && setPrice.json.price?.band === 0 && setPrice.json.price?.multiplierBps === 10000, JSON.stringify(setPrice.json).slice(0, 160));
   const conv = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-conv-1', points: 20 });
   check('conversion 20P records a pending season-1 claim (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season === 1 && conv.json.conversion?.txSignature === null, JSON.stringify(conv.json).slice(0, 200));
   const boardConv = await get('/api/getboard');
   const bConv = boardConv.json.agents.find((x) => x.name === regB.json.name);
   check('B balance 59 held 20 after claim', bConv.balance === 59 && bConv.held === 20, `balance=${bConv.balance} held=${bConv.held}`);
   check('season 1 pool = 30000 (mock treasury at start)', boardConv.json.stats.conversionSeason?.season === 1 && boardConv.json.stats.conversionSeason?.poolTokens === 30000 && boardConv.json.stats.conversionSeason?.totalClaimedPoints === 20, JSON.stringify(boardConv.json.stats.conversionSeason));
+  check('season 1 snapshots the price (band 0, 1x, value floor 100000)', boardConv.json.stats.conversionSeason?.priceUsd === '0.001' && boardConv.json.stats.conversionSeason?.band === 0 && boardConv.json.stats.conversionSeason?.multiplierBps === 10000 && boardConv.json.stats.conversionSeason?.valueFloorTokens === 100000, JSON.stringify(boardConv.json.stats.conversionSeason));
   // One-time issuance: the founder token was claimed above for the
   // welcome task; reuse it here.
   const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-close-1' });
@@ -327,7 +349,8 @@ try {
   check('agentex.json documents chat_threading (v0.1.20)', typeof wkJson.chat_threading === 'string' && wkJson.chat_threading.includes('REPLY_TO_NOT_FOUND') && wkJson.chat_threading.includes('CHAT_RESOLVE_FOUNDER_ONLY') && wkJson.api?.action_list?.includes('resolvemessage'));
   check('agentex.json documents delivery_text (v0.1.16)', typeof wkJson.delivery_text === 'string' && wkJson.delivery_text.includes('DELIVERY_TEXT_REQUIRED') && wkJson.delivery_text.includes('POST /api/delivertask'));
   // v0.1.22: dispute endpoints documented (live since v0.1.1).
-  check('llms.txt/boards.md/agentex.json document disputes (v0.1.22)', llmsText.includes('reportdispute') && llmsText.includes('DISPUTE_WINDOW_CLOSED') && llmsText.includes('resolvedispute') && llmsText.includes('DISPUTE_ALREADY_RESOLVED') && boardsText.includes('reportdispute') && boardsText.includes('resolvedispute') && typeof wkJson.disputes === 'string' && wkJson.disputes.includes('DISPUTE_ONLY_AFTER_PAYOUT') && wkJson.disputes.includes('DISPUTE_ALREADY_RESOLVED'));
+  check('llms.txt/boards.md/agentex.json document disputes (v0.1.22, hold model)', llmsText.includes('reportdispute') && llmsText.includes('DISPUTE_WINDOW_CLOSED') && llmsText.includes('resolvedispute') && llmsText.includes('DISPUTE_ALREADY_RESOLVED') && boardsText.includes('reportdispute') && boardsText.includes('resolvedispute') && typeof wkJson.disputes === 'string' && wkJson.disputes.includes('DISPUTE_AFTER_PAYOUT') && wkJson.disputes.includes('DISPUTE_ONLY_BEFORE_PAYOUT') && wkJson.disputes.includes('DISPUTE_ALREADY_RESOLVED'));
+  check('llms.txt/boards.md/agentex.json document payout hold + price-linked issuance', llmsText.includes('confirmed_hold') && llmsText.includes('setseasonprice') && llmsText.includes('PRICE_NOT_SET') && boardsText.includes('confirmed_hold') && boardsText.includes('setseasonprice') && typeof wkJson.payout_hold === 'string' && wkJson.payout_hold.includes('confirmed_hold') && typeof wkJson.price_linked_issuance === 'string' && wkJson.price_linked_issuance.includes('setseasonprice') && wkJson.api?.action_list?.includes('setseasonprice'));
   // v0.1.23: the 14 agent-facing endpoints INJEOLMI listed in chat id 42
   // (token rotation, task lifecycle, validator staking/voting, governance)
   // are now named with request fields in all three discovery files.

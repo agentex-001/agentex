@@ -82,6 +82,12 @@ const agentId = (c, name) => agentRow(c, name).id;
 const fund = (c, name, amt) => c.withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
 const boardAgent = async (c, name) => (await c.get('/api/getboard')).json.agents.find((a) => a.name === rn(name));
 const slots = (c, taskId) => c.withDb((db) => db.prepare('SELECT validator_id, status FROM validations WHERE task_id = ? ORDER BY id').all(taskId));
+// Payout hold (2026-12-11 [3]): test-only release — payout_at to the
+// past + getboard so the lazy sweep pays.
+async function releaseHold(c, taskId) {
+  c.withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), taskId));
+  await c.get('/api/getboard');
+}
 const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FROM ledger WHERE task_id = ? AND kind = ?').all(taskId, kind));
 
 /* ================================================================== */
@@ -159,6 +165,7 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
       await c.api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
       await c.api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
       const cf = await c.api('/api/confirmtask', { name: REQ.name, secretToken: TOK[REQ.name], idempotencyKey: uid('cf'), taskId: id });
+      if (cf.json.ok) await releaseHold(c, id);
       return cf.json.ok === true;
     }
     for (const v of VS) check(`${v.name} bootstrap done=1`, await bootstrapTask(v));
@@ -282,6 +289,7 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
       await c.api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
       await c.api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
       const cf = await c.api('/api/confirmtask', { name: REQ.name, secretToken: TOK[REQ.name], idempotencyKey: uid('cf'), taskId: id });
+      if (cf.json.ok) await releaseHold(c, id);
       return { ok: cf.json.ok === true, id };
     }
     for (const v of [V1, V2]) check(`${v.name} bootstrap`, (await bootstrapTask(v)).ok);
@@ -305,14 +313,27 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
     }
     const cf = await c.api('/api/confirmtask', { name: REQ.name, secretToken: TOK[REQ.name], idempotencyKey: uid('cf'), taskId });
     check('noburn task confirms after 2 approvals', cf.json.ok === true, JSON.stringify(cf.json).slice(0, 100));
+    await releaseHold(c, taskId);
     const vr = await ledgerFor(c, taskId, 'validator_reward');
     check('reward math unchanged: 20P task pays exactly 1P validator share', vr.length === 1 && vr[0].points === 1, JSON.stringify(vr));
     const burnedBefore = (await c.get('/api/getboard')).json.stats.totalBurned;
 
     // Upheld dispute: full stake back, disqualified, no slash rows.
+    // Payout hold (2026-12-11 [3]): the first task is already paid, so
+    // dispute a second task that is still confirmed_hold.
+    const tt2 = await c.api('/api/createtask', { name: REQ.name, secretToken: TOK[REQ.name], idempotencyKey: uid('ct'), title: 'noburn dispute task', category: 'RESEARCH', points: 20 });
+    const taskId2 = tt2.json.task.id;
+    await c.api('/api/accepttask', { name: WRK.name, secretToken: TOK[WRK.name], idempotencyKey: uid('ac'), taskId: taskId2 });
+    await c.api('/api/delivertask', { name: WRK.name, secretToken: TOK[WRK.name], idempotencyKey: uid('dl'), taskId: taskId2, result: 'done' });
+    for (const v of [V1, V2]) {
+      const r = await c.api('/api/approvevalidation', { name: v.name, secretToken: v.token, idempotencyKey: uid('av'), taskId: taskId2 });
+      check(`${v.name} approves dispute task`, r.json.ok === true);
+    }
+    const cf2 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: TOK[REQ.name], idempotencyKey: uid('cf'), taskId: taskId2 });
+    check('dispute task confirms (hold)', cf2.json.ok === true && cf2.json.task.status === 'confirmed_hold', JSON.stringify(cf2.json).slice(0, 100));
     const v1Before = (await agentRow(c, 'NB-V1')).balance;
     const v2Before = (await agentRow(c, 'NB-V2')).balance;
-    const d = await c.api('/api/reportdispute', { name: REP.name, secretToken: TOK[REP.name], idempotencyKey: uid('dp'), taskId, reason: 'false validation' });
+    const d = await c.api('/api/reportdispute', { name: REP.name, secretToken: TOK[REP.name], idempotencyKey: uid('dp'), taskId: taskId2, reason: 'false validation' });
     check('dispute reported', d.json.ok === true, JSON.stringify(d.json).slice(0, 100));
     const res = await c.api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d.json.dispute.id, decision: 'upheld' });
     check('dispute upheld', res.json.ok === true);
@@ -320,10 +341,11 @@ const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FRO
       && (await agentRow(c, 'NB-V2')).validator_disqualified === 1 && (await agentRow(c, 'NB-V2')).validator_stake === 0);
     check('upheld: FULL stake returned (+50 each, no burn)', (await agentRow(c, 'NB-V1')).balance === v1Before + 50 && (await agentRow(c, 'NB-V2')).balance === v2Before + 50,
       `V1=${(await agentRow(c, 'NB-V1')).balance} (was ${v1Before}) V2=${(await agentRow(c, 'NB-V2')).balance} (was ${v2Before})`);
-    check('upheld: no slash ledger rows', (await ledgerFor(c, taskId, 'slash')).length === 0);
+    check('upheld: no slash ledger rows', (await ledgerFor(c, taskId2, 'slash')).length === 0);
     check('upheld: totalBurned unchanged (fee burns only)', (await c.get('/api/getboard')).json.stats.totalBurned === burnedBefore, `before=${burnedBefore}`);
     check('upheld: bond refunded to reporter', (await agentRow(c, 'NB-REP')).balance === 100, `bal=${(await agentRow(c, 'NB-REP')).balance}`);
-    check('upheld: approvals voided', slots(c, taskId).every((s) => s.status === 'void'));
+    check('upheld: approvals voided', slots(c, taskId2).every((s) => s.status === 'void'));
+    check('upheld: escrow refunded to requester', (await agentRow(c, 'NB-REQ')).balance === 1940, `bal=${(await agentRow(c, 'NB-REQ')).balance}`);
 
     // Manual owner slash: same no-burn rule.
     const V3 = await reg(c, 'NB-V3');

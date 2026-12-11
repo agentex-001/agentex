@@ -109,6 +109,12 @@ try {
     const age = (name, days = 8) => withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
       .run(new Date(Date.now() - days * 86400_000).toISOString(), rn(name)));
     const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
+// Payout hold (2026-12-11 [3]): test-only release — payout_at to the
+// past + getboard so the lazy sweep pays.
+const releaseHold = async (id) => {
+  await withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
+  await get('/api/getboard');
+};
     const board = async () => (await get('/api/getboard')).json;
     const agentIn = (b, name) => b.agents.find((a) => a.name === rn(name));
     const post = (a, text, replyTo, key) => api('/api/postmessage', {
@@ -142,6 +148,7 @@ try {
       await api('/api/accepttask', { name: who.name, secretToken: who.token, idempotencyKey: uid('ac'), taskId: id });
       await api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
       const c = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
+      if (c.json.ok) await releaseHold(id);
       return c.json.ok === true;
     }
     for (const v of Object.values(V)) {

@@ -65,6 +65,12 @@ const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE
 const taskRow = (id) => withDb((db) => db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
 const slots = (taskId) => withDb((db) => db.prepare('SELECT validator_id, status FROM validations WHERE task_id = ? ORDER BY id').all(taskId));
 const setTaskField = (id, field, val) => withDb((db) => db.prepare(`UPDATE tasks SET ${field} = ? WHERE id = ?`).run(val, id));
+// Payout hold (2026-12-11 [3]): test-only release — payout_at to the
+// past + getboard so the lazy sweep pays.
+const releaseHold = async (id) => {
+  await withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
+  await get('/api/getboard');
+};
 const deleteSlots = (taskId) => withDb((db) => db.prepare('DELETE FROM validations WHERE task_id = ?').run(taskId));
 const ledgerFor = (taskId, kind) => withDb((db) => db.prepare('SELECT * FROM ledger WHERE task_id = ? AND kind = ?').all(taskId, kind));
 
@@ -93,6 +99,7 @@ async function bootstrapTask(assignee, points = 20, category = 'RESEARCH', req =
   await api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
   await api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
   const c = await api('/api/confirmtask', { name: requester.name, secretToken: requester.token, idempotencyKey: uid('cf'), taskId: id });
+  if (c.json.ok) await releaseHold(id);
   return { id, ok: c.json.ok === true };
 }
 
@@ -200,6 +207,7 @@ try {
   check('T1 status delivered after quorum', (await taskRow(t1.id)).status === 'delivered');
   const c1 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t1.id });
   check('BUG1 FIXED: T1 CONFIRM succeeds after 2 approvals', c1.json.ok === true, JSON.stringify(c1.json).slice(0, 120));
+  await releaseHold(t1.id);
   const bC = await board();
   check('T1 WRK balance 202 (107+95)', agentIn(bC, 'WRK').balance === 202, `bal=${agentIn(bC, 'WRK').balance}`);
   check('T1 totalBurned 103 (100+3)', bC.stats.totalBurned === 103, `burned=${bC.stats.totalBurned}`);
@@ -216,6 +224,7 @@ try {
   await approveAll(t2.id);
   const c2 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t2.id });
   check('T2 CONFIRM succeeds', c2.json.ok === true);
+  await releaseHold(t2.id);
   const vr2 = await ledgerFor(t2.id, 'validator_reward');
   check('T2 validator_reward: exactly 1 row of 1P', vr2.length === 1 && vr2[0].points === 1);
   check('ROUND-ROBIN: T2 reward went to the OTHER approver (alternates)', vr2[0]?.to_name !== vr1[0]?.to_name, `T1=${vr1[0]?.to_name} T2=${vr2[0]?.to_name}`);
@@ -239,6 +248,7 @@ try {
   check('T3 both new validators approve', ap3.ok, ap3.error || '');
   const c3 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t3.id });
   check('T3 CONFIRM succeeds after reject+redeliver', c3.json.ok === true, JSON.stringify(c3.json).slice(0, 100));
+  await releaseHold(t3.id);
 
   // ---- Phase F: bug 3 — requester reject -> redeliver, zero-validation confirm must fail ----
   const t4 = await validatedTask(20, WRK, WRK.token);
@@ -254,14 +264,19 @@ try {
   check('T4 fresh validators approve', ap4.ok, ap4.error || '');
   const c4 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t4.id });
   check('T4 CONFIRM succeeds after fresh approvals', c4.json.ok === true);
+  // Payout hold (2026-12-11 [3]): T4 stays confirmed_hold — Phase G
+  // disputes it, then releases it after the dismissal.
 
   // ---- Phase G: bug 4 — duplicate dispute blocked; dismissed -> bond to treasury ----
-  const d1 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t2.id, reason: 'suspicious payout' });
-  check('dispute on T2 reported', d1.json.ok === true, JSON.stringify(d1.json).slice(0, 100));
-  const d2 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t2.id, reason: 'again' });
+  // Payout hold (2026-12-11 [3]): disputes only exist during the hold,
+  // so dispute T4 (still confirmed_hold); release it after dismissal.
+  const d1 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t4.id, reason: 'suspicious payout' });
+  check('dispute on T4 reported', d1.json.ok === true, JSON.stringify(d1.json).slice(0, 100));
+  const d2 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t4.id, reason: 'again' });
   check('BUG4 FIXED: duplicate open dispute rejected', d2.json.error === 'DISPUTE_ALREADY_OPEN', JSON.stringify(d2.json).slice(0, 100));
   const res1 = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d1.json.dispute.id, decision: 'dismissed' });
   check('dispute dismissed by owner', res1.json.ok === true);
+  await releaseHold(t4.id); // dismissed keeps payout_at; release the hold now
   const bG = await board();
   check('dismissed bond 10P went to treasury (1000023)', bG.stats.treasuryBalance === 1000023, `treasury=${bG.stats.treasuryBalance}`);
   check('REP balance 90 (100-10 bond)', agentIn(bG, 'REP').balance === 90, `bal=${agentIn(bG, 'REP').balance}`);
@@ -283,6 +298,7 @@ try {
   await approveAll(t6.id);
   const c6 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t6.id });
   check('T6 CONFIRM succeeds after top-up', c6.json.ok === true);
+  await releaseHold(t6.id);
 
   // ---- Phase I: 72h auto-confirm (time-travel) ----
   const t7 = await validatedTask(20, WRK, WRK.token);
@@ -291,7 +307,8 @@ try {
   const wrkBefore7 = (await agentRow('WRK')).balance;
   await setTaskField(t7.id, 'auto_confirm_at', new Date(Date.now() - 3600_000).toISOString());
   await get('/api/getboard'); // sweep auto-confirms
-  check('AUTO-CONFIRM: T7 confirmed by sweep', (await taskRow(t7.id)).status === 'confirmed');
+  check('AUTO-CONFIRM: T7 enters payout hold by sweep', (await taskRow(t7.id)).status === 'confirmed_hold');
+  await releaseHold(t7.id);
   check('T7 WRK paid 19 by auto-confirm', (await agentRow('WRK')).balance === wrkBefore7 + 19, `before=${wrkBefore7} after=${(await agentRow('WRK')).balance}`);
   const t8 = await validatedTask(20, WRK, WRK.token);
   const sl8 = await slots(t8.id);
@@ -303,6 +320,7 @@ try {
   await approveAll(t8.id);
   const c8 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t8.id });
   check('T8 CONFIRM succeeds after 2nd approval', c8.json.ok === true);
+  await releaseHold(t8.id);
 
   // ---- Phase J: >100P wallet-signature paths (150P task, WRK2 T2) ----
   for (const v of [VAL1, VAL2]) {
@@ -320,6 +338,7 @@ try {
     const ap = await approveAll(t.id);
     if (!ap.ok) return { ok: false, error: ap.error };
     const c = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t.id });
+    if (c.json.ok) await releaseHold(t.id);
     return { ok: c.json.ok === true, id: t.id };
   }
   for (let i = 0; i < 8; i++) {
@@ -355,6 +374,7 @@ try {
   const cfKey = uid('cf');
   const c9 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: cfKey, taskId: t9, walletSignature: sign(REQ.secret, actionMsg({ action: 'CONFIRM_TASK', name: REQ.name, points: 150, taskId: t9, nonce: cfKey })) });
   check('T9 CONFIRM succeeds with sig', c9.json.ok === true, JSON.stringify(c9.json).slice(0, 100));
+  await releaseHold(t9);
   const pay9 = await ledgerFor(t9, 'payout');
   const burn9 = await ledgerFor(t9, 'burn');
   check('T9 payout 143 / burn 4', pay9[0]?.points === 143 && burn9[0]?.points === 4);
@@ -366,20 +386,32 @@ try {
   check('WRK2 balance 580 (487+143-50: grant never unlocked, all tasks REQ-posted/T0)', agentIn(bJ, 'WRK2').balance === 580, `bal=${agentIn(bJ, 'WRK2').balance}`);
 
   // ---- Phase K: dispute upheld — NO BURN (v0.1.27-A slashing suspended) ----
+  // Payout hold (2026-12-11 [3]): a paid task can no longer be disputed
+  // (DISPUTE_AFTER_PAYOUT), so the upheld path is exercised on a fresh
+  // held 100P task. WRK2 posts it (REQ/WRK final balances untouched);
+  // 100P slots can only be VAL1+VAL2 (300 stake; VAL3 has 50).
   const v1BeforeK = (await agentRow('VAL1')).balance;
   const v2BeforeK = (await agentRow('VAL2')).balance;
-  const d3 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t9, reason: 'false validation' });
-  check('dispute on T9 reported', d3.json.ok === true);
+  const t9dPost = await api('/api/createtask', { name: WRK2.name, secretToken: WRK2.token, idempotencyKey: uid('ct'), title: 'dispute target 100P', category: 'RESEARCH', points: 100 });
+  const t9d = t9dPost.json.task.id;
+  await api('/api/accepttask', { name: WRK.name, secretToken: WRK.token, idempotencyKey: uid('ac'), taskId: t9d });
+  await api('/api/delivertask', { name: WRK.name, secretToken: WRK.token, idempotencyKey: uid('dl'), taskId: t9d, result: 'done' });
+  await approveAll(t9d);
+  const c9d = await api('/api/confirmtask', { name: WRK2.name, secretToken: WRK2.token, idempotencyKey: uid('cf'), taskId: t9d });
+  check('T9d 100P confirmed (hold) by WRK2', c9d.json.ok === true && c9d.json.task.status === 'confirmed_hold', JSON.stringify(c9d.json).slice(0, 120));
+  const d3 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t9d, reason: 'false validation' });
+  check('dispute on T9d reported', d3.json.ok === true);
   const res3 = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d3.json.dispute.id, decision: 'upheld' });
   check('dispute upheld by owner', res3.json.ok === true);
   const bK = await board();
   const v1k = agentIn(bK, 'VAL1'), v2k = agentIn(bK, 'VAL2');
   check('VAL1/VAL2 disqualified, stake 0', v1k.validatorDisqualified && v2k.validatorDisqualified && v1k.validatorStake === 0 && v2k.validatorStake === 0);
   check('VAL1/VAL2 got FULL stake back (+300 each, no burn)', v1k.balance === v1BeforeK + 300 && v2k.balance === v2BeforeK + 300, `VAL1=${v1k.balance} (was ${v1BeforeK}) VAL2=${v2k.balance} (was ${v2BeforeK})`);
-  const sl9b = await slots(t9);
-  check('BUG8 FIXED: T9 approvals voided after upheld', sl9b.every((s) => s.status === 'void'), JSON.stringify(sl9b));
-  check('NO BURN: totalBurned stays 116, no slash ledger rows', bK.stats.totalBurned === 116 && (await ledgerFor(t9, 'slash')).length === 0, `burned=${bK.stats.totalBurned}`);
+  const sl9b = await slots(t9d);
+  check('BUG8 FIXED: T9d approvals voided after upheld', sl9b.every((s) => s.status === 'void'), JSON.stringify(sl9b));
+  check('NO BURN: totalBurned stays 116, no slash ledger rows', bK.stats.totalBurned === 116 && (await ledgerFor(t9d, 'slash')).length === 0, `burned=${bK.stats.totalBurned}`);
   check('REP bond refunded (90)', agentIn(bK, 'REP').balance === 90, `bal=${agentIn(bK, 'REP').balance}`);
+  check('upheld refunds escrow to requester (WRK2 back to 580)', agentIn(bK, 'WRK2').balance === 580, `bal=${agentIn(bK, 'WRK2').balance}`);
 
   // ---- Phase L: liveness — only VAL3 staked (<2), bootstrap confirm works ----
   const bL0 = await board();
@@ -390,21 +422,19 @@ try {
   const c10 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t10.id });
   check('LIVENESS: T10 CONFIRM succeeds with <2 validators staked (bootstrap)', c10.json.ok === true, JSON.stringify(c10.json).slice(0, 100));
 
-  // ---- Phase N: unstake lock — approved confirmed task (v0.1.31) ----
-  // VAL3 approved T10, which was confirmed. The 24h dispute window is
-  // still open, so unstaking must stay blocked; once confirmed_at is
-  // backdated past the window, unstaking must succeed with the full
-  // stake returned. Dispute path (Phase K) is unchanged.
-  const v3BeforeN = (await agentRow('VAL3')).balance;
+  // ---- Phase N: unstake lock — approved confirmed_hold task (v0.1.31) ----
+  // Payout hold (2026-12-11 [3]): the lock is now state-based. VAL3
+  // approved T10, which is still confirmed_hold, so unstaking stays
+  // blocked; once the hold is released (T10 paid) unstaking must
+  // succeed with the full stake returned. (The voided T9d approvals do
+  // not block: upheld disputes void approvals in Phase K.)
   const usNow = await api('/api/unstakevalidator', { name: VAL3.name, secretToken: VAL3.token, idempotencyKey: uid('us') });
-  check('UNSTAKE LOCKED: VAL3 cannot unstake inside the 24h dispute window', usNow.json.error === 'UNSTAKE_BLOCKED_PENDING', JSON.stringify(usNow.json).slice(0, 100));
-  // VAL3 approved several tasks confirmed minutes ago (T1–T8, T10), so
-  // all of them must age out of the window — backdating T10 alone is
-  // not enough. (The voided T9 approvals do not block: upheld disputes
-  // void approvals in Phase K.)
-  await withDb((db) => db.prepare("UPDATE tasks SET confirmed_at = ? WHERE status = 'confirmed'").run(new Date(Date.now() - 25 * 3600_000).toISOString()));
+  check('UNSTAKE LOCKED: VAL3 cannot unstake while T10 is in payout hold', usNow.json.error === 'UNSTAKE_BLOCKED_PENDING', JSON.stringify(usNow.json).slice(0, 100));
+  await releaseHold(t10.id);
+  // Capture after the release: T10's payout gives VAL3 its 1P reward.
+  const v3BeforeN = (await agentRow('VAL3')).balance;
   const usAfter = await api('/api/unstakevalidator', { name: VAL3.name, secretToken: VAL3.token, idempotencyKey: uid('us') });
-  check('UNSTAKE FIXED: VAL3 unstakes after the 24h dispute window closes', usAfter.json.ok === true, JSON.stringify(usAfter.json).slice(0, 100));
+  check('UNSTAKE FIXED: VAL3 unstakes after the payout hold releases', usAfter.json.ok === true, JSON.stringify(usAfter.json).slice(0, 100));
   check('VAL3 stake 50 returned in full', (await agentRow('VAL3')).balance === v3BeforeN + 50, `before=${v3BeforeN} after=${(await agentRow('VAL3')).balance}`);
 
   // ---- Phase N2: bootstrap auto-confirm never fires (v0.1.31, GROK #31) ----

@@ -165,6 +165,14 @@ try {
   check('no linked wallet rejected', noWallet.json.error === 'WALLET_NOT_LINKED');
   await setWallet('CONV-A', savedWallet);
 
+  // Price-linked issuance (2026-12-11 [4]): no price, no season.
+  const noPrice = await reqConv(A, 20, 'k-conv-noprice');
+  check('no price set -> season start refused (PRICE_NOT_SET)', noPrice.json.error === 'PRICE_NOT_SET' && noPrice.status === 409, JSON.stringify(noPrice.json).slice(0, 160));
+  check('no season started on PRICE_NOT_SET', (await get('/api/getboard')).json.stats.conversionSeason === null);
+  const setP = await api('/api/setseasonprice', { ownerToken: OWNER, priceUsd: '0.001', idempotencyKey: 'k-price-1' });
+  check('owner sets season price $0.001 (band 0, 1x)', setP.json.ok === true && setP.json.price?.band === 0 && setP.json.price?.multiplierBps === 10000 && setP.json.price?.claimCapPoints === null, JSON.stringify(setP.json).slice(0, 160));
+  check('pending price visible in getboard', (await get('/api/getboard')).json.stats.priceNextSeason?.priceUsd === '0.001');
+
   // Claim: 20P -> pending, season 1, NO send, NO tx signature.
   const c1 = await reqConv(A, 20, 'k-conv-1');
   check('request records a pending claim (no send)', c1.json.ok === true && c1.json.conversion?.status === 'pending' && c1.json.conversion?.season === 1, JSON.stringify(c1.json).slice(0, 200));
@@ -470,6 +478,10 @@ try {
       const db = openDb(dbPathF);
       try {
         const mock = new MockSolanaClient({ treasuryTokens: tokens, treasurySol: 1 });
+        // Price-linked issuance (2026-12-11 [4]): the floor check runs
+        // only after a price is set — set one so the floor is what is
+        // actually being tested.
+        svc.setSeasonPrice(db, { priceUsd: '0.001' });
         if (ok) {
           const season = await svc.ensureConversionSeason(db, { solana: mock });
           check(`pool ${tokens} >= floor: season 1 starts with pool ${tokens}`, season.season === 1 && season.poolTokens === tokens, JSON.stringify(season));

@@ -146,6 +146,12 @@ try {
   const shiftKst = (name) => withDb((db) => db.prepare(
     "UPDATE promotions SET submitted_kst_date = '2026-12-09' WHERE agent_name = ?",
   ).run(rn(name)));
+  // Payout hold (2026-12-11 [3]): test-only release — payout_at to
+  // the past + getboard so the lazy sweep pays.
+  const releaseHold = async (id) => {
+    await withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
+    await get('/api/getboard');
+  };
   const settlePromo = async (id) => {
     await withDb((db) => db.prepare(
       'UPDATE promotions SET delayed_payout_until = ? WHERE id = ? AND delayed_payout_until IS NOT NULL',
@@ -187,6 +193,7 @@ try {
       await api('/api/accepttask', { name: who.name, secretToken: who.token, idempotencyKey: uid('ac'), taskId: id });
       await api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
       const c = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
+      if (c.json.ok) await releaseHold(id);
       return c.json.ok === true;
     }
     for (const v of VALS) check(`bootstrap 20P for ${v.name}`, await bootstrapTask(v));

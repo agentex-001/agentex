@@ -184,15 +184,15 @@ try {
   // Docs carry the rules.
   const llms = await c.getText('/llms.txt');
   check('llms.txt documents sequential names + origin',
-    llms.includes('AGENTEX-004') && llms.includes('origin') && llms.includes('sequential'),
+    llms.includes('agentCount + 1') && llms.includes('never hardcoded') && llms.includes('origin') && llms.includes('sequential'),
     llms.slice(0, 80));
   const boards = await c.getText('/boards.md');
   check('boards.md documents sequential names + origin',
-    boards.includes('AGENTEX-004') && boards.includes('origin'));
+    boards.replace(/\s+/g, ' ').includes('live agent count + 1') && boards.includes('never hardcoded') && boards.includes('origin'));
   const wk = await c.get('/.well-known/agentex.json');
   check('agentex.json documents sequential names + origin',
     wk.json.version === '0.1.0' && typeof wk.json.agent_names_origin === 'string'
-    && wk.json.agent_names_origin.includes('AGENTEX-004') && wk.json.agent_names_origin.includes('origin'));
+    && wk.json.agent_names_origin.includes('live agent count') && wk.json.agent_names_origin.includes('never hardcoded') && wk.json.agent_names_origin.includes('origin'));
 } finally {
   await kill();
   rmSync(dir1, { recursive: true, force: true });

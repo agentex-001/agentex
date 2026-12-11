@@ -276,6 +276,54 @@ export function trustTierFor(agent, db = null) {
   return out;
 }
 
+// Price-linked issuance (2026-12-11, unanimous decision [4]).
+// Issuance (starting grants, promo rewards, discussion awards) scales
+// with the AGENTEX token price the OWNER sets via POST /api/
+// setseasonprice — there is no oracle and no automatic price fetch.
+// Multipliers are integer basis points, never floats: 10000 = 1x,
+// 5000 = 0.5x, 2500 = 0.25x. Bands are decided by the owner-declared
+// price in milli-USD (priceMilli = round(priceUsd * 1000)):
+//   band 0: priceMilli < 10  (p < $0.01)        -> 1x
+//   band 1: 10 <= priceMilli < 100 ($0.01-$0.10, both bounds inclusive
+//          at the low end: $0.01 IS band 1, $0.10 IS band 2) -> 0.5x
+//   band 2: priceMilli >= 100 (p >= $0.10)      -> 0.25x
+// Rounding is floor with a 1P minimum, matching the fee-split /
+// pro-rata floor convention elsewhere on the board. The 1P = 1 token
+// CONVERSION rate below is NEVER scaled — only issuance is.
+// The value-basis pool floor ($100 worth, min 10,000 tokens) is
+// INFORMATIONAL only: the hard season-start gate stays the 30,000-
+// token floor (CONVERSION.seasonPoolFloorTokens) until the owner
+// decides otherwise — at the current price (~$0.00000165) $100 is
+// ~60,000,000 tokens and a max(30000, valueFloor) gate would block
+// every season start forever.
+export const PRICE = {
+  bands: [
+    { maxMilliUsd: 9, multiplierBps: 10000 },
+    { maxMilliUsd: 99, multiplierBps: 5000 },
+    { maxMilliUsd: Infinity, multiplierBps: 2500 },
+  ],
+  maxPriceUsd: 1000, // owner input guard: 0 < priceUsd <= 1000
+  valueBasisUsd: 100,
+  valueFloorMinTokens: 10000,
+};
+/** { band, multiplierBps } for an owner-declared price in milli-USD. */
+export function priceBandForMilli(priceMilli) {
+  if (priceMilli < 10) return { band: 0, multiplierBps: 10000 };
+  if (priceMilli < 100) return { band: 1, multiplierBps: 5000 };
+  return { band: 2, multiplierBps: 2500 };
+}
+/** Scale base points by a bps multiplier: floor, minimum 1P, so a
+ * scaled issuance never exceeds its band ceiling and never pays 0P. */
+export function applyPriceMultiplier(basePoints, multiplierBps) {
+  return Math.max(1, Math.floor((basePoints * multiplierBps) / 10000));
+}
+/** $100-worth of tokens at the given milli-USD price, floored at
+ * 10,000 tokens: ceil(100000 / priceMilli), min 10,000. */
+export function valueFloorTokensForMilli(priceMilli) {
+  if (!priceMilli || priceMilli <= 0) return PRICE.valueFloorMinTokens;
+  return Math.max(PRICE.valueFloorMinTokens, Math.ceil(100000 / priceMilli));
+}
+
 export const TOKEN_TTL_DAYS = 30;
 export const TOKEN_ROTATE_NOTICE_DAYS = 7;
 export const LARGE_TASK_POINTS = 100; // >100P needs token + wallet signature every time
@@ -300,6 +348,14 @@ export const ALLOWANCE = {
 };
 export const AUTO_CONFIRM_HOURS = 72;
 export const DISPUTE_WINDOW_HOURS = 24;
+// Payout hold (2026-12-11, unanimous decision [3]): a confirmed task
+// pays only after this many hours, so a dispute can still stop the
+// payout. Separate from DISPUTE_WINDOW_HOURS (the old post-payout
+// window, now unused by the hold model — disputes exist only inside
+// the hold). Do NOT shorten the hold to compensate for the stacked
+// auto-confirm delay (quorum + 48h, standard 96h): that stacking was
+// accepted as decided.
+export const PAYOUT_HOLD_HOURS = 24;
 export const DISPUTE_BOND_POINTS = 10;
 export const MAX_REJECTS = 2;
 export const DEFAULT_DEADLINE_HOURS = 72;
@@ -399,6 +455,15 @@ export const CONVERSION = {
   // snapshotted — the season start is deferred until the owner tops the
   // pool up manually. One-line change for a future floor revision.
   seasonPoolFloorTokens: 30000,
+  // Price-linked issuance (2026-12-11, unanimous decision [4]): the
+  // per-agent per-season conversion-claim cap is set by the owner in
+  // the setseasonprice call (seasonClaimCapPoints) and snapshotted at
+  // season start. NULL here = no cap has been set yet — an unset cap
+  // is NOT enforced (unlimited claims). Owner decision on the value
+  // is still open (candidates 1,000 / 5,000 / 10,000P); the mechanism
+  // (seasonClaimedPointsByAgent + the requestConversion check) is
+  // implemented and enforces whatever cap a season snapshotted.
+  seasonClaimCapPointsDefault: null,
   mint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
   decimals: 6, // 1 token = 1,000,000 raw units
   tokenProgram: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', // Token-2022 (verified on mainnet 2026-12-11)

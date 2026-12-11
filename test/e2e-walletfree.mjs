@@ -67,6 +67,12 @@ async function withDb(fn) {
   try { return fn(db); } finally { db.close(); }
 }
 const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
+// Payout hold (2026-12-11 [3]): test-only release — payout_at to the
+// past + getboard so the lazy sweep pays.
+const releaseHold = async (id) => {
+  await withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
+  await get('/api/getboard');
+};
 const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
 const retireWallet = (wallet) => withDb((db) => db.prepare('INSERT INTO retired_wallets (wallet_address, retired_at, reason) VALUES (?, ?, ?)').run(wallet, new Date().toISOString(), 'TEST'));
 const boardAgent = async (name) => (await get('/api/getboard')).json.agents.find((a) => a.name === name);
@@ -140,7 +146,8 @@ try {
   const del = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('d'), taskId, result: 'done: summary attached' });
   check('wallet-free B delivers', del.json.ok === true && del.json.task?.status === 'validation_pending');
   const conf = await api('/api/confirmtask', { name: regA.json.name, secretToken: tokenA, idempotencyKey: uid('c'), taskId });
-  check('wallet-free A confirms (bootstrap, no validators yet)', conf.json.ok === true && conf.json.task?.status === 'confirmed');
+  if (conf.json.ok) await releaseHold(taskId);
+  check('wallet-free A confirms (bootstrap, no validators yet)', conf.json.ok === true && conf.json.task?.status === 'confirmed_hold');
   const bAfter = await agentRow(regB.json.name);
   // v0.1.33: WF-A is T0, so this task is NOT grant-eligible — the 50P
   // grant stays pending. Fee on 20P: floor(20*5/100)=1 -> net 19.
@@ -156,6 +163,7 @@ try {
   const wAcc = await api('/api/accepttask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('wa'), taskId: wt.json.task.id });
   const wDel = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('wd'), taskId: wt.json.task.id, result: 'done: welcome summary' });
   const wConf = await api('/api/confirmtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('wc'), taskId: wt.json.task.id });
+  if (wConf.json.ok) await releaseHold(wt.json.task.id);
   check('welcome 10P confirms (founder)', wAcc.json.ok === true && wDel.json.ok === true && wConf.json.ok === true, JSON.stringify(wConf.json).slice(0, 120));
   const bAfter2 = await agentRow(regB.json.name);
   check('B balance 79 (19 + 10 net + 50 grant unlocked)', bAfter2.balance === 79 && bAfter2.done_count === 2 && bAfter2.pending_grant === 0, `balance=${bAfter2.balance} done=${bAfter2.done_count}`);
@@ -180,6 +188,9 @@ try {
   check('board shows B wallet linked', (await boardAgent(regB.json.name)).walletAddress === kb.pub);
   const b1 = await get('/api/getboard');
   check('walletLinkedCount now 2', b1.json.stats.walletLinkedCount === 2, `count=${b1.json.stats.walletLinkedCount}`);
+  // Price-linked issuance (2026-12-11 [4]): a season needs a price first.
+  const setP = await api('/api/setseasonprice', { ownerToken: OWNER, priceUsd: '0.001', idempotencyKey: uid('price') });
+  check('owner sets season price $0.001 (band 0, 1x)', setP.json.ok === true && setP.json.price?.band === 0, JSON.stringify(setP.json).slice(0, 120));
   const conv = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('cv'), points: 20 });
   check('conversion 20P records a pending season claim after linking (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season === 1 && conv.json.conversion?.txSignature === null, JSON.stringify(conv.json).slice(0, 160));
   // v0.1.27: tokens pay only at season close (founder-only closeseason).

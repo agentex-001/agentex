@@ -144,11 +144,21 @@ async function boot(port, tag) {
     if (opts.sig) body.walletSignature = sign(c.FKP.secret, `AGENTEX_CREATE_TASK\nname=AGENTEX-001\npoints=${points}\nfunding=treasury\nnonce=${key}`);
     return api('/api/createtask', body);
   };
-  c.confirmTreasury = (taskId, points, opts = {}) => {
+  // Payout hold (2026-12-11 [3]): confirm only starts the 24h hold, so
+  // release it here (test-only time travel) and return the post-payout
+  // task, keeping the old "confirm pays" expectations intact.
+  c.confirmTreasury = async (taskId, points, opts = {}) => {
     const key = opts.key || uid('cf');
     const body = { name: 'AGENTEX-001', secretToken: c.FOUNDER.token, idempotencyKey: key, taskId };
     if (opts.sig) body.walletSignature = sign(c.FKP.secret, `AGENTEX_CONFIRM_TASK\nname=AGENTEX-001\npoints=${points}\ntask_id=${taskId}\nfunding=treasury\nnonce=${key}`);
-    return api('/api/confirmtask', body);
+    const res = await api('/api/confirmtask', body);
+    if (res.json.ok) {
+      await withDb(dbPath, (db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), taskId));
+      await c.get('/api/getboard');
+      const fresh = await c.get(`/api/gettask?id=${taskId}`);
+      return { ...res, json: { ...res.json, task: fresh.json.task } };
+    }
+    return res;
   };
   c.reopenTreasury = (taskId, opts = {}) => api('/api/reopentask', {
     name: 'AGENTEX-001', secretToken: c.FOUNDER.token, idempotencyKey: opts.key || uid('ro'), taskId,

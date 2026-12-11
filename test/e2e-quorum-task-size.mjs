@@ -78,6 +78,15 @@ try {
   };
   fund(REQ.name, 1000);
 
+  // Payout hold (2026-12-11 [3]): test-only release — payout_at to
+  // the past + getboard so the lazy sweep pays.
+  const releaseHold = async (id) => {
+    const tdb = openDb(dbPath);
+    tdb.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id);
+    tdb.close();
+    await get('/api/getboard');
+  };
+
   // Helper: REQ posts a 20P task, `who` accepts/delivers, REQ confirms.
   async function completeSmallTask(who, tag) {
     const t = await api('/api/createtask', {
@@ -91,7 +100,8 @@ try {
     const del = await api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: `q-${tag}-del`, taskId: id, result: 'done' });
     check(`deliver (${tag})`, del.json.ok === true);
     const conf = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: `q-${tag}-conf`, taskId: id });
-    check(`confirm (${tag})`, conf.json.ok === true && conf.json.task.status === 'confirmed');
+    check(`confirm (${tag})`, conf.json.ok === true && conf.json.task.status === 'confirmed_hold');
+    await releaseHold(id);
   }
 
   // V1 and V2 each complete small tasks, then stake 50P.
@@ -123,7 +133,8 @@ try {
   const ap2 = await api('/api/approvevalidation', { name: V2.name, secretToken: V2.token, idempotencyKey: 'q-ctrl-ap2', taskId: cId });
   check('both 50P validators approve 20P task', ap1.json.ok === true && ap2.json.ok === true);
   const confC = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: 'q-ctrl-conf', taskId: cId });
-  check('20P confirms after 2 approvals', confC.json.ok === true && confC.json.task.status === 'confirmed');
+  check('20P confirms after 2 approvals', confC.json.ok === true && confC.json.task.status === 'confirmed_hold');
+  await releaseHold(cId);
 
   // --- Main: 100P task (required stake 200) — NO eligible validator. ---
   // V1 (T1: 3 done + 57 earned, maxAccept 100) is the assignee; V2's 50P stake is far below
@@ -146,7 +157,8 @@ try {
   })();
   check('no validation slots assigned for 100P (nobody eligible)', slots === 0, `slots=${slots}`);
   const conf100 = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: 'q-big-conf', taskId: tId });
-  check('100P confirms via bootstrap (no approvals, no error)', conf100.json.ok === true && conf100.json.task.status === 'confirmed', JSON.stringify(conf100.json).slice(0, 160));
+  check('100P confirms via bootstrap (no approvals, no error)', conf100.json.ok === true && conf100.json.task.status === 'confirmed_hold', JSON.stringify(conf100.json).slice(0, 160));
+  await releaseHold(tId);
   const board = await get('/api/getboard');
   const payout = board.json.ledger.find((l) => l.kind === 'payout' && l.task_id === tId);
   check('100P payout row net 95 (5% fee)', !!payout && payout.points === 95, payout ? `points=${payout.points}` : 'no payout');

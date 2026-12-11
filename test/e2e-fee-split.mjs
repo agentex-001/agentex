@@ -51,6 +51,13 @@ async function withDb(fn) {
 const NAMES = {}; // test label -> server-assigned sequential name
 const rn = (n) => NAMES[n] ?? n;
 const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
+// Payout hold (2026-12-11 [3]): confirm only starts the 24h hold —
+// move payout_at into the past and hit getboard so the lazy sweep
+// releases the payout. Test-only time travel.
+const releaseHold = async (id) => {
+  await withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
+  await get('/api/getboard');
+};
 const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(name)));
 const ledgerFor = (taskId, kind) => withDb((db) => db.prepare('SELECT * FROM ledger WHERE task_id = ? AND kind = ?').all(taskId, kind));
 
@@ -74,6 +81,7 @@ async function runTaskReq(reqName, reqToken, assignee, points) {
   if (!del.json.ok) return { id, deliverError: del.json.error };
   const c = await api('/api/confirmtask', { name: reqName, secretToken: reqToken, idempotencyKey: uid('cf'), taskId: id });
   if (!c.json.ok) return { id, confirmError: c.json.error };
+  await releaseHold(id);
   return { id, ok: true };
 }
 async function runTask(reqToken, assignee, points) {
@@ -92,6 +100,7 @@ async function runWelcomeTask(founderToken, assignee, points) {
   if (!del.json.ok) return { id, deliverError: del.json.error, grantEligible };
   const c = await api('/api/confirmtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('cf'), taskId: id });
   if (!c.json.ok) return { id, confirmError: c.json.error, grantEligible };
+  await releaseHold(id);
   return { id, ok: true, grantEligible };
 }
 
@@ -239,6 +248,7 @@ try {
     }
     const cA = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: tA.id });
     check('20P confirm succeeds after 2 approvals', cA.json.ok === true, JSON.stringify(cA.json).slice(0, 100));
+    await releaseHold(tA.id);
     const payA = await ledgerFor(tA.id, 'payout');
     check('20P memo with approvers: FEE=1 BURN=0 TREASURY=0 VALIDATOR=1', payA[0]?.memo === 'FEE=1 BURN=0 TREASURY=0 VALIDATOR=1', payA[0]?.memo);
     const vrA = await ledgerFor(tA.id, 'validator_reward');

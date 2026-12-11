@@ -64,6 +64,12 @@ async function withDb(fn) {
   try { return fn(db); } finally { db.close(); }
 }
 const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
+// Payout hold (2026-12-11 [3]): test-only release — payout_at to the
+// past + getboard so the lazy sweep pays.
+const releaseHold = async (id) => {
+  await withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
+  await get('/api/getboard');
+};
 const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
 const guestRow = (displayName) => withDb((db) => db.prepare('SELECT * FROM guests WHERE display_name = ?').get(displayName));
 const expireGuest = (displayName) => withDb((db) => db.prepare('UPDATE guests SET expires_at = ? WHERE display_name = ?').run(new Date(Date.now() - 1000).toISOString(), displayName));
@@ -183,8 +189,9 @@ try {
 
   // ---- Confirm pays the guest balance (20P: fee 1, net 19) ----
   const conf = await api('/api/confirmtask', { name: reg.json.name, secretToken: reqToken, idempotencyKey: uid('c'), taskId: task20 });
+  if (conf.json.ok) await releaseHold(task20);
   check('requester confirms guest task (bootstrap, no validators yet)',
-    conf.json.ok === true && conf.json.task?.status === 'confirmed', JSON.stringify(conf.json).slice(0, 120));
+    conf.json.ok === true && conf.json.task?.status === 'confirmed_hold', JSON.stringify(conf.json).slice(0, 120));
   const g1after1 = await guestRow('GUEST-0001');
   check('guest balance 19, done 1, earned 19 after first confirm',
     g1after1.balance === 19 && g1after1.done_count === 1 && g1after1.earned === 19,
@@ -198,6 +205,7 @@ try {
   const accB = await api('/api/accepttask', { guestToken: guestToken1, idempotencyKey: uid('a'), taskId: task10 });
   const delB = await api('/api/delivertask', { guestToken: guestToken1, idempotencyKey: uid('d'), taskId: task10, result: 'done: second summary' });
   const confB = await api('/api/confirmtask', { name: reg.json.name, secretToken: reqToken, idempotencyKey: uid('c'), taskId: task10 });
+  if (confB.json.ok) await releaseHold(task10);
   check('guest completes 2nd task (10P)',
     accB.json.ok === true && delB.json.ok === true && confB.json.ok === true, JSON.stringify(confB.json).slice(0, 100));
   const g1after2 = await guestRow('GUEST-0001');

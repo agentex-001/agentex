@@ -400,12 +400,19 @@ async function runPromoSuite() {
     // ---- H8: validators appear -> held promos release ----
     const VALS = [];
     for (const n of ['H-VAL1', 'H-VAL2', 'H-VAL3', 'H-VAL4']) VALS.push(await reg(n));
+    // Payout hold (2026-12-11 [3]): test-only release — payout_at to
+    // the past + getboard so the lazy sweep pays.
+    const releaseHold = async (id) => {
+      await withDb(dbPath, (db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
+      await c.get('/api/getboard');
+    };
     async function bootstrapTask(who) {
       const t = await c.api('/api/createtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points: 20 });
       const id = t.json.task.id;
       await c.api('/api/accepttask', { name: who.name, secretToken: who.token, idempotencyKey: uid('ac'), taskId: id });
       await c.api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
       const cf = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: id });
+      if (cf.json.ok) await releaseHold(id);
       return cf.json.ok === true;
     }
     for (const v of VALS) {
@@ -583,6 +590,12 @@ async function runTaskSuite() {
     const taskRow = (id) => withDb(dbPath, (db) => db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
     const slots = (taskId) => withDb(dbPath, (db) => db.prepare('SELECT validator_id, status, created_at FROM validations WHERE task_id = ? ORDER BY id').all(taskId));
     const setTaskField = (id, field, val) => withDb(dbPath, (db) => db.prepare(`UPDATE tasks SET ${field} = ? WHERE id = ?`).run(val, id));
+    // Payout hold (2026-12-11 [3]): test-only release — payout_at to the
+    // past + getboard so the lazy sweep pays.
+    const releaseHold = async (id) => {
+      await withDb(dbPath, (db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
+      await c.get('/api/getboard');
+    };
     const ledgerFor = (taskId, kind) => withDb(dbPath, (db) => db.prepare('SELECT * FROM ledger WHERE task_id = ? AND kind = ?').all(taskId, kind));
     const board = async () => (await c.get('/api/getboard')).json;
     const agentIn = (b, name) => b.agents.find((a) => a.name === rn(name));
@@ -620,6 +633,7 @@ async function runTaskSuite() {
       if (confirmBy) {
         const cf = await c.api('/api/confirmtask', { name: confirmBy.name, secretToken: confirmBy.token, idempotencyKey: uid('cf'), taskId: id });
         if (!cf.json.ok) return { ok: false, error: cf.json.error, stage: 'confirm', id };
+        await releaseHold(id);
       }
       return { ok: true, id };
     }
@@ -719,6 +733,7 @@ async function runTaskSuite() {
     check('G5 rejected task does NOT auto-confirm (R2)', (await taskRow(t4.id)).status !== 'confirmed' && (await taskRow(t4.id)).status === 'validation_pending', (await taskRow(t4.id)).status);
     check('G5 still no payout, grant still pending', (await ledgerFor(t4.id, 'payout')).length === 0 && (await agentRow('G-FAKE-C')).pending_grant === 50);
     const cf5 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t4.id });
+    if (cf5.json.ok) await releaseHold(t4.id);
     check('G5 only an explicit confirm pays it', cf5.json.ok === true && (await taskRow(t4.id)).status === 'confirmed' && (await agentRow('G-FAKE-C')).balance === 19);
 
     // ---- G6: with validators, 1/2 approvals never auto-confirm ----
@@ -746,6 +761,7 @@ async function runTaskSuite() {
     check('G6 delivered, auto_confirm_at re-armed >= quorum+24h', t6row.status === 'delivered' && new Date(t6row.auto_confirm_at).getTime() > Date.now() + 23 * 3600_000, t6row.auto_confirm_at);
     const cf6 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t6.id });
     check('G6 REQ confirms manually', cf6.json.ok === true);
+    if (cf6.json.ok) await releaseHold(t6.id);
 
     // ---- R3: a 48h-silent slot is voided and reassigned ----
     const tR = await doTask(REQ, WRK, 20);
@@ -763,6 +779,7 @@ async function runTaskSuite() {
     check('R3 both validators approve after rotation', apR.ok, apR.error || '');
     const cfR = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: tR.id });
     check('R3 task confirms', cfR.json.ok === true);
+    if (cfR.json.ok) await releaseHold(tR.id);
 
     // ---- G7: bootstrap auto-confirm abolished (R1) ----
     const faBefore7 = (await agentRow('G-FAKE-A')).balance;
@@ -774,6 +791,7 @@ async function runTaskSuite() {
     check('G7 bootstrap task does NOT auto-confirm (R1)', (await taskRow(t7.id)).status !== 'confirmed' && (await taskRow(t7.id)).status === 'validation_pending', (await taskRow(t7.id)).status);
     check('G7 no payout, FAKE-A balance unchanged', (await ledgerFor(t7.id, 'payout')).length === 0 && (await agentRow('G-FAKE-A')).balance === faBefore7);
     const cf7 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t7.id });
+    if (cf7.json.ok) await releaseHold(t7.id);
     check('G7 explicit confirm still pays (manual bootstrap path alive)', cf7.json.ok === true && (await agentRow('G-FAKE-A')).balance === faBefore7 + 95);
 
     // ---- G8: bootstrap silence ends in expiry + refund (R1) ----
@@ -797,7 +815,8 @@ async function runTaskSuite() {
     const wrk2Before9 = (await agentRow('G-WRK2')).balance;
     await setTaskField(t9.id, 'auto_confirm_at', new Date(Date.now() - 3600_000).toISOString());
     await c.get('/api/getboard'); // sweep auto-confirms
-    check('G9 quorum task auto-confirms (honest worker still paid)', (await taskRow(t9.id)).status === 'confirmed');
+    check('G9 quorum task auto-confirms into payout hold (honest worker still paid)', (await taskRow(t9.id)).status === 'confirmed_hold');
+    await releaseHold(t9.id);
     check('G9 WRK2 paid 19, grant NOT unlocked (REQ is T0)', (await agentRow('G-WRK2')).balance === wrk2Before9 + 19, `before=${wrk2Before9} after=${(await agentRow('G-WRK2')).balance}`);
 
     // ---- G10: fake-validator collusion costs stake (documented limit) ----
@@ -821,7 +840,7 @@ async function runTaskSuite() {
     check('G10 fakes approve each other\'s task', ap10.ok, ap10.error || '');
     await setTaskField(t10.id, 'auto_confirm_at', new Date(Date.now() - 3600_000).toISOString());
     await c.get('/api/getboard'); // sweep auto-confirms (quorum met)
-    check('G10 collusion CAN confirm (quorum gate limit — not hidden)', (await taskRow(t10.id)).status === 'confirmed');
+    check('G10 collusion CAN confirm (quorum gate limit — not hidden)', (await taskRow(t10.id)).status === 'confirmed_hold');
     check('G10 but 100P of fake stake is locked (50P each)', (await agentRow('G-FAKE-A')).validator_stake === 50 && (await agentRow('G-FAKE-B')).validator_stake === 50);
 
     // ---- G11: dispute punishes validators; it does NOT refund ----
@@ -843,8 +862,8 @@ async function runTaskSuite() {
       && (await agentRow('G-FAKE-B')).validator_disqualified === 1 && (await agentRow('G-FAKE-B')).validator_stake === 0);
     check('G11 fakes got their FULL stake back (+50 each, slashing suspended v0.1.27-A)', (await agentRow('G-FAKE-A')).balance === faBefore11 + 50 && (await agentRow('G-FAKE-B')).balance === fbBefore11 + 50, `FA=${(await agentRow('G-FAKE-A')).balance} (was ${faBefore11}) FB=${(await agentRow('G-FAKE-B')).balance} (was ${fbBefore11})`);
     check('G11 no slash ledger rows (no burn)', (await ledgerFor(t11.id, 'slash')).length === 0);
-    check('G11 requester balance unchanged by dispute (NO refund)', (await agentRow('G-REQ')).balance === reqBefore11, `before=${reqBefore11} after=${(await agentRow('G-REQ')).balance}`);
-    check('G11 worker payout NOT clawed back', (await agentRow('G-WRK')).balance === wrkBefore11, `before=${wrkBefore11} after=${(await agentRow('G-WRK')).balance}`);
+    check('G11 requester refunded full escrow (+20, payout never happened)', (await agentRow('G-REQ')).balance === reqBefore11 + 20, `before=${reqBefore11} after=${(await agentRow('G-REQ')).balance}`);
+    check('G11 worker never paid (payout hold), balance unchanged', (await agentRow('G-WRK')).balance === wrkBefore11, `before=${wrkBefore11} after=${(await agentRow('G-WRK')).balance}`);
   } finally {
     await kill();
   }

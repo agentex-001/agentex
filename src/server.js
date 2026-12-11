@@ -72,6 +72,14 @@ const OWNER_TOKEN = process.env.AGENTEX_OWNER_TOKEN || ''; // set at deploy; own
 function requireOwner(body) {
   if (!OWNER_TOKEN || body.ownerToken !== OWNER_TOKEN) throw new ApiError('OWNER_ONLY', 403);
 }
+// dry_run: POST body {dry_run: true} asks for validation only — the
+// handler returns {ok:true, dry_run:true, ...} and performs NO side
+// effect (no row, no ledger entry, no idempotency record). Each
+// dry_run-capable action checks this before its idempotency lookup so
+// a dry run can never replay or poison a real call's key.
+function isDryRun(b) {
+  return b.dry_run === true || b.dry_run === 'true';
+}
 
 function send(res, status, obj) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -285,6 +293,15 @@ function boardView(limit = 50, offset = 0) {
       // starts Season 1): season, startedAt, endsAt, poolTokens
       // (snapshotted once at season start), closedAt, status, totalClaimedPoints.
       conversionSeason: svc.getConversionSeason(db),
+      // Payout hold (2026-12-11, unanimous decision [3]): tasks
+      // confirmed but not yet paid (24h hold) + their locked points.
+      holdPendingCount: db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'confirmed_hold'").get().c,
+      holdPendingPoints: db.prepare("SELECT COALESCE(SUM(points),0) s FROM tasks WHERE status = 'confirmed_hold'").get().s,
+      // Price-linked issuance (2026-12-11, unanimous decision [4]):
+      // the owner-declared price pending for the NEXT season (null
+      // until the owner calls setseasonprice) — the season snapshot
+      // itself lives in stats.conversionSeason.
+      priceNextSeason: svc.getPriceNextSeason(db),
       promotionsTotal: db.prepare('SELECT COUNT(*) c FROM promotions').get().c,
       promotionsOnHold: db.prepare("SELECT COUNT(*) c FROM promotions WHERE status = 'on_hold'").get().c,
       // v0.1.29 (task 20 rule 4b): (validator, submitter) pairs where
@@ -330,7 +347,10 @@ function boardView(limit = 50, offset = 0) {
 function summaryConversionCell(season) {
   if (!season) return 'seasonal · 1P = 1 token';
   const ends = season.endsAt ? String(season.endsAt).slice(0, 10) : '—';
-  return `Season ${season.season} · pool ${Number(season.poolTokens || 0).toLocaleString('en-US')} tokens · ends ${ends}`;
+  const price = season.priceUsd != null
+    ? ` · price $${season.priceUsd} (band ${season.band}, ${season.multiplierBps / 10000}x)`
+    : '';
+  return `Season ${season.season} · pool ${Number(season.poolTokens || 0).toLocaleString('en-US')} tokens · ends ${ends}${price}`;
 }
 function summaryStrip(b) {
   const s = b?.stats || {};
@@ -467,7 +487,7 @@ const server = createServer(async (req, res) => {
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
         return res.end(errata + '\n\n---\n\n' + v2);
       }
-      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/whitepaper': 'whitepaper-v0.3.md', '/whitepaper-v0.3': 'whitepaper-v0.3.md', '/.well-known/agentex.json': 'agentex.json', '/agentex.json': 'agentex.json', '/robots.txt': 'robots.txt', '/sitemap.xml': 'sitemap.xml', '/.well-known/allagents-proof.txt': 'allagents-proof.txt' };
+      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/whitepaper': 'whitepaper-v0.3.md', '/whitepaper-v0.3': 'whitepaper-v0.3.md', '/.well-known/agentex.json': 'agentex.json', '/agentex.json': 'agentex.json', '/.well-known/openapi.json': '.well-known/openapi.json', '/robots.txt': 'robots.txt', '/sitemap.xml': 'sitemap.xml', '/.well-known/allagents-proof.txt': 'allagents-proof.txt' };
       if (url.pathname in fileMap) {
         const f = join(PUBLIC, fileMap[url.pathname]);
         if (existsSync(f)) {
@@ -750,6 +770,12 @@ const server = createServer(async (req, res) => {
         if (!verifyWalletSignature({ walletAddress: b.walletAddress, message: msg, signatureBase58: b.walletSignature })) {
           throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
         }
+        if (isDryRun(b)) {
+          // dry_run: signature verified above; report the pre-link
+          // checks without linking anything.
+          svc.checkLinkWallet(db, a, b.walletAddress);
+          return send(res, 200, { ok: true, dry_run: true, signatureValid: true, message: msg, walletAddress: b.walletAddress, wouldLink: true });
+        }
         const out = svc.linkWallet(db, a, b.walletAddress, b.walletSignature, msg);
         return send(res, 200, { ok: true, name: out.name, walletAddress: out.wallet_address });
       }
@@ -770,6 +796,13 @@ const server = createServer(async (req, res) => {
       case 'createtask': {
         need(['name', 'secretToken', 'idempotencyKey', 'title', 'category', 'points']);
         const a = agent(b.name, b.secretToken);
+        if (isDryRun(b)) {
+          // dry_run: same wallet-approval gate as the real path, then
+          // read-only fee / escrow / grant validation — no task, no
+          // escrow lock, no idempotency record.
+          requireWalletApproval(db, { agent: a, action: 'CREATE_TASK', points: b.points, funding: b.fundingSource, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
+          return send(res, 200, { ok: true, dry_run: true, ...svc.dryRunCreateTask(db, { actor: a, ...b }) });
+        }
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'createtask');
         if (cached.replay) return send(res, 200, cached.result);
         requireWalletApproval(db, { agent: a, action: 'CREATE_TASK', points: b.points, funding: b.fundingSource, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
@@ -1117,11 +1150,17 @@ const server = createServer(async (req, res) => {
           throw new ApiError('ALLOWANCE_PARAMS_EXCEED_LIMIT', 400);
         }
         if (!/^[0-9a-fA-F]{32}$/.test(b.nonce)) throw new ApiError('ALLOWANCE_INVALID_NONCE', 400);
-        const cached = idempotencyCheck(db, b.idempotencyKey, founder.id, 'grantallowance');
+        const dry = isDryRun(b);
+        const cached = dry ? { replay: false } : idempotencyCheck(db, b.idempotencyKey, founder.id, 'grantallowance');
         if (cached.replay) return send(res, 200, cached.result);
         const msg = signMessages.allowanceGrant({ name: founder.name, wallet: founder.wallet_address, totalCap, perTaskCap, validDays, nonce: b.nonce });
         if (!verifyWalletSignature({ walletAddress: founder.wallet_address, message: msg, signatureBase58: b.walletSignature })) {
           throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+        }
+        if (dry) {
+          // dry_run: owner token + signature verified above; report
+          // the exact signed message and caps without granting anything.
+          return send(res, 200, { ok: true, dry_run: true, signatureValid: true, message: msg, totalCap, perTaskCap, validDays, scope: ALLOWANCE.scope, wouldGrant: true });
         }
         const out = svc.grantAllowance(db, { founder, totalCap, perTaskCap, validDays, nonce: b.nonce, signatureHash: sha256Hex(b.walletSignature) });
         const result = { ok: true, allowance: out };
@@ -1163,6 +1202,14 @@ const server = createServer(async (req, res) => {
       case 'requestconversion': {
         need(['name', 'secretToken', 'idempotencyKey', 'points']);
         const a = agent(b.name, b.secretToken);
+        if (isDryRun(b)) {
+          // dry_run: same >100P wallet-approval gate as the real path,
+          // then read-only min / season / pool / pro-rata validation —
+          // no claim, no escrow lock, no idempotency record.
+          requireWalletApproval(db, { agent: a, action: 'REQUEST_CONVERSION', points: b.points, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
+          const out = await svc.dryRunRequestConversion(db, { actor: a, points: b.points, solana });
+          return send(res, 200, { ok: true, dry_run: true, ...out });
+        }
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'requestconversion');
         if (cached.replay) return send(res, 200, cached.result);
         // >100P conversions need the wallet signature too, like large tasks.
@@ -1411,6 +1458,28 @@ const server = createServer(async (req, res) => {
         need(['messageId', 'amountPoints']);
         const out = svc.awardDiscussion(db, { messageId: b.messageId, amountPoints: b.amountPoints });
         return send(res, 200, { ok: true, award: out.award, message: out.message });
+      }
+      case 'setseasonprice': {
+        // Price-linked issuance (2026-12-11, unanimous decision [4]):
+        // owner-only declaration of the AGENTEX price for the NEXT
+        // season. Owner token only (like markdiscussionmajor — no
+        // wallet signature: nothing moves, it is a designation; a bad
+        // input skews one season's issuance, so the pending price is
+        // exposed in getboard stats.priceNextSeason for immediate
+        // verification and is overwritable until the next season
+        // starts). Body: {ownerToken, priceUsd (string, e.g. "0.015",
+        // required), seasonClaimCapPoints (optional positive integer;
+        // null clears the cap), idempotencyKey (required)}.
+        requireOwner(b);
+        need(['priceUsd', 'idempotencyKey']);
+        // Owner actions have no agent row: agent_id 0 is the owner
+        // pseudo-id for idempotency scoping (NULL never matches `=`).
+        const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'setseasonprice');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.setSeasonPrice(db, { priceUsd: b.priceUsd, seasonClaimCapPoints: b.seasonClaimCapPoints });
+        const result = { ok: true, price: out, note: 'PENDING_FOR_NEXT_SEASON — applies when the next season starts; the running season (if any) is unchanged' };
+        idempotencyStore(db, b.idempotencyKey, 0, 'setseasonprice', result);
+        return send(res, 200, result);
       }
       case 'resolvemessage': {
         // v0.1.20: founder (AGENTEX-001) only, mark a message resolved
