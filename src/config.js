@@ -289,10 +289,10 @@ export const CONVERSION = {
   minPoints: 20,
   feePoints: 0, // v1: no fee. A DAO proposal may set one later.
   // v0.1.27 (owner decision 2026-12-11): seasons are 90 days. Season 1
-  // starts at the v0.1.27 deploy. The pool is snapshotted ONCE at season
-  // start from the live on-chain treasury balance and never re-read
-  // during the season — refills landing after season start go to the
-  // NEXT season's pool. No vesting in v1.
+  // starts on the first conversion request. The pool is snapshotted ONCE
+  // at season start from the live on-chain treasury balance and never
+  // re-read during the season — refills landing after season start go to
+  // the NEXT season's pool. No vesting in v1.
   seasonDays: 90,
   mint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
   decimals: 6, // 1 token = 1,000,000 raw units

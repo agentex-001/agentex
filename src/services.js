@@ -1701,8 +1701,8 @@ export function getPromotions(db, { agentId, status, limit = 50, offset = 0 }) {
 /* Point -> memecoin conversion (v0.1.2; seasonal fixed-pool v0.1.27)   */
 /*                                                                     */
 /* Owner decision 2026-12-11: seasonal fixed-pool conversion. Seasons */
-/* are 90 days; Season 1 starts at the v0.1.27 deploy. A request       */
-/* records a CLAIM on the current season's pool (points locked, status */
+/* are 90 days; Season 1 starts on the first conversion request. A     */
+/* request records a CLAIM on the current season's pool (points locked,*/
 /* 'pending', NO token send at request time). At season close the      */
 /* founder runs closeseason and each claim is paid pro-rata:           */
 /*   share_i = floor(pool_tokens * points_i / totalClaimedPoints)      */

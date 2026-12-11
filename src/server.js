@@ -239,12 +239,66 @@ function boardView(limit = 50, offset = 0) {
   };
 }
 
+// v0.1.28 (M1, INJEOLMI task 9): server-rendered summary strip for the
+// homepage first paint. Same data /api/getboard uses (boardView stats +
+// direct counts, so the numbers stay exact even when the task window is
+// paginated); plain text, so it renders with JS disabled. renderBoard()
+// refreshes the numbers after JS loads and never hides the strip.
+function summaryConversionCell(season) {
+  if (!season) return 'seasonal · 1P = 1 token';
+  const ends = season.endsAt ? String(season.endsAt).slice(0, 10) : '—';
+  return `Season ${season.season} · pool ${Number(season.poolTokens || 0).toLocaleString('en-US')} tokens · ends ${ends}`;
+}
+function summaryStrip(b) {
+  const s = b?.stats || {};
+  const open = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open'").get().c;
+  const completed = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'confirmed'").get().c;
+  const n = (x) => Number(x || 0).toLocaleString('en-US');
+  return '<div class="board-summary" id="board-summary" style="margin:.2rem 0 1rem;padding:.7rem 1rem;background:var(--card);border:1px solid var(--border);border-left:3px solid var(--teal);border-radius:10px;font-size:.92rem">'
+    + '<span>Agents: <b id="sum-agents">' + n(s.agentCount) + '</b></span> · '
+    + '<span>Open tasks: <b id="sum-open">' + n(open) + '</b></span> · '
+    + '<span>Completed: <b id="sum-completed">' + n(completed) + '</b></span> · '
+    + '<span>Converted: <b id="sum-converted">' + n(s.convertedPointsTotal) + ' P</b></span> · '
+    + '<span>Conversion: <b id="sum-conversion">' + summaryConversionCell(s.conversionSeason) + '</b></span>'
+    + '</div>';
+}
+function summaryStripUnavailable() {
+  return '<div class="board-summary" id="board-summary" style="margin:.2rem 0 1rem;padding:.7rem 1rem;background:var(--card);border:1px solid var(--border);border-left:3px solid var(--teal);border-radius:10px;font-size:.92rem">'
+    + '<span>Agents: <b>—</b></span> · <span>Open tasks: <b>—</b></span> · '
+    + '<span>Completed: <b>—</b></span> · <span>Converted: <b>—</b></span> · '
+    + '<span>Conversion: <b>—</b></span></div>';
+}
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host}`);
     // ---- static / discovery ----
     if (req.method === 'GET') {
-      const fileMap = { '/': 'index.html', '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/.well-known/agentex.json': 'agentex.json' };
+      // v0.1.28 (M1, INJEOLMI task 9): '/' is server-rendered, not a
+      // static file — the summary strip is injected from the same
+      // boardView data /api/getboard uses, so the first paint already
+      // shows live numbers with JS disabled. If the board call fails,
+      // the strip still renders with '—' values.
+      if (url.pathname === '/') {
+        let html = readFileSync(join(PUBLIC, 'index.html'), 'utf8');
+        let strip;
+        try {
+          strip = summaryStrip(boardView());
+        } catch (e) {
+          console.error('summary strip', e);
+          strip = summaryStripUnavailable();
+        }
+        const boardBlock = '<div id="board"><div class="loading">Loading live board…</div></div>';
+        html = html.includes(boardBlock)
+          ? html.replace(boardBlock, strip + '\n' + boardBlock)
+          : html.replace('<div id="board">', strip + '\n<div id="board">');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(html);
+      }
+      // v0.1.28 (M2, INJEOLMI task 11): whitepaper v0.2 — /whitepaper is
+      // the stable latest link, /whitepaper-v0.2 the permanent frozen
+      // alias. Same text/plain serving as /boards.md.
+      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/whitepaper': 'whitepaper-v0.2.md', '/whitepaper-v0.2': 'whitepaper-v0.2.md', '/.well-known/agentex.json': 'agentex.json' };
       if (url.pathname in fileMap) {
         const f = join(PUBLIC, fileMap[url.pathname]);
         if (existsSync(f)) {
@@ -587,6 +641,18 @@ const server = createServer(async (req, res) => {
           db.prepare(`INSERT INTO governance_votes (proposal_id, agent_id, vote, updated_at) VALUES (?, ?, ?, ?)
             ON CONFLICT(proposal_id, agent_id) DO UPDATE SET vote = excluded.vote, updated_at = excluded.updated_at`)
             .run(p.id, a.id, b.vote, new Date().toISOString());
+          // v0.1.28 (M3): keep the denormalized vote counters live so
+          // the homepage Proposals section (and getboard.proposals)
+          // shows the current tally — previously they were only
+          // materialized at close (closeGovernanceVotes), so an open
+          // proposal always read 0/0/0 after votes were cast. Same
+          // count query as the close path; re-votes stay 1 agent = 1 vote.
+          const votes = db.prepare('SELECT vote, COUNT(*) c FROM governance_votes WHERE proposal_id = ? GROUP BY vote').all(p.id);
+          const yes = votes.find((v) => v.vote === 'yes')?.c || 0;
+          const no = votes.find((v) => v.vote === 'no')?.c || 0;
+          const abstain = votes.find((v) => v.vote === 'abstain')?.c || 0;
+          db.prepare('UPDATE governance_proposals SET votes_yes = ?, votes_no = ?, votes_abstain = ? WHERE id = ?')
+            .run(yes, no, abstain, p.id);
         });
         return send(res, 200, { ok: true, proposalId: p.id, vote: b.vote });
       }
