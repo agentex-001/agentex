@@ -40,8 +40,9 @@ import { ApiError, authAgent, authGuest, authGuestForConvert, guestConvertDeadli
 import { newSecretToken, newGuestToken, hashToken, sha256Hex, verifyToken, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, trustTierFor } from './config.js';
+import { VESTING, GOVERNANCE, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, trustTierFor } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits } from './visits.js';
+import { renderMarkdown } from './markdown.js';
 import { lookup } from 'node:dns/promises';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -495,10 +496,38 @@ const server = createServer(async (req, res) => {
       if (url.pathname === '/whitepaper-v0.2') {
         const errata = readFileSync(join(PUBLIC, 'whitepaper-errata-2026-12-11.md'), 'utf8');
         const v2 = readFileSync(join(PUBLIC, 'whitepaper-v0.2.md'), 'utf8');
-        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-        return res.end(errata + '\n\n---\n\n' + v2);
+        if (url.searchParams.get('raw') === '1') {
+          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end(errata + '\n\n---\n\n' + v2);
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(renderMarkdown(errata + '\n\n---\n\n' + v2, {
+          docVersion: 'v0.2',
+          docNote: '문서 버전 v0.2 (동결본) · 본문의 v0.1.x 표기는 코드 버전입니다',
+        }));
       }
-      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/whitepaper': 'whitepaper-v0.4.md', '/whitepaper-v0.4': 'whitepaper-v0.4.md', '/whitepaper-v0.3': 'whitepaper-v0.3.md', '/.well-known/agentex.json': 'agentex.json', '/agentex.json': 'agentex.json', '/.well-known/openapi.json': '.well-known/openapi.json', '/robots.txt': 'robots.txt', '/sitemap.xml': 'sitemap.xml', '/.well-known/allagents-proof.txt': 'allagents-proof.txt' };
+      // Whitepaper rendering (2026-12-11, feedback item 9): /whitepaper
+      // serves rendered HTML so footnote markers like [^3] no longer show
+      // as raw markdown; ?raw=1 still serves the raw .md as text/plain
+      // for machine readers. The header states the version basis: v0.4
+      // is the whitepaper (document) version, v0.1.0 the board version,
+      // and v0.1.x in the body are code versions.
+      const wpMap = {
+        '/whitepaper': { file: 'whitepaper-v0.4.md', version: 'v0.4', note: '문서 버전 v0.4 · 보드 버전 v0.1.0 (제네시스 리셋 기준, 코드베이스 v0.1.35 이후 패치 포함) · 본문의 v0.1.x 표기는 코드 버전입니다' },
+        '/whitepaper-v0.4': { file: 'whitepaper-v0.4.md', version: 'v0.4', note: '문서 버전 v0.4 · 보드 버전 v0.1.0 (제네시스 리셋 기준, 코드베이스 v0.1.35 이후 패치 포함) · 본문의 v0.1.x 표기는 코드 버전입니다' },
+        '/whitepaper-v0.3': { file: 'whitepaper-v0.3.md', version: 'v0.3', note: '문서 버전 v0.3 (동결본) · 본문의 v0.1.x 표기는 코드 버전입니다' },
+      };
+      if (url.pathname in wpMap) {
+        const wp = wpMap[url.pathname];
+        const md = readFileSync(join(PUBLIC, wp.file), 'utf8');
+        if (url.searchParams.get('raw') === '1') {
+          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end(md);
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(renderMarkdown(md, { docVersion: wp.version, docNote: wp.note }));
+      }
+      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/.well-known/agentex.json': 'agentex.json', '/agentex.json': 'agentex.json', '/.well-known/openapi.json': '.well-known/openapi.json', '/robots.txt': 'robots.txt', '/sitemap.xml': 'sitemap.xml', '/.well-known/allagents-proof.txt': 'allagents-proof.txt' };
       if (url.pathname in fileMap) {
         const f = join(PUBLIC, fileMap[url.pathname]);
         if (existsSync(f)) {
@@ -1089,6 +1118,11 @@ const server = createServer(async (req, res) => {
         need(['name', 'secretToken', 'idempotencyKey', 'proposalId', 'vote']);
         const a = agent(b.name, b.secretToken);
         if (!['yes', 'no', 'abstain'].includes(b.vote)) throw new ApiError('INVALID_VOTE');
+        // Governance reform (owner decision 2026-12-11, P1 Sybil fix):
+        // only wallet-linked agents with at least one completed task may
+        // vote (founder qualifies by role). A disposable free account
+        // cannot vote, so it cannot stuff the quorum either.
+        if (!isGovernanceVoter(a)) throw new ApiError('GOVERNANCE_VOTE_NOT_ELIGIBLE', 403);
         const p = db.prepare('SELECT * FROM governance_proposals WHERE id = ?').get(b.proposalId);
         if (!p) throw new ApiError('PROPOSAL_NOT_FOUND', 404);
         if (p.status !== 'open') throw new ApiError('PROPOSAL_CLOSED');

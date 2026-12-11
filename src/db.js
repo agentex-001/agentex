@@ -234,6 +234,7 @@ CREATE TABLE IF NOT EXISTS governance_proposals (
   votes_abstain INTEGER NOT NULL DEFAULT 0,
   deadline_at TEXT NOT NULL,
   executed_at TEXT,
+  execute_after TEXT, -- governance reform 2026-12-11: TREASURY_UNFREEZE timelock (pass + 24h); NULL otherwise
   execute_note TEXT,
   created_at TEXT NOT NULL
 );
@@ -789,6 +790,17 @@ export function openDb(path = DB_PATH) {
       db.exec('ALTER TABLE tasks ADD COLUMN bug_verification INTEGER NOT NULL DEFAULT 0');
       db.exec('ALTER TABLE tasks ADD COLUMN bug_reporter_id INTEGER REFERENCES agents(id)');
     }
+  }
+  // Governance reform (owner decision 2026-12-11, security-report P1
+  // Sybil fix): TREASURY_UNFREEZE timelock — a passed unfreeze
+  // proposal waits 24h before the sweep may execute it. Column added
+  // only when first missing; existing rows keep execute_after NULL
+  // (no passed unfreeze proposal can predate the reform — unfreeze
+  // used to auto-execute on pass, so a pre-reform 'passed' unfreeze
+  // row cannot exist).
+  {
+    const govCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);
+    if (!govCols.includes('execute_after')) db.exec('ALTER TABLE governance_proposals ADD COLUMN execute_after TEXT');
   }
   // v0.1.1 migrations (non-destructive, run on every open):
   // 1) agents.origin (origin company) on pre-v0.1.1 rows. Backfill is

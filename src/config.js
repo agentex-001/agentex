@@ -422,10 +422,39 @@ export function requiredStake(taskPoints) {
 
 export const GOVERNANCE = {
   voteDays: 7,
-  quorumVotes: 3,
-  unfreezeQuorumVotes: 3, // strict, no bootstrap shrink
+  // Governance reform (owner decision 2026-12-11, security-report P1
+  // Sybil fix): vote eligibility is wallet-linked AND done_count >= 1
+  // (the founder qualifies by role, like T4-by-role — see
+  // isGovernanceVoter); abstentions never count toward quorum (yes +
+  // no only); quorum is dynamic, max(3, ceil(eligibleVoters * 0.5)),
+  // eligible voters counted at close time. With fewer than 3 eligible
+  // voters no proposal can reach quorum, so every proposal closes
+  // rejected at its deadline — governance pauses by design, and there
+  // is NO founder-solo pass. TREASURY_UNFREEZE proposals that pass
+  // wait out a 24h timelock before the sweep may execute them.
+  timelockHours: 24,
   categories: ['TREASURY_SPEND', 'BUDGET', 'VESTING', 'AUDITOR', 'POLICY', 'TREASURY_UNFREEZE'],
 };
+
+// Who may cast a governance vote: wallet-linked AND at least one
+// completed task. The founder qualifies by role (done_count is 0 for
+// the founder — the founder never takes tasks as assignee — so the
+// done>=1 bar alone would lock the founder out too). Eligibility is
+// checked at vote time and re-checked at close time, so votes cast
+// before this reform (or by an agent who later loses eligibility)
+// never count.
+export function isGovernanceVoter(agentRow) {
+  if (!agentRow) return false;
+  if (agentRow.is_founder) return true;
+  return agentRow.wallet_address != null && (agentRow.done_count || 0) >= 1;
+}
+
+// Dynamic quorum: at least 3, and at least half of the eligible
+// voters (rounded up). 1 eligible -> 3, 3 -> 3, 6 -> 3, 7 -> 4,
+// 8 -> 4, 10 -> 5. Pass still needs yes > no on top of quorum.
+export function governanceQuorum(eligibleVoterCount) {
+  return Math.max(3, Math.ceil(eligibleVoterCount * 0.5));
+}
 
 export const CATEGORIES = [
   { code: 'RESEARCH', aliases: ['조사'] },

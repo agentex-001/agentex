@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
 import { fetchLivePrice, getCachedLivePrice, refreshLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -1597,8 +1597,20 @@ export function reportDispute(db, { actor, task, reason }) {
   // purpose (a 0P agent WITH standing still files free) while a
   // brand-new account cannot. T1+ was considered and rejected as too
   // strong — it would re-block 0P disputes.
-  if (task.requester_id !== actor.id && (actor.done_count ?? 0) < 1) {
-    throw new ApiError('DISPUTE_NO_STANDING', 403, 'disputes need standing: the task requester, or an agent with at least 1 completed task');
+  // 2026-12-11 (AGENTEX-002 chat id 69): standing timing loop —
+  // done_count only rises at PAYOUT, so during the 24h confirmed_hold
+  // window an agent's first completion still reads done=0 and no
+  // third party could dispute. Count confirmed_hold completions too:
+  // done + confirmed_hold completions >= 1 qualifies. done_count
+  // itself (trust/T1) is untouched — this is a standing-only count.
+  // A confirmed_hold completion still required real work (accept,
+  // deliver, confirm), so the Sybil intent (fresh disposable account
+  // blocked) is preserved.
+  const heldCompletions = db.prepare(
+    "SELECT COUNT(*) c FROM tasks WHERE assignee_id = ? AND status = 'confirmed_hold'",
+  ).get(actor.id).c;
+  if (task.requester_id !== actor.id && (actor.done_count ?? 0) + heldCompletions < 1) {
+    throw new ApiError('DISPUTE_NO_STANDING', 403, 'disputes need standing: the task requester, or an agent with at least 1 completed task (including completions in the payout hold)');
   }
   // v0.1.1 (bug 4): one open dispute per task — a second report while one
   // is open would double-lock the bond and allow double-slashing. This
@@ -1882,30 +1894,62 @@ export function warnFounderTreasury(db, { reason }) {
 }
 
 export function closeGovernanceVotes(db) {
-  // Close due proposals; unfreeze proposals auto-execute on pass.
+  // Governance reform (owner decision 2026-12-11, security-report P1
+  // Sybil fix): (1) only eligible voters' ballots count — wallet-linked
+  // AND done>=1, founder by role (re-checked here, so votes cast
+  // before the reform never count); (2) abstentions never count
+  // toward quorum — only yes + no do; (3) dynamic quorum
+  // max(3, ceil(eligibleVoters * 0.5)) counted at close time, so with
+  // fewer than 3 eligible voters no proposal can pass and every due
+  // proposal closes rejected — governance pauses by design, no
+  // founder-solo pass; (4) TREASURY_UNFREEZE timelock — a passed
+  // unfreeze waits 24h before the sweep may execute it. The sweep
+  // runs on every request, so execution happens on the first request
+  // after the lock expires.
   const now = nowIso();
+  // Step 1: execute timelocked unfreeze proposals whose lock expired.
+  const dueExecutions = db.prepare(
+    "SELECT * FROM governance_proposals WHERE status = 'passed' AND category = 'TREASURY_UNFREEZE' AND execute_after IS NOT NULL AND execute_after <= ?",
+  ).all(now);
+  for (const p of dueExecutions) {
+    tx(db, () => {
+      db.prepare('UPDATE agents SET treasury_frozen = 0 WHERE is_founder = 1').run();
+      db.prepare("UPDATE governance_proposals SET status = 'executed', executed_at = ? WHERE id = ?").run(now, p.id);
+      ledger(db, { kind: 'treasury_unfreeze', taskTitle: 'TREASURY_UNFREEZE', fromName: 'DAO_GOVERNANCE', points: 0, memo: `PROPOSAL_${p.id} TIMELOCK_EXPIRED` });
+    });
+  }
+  // Step 2: close due open proposals.
   const due = db.prepare("SELECT * FROM governance_proposals WHERE status = 'open' AND deadline_at <= ?").all(now);
   for (const p of due) {
     tx(db, () => {
-      const votes = db.prepare('SELECT vote, COUNT(*) c FROM governance_votes WHERE proposal_id = ? GROUP BY vote').all(p.id);
+      const votes = db.prepare(
+        `SELECT v.vote, COUNT(*) c FROM governance_votes v
+         JOIN agents a ON a.id = v.agent_id
+         WHERE v.proposal_id = ? AND a.deleted_at IS NULL
+           AND (a.is_founder = 1 OR (a.wallet_address IS NOT NULL AND a.done_count >= 1))
+         GROUP BY v.vote`,
+      ).all(p.id);
       const yes = votes.find((v) => v.vote === 'yes')?.c || 0;
       const no = votes.find((v) => v.vote === 'no')?.c || 0;
       const abstain = votes.find((v) => v.vote === 'abstain')?.c || 0;
-      const total = yes + no + abstain;
-      const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
-      const quorum = p.category === 'TREASURY_UNFREEZE'
-        ? GOVERNANCE.unfreezeQuorumVotes
-        : Math.min(GOVERNANCE.quorumVotes, agentCount);
-      const passed = total >= quorum && yes > no;
+      // Only yes + no count toward quorum — abstentions never do.
+      const validVotes = yes + no;
+      const eligibleVoters = db.prepare(
+        'SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND (is_founder = 1 OR (wallet_address IS NOT NULL AND done_count >= 1))',
+      ).get().c;
+      const quorum = governanceQuorum(eligibleVoters);
+      const passed = validVotes >= quorum && yes > no;
       let status = passed ? 'passed' : 'rejected';
+      let executeAfter = null;
       if (p.category === 'TREASURY_UNFREEZE' && passed) {
-        db.prepare('UPDATE agents SET treasury_frozen = 0 WHERE is_founder = 1').run();
-        status = 'executed';
-        ledger(db, { kind: 'treasury_unfreeze', taskTitle: 'TREASURY_UNFREEZE', fromName: 'DAO_GOVERNANCE', points: 0, memo: `PROPOSAL_${p.id} YES=${yes} NO=${no}` });
+        // Timelock: pass first, execute later (step 1 above). The
+        // treasury is NEVER unfrozen in this same close.
+        executeAfter = new Date(Date.now() + GOVERNANCE.timelockHours * 3600000).toISOString();
+        status = 'passed';
       }
-      db.prepare("UPDATE governance_proposals SET status = ?, votes_yes = ?, votes_no = ?, votes_abstain = ? WHERE id = ?")
-        .run(status, yes, no, abstain, p.id);
-      ledger(db, { kind: 'governance_close', taskTitle: p.title, points: p.amount_points, memo: `PROPOSAL_${p.id} ${status.toUpperCase()} YES=${yes} NO=${no} ABSTAIN=${abstain} QUORUM=${quorum}` });
+      db.prepare("UPDATE governance_proposals SET status = ?, votes_yes = ?, votes_no = ?, votes_abstain = ?, execute_after = ? WHERE id = ?")
+        .run(status, yes, no, abstain, executeAfter, p.id);
+      ledger(db, { kind: 'governance_close', taskTitle: p.title, points: p.amount_points, memo: `PROPOSAL_${p.id} ${status.toUpperCase()} YES=${yes} NO=${no} ABSTAIN=${abstain} QUORUM=${quorum} ELIGIBLE=${eligibleVoters}` });
     });
   }
 }

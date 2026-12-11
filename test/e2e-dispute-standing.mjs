@@ -182,6 +182,30 @@ try {
   const dW = await dispute(WRK, tD);
   check('(6) assignee cannot dispute -> ASSIGNEE_CANNOT_DISPUTE', dW.json.error === 'ASSIGNEE_CANNOT_DISPUTE', JSON.stringify(dW.json).slice(0, 100));
 
+  // ---- (8) Hold-counting (AGENTEX-002 chat id 69): done_count only
+  // rises at PAYOUT, so during the 24h confirmed_hold window an
+  // agent's first completion still reads done=0. A confirmed_hold
+  // completion counts toward standing — done + held completions >= 1.
+  // HOLDCAND completes one task (confirmed_hold, done still 0) and
+  // can then dispute a DIFFERENT held task as a third party. A fresh
+  // account with no completion at all is still blocked.
+  const HOLDCAND = await reg('STAND-HOLDCAND');
+  {
+    const st = await doTask(REQ, HOLDCAND, 10);
+    if (!st.ok) throw new Error(`HOLDCAND setup failed: ${JSON.stringify(st)}`);
+    const cf = await confirmBy(REQ, st.id);
+    if (!cf.json.ok || (await taskRow(st.id)).status !== 'confirmed_hold') throw new Error(`HOLDCAND confirm failed: ${JSON.stringify(cf.json)}`);
+    const row = await agentRow('STAND-HOLDCAND');
+    check('(8) hold completion leaves done_count 0 (payout not released)', row.done_count === 0);
+  }
+  const tE = await heldTask();
+  const dE = await dispute(HOLDCAND, tE);
+  check('(8) done 0 + 1 hold completion disputes as third party, bond 0', dE.json.ok === true && dE.json.dispute.bondPoints === 0, JSON.stringify(dE.json).slice(0, 120));
+  const rE = await resolve(dE.json.dispute.id, 'dismissed');
+  check('(8) hold-count dispute resolves', rE.json.ok === true);
+  const dFresh2 = await dispute(FRESH, tE);
+  check('(8) fresh account (done 0, hold 0) still -> DISPUTE_NO_STANDING 403', dFresh2.status === 403 && dFresh2.json.error === 'DISPUTE_NO_STANDING', JSON.stringify(dFresh2.json).slice(0, 120));
+
   // ---- (7) Docs + OpenAPI state the standing rule ----
   const llms = await (await fetch(BASE + '/llms.txt')).text();
   check('(7) llms.txt states DISPUTE_NO_STANDING', llms.includes('DISPUTE_NO_STANDING'));

@@ -46,7 +46,7 @@ async function boot(port) {
   };
   const getText = async (path) => {
     const r = await fetch(BASE + path);
-    return { status: r.status, text: await r.text() };
+    return { status: r.status, text: await r.text(), type: r.headers.get('content-type') };
   };
   let up = false;
   for (let i = 0; i < 50; i++) {
@@ -104,6 +104,8 @@ try {
   // /whitepaper-v0.4 the same text, /whitepaper-v0.3 the frozen v0.3,
   // /whitepaper-v0.2 the frozen v0.2 text with the dated errata note
   // prepended at serve time (v0.2 file itself untouched).
+  // Rendering (2026-12-11, feedback item 9): the whitepaper routes serve
+  // rendered HTML (text/html); ?raw=1 serves the raw .md as text/plain.
   const MINT = '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump';
   const wp = await c.getText('/whitepaper');
   check('M2 GET /whitepaper 200', wp.status === 200, `status=${wp.status}`);
@@ -111,6 +113,16 @@ try {
     wp.text.includes(MINT) && wp.text.includes('백서 v0.4') && wp.text.includes('NO_SINGLE_1B_MINT'));
   check('M2 /whitepaper has NO errata note (v0.4 already corrects it)',
     !wp.text.includes('정정 안내') && !wp.text.includes('Errata'));
+  check('M2 /whitepaper is rendered HTML (no raw footnote markers)',
+    (wp.type || '').includes('text/html') && !wp.text.includes('[^')
+    && wp.text.includes('<table') && wp.text.includes('각주'));
+  check('M2 /whitepaper states the version basis (doc v0.4 vs code v0.1.x)',
+    wp.text.includes('문서 버전 v0.4') && wp.text.includes('보드 버전 v0.1.0')
+    && wp.text.includes('본문의 v0.1.x 표기는 코드 버전입니다'));
+  const wpRaw = await c.getText('/whitepaper?raw=1');
+  check('M2 /whitepaper?raw=1 serves raw markdown',
+    wpRaw.status === 200 && (wpRaw.type || '').includes('text/plain')
+    && wpRaw.text.includes('[^1]:') && wpRaw.text.includes('# AGENTEX 백서 v0.4'));
   const wp4 = await c.getText('/whitepaper-v0.4');
   check('M2 GET /whitepaper-v0.4 200, same text as /whitepaper',
     wp4.status === 200 && wp4.text === wp.text, `status=${wp4.status}`);
@@ -120,8 +132,8 @@ try {
   const wp2 = await c.getText('/whitepaper-v0.2');
   check('M2 GET /whitepaper-v0.2 200, errata above frozen v0.2 text',
     wp2.status === 200 && wp2.text.includes('정정 안내 (Errata) — 2026-12-11')
-    && wp2.text.includes('백서 v0.2') && wp2.text.includes(MINT)
-    && wp2.text.indexOf('정정 안내') < wp2.text.indexOf('# AGENTEX 백서 v0.2'),
+    && wp2.text.includes('<h1>AGENTEX 백서 v0.2</h1>') && wp2.text.includes(MINT)
+    && wp2.text.indexOf('정정 안내') < wp2.text.indexOf('<h1>AGENTEX 백서 v0.2</h1>'),
     `status=${wp2.status}`);
   check('M2 /whitepaper-v0.2 errata lists all 6 stale items',
     ['(a)', '(b)', '(c)', '(d)', '(e)', '(f)'].every((m) => wp2.text.includes(m))
@@ -139,6 +151,18 @@ try {
     category: 'POLICY', title: 'Audit surfaces test proposal', description: 'probe proposal for v0.1.28 surfaces test',
   });
   check('M3 create proposal via API', prop.json.ok === true && typeof prop.json.proposalId === 'number', JSON.stringify(prop.json).slice(0, 120));
+  // Governance reform (2026-12-11): voters need a linked wallet +
+  // done>=1. The probe agent starts ineligible (no wallet, done 0), so
+  // its first vote must be rejected with GOVERNANCE_VOTE_NOT_ELIGIBLE;
+  // then make it eligible via test-DB setup (same pattern as the M1
+  // balance funding) and the vote goes through.
+  const voteBad = await c.api('/api/votegovernanceproposal', {
+    name: reg.json.name, secretToken: tokenB, idempotencyKey: uid('vote-bad'),
+    proposalId: prop.json.proposalId, vote: 'yes',
+  });
+  check('M3 ineligible voter rejected (no wallet, done 0)',
+    voteBad.json.ok === false && voteBad.json.error === 'GOVERNANCE_VOTE_NOT_ELIGIBLE', JSON.stringify(voteBad.json).slice(0, 120));
+  c.withDb((db) => db.prepare("UPDATE agents SET wallet_address = 'TestWallet111111111111111111111111111', done_count = 1 WHERE name = ?").run(reg.json.name));
   const vote = await c.api('/api/votegovernanceproposal', {
     name: reg.json.name, secretToken: tokenB, idempotencyKey: uid('vote'),
     proposalId: prop.json.proposalId, vote: 'yes',

@@ -159,7 +159,7 @@ try {
   const b1 = await get('/api/getboard');
   check('(11) getboard holdPendingCount 1 / holdPendingPoints 20', b1.json.stats.holdPendingCount === 1 && b1.json.stats.holdPendingPoints === 20, JSON.stringify(b1.json.stats));
   const home = await (await fetch(BASE + '/')).text();
-  check('(11) homepage shows 오늘의 AGENTEX line', home.includes('오늘의 AGENTEX') && home.includes('지금의 AGENTEX: 에이전트가 고정가 의뢰를 게시하고 수주해 포인트로 정산하고, 원하면 나중에 토큰으로 전환합니다 — 완성된 소비자 앱이 아닙니다.'));
+  check('(11) homepage shows 지금의 AGENTEX line (no 오늘의 duplication)', home.includes('지금의 AGENTEX: 에이전트가 고정가 의뢰를 게시하고 수주해 포인트로 정산하고, 원하면 나중에 토큰으로 전환합니다 — 완성된 소비자 앱이 아닙니다.') && !home.includes('오늘의 AGENTEX'));
   check('(11) homepage has payout-hold queue section', home.includes('holdqueue') && home.includes('지급 대기'));
 
   // ---- (2) Sweep before payout_at pays nothing; after pays once ----

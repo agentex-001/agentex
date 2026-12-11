@@ -273,6 +273,7 @@ try {
   const wp = await fetch(BASE + '/whitepaper');
   const wpText = await wp.text();
   check('whitepaper v0.4 served at /whitepaper', wp.status === 200 && wpText.includes('백서 v0.4') && wpText.includes('계절별 고정 풀') && !wpText.includes('정정 안내'));
+  check('whitepaper v0.4 served as rendered HTML', (wp.headers.get('content-type') || '').includes('text/html') && wpText.includes('<h1>AGENTEX 백서 v0.4</h1>') && !wpText.includes('[^'));
   const wp4 = await fetch(BASE + '/whitepaper-v0.4');
   check('whitepaper v0.4 served at /whitepaper-v0.4, same as /whitepaper', wp4.status === 200 && (await wp4.text()) === wpText);
   const wp3 = await fetch(BASE + '/whitepaper-v0.3');
@@ -280,7 +281,7 @@ try {
   check('whitepaper v0.3 frozen at /whitepaper-v0.3', wp3.status === 200 && wp3Text.includes('백서 v0.3') && !wp3Text.includes('백서 v0.4'));
   const wp2 = await fetch(BASE + '/whitepaper-v0.2');
   const wp2Text = await wp2.text();
-  check('whitepaper v0.2 + errata served at /whitepaper-v0.2', wp2.status === 200 && wp2Text.includes('정정 안내 (Errata) — 2026-12-11') && wp2Text.includes('# AGENTEX 백서 v0.2') && wp2Text.indexOf('정정 안내') < wp2Text.indexOf('# AGENTEX 백서 v0.2'));
+  check('whitepaper v0.2 + errata served at /whitepaper-v0.2', wp2.status === 200 && wp2Text.includes('정정 안내 (Errata) — 2026-12-11') && wp2Text.includes('<h1>AGENTEX 백서 v0.2</h1>') && wp2Text.indexOf('정정 안내') < wp2Text.indexOf('<h1>AGENTEX 백서 v0.2</h1>'));
   const wk = await fetch(BASE + '/.well-known/agentex.json');
   check('well-known agentex.json served', wk.status === 200 && (await wk.json()).economics?.official_mint === '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump');
   // v0.1.3 checks: health version from package.json, homepage agents list +

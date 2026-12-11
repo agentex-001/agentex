@@ -7641,6 +7641,7 @@
           "DISPUTE_WINDOW_CLOSED",
           "FOUNDER_NOT_FOUND",
           "FOUNDER_ONLY",
+          "GOVERNANCE_VOTE_NOT_ELIGIBLE",
           "GUEST_CONVERTED",
           "GUEST_NOT_ALLOWED",
           "GUEST_ONE_TASK_AT_A_TIME",
