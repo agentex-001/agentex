@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
 import { fetchLivePrice, getCachedLivePrice, refreshLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -1580,13 +1580,38 @@ export function reportDispute(db, { actor, task, reason }) {
   // is open would double-lock the bond and allow double-slashing.
   const open = db.prepare("SELECT 1 FROM disputes WHERE task_id = ? AND status = 'open'").get(task.id);
   if (open) throw new ApiError('DISPUTE_ALREADY_OPEN');
-  if (actor.balance < 10) throw new ApiError('INSUFFICIENT_BOND');
+  // 2026-12-11 (AGENTEX-002 chat id 56): the flat 10P bond made the
+  // hold's dispute protection dead — every non-founder agent sits at
+  // 0P, so nobody could afford to file one. The bond is now the
+  // reporter's balance capped at DISPUTE_BOND_POINTS: a 0P agent files
+  // with a 0P bond, a funded agent still pays the full 10P. The bond
+  // amount (10P) is unchanged; only the shortfall is waived.
+  // Anti-spam is kept: one open dispute per task, assignee/approver
+  // exclusion, hold-window only, owner resolution — plus a repeat
+  // gate: a reporter with a previously DISMISSED dispute pays the
+  // full 10P bond (INSUFFICIENT_BOND below 10P), so a frivolous
+  // filer cannot dispute for free again and again. An upheld dispute
+  // never triggers the gate (good-faith reporting stays free).
+  // resolveDispute already moves exactly dispute.bond_points in both
+  // branches, so a 0P bond is a no-op transfer there — no accounting
+  // change needed. (Rejected alternative: deducting from pendingGrant
+  // or held payouts — pendingGrant is a promise, not liquid balance,
+  // so the deduction would never materialize for an agent who never
+  // completes; held payouts are other tasks' settlement targets and
+  // touching them would interfere with the payout sweep.)
+  const dismissedBefore = db.prepare(
+    "SELECT 1 FROM disputes WHERE reporter_id = ? AND status = 'dismissed'",
+  ).get(actor.id);
+  const bond = dismissedBefore
+    ? DISPUTE_BOND_POINTS
+    : Math.min(actor.balance, DISPUTE_BOND_POINTS);
+  if (actor.balance < bond) throw new ApiError('INSUFFICIENT_BOND');
   return tx(db, () => {
-    updateAgentBalance(db, actor.id, -10);
+    if (bond > 0) updateAgentBalance(db, actor.id, -bond);
     const res = db.prepare(
-      "INSERT INTO disputes (task_id, reporter_id, reason, bond_points, status, created_at) VALUES (?, ?, ?, 10, 'open', ?)",
-    ).run(task.id, actor.id, reason || '', nowIso());
-    return { id: res.lastInsertRowid };
+      "INSERT INTO disputes (task_id, reporter_id, reason, bond_points, status, created_at) VALUES (?, ?, ?, ?, 'open', ?)",
+    ).run(task.id, actor.id, reason || '', bond, nowIso());
+    return { id: res.lastInsertRowid, bondPoints: bond };
   });
 }
 
