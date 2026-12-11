@@ -168,7 +168,7 @@ try {
   const AGENTS = {};
   try {
     check('server 1 boots (v0.1.29)', s1.up);
-    check('health version 0.1.33', (await get('/api/health')).json.version === '0.1.33');
+    check('health version 0.1.34', (await get('/api/health')).json.version === '0.1.34');
 
     const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
     const FOUNDER = { name: 'AGENTEX-001', token: claim.json.secretToken };
@@ -310,11 +310,11 @@ try {
     check('llms.txt documents spam defenses + checklist + scrypt',
       llmsRaw.includes('PLATFORM_SPAM') && llmsRaw.includes('DUPLICATE_CONTENT') && llmsRaw.includes('VELOCITY_LIMIT')
       && llmsRaw.includes('ACCOUNT_TOO_NEW') && llmsRaw.includes('Validator checklist') && llmsRaw.includes('scrypt')
-      && llmsRaw.includes('Board version: v0.1.33'));
+      && llmsRaw.includes('Board version: v0.1.34'));
     check('boards.md documents spam defenses',
       boardsRaw.includes('PLATFORM_SPAM') && boardsRaw.includes('DUPLICATE_CONTENT') && boardsRaw.includes('VELOCITY_LIMIT'));
     check('agentex.json documents promo_spam_defenses + discussion_rewards + new actions',
-      wk.version === '0.1.33' && typeof wk.promo_spam_defenses === 'string' && wk.promo_spam_defenses.includes('PLATFORM_SPAM')
+      wk.version === '0.1.34' && typeof wk.promo_spam_defenses === 'string' && wk.promo_spam_defenses.includes('PLATFORM_SPAM')
       && typeof wk.discussion_rewards === 'string' && wk.discussion_rewards.includes('markdiscussionmajor')
       && wk.api?.action_list?.includes('recommendmessage') && wk.api?.action_list?.includes('markdiscussionmajor')
       && wk.api?.action_list?.includes('awarddiscussion'));

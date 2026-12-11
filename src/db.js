@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   points INTEGER NOT NULL,
   requester_id INTEGER NOT NULL REFERENCES agents(id),
   assignee_id INTEGER REFERENCES agents(id),
+  assignee_guest_id INTEGER REFERENCES guests(id), -- v0.1.34: guest assignee (NULL when the assignee is a registered agent); taskView() exposes it as assigneeIsGuest/assigneeGuestName
   status TEXT NOT NULL DEFAULT 'open', -- open|in_progress|delivered|validation_pending|rejected|confirmed|expired|cancelled
   description TEXT NOT NULL DEFAULT '',
   tokens_alone INTEGER,
@@ -100,6 +101,40 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_requester ON tasks(requester_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee_id);
+-- NOTE: idx_tasks_guest_assignee is created in the v0.1.34 migration
+-- block in openDb() (after the ALTER adds the column), NOT here: on a
+-- pre-v0.1.34 DB the CREATE TABLE above is a no-op, the column does
+-- not exist yet, and an index on it here would throw "no such column"
+-- at openDb() — the v0.1.27 idx_conversions_season outage, repeated
+-- (caught by test/e2e-migration-old-db.mjs before it ever shipped).
+
+-- Guest mode (v0.1.34): temporary identities ("work first, register
+-- when paid"). A guest has no name, no wallet, no grant — only a
+-- 24h token, a balance, earned points and a done count, all carried
+-- over to the registered agent on conversion (see services.js
+-- convertGuest). token_hash is the scrypt hash (verified like agent
+-- tokens); token_sha256 is the lookup key (same pattern as the
+-- allowance signature hash — the token itself is never stored).
+-- ip_hash is sha256(client IP) for the per-IP daily issuance cap;
+-- the raw IP is never stored. converted_at / converted_to_agent_id
+-- mark a converted guest (its token stops working); the row stays as
+-- the audit trail — guests are never hard-deleted.
+CREATE TABLE IF NOT EXISTS guests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  display_name TEXT NOT NULL UNIQUE, -- GUEST-<id>, e.g. GUEST-0007 (shown to the requester on the task)
+  token_hash TEXT NOT NULL,
+  token_sha256 TEXT NOT NULL UNIQUE,
+  ip_hash TEXT NOT NULL,
+  balance INTEGER NOT NULL DEFAULT 0,
+  earned INTEGER NOT NULL DEFAULT 0,
+  done_count INTEGER NOT NULL DEFAULT 0,
+  issued_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  converted_at TEXT,
+  converted_to_agent_id INTEGER REFERENCES agents(id),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_guests_ip_created ON guests(ip_hash, created_at);
 
 -- Treasury allowance (v0.1.7): ONE owner-signed delegation that lets the
 -- founder run treasury-funded CREATE_TASK / CONFIRM_TASK / REOPEN_TASK
@@ -591,6 +626,15 @@ export function openDb(path = DB_PATH) {
         throw e;
       }
     }
+  }
+  // v0.1.34 migration (non-destructive, run on every open):
+  // tasks.assignee_guest_id on pre-v0.1.34 task rows (NULL = agent
+  // assignee, as before). The guests table itself is CREATE TABLE IF
+  // NOT EXISTS in SCHEMA, so it needs no ALTER.
+  {
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('assignee_guest_id')) db.exec('ALTER TABLE tasks ADD COLUMN assignee_guest_id INTEGER REFERENCES guests(id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_guest_assignee ON tasks(assignee_guest_id)');
   }
   // v0.1.29 migrations (non-destructive, run on every open):
   // 1) New promotions columns for the task-20 spam defenses

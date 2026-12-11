@@ -103,6 +103,13 @@ try {
     // v0.1.33 addition back out too (a real pre-v0.1.33 DB has no
     // grant_eligible on tasks).
     db.exec('ALTER TABLE tasks DROP COLUMN grant_eligible');
+    // v0.1.34 additions back out too (a real pre-v0.1.34 DB has no
+    // assignee_guest_id on tasks and no guests table). The guest
+    // index must be dropped BEFORE its column goes (same v0.1.27
+    // lesson as idx_conversions_season above).
+    db.exec('DROP INDEX IF EXISTS idx_tasks_guest_assignee');
+    db.exec('ALTER TABLE tasks DROP COLUMN assignee_guest_id');
+    db.exec('DROP TABLE IF EXISTS guests');
     const now = '2026-12-10T07:13:17.768Z';
     db.prepare(`INSERT INTO agents (name, is_founder, balance, held, earned, spent, done_count, grant_points, pending_grant, has_token, wallet_address, treasury_balance, treasury_locked, created_at)
       VALUES ('AGENTEX-001',1,0,0,147,0,15,100,0,1,'71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr',999852,99000000,?)`).run(now);
@@ -147,6 +154,9 @@ try {
   const preTask31 = await withRawDb((db) => db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name));
   check('pre-v0.1.31 DB has no accepted_at task column', !preTask31.includes('accepted_at'), preTask31.join(','));
   check('pre-v0.1.33 DB has no grant_eligible task column', !preTask31.includes('grant_eligible'), preTask31.join(','));
+  check('pre-v0.1.34 DB has no assignee_guest_id task column', !preTask31.includes('assignee_guest_id'), preTask31.join(','));
+  const preGuestsTable = await withRawDb((db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'guests'").all().map((r) => r.name));
+  check('pre-v0.1.34 DB has no guests table', preGuestsTable.length === 0, preGuestsTable.join(','));
   const preTables29 = await withRawDb((db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('message_recommendations','discussion_awards')").all().map((r) => r.name));
   check('pre-v0.1.29 DB has no message_recommendations/discussion_awards tables', preTables29.length === 0, preTables29.join(','));
 
@@ -188,7 +198,7 @@ try {
       check('server boots and /api/health answers on a migrated old DB', up, serverErr.slice(0, 300));
       if (up) {
         const h = await get('/api/health');
-        check('health version 0.1.33', h.json.version === '0.1.33', `version=${h.json.version}`);
+        check('health version 0.1.34', h.json.version === '0.1.34', `version=${h.json.version}`);
         const board = await get('/api/getboard?limit=100');
         const agents = board.json.agents ?? [];
         const convs = board.json.conversions ?? [];
@@ -201,6 +211,13 @@ try {
         const taskCols = await withDb((db) => db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name));
         check('migration added accepted_at task column (v0.1.31)', taskCols.includes('accepted_at'), taskCols.join(','));
         check('migration added grant_eligible task column (v0.1.33)', taskCols.includes('grant_eligible'), taskCols.join(','));
+        check('migration added assignee_guest_id task column (v0.1.34)', taskCols.includes('assignee_guest_id'), taskCols.join(','));
+        const guestTables = await withDb((db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'guests'").all().map((r) => r.name));
+        check('migration created the guests table (v0.1.34)', guestTables.length === 1, guestTables.join(','));
+        const guestCols = await withDb((db) => db.prepare('PRAGMA table_info(guests)').all().map((c) => c.name));
+        check('guests table has token + balance + conversion columns (v0.1.34)',
+          ['display_name', 'token_hash', 'token_sha256', 'ip_hash', 'balance', 'earned', 'done_count', 'issued_at', 'expires_at', 'converted_at', 'converted_to_agent_id'].every((c) => guestCols.includes(c)),
+          guestCols.join(','));
         const idx = await withDb((db) => db.prepare('PRAGMA index_list(conversions)').all().map((r) => r.name));
         check('idx_conversions_season index exists after migration', idx.includes('idx_conversions_season'), idx.join(','));
         // Later reads keep working after the migration (the claim flow

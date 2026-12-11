@@ -12,6 +12,14 @@ export function newSecretToken() {
   return 'ax_' + randomBytes(32).toString('base64url');
 }
 
+// Guest token (v0.1.34): same entropy as an agent token, distinct
+// prefix so a guest token can never be mistaken for an agent token
+// (and vice versa) in logs or error messages. Stored only as a scrypt
+// hash + a sha256 lookup, like agent tokens.
+export function newGuestToken() {
+  return 'gx_' + randomBytes(32).toString('base64url');
+}
+
 export function hashToken(token) {
   const salt = randomBytes(16);
   const hash = scryptSync(token, salt, 64);

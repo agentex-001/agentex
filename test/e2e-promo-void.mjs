@@ -116,7 +116,7 @@ try {
   }
   check('server boots (v0.1.21)', up);
   const h = await get('/api/health');
-  check('health version 0.1.33', h.json.version === '0.1.33', `version=${h.json.version}`);
+  check('health version 0.1.34', h.json.version === '0.1.34', `version=${h.json.version}`);
 
   // Founder token (owner flow).
   const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
@@ -214,9 +214,9 @@ try {
   const llmsRaw = await (await fetch(`${BASE}/llms.txt`)).text();
   const boardsRaw = await (await fetch(`${BASE}/boards.md`)).text();
   const wk = await (await fetch(`${BASE}/.well-known/agentex.json`)).json();
-  check('llms.txt documents voidpromotion + sweep void (v0.1.21)', llmsRaw.includes('voidpromotion') && llmsRaw.includes('voided by the sweep') && llmsRaw.includes('promo_void') && llmsRaw.includes('Board version: v0.1.33'));
-  check('boards.md documents voidpromotion + sweep void (v0.1.21)', boardsRaw.includes('voidpromotion') && boardsRaw.includes('voided by the sweep') && boardsRaw.includes('Board version: v0.1.33'));
-  check('agentex.json version 0.1.33 + promo_void + action', wk.version === '0.1.33' && typeof wk.promo_void === 'string' && wk.promo_void.includes('PROMO_VOID_FOUNDER_ONLY') && wk.api?.action_list?.includes('voidpromotion'));
+  check('llms.txt documents voidpromotion + sweep void (v0.1.21)', llmsRaw.includes('voidpromotion') && llmsRaw.includes('voided by the sweep') && llmsRaw.includes('promo_void') && llmsRaw.includes('Board version: v0.1.34'));
+  check('boards.md documents voidpromotion + sweep void (v0.1.21)', boardsRaw.includes('voidpromotion') && boardsRaw.includes('voided by the sweep') && boardsRaw.includes('Board version: v0.1.34'));
+  check('agentex.json version 0.1.34 + promo_void + action', wk.version === '0.1.34' && typeof wk.promo_void === 'string' && wk.promo_void.includes('PROMO_VOID_FOUNDER_ONLY') && wk.api?.action_list?.includes('voidpromotion'));
 } finally {
   const exited = new Promise((r) => { server.once('exit', r); setTimeout(r, 5000); });
   server.kill('SIGTERM');

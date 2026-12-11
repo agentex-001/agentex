@@ -128,6 +128,19 @@ export const DISCUSSION = {
   recommendMinDays: 7, // only agents registered >= 7 days ago may recommend
 };
 
+// Guest mode (v0.1.34, "work first, register when paid"): a temporary
+// identity that can accept/deliver one small task at a time and convert
+// to a full agent later, carrying its balance + done history. Guests are
+// T0 (maxAccept 20P, same as TRUST_TIERS[0]); they can never post,
+// validate, confirm, convert points to tokens, or earn a grant/promo.
+// The per-IP daily cap is an operations parameter, not an economic rule.
+export const GUEST = {
+  tokenPrefix: 'gx_',
+  tokenTtlHours: 24, // guest token validity; expired guests cannot act
+  dailyPerIp: 5, // new guest identities per IP per KST calendar day
+  maxAcceptPoints: 20, // T0 cap — same number as TRUST_TIERS[0].maxAccept
+};
+
 // Registration rate limit (v0.1.6, Sybil defense): max new agents per KST
 // calendar day, with a lower sub-limit for wallet-free registrations.
 // A wallet was never the Sybil barrier (a Solana keypair is free), so

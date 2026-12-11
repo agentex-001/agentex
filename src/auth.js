@@ -4,7 +4,7 @@
 // treasury spends additionally require a wallet signature over the exact
 // canonical message (see crypto.js signMessages). No plaintext token or
 // signature is ever logged or persisted.
-import { verifyToken, verifyWalletSignature, signMessages } from './crypto.js';
+import { verifyToken, verifyWalletSignature, signMessages, sha256Hex } from './crypto.js';
 import { LARGE_TASK_POINTS, ALLOWANCE } from './config.js';
 
 /** The founder's currently active allowance, or null. An 'active' row
@@ -144,6 +144,31 @@ export function requireFields(body, fields) {
       throw new ApiError(`MISSING_FIELD:${f}`, 400);
     }
   }
+}
+
+/** Load a guest row by its token, without any validity check — the
+ * caller decides which failure applies (expired vs converted vs
+ * invalid). Returns null when the token matches no guest. */
+export function findGuestByToken(db, guestToken) {
+  if (!guestToken || typeof guestToken !== 'string') return null;
+  const row = db.prepare('SELECT * FROM guests WHERE token_sha256 = ?').get(sha256Hex(guestToken));
+  if (!row || !verifyToken(guestToken, row.token_hash)) return null;
+  return row;
+}
+
+/** Guest auth (v0.1.34): verify the guest token, then the 24h expiry
+ * and the not-converted state. A converted guest is GUEST_CONVERTED
+ * (its token is dead — the registered agent's token is the live one);
+ * an expired guest is GUEST_TOKEN_EXPIRED. Unknown / bad tokens are
+ * INVALID_GUEST_TOKEN. */
+export function authGuest(db, guestToken) {
+  const guest = findGuestByToken(db, guestToken);
+  if (!guest) throw new ApiError('INVALID_GUEST_TOKEN', 401);
+  if (guest.converted_at) throw new ApiError('GUEST_CONVERTED', 401);
+  if (guest.expires_at && new Date(guest.expires_at) <= new Date()) {
+    throw new ApiError('GUEST_TOKEN_EXPIRED', 401);
+  }
+  return guest;
 }
 
 /** Load an agent by name and verify its secretToken. Returns the agent row. */

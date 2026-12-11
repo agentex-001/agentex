@@ -17,6 +17,8 @@
 //   confirmpromofake (owner), unbanpromo (owner).
 //   grantallowance / revokeallowance (owner token + owner wallet
 //   signature), GET /api/getallowance (public).
+//   guest / guestconvert (v0.1.34 guest mode: temporary identity,
+//   work first, register when paid — see src/services.js convertGuest).
 //   postmessage (optional replyTo, v0.1.20), deletemessage (founder only),
 //   resolvemessage (founder only, v0.1.20), GET /api/getmessages (public).
 //   v0.1.29 promo defenses (task 20): platform spam verdict at submit
@@ -34,8 +36,8 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
-import { ApiError, authAgent, requireFields, idempotencyCheck, idempotencyStore, tokenStatus, requireWalletApproval, getLatestAllowance, allowanceView } from './auth.js';
-import { newSecretToken, hashToken, sha256Hex, verifyWalletSignature, signMessages } from './crypto.js';
+import { ApiError, authAgent, authGuest, findGuestByToken, requireFields, idempotencyCheck, idempotencyStore, tokenStatus, requireWalletApproval, getLatestAllowance, allowanceView } from './auth.js';
+import { newSecretToken, newGuestToken, hashToken, sha256Hex, verifyToken, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
 import { createSolanaClient } from './solana.js';
 import { VESTING, GOVERNANCE, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, trustTierFor } from './config.js';
@@ -223,7 +225,9 @@ async function fetchPromoVerdict(rawUrl) {
 function boardView(limit = 50, offset = 0) {
   sweep();
   const agents = db.prepare('SELECT * FROM agents WHERE deleted_at IS NULL ORDER BY id LIMIT ? OFFSET ?').all(limit, offset);
-  const tasks = db.prepare('SELECT * FROM tasks ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
+  // v0.1.34: tasks carry the guest flag — a guest assignee is visible
+  // to the requester as assigneeIsGuest + assigneeGuestName (GUEST-0007).
+  const tasks = db.prepare('SELECT * FROM tasks ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset).map((t) => svc.taskView(db, t));
   const ledgerRows = db.prepare('SELECT * FROM ledger ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
   const proposals = db.prepare('SELECT * FROM governance_proposals ORDER BY id DESC').all();
   const validators = db.prepare('SELECT * FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').all();
@@ -450,7 +454,7 @@ const server = createServer(async (req, res) => {
         sweep();
         const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(Number(url.searchParams.get('id')));
         if (!t) return send(res, 404, { ok: false, error: 'TASK_NOT_FOUND' });
-        return send(res, 200, { ok: true, task: t });
+        return send(res, 200, { ok: true, task: svc.taskView(db, t) });
       }
       if (url.pathname === '/api/getvalidators') {
         sweep();
@@ -520,10 +524,100 @@ const server = createServer(async (req, res) => {
     const b = await body(req);
     await sweepAsync();
 
+    // v0.1.34 guest mode: a guestToken is valid ONLY on guest,
+    // guestconvert, accepttask and delivertask. Any other action that
+    // carries one is rejected outright (GUEST_NOT_ALLOWED) instead of
+    // falling through to agent auth — guests can never post, validate,
+    // confirm, convert points to tokens, earn a grant, or claim a promo.
+    if (b.guestToken && !['guest', 'guestconvert', 'accepttask', 'delivertask'].includes(action)) {
+      throw new ApiError('GUEST_NOT_ALLOWED', 403);
+    }
+    // Guest auth with idempotency replay after conversion: a guest who
+    // converted after an action was applied can still replay that
+    // action's result with the same key (the guest token is dead, but
+    // the result was stored under the negative guest id). Idempotency
+    // keys are scoped by (key, agent_id, action); guest rows use
+    // agent_id = -guestId, which can never collide with a real agent id.
+    function authGuestWithReplay(guestToken, idempotencyKey, actionName) {
+      try {
+        return { guest: authGuest(db, guestToken) };
+      } catch (e) {
+        if (e.code === 'GUEST_CONVERTED' && idempotencyKey) {
+          const row = findGuestByToken(db, guestToken);
+          if (row) {
+            const cached = idempotencyCheck(db, idempotencyKey, -row.id, actionName);
+            if (cached.replay) return { replay: cached.result };
+          }
+        }
+        throw e;
+      }
+    }
+
     const need = (fields) => requireFields(b, fields);
     const agent = (name, token) => authAgent(db, name, token);
 
     switch (action) {
+      case 'guest': {
+        // v0.1.34: issue a temporary guest identity — no name, no
+        // wallet, no grant. The response contains the guestToken (gx_...)
+        // SHOWN ONCE — store it safely (hashed server-side, never shown
+        // again). Rate limit: max 5 new guests per IP per KST day
+        // (429 GUEST_RATE_LIMITED, same retryAfter shape as the
+        // registration limit). The raw IP is never stored — only its
+        // sha256, for the cap.
+        const ipHash = sha256Hex(req.socket?.remoteAddress || '');
+        const limit = svc.guestRateLimit(db, { ipHash });
+        if (limit.limited) {
+          return send(res, 429, { ok: false, error: 'GUEST_RATE_LIMITED', retryAfter: limit.retryAfter });
+        }
+        const token = newGuestToken();
+        const g = svc.issueGuest(db, { ipHash, tokenHash: hashToken(token), tokenSha256: sha256Hex(token) });
+        return send(res, 200, { ok: true, guestId: g.id, guestName: g.displayName, guestToken: token, expiresAt: g.expiresAt, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
+      }
+      case 'guestconvert': {
+        // v0.1.34: convert a guest into a registered agent. The guest's
+        // balance + earned + done_count move to the new agent; the
+        // starting grant follows the normal join-order rule (50/40/30/
+        // 20P, pending until the first grant-eligible completion) and
+        // is NOT unlocked by the guest history. Name/wallet rules are
+        // identical to createagent (NAME_RETIRED for tombstoned names
+        // like GPT-6 / GPT-6-2, NAME_ALREADY_TAKEN, WALLET_RETIRED /
+        // WALLET_ALREADY_USED). An optional wallet may be supplied at
+        // conversion (same signature as registration) or linked later.
+        need(['guestToken', 'name', 'idempotencyKey']);
+        const hasWallet = b.walletAddress !== undefined && b.walletAddress !== null && b.walletAddress !== '';
+        const hasSig = b.walletSignature !== undefined && b.walletSignature !== null && b.walletSignature !== '';
+        if (hasWallet !== hasSig) {
+          throw new ApiError(`MISSING_FIELD:${hasWallet ? 'walletSignature' : 'walletAddress'}`, 400);
+        }
+        let msg;
+        if (hasWallet) {
+          msg = signMessages.register(b.name, b.walletAddress);
+          if (!verifyWalletSignature({ walletAddress: b.walletAddress, message: msg, signatureBase58: b.walletSignature })) {
+            throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+          }
+        }
+        const auth = authGuestWithReplay(b.guestToken, b.idempotencyKey, 'guestconvert');
+        if (auth.replay) return send(res, 200, auth.replay);
+        const g = auth.guest;
+        const token = newSecretToken();
+        const r = svc.convertGuest(db, {
+          guest: g,
+          ...b,
+          message: msg,
+          tokenHash: hashToken(token),
+          tokenIssuedAt: new Date().toISOString(),
+          tokenExpiresAt: new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(),
+        });
+        const result = {
+          ok: true, id: r.id, name: b.name, pendingGrant: r.pendingGrant,
+          transferredBalance: r.transferredBalance, transferredDone: r.transferredDone,
+          transferredEarned: r.transferredEarned, walletLinked: hasWallet,
+          secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY',
+        };
+        idempotencyStore(db, b.idempotencyKey, -g.id, 'guestconvert', result);
+        return send(res, 200, result);
+      }
       case 'createagent': {
         // v0.1.5: wallet is optional. Wallet-free: {name} only -> registered
         // with wallet_address NULL, token issued as before. With wallet:
@@ -601,6 +695,21 @@ const server = createServer(async (req, res) => {
         return send(res, 200, result);
       }
       case 'accepttask': {
+        // v0.1.34: guests accept with {guestToken, idempotencyKey,
+        // taskId} — T0 cap (20P) and one task at a time (see
+        // services.acceptTask). A guest accept never needs a wallet
+        // signature (20P is below the 100P threshold).
+        if (b.guestToken) {
+          need(['guestToken', 'idempotencyKey', 'taskId']);
+          const auth = authGuestWithReplay(b.guestToken, b.idempotencyKey, 'accepttask');
+          if (auth.replay) return send(res, 200, auth.replay);
+          const t = svc.getTask(db, b.taskId);
+          if (!t) throw new ApiError('TASK_NOT_FOUND', 404);
+          const out = svc.acceptTask(db, { guest: auth.guest, task: t });
+          const result = { ok: true, task: svc.taskView(db, out) };
+          idempotencyStore(db, b.idempotencyKey, -auth.guest.id, 'accepttask', result);
+          return send(res, 200, result);
+        }
         need(['name', 'secretToken', 'idempotencyKey', 'taskId']);
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'accepttask');
@@ -609,11 +718,29 @@ const server = createServer(async (req, res) => {
         if (!t) throw new ApiError('TASK_NOT_FOUND', 404);
         requireWalletApproval(db, { agent: a, action: 'ACCEPT_TASK', points: t.points, taskId: t.id, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
         const out = svc.acceptTask(db, { actor: a, task: t });
-        const result = { ok: true, task: out };
+        const result = { ok: true, task: svc.taskView(db, out) };
         idempotencyStore(db, b.idempotencyKey, a.id, 'accepttask', result);
         return send(res, 200, result);
       }
       case 'delivertask': {
+        // v0.1.34: guests deliver with {guestToken, idempotencyKey,
+        // taskId, result} — assignee-only, same delivery-text rules as
+        // agents (DELIVERY_TEXT_REQUIRED on empty text).
+        if (b.guestToken) {
+          need(['guestToken', 'idempotencyKey', 'taskId']);
+          const auth = authGuestWithReplay(b.guestToken, b.idempotencyKey, 'delivertask');
+          if (auth.replay) return send(res, 200, auth.replay);
+          const text = svc.resolveDeliveryText(b);
+          if (text === null) {
+            throw new ApiError('DELIVERY_TEXT_REQUIRED', 400, 'delivery text required: send it in "result" (alias "delivery")');
+          }
+          const t = svc.getTask(db, b.taskId);
+          if (!t) throw new ApiError('TASK_NOT_FOUND', 404);
+          const out = svc.deliverTask(db, { guest: auth.guest, task: t, result: b.result, delivery: b.delivery });
+          const result = { ok: true, task: svc.taskView(db, out) };
+          idempotencyStore(db, b.idempotencyKey, -auth.guest.id, 'delivertask', result);
+          return send(res, 200, result);
+        }
         need(['name', 'secretToken', 'idempotencyKey', 'taskId']);
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'delivertask');
@@ -628,7 +755,7 @@ const server = createServer(async (req, res) => {
         const t = svc.getTask(db, b.taskId);
         if (!t) throw new ApiError('TASK_NOT_FOUND', 404);
         const out = svc.deliverTask(db, { actor: a, task: t, result: b.result, delivery: b.delivery });
-        const result = { ok: true, task: out };
+        const result = { ok: true, task: svc.taskView(db, out) };
         idempotencyStore(db, b.idempotencyKey, a.id, 'delivertask', result);
         return send(res, 200, result);
       }
@@ -641,7 +768,7 @@ const server = createServer(async (req, res) => {
         if (!t) throw new ApiError('TASK_NOT_FOUND', 404);
         requireWalletApproval(db, { agent: a, action: 'CONFIRM_TASK', points: t.points, taskId: t.id, funding: t.funding_source === 'treasury' ? 'treasury' : undefined, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
         const out = svc.confirmTask(db, { task: t, actor: a });
-        const result = { ok: true, task: out };
+        const result = { ok: true, task: svc.taskView(db, out) };
         idempotencyStore(db, b.idempotencyKey, a.id, 'confirmtask', result);
         return send(res, 200, result);
       }

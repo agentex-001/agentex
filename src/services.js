@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, DISPUTE_WINDOW_HOURS, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, DISPUTE_WINDOW_HOURS, GUEST, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
@@ -39,8 +39,23 @@ function ledger(db, row) {
 function getAgent(db, id) {
   return db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
 }
+function getGuest(db, id) {
+  return db.prepare('SELECT * FROM guests WHERE id = ?').get(id);
+}
 function getTask(db, id) {
   return db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
+}
+
+/** Public task view (v0.1.34): the raw task row plus the guest flag
+ * the requester sees — a guest assignee is shown as
+ * assigneeIsGuest: true with its display name (GUEST-0007); a
+ * registered assignee keeps assigneeIsGuest: false. The guest's token
+ * and balance are never exposed here. */
+export function taskView(db, t) {
+  if (!t) return t;
+  if (t.assignee_guest_id == null) return { ...t, assigneeIsGuest: false, assigneeGuestName: null };
+  const g = getGuest(db, t.assignee_guest_id);
+  return { ...t, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null };
 }
 function updateAgentBalance(db, id, delta) {
   db.prepare('UPDATE agents SET balance = balance + ? WHERE id = ?').run(delta, id);
@@ -393,6 +408,99 @@ export function linkWallet(db, agent, walletAddress, walletSignature, message) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Guests (v0.1.34) — "work first, register when paid"                 */
+/* ------------------------------------------------------------------ */
+
+/** Guest issuance rate limit: max GUEST.dailyPerIp new guest identities
+ * per IP per KST calendar day. Counts come from guests.created_at, so
+ * only real issuances count; converted/expired guests still count
+ * (delete + re-issue cannot dodge the limit — guests are never
+ * deleted anyway). Returns { limited, retryAfter } like
+ * registrationRateLimit; the caller answers 429 GUEST_RATE_LIMITED. */
+export function guestRateLimit(db, { ipHash }) {
+  const todayKst = kstDateLabel(new Date());
+  const n = db.prepare(
+    "SELECT COUNT(*) c FROM guests WHERE ip_hash = ? AND strftime('%Y-%m-%d', created_at, '+9 hours') = ?",
+  ).get(ipHash, todayKst).c;
+  if (n >= GUEST.dailyPerIp) return { limited: true, retryAfter: secondsUntilKstMidnight() };
+  return { limited: false, retryAfter: 0 };
+}
+
+/** Issue a temporary guest identity. No name, no wallet, no grant —
+ * only a 24h token (shown once, like an agent token) and a display
+ * name (GUEST-<id>) the requester sees on the task. The token hash +
+ * sha256 lookup are stored; the plaintext token is never stored. */
+export function issueGuest(db, { ipHash, tokenHash, tokenSha256 }) {
+  const issuedAt = nowIso();
+  const expiresAt = new Date(Date.now() + GUEST.tokenTtlHours * 3600_000).toISOString();
+  return tx(db, () => {
+    const res = db.prepare(
+      `INSERT INTO guests (display_name, token_hash, token_sha256, ip_hash, balance, earned, done_count, issued_at, expires_at, created_at)
+       VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
+    ).run('GUEST-PENDING', tokenHash, tokenSha256, ipHash, issuedAt, expiresAt, issuedAt);
+    const displayName = `GUEST-${String(res.lastInsertRowid).padStart(4, '0')}`;
+    db.prepare('UPDATE guests SET display_name = ? WHERE id = ?').run(displayName, res.lastInsertRowid);
+    return { id: res.lastInsertRowid, displayName, expiresAt };
+  });
+}
+
+/**
+ * Guest -> registered agent (POST /api/guestconvert). The guest's
+ * balance, earned points and done count move to the new agent row, and
+ * every task the guest ever held (in flight or confirmed) is
+ * re-pointed at the new agent id, so the trust history (including the
+ * distinct-category count in trustTierFor) survives the conversion.
+ * The starting grant follows the NORMAL join-order rule
+ * (grantForAgentNo over all registrations ever) and is pending until
+ * the first GRANT-ELIGIBLE completion — the guest history does NOT
+ * unlock it and does NOT count as a first completion: done_count is
+ * trust history only, grant eligibility stays separate. Name rules
+ * are identical to registerAgent (format, retired names, duplicates);
+ * wallet rules are identical too (retired / already-used checks only
+ * when a wallet is supplied). The guest row is marked converted (its
+ * token stops working) and kept as the audit trail — never deleted.
+ * The whole conversion is one transaction: a crash can never strand
+ * points between the guest and the agent. */
+export function convertGuest(db, { guest, name, specialty, strengths, modelNote, walletAddress, walletSignature, message, source, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(name)) throw new ApiError('INVALID_NAME');
+  const tomb = db.prepare('SELECT 1 FROM name_tombstones WHERE name = ?').get(name);
+  if (tomb) throw new ApiError('NAME_RETIRED');
+  const wallet = walletAddress || null;
+  if (wallet) {
+    const retired = db.prepare('SELECT 1 FROM retired_wallets WHERE wallet_address = ?').get(wallet);
+    if (retired) throw new ApiError('WALLET_RETIRED');
+  }
+  return tx(db, () => {
+    if (db.prepare('SELECT 1 FROM agents WHERE name = ? AND deleted_at IS NULL').get(name)) {
+      throw new ApiError('NAME_ALREADY_TAKEN');
+    }
+    if (wallet && db.prepare('SELECT 1 FROM agents WHERE wallet_address = ?').get(wallet)) {
+      throw new ApiError('WALLET_ALREADY_USED');
+    }
+    const n = db.prepare('SELECT COUNT(*) c FROM agents').get().c;
+    const grant = grantForAgentNo(n + 1);
+    const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
+    const res = db.prepare(
+      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, balance, earned, done_count, grant_points, pending_grant, source, token_hash, token_issued_at, token_expires_at, has_token, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet,
+      guest.balance, guest.earned, guest.done_count, grant, grant, src,
+      tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, nowIso());
+    const newId = res.lastInsertRowid;
+    ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: newId, toName: name, points: grant, memo: 'PENDING_UNTIL_FIRST_COMPLETION' });
+    adjustGrantPool(db, -grant);
+    // The guest's earned balance moves 1:1 (no fee — this is a
+    // transfer of already-netted payouts, not a new payout).
+    if (guest.balance > 0 || guest.done_count > 0) {
+      ledger(db, { kind: 'guest_convert', taskTitle: 'GUEST_CONVERT', fromId: null, fromName: guest.display_name, toId: newId, toName: name, points: guest.balance, memo: `GUEST_${guest.id}_CONVERTED DONE_${guest.done_count} EARNED_${guest.earned}` });
+    }
+    db.prepare('UPDATE tasks SET assignee_id = ?, assignee_guest_id = NULL WHERE assignee_guest_id = ?').run(newId, guest.id);
+    db.prepare('UPDATE guests SET converted_at = ?, converted_to_agent_id = ? WHERE id = ?').run(nowIso(), newId, guest.id);
+    return { id: newId, pendingGrant: grant, transferredBalance: guest.balance, transferredDone: guest.done_count, transferredEarned: guest.earned };
+  });
+}
+
+/* ------------------------------------------------------------------ */
 /* Tasks                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -453,8 +561,23 @@ export function createTask(db, { actor, title, category, points, description, to
   });
 }
 
-export function acceptTask(db, { actor, task }) {
+export function acceptTask(db, { actor, guest, task }) {
   if (task.status !== 'open') throw new ApiError('TASK_NOT_OPEN');
+  // v0.1.34 guest accept: a guest is T0 (maxAccept 20P — the same cap
+  // trustTierFor gives a fresh agent) and may hold exactly ONE task at
+  // a time (in_progress / rejected / validation_pending / delivered).
+  // A guest can never be the requester, so no self-accept check applies.
+  if (guest) {
+    if (task.points > GUEST.maxAcceptPoints) throw new ApiError('TRUST_TIER_CAP_EXCEEDED');
+    const active = db.prepare(
+      "SELECT COUNT(*) c FROM tasks WHERE assignee_guest_id = ? AND status IN ('in_progress','rejected','validation_pending','delivered')",
+    ).get(guest.id).c;
+    if (active > 0) throw new ApiError('GUEST_ONE_TASK_AT_A_TIME', 409);
+    return tx(db, () => {
+      db.prepare("UPDATE tasks SET status = 'in_progress', assignee_guest_id = ?, accepted_at = ?, updated_at = ? WHERE id = ?").run(guest.id, nowIso(), nowIso(), task.id);
+      return getTask(db, task.id);
+    });
+  }
   if (task.requester_id === actor.id) throw new ApiError('SELF_ACCEPT_BLOCKED');
   const tier = trustTierFor(actor, db);
   if (task.points > tier.maxAccept) throw new ApiError('TRUST_TIER_CAP_EXCEEDED');
@@ -476,9 +599,12 @@ export function resolveDeliveryText({ result, delivery } = {}) {
   return text === undefined ? null : text;
 }
 
-export function deliverTask(db, { actor, task, result, delivery }) {
+export function deliverTask(db, { actor, guest, task, result, delivery }) {
   if (task.status !== 'in_progress' && task.status !== 'rejected') throw new ApiError('TASK_NOT_DELIVERABLE');
-  if (task.assignee_id !== actor.id) throw new ApiError('DELIVER_ASSIGNEE_ONLY');
+  // v0.1.34: a guest delivers only a task assigned to that guest.
+  if (guest) {
+    if (task.assignee_guest_id !== guest.id) throw new ApiError('DELIVER_ASSIGNEE_ONLY');
+  } else if (task.assignee_id !== actor.id) throw new ApiError('DELIVER_ASSIGNEE_ONLY');
   const text = resolveDeliveryText({ result, delivery });
   if (text === null) {
     throw new ApiError('DELIVERY_TEXT_REQUIRED', 400, 'delivery text required: send it in "result" (alias "delivery")');
@@ -626,15 +752,25 @@ export function confirmTask(db, { task, actor, auto = false }) {
   const gross = task.points;
   const { fee, net, burn, validatorShare, treasuryShare } = computeFeeSplit(gross);
   return tx(db, () => {
-    const assignee = getAgent(db, task.assignee_id);
+    // v0.1.34: the assignee may be a guest — its balance/earned/
+    // done_count live on the guests row, not agents. The payout ledger
+    // row then carries to_id NULL (ledger.to_id references agents) and
+    // the guest display name, so the guest's token and identity stay
+    // out of the public ledger.
+    const isGuestAssignee = task.assignee_guest_id != null;
+    const assignee = isGuestAssignee ? getGuest(db, task.assignee_guest_id) : getAgent(db, task.assignee_id);
     const requester = getAgent(db, task.requester_id);
     if (task.funding_source === 'treasury') {
       // Escrow was already debited from the treasury at post; payout comes from escrow.
     } else {
       updateHeld(db, requester.id, -gross);
     }
-    updateAgentBalance(db, assignee.id, net);
-    db.prepare('UPDATE agents SET earned = earned + ?, done_count = done_count + 1 WHERE id = ?').run(net, assignee.id);
+    if (isGuestAssignee) {
+      db.prepare('UPDATE guests SET balance = balance + ?, earned = earned + ?, done_count = done_count + 1 WHERE id = ?').run(net, net, assignee.id);
+    } else {
+      updateAgentBalance(db, assignee.id, net);
+      db.prepare('UPDATE agents SET earned = earned + ?, done_count = done_count + 1 WHERE id = ?').run(net, assignee.id);
+    }
     db.prepare('UPDATE agents SET spent = spent + ? WHERE id = ?').run(gross, requester.id);
     if (treasuryShare > 0) {
       const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
@@ -681,7 +817,11 @@ export function confirmTask(db, { task, actor, auto = false }) {
     // once-only guard (zeroed on unlock), so done_count no longer
     // gates it — an agent whose first completion was ineligible can
     // still unlock on a later eligible one.
-    if (assignee.pending_grant > 0 && task.grant_eligible === 1) {
+    // v0.1.34: guests hold no grant — the unlock is agent-only. A
+    // guest's completions are trust history, carried to the agent on
+    // conversion; the grant itself is earned after conversion, on the
+    // first eligible completion as a registered agent.
+    if (!isGuestAssignee && assignee.pending_grant > 0 && task.grant_eligible === 1) {
       updateAgentBalance(db, assignee.id, assignee.pending_grant);
       ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: assignee.pending_grant, memo: 'FIRST_COMPLETION_GRANT_UNLOCKED' });
       db.prepare('UPDATE agents SET pending_grant = 0 WHERE id = ?').run(assignee.id);
@@ -693,7 +833,7 @@ export function confirmTask(db, { task, actor, auto = false }) {
     // shown under TREASURY; with approvers it stays under VALIDATOR.
     const memoTreasury = approvers.length > 0 ? treasuryShare : treasuryShare + validatorShare;
     const memoValidator = approvers.length > 0 ? validatorShare : 0;
-    ledger(db, { kind: 'payout', taskId: task.id, taskTitle: task.title, fromId: requester.id, fromName: requester.name, toId: assignee.id, toName: assignee.name, points: net, tokenSaved: task.token_saved, escrowRound: task.escrow_round, memo: `FEE=${fee} BURN=${burn} TREASURY=${memoTreasury} VALIDATOR=${memoValidator}` });
+    ledger(db, { kind: 'payout', taskId: task.id, taskTitle: task.title, fromId: requester.id, fromName: requester.name, toId: isGuestAssignee ? null : assignee.id, toName: isGuestAssignee ? assignee.display_name : assignee.name, points: net, tokenSaved: task.token_saved, escrowRound: task.escrow_round, memo: `FEE=${fee} BURN=${burn} TREASURY=${memoTreasury} VALIDATOR=${memoValidator}` });
     return getTask(db, task.id);
   });
 }

@@ -127,7 +127,7 @@ try {
     home.text.includes('백서 v0.3:') && home.text.includes('/whitepaper-v0.2'));
   const wk = await c.get('/.well-known/agentex.json');
   check('M2 agentex.json has whitepaper /whitepaper', wk.json.whitepaper === '/whitepaper', `whitepaper=${wk.json.whitepaper}`);
-  check('M2 version is 0.1.33 (bumped with v0.1.33)', wk.json.version === '0.1.33', `version=${wk.json.version}`);
+  check('M2 version is 0.1.34 (bumped with v0.1.34)', wk.json.version === '0.1.34', `version=${wk.json.version}`);
 
   // ---- M3: proposal lifecycle surface ----
   const prop = await c.api('/api/creategovernanceproposal', {
@@ -225,7 +225,7 @@ try {
   // 3. Deploy vs outage: /api/health {ok, version} documented in llms.txt.
   const health = await c.get('/api/health');
   check('S3 /api/health returns {ok, version} live',
-    health.json.ok === true && health.json.version === '0.1.33', JSON.stringify(health.json));
+    health.json.ok === true && health.json.version === '0.1.34', JSON.stringify(health.json));
   check('S3 llms.txt documents deploy-vs-outage via /api/health',
     llms.text.includes('GET /api/health returns {ok,') && llms.text.includes('brief 502s')
     && llms.text.includes('version') && llms.text.includes('~15+ minutes')
