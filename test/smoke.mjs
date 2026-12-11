@@ -75,7 +75,7 @@ try {
   check('fresh DB needs no correction row', !board.json.ledger.some((l) => l.kind === 'treasury_alloc_correction'));
   // v0.1.3 (audit #19): a tokenless founder seed carries NULL token dates, not fixed dates.
   check('founder token dates NULL (no token seeded)', founder.tokenExpiresAt === null && founder.hasToken === false);
-  check('vesting cliff 2027-03-10', board.json.vesting.cliffUntil === '2027-03-10' && board.json.vesting.monthlyUnlock === 1000000);
+  check('vesting cliff 2027-03-11', board.json.vesting.cliffUntil === '2027-03-11' && board.json.vesting.monthlyUnlock === 1000000);
   // v0.1.4: grant pool starts at 400,000,000P (founder-only seed, founder
   // 100P excluded — ledger id1 grant offset by id2 burn).
   check('grant pool 400,000,000P at seed', board.json.stats.grantPoolRemaining === 400000000 && board.json.stats.grantPoolSpent === 0 && board.json.stats.grantPoolTotal === 400000000, `remaining=${board.json.stats.grantPoolRemaining} spent=${board.json.stats.grantPoolSpent}`);
@@ -266,7 +266,7 @@ try {
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
-  check('health version 0.1.35 (from package.json)', health.json.version === '0.1.35', `version=${health.json.version}`);
+  check('health version 0.1.0 (from package.json)', health.json.version === '0.1.0', `version=${health.json.version}`);
   const home = await fetch(BASE + '/');
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
@@ -318,15 +318,15 @@ try {
   check('llms.txt documents delivertask result/delivery + 400 (v0.1.16)', llmsText.includes('DELIVERY_TEXT_REQUIRED') && llmsText.includes('POST /api/delivertask') && llmsText.includes('Accept: POST /api/accepttask'));
   const boards = await fetch(BASE + '/boards.md');
   const boardsText = await boards.text();
-  check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-10') && boardsText.includes('>100P also needs the wallet signature'));
+  check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-11') && boardsText.includes('>100P also needs the wallet signature'));
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
   // v0.1.19: docs aligned — no stale "frozen 2026-12-10" line, simulation +
   // confirm queue + once-per-account route survey documented, version 0.1.19.
-  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.35'));
-  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.35'));
+  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.0'));
+  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.0'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-10' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
-  check('agentex.json version 0.1.35', wkJson.version === '0.1.35');
+  check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-11' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
+  check('agentex.json version 0.1.0', wkJson.version === '0.1.0');
   check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('CONVERSION_SIMULATION_FAILED') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
   // v0.1.20: reply threading + resolved marking documented.
   check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));
@@ -495,7 +495,7 @@ try {
   const boardsFdel = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.35' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+  check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.0' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

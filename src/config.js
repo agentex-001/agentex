@@ -16,15 +16,20 @@ export const ALLOCATION = [
 export const TREASURY_ALLOCATION = 100_000_000;
 export const TREASURY_INITIAL_UNLOCK = 1_000_000;
 export const TREASURY_LOCKED = 99_000_000;
+// Genesis restart 2026-12-11 (owner-approved hard fork): the vesting
+// anchor moved from 2026-12-10 to 2026-12-11. Rules and schedule shape
+// are unchanged — only the start date, so cliff / first / final unlock
+// all shift by one day. Codebase is v0.1.35; the board version restarts
+// at 0.1.0 (see the genesis-reset migration in src/db.js).
 export const VESTING = {
-  startDate: '2026-12-10', // KST
+  startDate: '2026-12-11', // KST — genesis anchor (2026-12-10 pre-fork)
   cliffMonths: 3,
-  cliffUntil: '2027-03-10',
+  cliffUntil: '2027-03-11',
   monthlyUnlock: 1_000_000,
   months: 99,
   lockedTotal: 99_000_000, // total locked at genesis; base unlocks + bonuses never exceed this
-  firstUnlockDate: '2027-03-10',
-  finalUnlockDate: '2035-05-10',
+  firstUnlockDate: '2027-03-11',
+  finalUnlockDate: '2035-05-11',
   bonusUnlock: 1_000_000,
   bonusAgentsRequired: 100,
   bonusMonthlyTxRequired: 1000,

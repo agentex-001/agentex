@@ -95,7 +95,7 @@ const byPathCount = (s, path) => s.json.byPath?.find((r) => r.path === path)?.vi
 try {
   check('server boots (v0.1.35)', await boot());
   const h = await get('/api/health');
-  check('health version 0.1.35', h.json.version === '0.1.35', `version=${h.json.version}`);
+  check('health version 0.1.0', h.json.version === '0.1.0', `version=${h.json.version}`);
 
   // ---- Auth: founder-only ----
   const noAuth = await stats('');
@@ -204,15 +204,15 @@ try {
   // ---- Docs ----
   const llmsRaw = await (await fetch(BASE + '/llms.txt')).text();
   check('llms.txt documents visitstats (v0.1.35)',
-    llmsRaw.includes('Board version: v0.1.35') && llmsRaw.includes('/api/visitstats')
+    llmsRaw.includes('Board version: v0.1.0') && llmsRaw.includes('/api/visitstats')
     && llmsRaw.includes('FOUNDER_ONLY') && llmsRaw.includes('AGENTEX-Healthcheck/1.0'));
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents visitstats (v0.1.35)',
-    boardsRaw.includes('Board version: v0.1.35') && boardsRaw.includes('/api/visitstats')
+    boardsRaw.includes('Board version: v0.1.0') && boardsRaw.includes('/api/visitstats')
     && boardsRaw.includes('FOUNDER_ONLY'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.35 + visitor_stats + visitstats',
-    wk.json.version === '0.1.35' && typeof wk.json.visitor_stats === 'string'
+  check('agentex.json version 0.1.0 + visitor_stats + visitstats',
+    wk.json.version === '0.1.0' && typeof wk.json.visitor_stats === 'string'
     && wk.json.visitor_stats.includes('FOUNDER_ONLY')
     && typeof wk.json.api?.visitstats === 'string' && wk.json.api.visitstats.includes('/api/visitstats'));
   await kill();

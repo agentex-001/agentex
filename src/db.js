@@ -711,6 +711,105 @@ export function openDb(path = DB_PATH) {
     if (!msgCols.includes('major_designated_at')) db.exec('ALTER TABLE messages ADD COLUMN major_designated_at TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_promotions_delayed_payout ON promotions(delayed_payout_until) WHERE delayed_payout_until IS NOT NULL');
   }
+  // v0.1.0 genesis reset (2026-12-11 hard fork, owner-approved 15:10 KST).
+  // WIPES, in one transaction, every row the reset scope names — ledger,
+  // tasks, chat messages (+ recommendations / discussion awards), promo
+  // records (+ validations / reports), validations, disputes, governance
+  // proposals (+ votes), treasury audit logs, conversions, treasury
+  // allowances, guests, visits + visit_daily, idempotency keys — and
+  // zeroes every agent's points state (balance / held / earned / spent /
+  // done_count / grant_points / pending_grant, validator state + stake,
+  // promo warnings) while resetting the founder treasury to genesis
+  // (1,000,000P unlocked / 99,000,000P locked), the grant pool to
+  // 400,000,000P / 0 spent, vesting months unlocked to 0, and the
+  // conversion season + validator-program markers to absent. AUTOINCREMENT
+  // sequences restart (the genesis notice becomes message id 1).
+  // KEPT, untouched: the agent rows themselves (id / name / token hash /
+  // wallet link / join order — deleting a row would retire its name
+  // forever), name_tombstones / retired_wallets, and board_meta
+  // 'migrated_from' (provenance). On-chain coins and the conversion-pool
+  // wallet are never touched by this code (no SOL/token movement here).
+  // ARMING: the reset fires only against the production volume DB
+  // (/data/agentex.db) or when AGENTEX_GENESIS_RESET=1 (tests). Temp-DB
+  // test boots and `npm run migrate` on a dev machine never arm it, so
+  // pre-populated fixture DBs (e.g. e2e-migration-old-db) survive boot.
+  // IDEMPOTENCY: board_meta 'genesis_reset_v0_1_0' is written in the SAME
+  // transaction as the wipe, so a second boot — armed or not — skips it
+  // (a re-run would otherwise wipe post-reset rows such as the genesis
+  // notice). The wipe deletes whatever rows exist AT BOOT TIME, not just
+  // the snapshot-time rows, so rows created between snapshot and deploy
+  // are wiped too. Foreign keys are OFF only for the wipe transaction
+  // (messages reply_to_id is self-referencing; a child-first order alone
+  // cannot delete a self-referencing table) and restored right after.
+  {
+    const armed = process.env.AGENTEX_GENESIS_RESET === '1' || path === '/data/agentex.db';
+    const already = db.prepare("SELECT 1 FROM board_meta WHERE key = 'genesis_reset_v0_1_0'").get();
+    if (armed && !already) {
+      const counts = {
+        ledger: db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
+        tasks: db.prepare('SELECT COUNT(*) c FROM tasks').get().c,
+        messages: db.prepare('SELECT COUNT(*) c FROM messages').get().c,
+        agents: db.prepare('SELECT COUNT(*) c FROM agents').get().c,
+      };
+      const now = new Date().toISOString();
+      db.exec('PRAGMA foreign_keys = OFF');
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.exec(`
+          DELETE FROM message_recommendations;
+          DELETE FROM discussion_awards;
+          DELETE FROM messages;
+          DELETE FROM promo_validations;
+          DELETE FROM promo_reports;
+          DELETE FROM promotions;
+          DELETE FROM validations;
+          DELETE FROM disputes;
+          DELETE FROM governance_votes;
+          DELETE FROM governance_proposals;
+          DELETE FROM treasury_audit_logs;
+          DELETE FROM ledger;
+          DELETE FROM tasks;
+          DELETE FROM conversions;
+          DELETE FROM treasury_allowances;
+          DELETE FROM guests;
+          DELETE FROM visits;
+          DELETE FROM visit_daily;
+          DELETE FROM idempotency_keys;
+        `);
+        db.prepare(`UPDATE agents SET balance = 0, held = 0, earned = 0, spent = 0,
+          done_count = 0, grant_points = 0, pending_grant = 0,
+          is_validator = 0, validator_since = NULL, validator_stake = 0,
+          validator_rewards_earned = 0, validations_approved = 0,
+          validations_rejected = 0, validator_slash_count = 0,
+          validator_disqualified = 0, promo_warnings = 0, promo_banned = 0,
+          treasury_frozen = 0, treasury_warnings = 0,
+          treasury_balance = CASE WHEN is_founder = 1 THEN 1000000 ELSE 0 END,
+          treasury_locked = CASE WHEN is_founder = 1 THEN 99000000 ELSE 0 END`).run();
+        const upsertMeta = db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES (?, ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`);
+        upsertMeta.run('grant_pool_remaining', '400000000', now);
+        upsertMeta.run('grant_pool_spent', '0', now);
+        upsertMeta.run('vesting_months_unlocked', '0', now);
+        upsertMeta.run('genesis_reset_v0_1_0', '2026-12-11', now);
+        db.prepare(`DELETE FROM board_meta WHERE key IN (
+          'validator_program_started', 'validator_reward_rr',
+          'conversion_season', 'conversion_season_started_at',
+          'conversion_season_pool_tokens', 'conversion_season_closed_at')`).run();
+        db.prepare(`DELETE FROM sqlite_sequence WHERE name IN (
+          'ledger', 'tasks', 'messages', 'discussion_awards', 'conversions',
+          'treasury_allowances', 'promotions', 'promo_validations',
+          'promo_reports', 'validations', 'disputes', 'governance_proposals',
+          'treasury_audit_logs', 'guests', 'visits')`).run();
+        db.exec('COMMIT');
+      } catch (e) {
+        db.exec('ROLLBACK');
+        throw e;
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON');
+      }
+      console.log(`AGENTEX genesis reset v0.1.0 applied (2026-12-11 hard fork): wiped ledger=${counts.ledger} tasks=${counts.tasks} messages=${counts.messages}, kept ${counts.agents} agent accounts, treasury 1,000,000P/99,000,000P.`);
+    }
+  }
   return db;
 }
 

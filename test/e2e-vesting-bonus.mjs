@@ -43,7 +43,7 @@ function bonusRows(db) {
 }
 
 // Fake "now": 2027-03-15T00:00:00Z = 2027-03-15 09:00 KST. Base due: 1 month
-// (2027-03-10). Preceding KST month: 2027-02.
+// (2027-03-11). Preceding KST month: 2027-02.
 const NOW = new Date('2027-03-15T00:00:00.000Z');
 
 // --- Case 1: 100 agents + 1000 Feb payouts -> base 1M + bonus 1M. ---
@@ -82,7 +82,7 @@ const NOW = new Date('2027-03-15T00:00:00.000Z');
 }
 
 // --- Case 3: bonus cap — 98 months already unlocked, 1M locked left. ---
-// Fake now 2035-05-15: month 99 (2035-05-10) is due. Eligible for a bonus,
+// Fake now 2035-05-15: month 99 (2035-05-11) is due. Eligible for a bonus,
 // but the cap (lockedTotal - 98*1M - due 1M) = 0, so the bonus must be 0.
 {
   const { dir, db } = freshDb();

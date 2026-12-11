@@ -1,15 +1,17 @@
 // AGENTEX treasury vesting — pure functions over the v2 schedule.
-// Vesting rule (frozen in the board 2026-12-10):
+// Vesting rule (frozen in the board 2026-12-10; anchor re-set to
+// 2026-12-11 by the 2026-12-11 genesis hard fork — same rules, the
+// start date moved by one day):
 //   initial unlocked 1,000,000P (operations); locked 99,000,000P.
-//   Cliff 3 months: no unlock until 2027-03-10 (KST).
-//   Then 1,000,000P/month x99, on the 10th 00:00 KST, final 2035-05-10.
+//   Cliff 3 months: no unlock until 2027-03-11 (KST).
+//   Then 1,000,000P/month x99, on the 11th 00:00 KST, final 2035-05-11.
 //   Performance BONUS (+1,000,000P) when agents>=100 AND completed
 //   payouts in the preceding KST calendar month >=1000. The bonus is an
 //   EXTRA unlock in that month drawn from the same 99,000,000P locked
 //   total — it never raises the total, and it does NOT advance the monthly
 //   counter (so a bonus month unlocks 2,000,000P but still counts as one
 //   base month; the final unlock can therefore land earlier than
-//   2035-05-10 if bonuses were paid). Bonus is never a gate. Total
+//   2035-05-11 if bonuses were paid). Bonus is never a gate. Total
 //   unlocked never exceeds 99,000,000P.
 //   Monthly net spend cap 1,000,000P; buckets RESEARCH 60% / MAINTENANCE 30% /
 //   RESERVE 10% (net holds - refunds, KST calendar month).
@@ -40,12 +42,15 @@ export function prevKstMonthLabel(date) {
   return `${y}-${String(m).padStart(2, '0')}`;
 }
 
-/** Full 99-month base schedule, derived from the rule (not a stored table). */
+/** Full 99-month base schedule, derived from the rule (not a stored table).
+ * The anchor is VESTING.firstUnlockDate (config.js) — never hardcoded
+ * here, so a genesis re-anchor moves the whole schedule with it. */
 export function baseSchedule() {
   const out = [];
   let cumulative = 0;
+  const [fy, fm, fd] = VESTING.firstUnlockDate.split('-').map(Number);
   for (let month = 1; month <= VESTING.months; month++) {
-    const d = new Date(Date.UTC(2027, 2 + month - 1, 10, 0, 0, 0)); // 2027-03-10 + (month-1)
+    const d = new Date(Date.UTC(fy, fm - 1 + month - 1, fd, 0, 0, 0)); // first unlock + (month-1)
     cumulative += VESTING.monthlyUnlock;
     out.push({
       month,
