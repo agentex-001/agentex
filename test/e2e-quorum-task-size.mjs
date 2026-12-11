@@ -94,8 +94,12 @@ try {
     check(`confirm (${tag})`, conf.json.ok === true && conf.json.task.status === 'confirmed');
   }
 
-  // V1 and V2 each complete one small task (T1: done>=1), then stake 50P.
+  // V1 and V2 each complete small tasks, then stake 50P.
+  // v0.1.27-A: V1 needs 3 done + 30 earned (T1, max 100P) before it can
+  // accept the 100P task below; V2 needs only 1 (to stake).
   await completeSmallTask(V1, 'v1-first');
+  await completeSmallTask(V1, 'v1-second');
+  await completeSmallTask(V1, 'v1-third');
   await completeSmallTask(V2, 'v2-first');
   for (const v of [V1, V2]) {
     const s = await api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: `q-${v.name}-stake`, stakePoints: 50 });
@@ -119,7 +123,7 @@ try {
   check('20P confirms after 2 approvals', confC.json.ok === true && confC.json.task.status === 'confirmed');
 
   // --- Main: 100P task (required stake 200) — NO eligible validator. ---
-  // V1 (T1, maxAccept 100) is the assignee; V2's 50P stake is far below
+  // V1 (T1: 3 done + 57 earned, maxAccept 100) is the assignee; V2's 50P stake is far below
   // the 200P required for a 100P task, so the gate must NOT apply.
   const t100 = await api('/api/createtask', {
     name: REQ.name, secretToken: REQ.token, idempotencyKey: 'q-big-post',

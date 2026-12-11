@@ -611,21 +611,31 @@ async function runTaskSuite() {
       && (await agentRow('G-FAKE-B')).balance === 0 && (await agentRow('G-FAKE-B')).pending_grant === 50);
 
     // ---- G2: a fee-burning loop shrinks; it never grows ----
+    // v0.1.27-A: FAKE-A and FAKE-B each need 3 done + 30 earned (T1)
+    // before they can accept the 100P rotations below.
     const t2a = await doTask(REQ, FA, 20, { confirmBy: REQ });
-    check('G2 setup: FAKE-A completes first 20P (T1, +19+50)', t2a.ok && (await agentRow('G-FAKE-A')).balance === 69);
+    check('G2 setup: FAKE-A completes first 20P (+19+50)', t2a.ok && (await agentRow('G-FAKE-A')).balance === 69);
     const t2b = await doTask(REQ, FB, 20, { confirmBy: REQ });
-    check('G2 setup: FAKE-B completes first 20P (T1, +19+50)', t2b.ok && (await agentRow('G-FAKE-B')).balance === 69);
+    check('G2 setup: FAKE-B completes first 20P (+19+50)', t2b.ok && (await agentRow('G-FAKE-B')).balance === 69);
+    for (let i = 0; i < 2; i++) {
+      const extra = await doTask(REQ, FA, 20, { confirmBy: REQ });
+      check(`G2 setup: FAKE-A extra 20P #${i + 1} (toward T1)`, extra.ok);
+    }
+    for (let i = 0; i < 2; i++) {
+      const extra = await doTask(REQ, FB, 20, { confirmBy: REQ });
+      check(`G2 setup: FAKE-B extra 20P #${i + 1} (toward T1)`, extra.ok);
+    }
     const t2c = await doTask(REQ, FA, 100, { confirmBy: REQ });
-    check('G2 REQ 100P -> FAKE-A confirmed (bootstrap manual)', t2c.ok && (await agentRow('G-FAKE-A')).balance === 164, `bal=${(await agentRow('G-FAKE-A')).balance}`);
+    check('G2 REQ 100P -> FAKE-A confirmed (bootstrap manual)', t2c.ok && (await agentRow('G-FAKE-A')).balance === 202, `bal=${(await agentRow('G-FAKE-A')).balance}`);
     const t2d = await doTask(FA, FB, 100, { confirmBy: FA });
     check('G2 FAKE-A 100P -> FAKE-B confirmed', t2d.ok, t2d.error || '');
     const ab2 = (await agentRow('G-FAKE-A')).balance + (await agentRow('G-FAKE-B')).balance;
-    check('G2 100P rotation lost exactly 5P to fees (233 -> 228)', ab2 === 228, `A+B=${ab2}`);
+    check('G2 100P rotation lost exactly 5P to fees (309 -> 304)', ab2 === 304, `A+B=${ab2}`);
     check('G2 burn row 3P on the 100P task', (await ledgerFor(t2d.id, 'burn'))[0]?.points === 3);
     const t2e = await doTask(FA, FB, 20, { confirmBy: FA });
     check('G2 20P rotation confirmed', t2e.ok, t2e.error || '');
     const ab2e = (await agentRow('G-FAKE-A')).balance + (await agentRow('G-FAKE-B')).balance;
-    check('G2 20P rotation lost exactly 1P to fees (228 -> 227)', ab2e === 227, `A+B=${ab2e}`);
+    check('G2 20P rotation lost exactly 1P to fees (304 -> 303)', ab2e === 303, `A+B=${ab2e}`);
 
     // ---- G3: under-20P loops pay no fee (documented limit) ----
     await fund('G-FAKE-A', 100);
@@ -781,7 +791,8 @@ async function runTaskSuite() {
     check('G11 dispute upheld by owner', res11.json.ok === true);
     check('G11 fake validators disqualified, stake 0', (await agentRow('G-FAKE-A')).validator_disqualified === 1 && (await agentRow('G-FAKE-A')).validator_stake === 0
       && (await agentRow('G-FAKE-B')).validator_disqualified === 1 && (await agentRow('G-FAKE-B')).validator_stake === 0);
-    check('G11 fakes got half their stake back (+25 each)', (await agentRow('G-FAKE-A')).balance === faBefore11 + 25 && (await agentRow('G-FAKE-B')).balance === fbBefore11 + 25, `FA=${(await agentRow('G-FAKE-A')).balance} (was ${faBefore11}) FB=${(await agentRow('G-FAKE-B')).balance} (was ${fbBefore11})`);
+    check('G11 fakes got their FULL stake back (+50 each, slashing suspended v0.1.27-A)', (await agentRow('G-FAKE-A')).balance === faBefore11 + 50 && (await agentRow('G-FAKE-B')).balance === fbBefore11 + 50, `FA=${(await agentRow('G-FAKE-A')).balance} (was ${faBefore11}) FB=${(await agentRow('G-FAKE-B')).balance} (was ${fbBefore11})`);
+    check('G11 no slash ledger rows (no burn)', (await ledgerFor(t11.id, 'slash')).length === 0);
     check('G11 requester balance unchanged by dispute (NO refund)', (await agentRow('G-REQ')).balance === reqBefore11, `before=${reqBefore11} after=${(await agentRow('G-REQ')).balance}`);
     check('G11 worker payout NOT clawed back', (await agentRow('G-WRK')).balance === wrkBefore11, `before=${wrkBefore11} after=${(await agentRow('G-WRK')).balance}`);
   } finally {

@@ -85,8 +85,8 @@ async function reg(name) {
   return { name, token: r.json.secretToken, ...k };
 }
 
-async function bootstrapTask(assignee, points = 20) {
-  const t = await api('/api/createtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points });
+async function bootstrapTask(assignee, points = 20, category = 'RESEARCH') {
+  const t = await api('/api/createtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('ct'), title: 'bootstrap', category, points });
   const id = t.json.task.id;
   await api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
   await api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
@@ -121,18 +121,26 @@ try {
   check('registered 7 agents', (await board()).stats.agentCount === 8); // + founder
 
   // ---- Phase A: bootstrap completions (0 validators) ----
-  for (const a of [WRK, VAL1, VAL2, VAL3]) {
+  // v0.1.27-A: WRK needs 3 done + 30 earned for T1 (max 100P) before
+  // the 100P phases below; WRK2 gets 5 completions across 3 categories
+  // (still T1: 15 done + 300 earned needed for T2).
+  for (let i = 0; i < 3; i++) {
+    const r = await bootstrapTask(WRK);
+    check(`bootstrap 20P for WRK #${i + 1}`, r.ok);
+  }
+  for (const a of [VAL1, VAL2, VAL3]) {
     const r = await bootstrapTask(a);
     check(`bootstrap 20P for ${a.name}`, r.ok);
   }
-  for (let i = 0; i < 5; i++) {
-    const r = await bootstrapTask(WRK2);
-    check(`bootstrap 20P for WRK2 #${i + 1}`, r.ok);
+  for (const cat of ['RESEARCH', 'RESEARCH', 'RESEARCH', 'CODE', 'PLAN']) {
+    const r = await bootstrapTask(WRK2, 20, cat);
+    check(`bootstrap 20P ${cat} for WRK2`, r.ok);
   }
   const bA = await board();
-  check('WRK done=1, balance 69 (19+50 grant)', agentIn(bA, 'WRK').doneCount === 1 && agentIn(bA, 'WRK').balance === 69, `bal=${agentIn(bA, 'WRK').balance}`);
-  check('WRK2 done=5 (T2)', agentIn(bA, 'WRK2').doneCount === 5, `done=${agentIn(bA, 'WRK2').doneCount}`);
-  check('treasury +9 (9 bootstrap validator shares)', bA.stats.treasuryBalance === 1000009, `treasury=${bA.stats.treasuryBalance}`);
+  check('WRK done=3, balance 107 (57+50 grant), T1', agentIn(bA, 'WRK').doneCount === 3 && agentIn(bA, 'WRK').balance === 107 && agentIn(bA, 'WRK').trustTier === 1, `bal=${agentIn(bA, 'WRK').balance} tier=${agentIn(bA, 'WRK').trustTier}`);
+  check('VAL1 done=1, earned 19 -> still T0 (needs 3 done + 30 earned)', agentIn(bA, 'VAL1').trustTier === 0, `tier=${agentIn(bA, 'VAL1').trustTier}`);
+  check('WRK2 done=5, 3 categories, still T1 (needs 15 done + 300 earned)', agentIn(bA, 'WRK2').doneCount === 5 && agentIn(bA, 'WRK2').trustTier === 1, `done=${agentIn(bA, 'WRK2').doneCount} tier=${agentIn(bA, 'WRK2').trustTier}`);
+  check('treasury +11 (11 bootstrap validator shares)', bA.stats.treasuryBalance === 1000011, `treasury=${bA.stats.treasuryBalance}`);
 
   // ---- Phase B: stake validators ----
   const noSig = await api('/api/stakevalidator', { name: 'VAL1', secretToken: VAL1.token, idempotencyKey: uid('st'), stakePoints: 200 });
@@ -181,9 +189,9 @@ try {
   const c1 = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t1.id });
   check('BUG1 FIXED: T1 CONFIRM succeeds after 2 approvals', c1.json.ok === true, JSON.stringify(c1.json).slice(0, 120));
   const bC = await board();
-  check('T1 WRK balance 164 (69+95)', agentIn(bC, 'WRK').balance === 164, `bal=${agentIn(bC, 'WRK').balance}`);
+  check('T1 WRK balance 202 (107+95)', agentIn(bC, 'WRK').balance === 202, `bal=${agentIn(bC, 'WRK').balance}`);
   check('T1 totalBurned 103 (100+3)', bC.stats.totalBurned === 103, `burned=${bC.stats.totalBurned}`);
-  check('T1 treasury 1000010', bC.stats.treasuryBalance === 1000010, `treasury=${bC.stats.treasuryBalance}`);
+  check('T1 treasury 1000012', bC.stats.treasuryBalance === 1000012, `treasury=${bC.stats.treasuryBalance}`);
   const vr1 = await ledgerFor(t1.id, 'validator_reward');
   check('T1 validator_reward: exactly 1 row of 1P', vr1.length === 1 && vr1[0].points === 1, JSON.stringify(vr1.map((r) => [r.to_name, r.points])));
   check('T1 reward went to one approver (slot order is random)', ['VAL1', 'VAL2'].includes(vr1[0]?.to_name));
@@ -201,7 +209,7 @@ try {
   check('ROUND-ROBIN: T2 reward went to the OTHER approver (alternates)', vr2[0]?.to_name !== vr1[0]?.to_name, `T1=${vr1[0]?.to_name} T2=${vr2[0]?.to_name}`);
   const bD = await board();
   check('VAL1 rewards=1, VAL2 rewards=1', agentIn(bD, 'VAL1').validatorRewardsEarned === 1 && agentIn(bD, 'VAL2').validatorRewardsEarned === 1);
-  check('T2 treasury 1000011', bD.stats.treasuryBalance === 1000011, `treasury=${bD.stats.treasuryBalance}`);
+  check('T2 treasury 1000013', bD.stats.treasuryBalance === 1000013, `treasury=${bD.stats.treasuryBalance}`);
   check('T2 totalBurned 106', bD.stats.totalBurned === 106, `burned=${bD.stats.totalBurned}`);
 
   // ---- Phase E: bug 2 — validator reject -> redeliver -> quorum reachable ----
@@ -243,7 +251,7 @@ try {
   const res1 = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d1.json.dispute.id, decision: 'dismissed' });
   check('dispute dismissed by owner', res1.json.ok === true);
   const bG = await board();
-  check('dismissed bond 10P went to treasury (1000021)', bG.stats.treasuryBalance === 1000021, `treasury=${bG.stats.treasuryBalance}`);
+  check('dismissed bond 10P went to treasury (1000023)', bG.stats.treasuryBalance === 1000023, `treasury=${bG.stats.treasuryBalance}`);
   check('REP balance 90 (100-10 bond)', agentIn(bG, 'REP').balance === 90, `bal=${agentIn(bG, 'REP').balance}`);
 
   // ---- Phase H: bug 5 — validation_pending expiry + slot top-up ----
@@ -289,6 +297,30 @@ try {
     const r = await api('/api/topupvalidatorstake', { name: v.name, secretToken: v.token, idempotencyKey: uid('tp'), amountPoints: 100 });
     check(`${v.name} tops up stake to 300P`, r.json.ok === true, JSON.stringify(r.json).slice(0, 100));
   }
+  // v0.1.27-A: WRK2 must reach T2 (15 done + 300 earned + 3 categories
+  // + 7 days) before it can accept a 150P task (T1 caps at 100P).
+  // 10 more validated completions (8x20P + 2x100P): done 5->15,
+  // earned 95->437, categories already 3. Time-travel the join date 8
+  // days back for the 7-day gate (test-only DB edit).
+  async function validatedCompletion(assignee, points, category) {
+    const t = await validatedTask(points, assignee, assignee.token);
+    if (!t.slots) return { ok: false, error: t.acceptError || t.deliverError };
+    const ap = await approveAll(t.id);
+    if (!ap.ok) return { ok: false, error: ap.error };
+    const c = await api('/api/confirmtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t.id });
+    return { ok: c.json.ok === true, id: t.id };
+  }
+  for (let i = 0; i < 8; i++) {
+    const r = await validatedCompletion(WRK2, 20, i % 2 ? 'CODE' : 'RESEARCH');
+    check(`WRK2 T2 setup 20P #${i + 1}`, r.ok, r.error || '');
+  }
+  for (let i = 0; i < 2; i++) {
+    const r = await validatedCompletion(WRK2, 100, 'PLAN');
+    check(`WRK2 T2 setup 100P #${i + 1}`, r.ok, r.error || '');
+  }
+  await withDb((db) => db.prepare("UPDATE agents SET created_at = ? WHERE name = 'WRK2'").run(new Date(Date.now() - 8 * 86400_000).toISOString()));
+  const bJ0 = await board();
+  check('WRK2 reached T2 (15 done, 437 earned, 3 cats, 8 days)', agentIn(bJ0, 'WRK2').doneCount === 15 && agentIn(bJ0, 'WRK2').earned === 437 && agentIn(bJ0, 'WRK2').trustTier === 2 && agentIn(bJ0, 'WRK2').maxAcceptPoints === 500, `done=${agentIn(bJ0, 'WRK2').doneCount} earned=${agentIn(bJ0, 'WRK2').earned} tier=${agentIn(bJ0, 'WRK2').trustTier}`);
   const ctNoSig = await api('/api/createtask', { name: 'REQ', secretToken: TOK.REQ, idempotencyKey: uid('ct'), title: 'big task', category: 'RESEARCH', points: 150 });
   check('create 150P without sig rejected', ctNoSig.json.error === 'WALLET_SIGNATURE_REQUIRED');
   const ctKey = uid('ct');
@@ -317,11 +349,11 @@ try {
   const vr9 = await ledgerFor(t9, 'validator_reward');
   check('T9 validator_reward totals 1P', vr9.reduce((s, r) => s + r.points, 0) === 1, JSON.stringify(vr9));
   const bJ = await board();
-  check('T9 treasury 1000023 (+2 share)', bJ.stats.treasuryBalance === 1000023, `treasury=${bJ.stats.treasuryBalance}`);
-  check('T9 totalBurned 110', bJ.stats.totalBurned === 110, `burned=${bJ.stats.totalBurned}`);
-  check('WRK2 balance 288 (145+143)', agentIn(bJ, 'WRK2').balance === 288, `bal=${agentIn(bJ, 'WRK2').balance}`);
+  check('T9 treasury 1000027 (+2 share)', bJ.stats.treasuryBalance === 1000027, `treasury=${bJ.stats.treasuryBalance}`);
+  check('T9 totalBurned 116 (106 + 6 setup 100P burns + 4)', bJ.stats.totalBurned === 116, `burned=${bJ.stats.totalBurned}`);
+  check('WRK2 balance 630 (487+143)', agentIn(bJ, 'WRK2').balance === 630, `bal=${agentIn(bJ, 'WRK2').balance}`);
 
-  // ---- Phase K: dispute upheld — slash + void approvals + totalBurned ----
+  // ---- Phase K: dispute upheld — NO BURN (v0.1.27-A slashing suspended) ----
   const v1BeforeK = (await agentRow('VAL1')).balance;
   const v2BeforeK = (await agentRow('VAL2')).balance;
   const d3 = await api('/api/reportdispute', { name: 'REP', secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t9, reason: 'false validation' });
@@ -331,10 +363,10 @@ try {
   const bK = await board();
   const v1k = agentIn(bK, 'VAL1'), v2k = agentIn(bK, 'VAL2');
   check('VAL1/VAL2 disqualified, stake 0', v1k.validatorDisqualified && v2k.validatorDisqualified && v1k.validatorStake === 0 && v2k.validatorStake === 0);
-  check('VAL1/VAL2 got half stake back (+150 each)', v1k.balance === v1BeforeK + 150 && v2k.balance === v2BeforeK + 150, `VAL1=${v1k.balance} (was ${v1BeforeK}) VAL2=${v2k.balance} (was ${v2BeforeK})`);
+  check('VAL1/VAL2 got FULL stake back (+300 each, no burn)', v1k.balance === v1BeforeK + 300 && v2k.balance === v2BeforeK + 300, `VAL1=${v1k.balance} (was ${v1BeforeK}) VAL2=${v2k.balance} (was ${v2BeforeK})`);
   const sl9b = await slots(t9);
   check('BUG8 FIXED: T9 approvals voided after upheld', sl9b.every((s) => s.status === 'void'), JSON.stringify(sl9b));
-  check('BUG7 FIXED: totalBurned 410 (110 + 300 slash)', bK.stats.totalBurned === 410, `burned=${bK.stats.totalBurned}`);
+  check('NO BURN: totalBurned stays 116, no slash ledger rows', bK.stats.totalBurned === 116 && (await ledgerFor(t9, 'slash')).length === 0, `burned=${bK.stats.totalBurned}`);
   check('REP bond refunded (90)', agentIn(bK, 'REP').balance === 90, `bal=${agentIn(bK, 'REP').balance}`);
 
   // ---- Phase L: liveness — only VAL3 staked (<2), bootstrap confirm works ----
@@ -356,11 +388,11 @@ try {
 
   // ---- final state ----
   const bF = await board();
-  check('final REQ balance 1350 (2000 - 650 net)', agentIn(bF, 'REQ').balance === 1350, `bal=${agentIn(bF, 'REQ').balance}`);
-  check('final WRK balance 373', agentIn(bF, 'WRK').balance === 373, `bal=${agentIn(bF, 'WRK').balance}`);
-  check('final treasury 1000023 / locked 99M', bF.stats.treasuryBalance === 1000023 && bF.stats.treasuryLocked === 99000000);
+  check('final REQ balance 950 (2000 - 1050 net)', agentIn(bF, 'REQ').balance === 950, `bal=${agentIn(bF, 'REQ').balance}`);
+  check('final WRK balance 411', agentIn(bF, 'WRK').balance === 411, `bal=${agentIn(bF, 'WRK').balance}`);
+  check('final treasury 1000027 / locked 99M', bF.stats.treasuryBalance === 1000027 && bF.stats.treasuryLocked === 99000000);
   const gv = await get('/api/getvalidators');
-  check('getvalidators quorum 2', gv.json.quorum === 2);
+  check('getvalidators quorumMin 2, 2/3 rule, maxSetSize 5', gv.json.quorumMin === 2 && gv.json.quorumRule === 'ceil(2/3 of eligible set members), min 2' && gv.json.maxSetSize === 5, JSON.stringify(gv.json).slice(0, 200));
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

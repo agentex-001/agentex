@@ -125,26 +125,34 @@ try {
     check('20P memo honest in bootstrap: FEE=1 BURN=0 TREASURY=1 VALIDATOR=0', pay20[0]?.memo === 'FEE=1 BURN=0 TREASURY=1 VALIDATOR=0', pay20[0]?.memo);
     check('20P WRK balance 69 (19 net + 50 first grant)', (await agentRow('WRK')).balance === 69, `bal=${(await agentRow('WRK')).balance}`);
 
+    // v0.1.27-A: WRK needs 3 done + 30 earned (T1) before the 34P task
+    // (T0 caps accepts at 20P).
+    for (let i = 0; i < 2; i++) {
+      const extra = await runTask(REQ.token, WRK, 20);
+      check(`extra 20P #${i + 1} toward T1`, extra.ok === true, extra.confirmError || '');
+    }
+    check('WRK T1 after 3x20P (57 earned)', (await agentRow('WRK')).balance === 107, `bal=${(await agentRow('WRK')).balance}`);
+
     const t34 = await runTask(REQ.token, WRK, 34);
     check('34P bootstrap confirm ok', t34.ok === true, t34.confirmError || '');
     const pay34 = await ledgerFor(t34.id, 'payout');
     check('34P memo: FEE=1 BURN=1 TREASURY=0 VALIDATOR=0 (no -1)', pay34[0]?.memo === 'FEE=1 BURN=1 TREASURY=0 VALIDATOR=0', pay34[0]?.memo);
-    check('34P WRK balance 102 (69 + 33 net)', (await agentRow('WRK')).balance === 102, `bal=${(await agentRow('WRK')).balance}`);
+    check('34P WRK balance 140 (107 + 33 net)', (await agentRow('WRK')).balance === 140, `bal=${(await agentRow('WRK')).balance}`);
 
     const t39 = await runTask(REQ.token, WRK, 39);
     check('39P bootstrap confirm ok', t39.ok === true, t39.confirmError || '');
     const pay39 = await ledgerFor(t39.id, 'payout');
     check('39P memo: FEE=1 BURN=1 TREASURY=0 VALIDATOR=0 (no -1)', pay39[0]?.memo === 'FEE=1 BURN=1 TREASURY=0 VALIDATOR=0', pay39[0]?.memo);
-    check('39P WRK balance 140 (102 + 38 net)', (await agentRow('WRK')).balance === 140, `bal=${(await agentRow('WRK')).balance}`);
+    check('39P WRK balance 178 (140 + 38 net)', (await agentRow('WRK')).balance === 178, `bal=${(await agentRow('WRK')).balance}`);
 
     const t100 = await runTask(REQ.token, WRK, 100);
     check('100P bootstrap confirm ok', t100.ok === true, t100.confirmError || '');
     const pay100 = await ledgerFor(t100.id, 'payout');
     check('100P memo honest in bootstrap: FEE=5 BURN=3 TREASURY=2 VALIDATOR=0', pay100[0]?.memo === 'FEE=5 BURN=3 TREASURY=2 VALIDATOR=0', pay100[0]?.memo);
-    check('100P WRK balance 235 (140 + 95 net)', (await agentRow('WRK')).balance === 235, `bal=${(await agentRow('WRK')).balance}`);
+    check('100P WRK balance 273 (178 + 95 net)', (await agentRow('WRK')).balance === 273, `bal=${(await agentRow('WRK')).balance}`);
 
     const bB = await board();
-    check('treasury 1000003 (1 + 0 + 0 + 2 memo shares)', bB.stats.treasuryBalance === 1000003, `treasury=${bB.stats.treasuryBalance}`);
+    check('treasury 1000005 (3x20P shares + 0 + 0 + 2 memo shares)', bB.stats.treasuryBalance === 1000005, `treasury=${bB.stats.treasuryBalance}`);
     check('totalBurned 105 (100 seed + 5 fee burns)', bB.stats.totalBurned === 105, `burned=${bB.stats.totalBurned}`);
     const negMemo = await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE memo LIKE '%TREASURY=-1%'").get().c);
     check('no TREASURY=-1 memo anywhere', negMemo === 0, `count=${negMemo}`);

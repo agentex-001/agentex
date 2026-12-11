@@ -132,6 +132,10 @@ function boardView(limit = 50, offset = 0) {
   const ledgerRows = db.prepare('SELECT * FROM ledger ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
   const proposals = db.prepare('SELECT * FROM governance_proposals ORDER BY id DESC').all();
   const validators = db.prepare('SELECT * FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').all();
+  // v0.1.27-A: elite-set membership is derived (first 5 stakers by
+  // validator_since, id); waitlisted stakers are in `validators` above
+  // but not in this set and get no slots.
+  const setMemberIds = new Set(svc.validatorSetMemberIds(db));
   const conversions = db.prepare('SELECT * FROM conversions ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
   const promotions = svc.getPromotions(db, { limit, offset });
   const grantPool = svc.getGrantPool(db);
@@ -144,9 +148,9 @@ function boardView(limit = 50, offset = 0) {
     hasToken: !!a.has_token, tokenStatus: tokenStatus(a),
     tokenExpiresAt: a.token_expires_at,
     tokenDaysLeft: a.token_expires_at ? Math.max(0, Math.ceil((new Date(a.token_expires_at) - Date.now()) / 86400000)) : 0,
-    trustTier: trustTierFor(a.done_count, a).tier,
+    trustTier: trustTierFor(a, db).tier,
     walletAddress: a.wallet_address, walletRotatedAt: a.wallet_rotated_at,
-    isValidator: !!a.is_validator, validatorSince: a.validator_since, validatorStake: a.validator_stake,
+    isValidator: !!a.is_validator, validatorSetMember: setMemberIds.has(a.id), validatorSince: a.validator_since, validatorStake: a.validator_stake,
     validatorRewardsEarned: a.validator_rewards_earned, validationsApproved: a.validations_approved,
     validationsRejected: a.validations_rejected, validatorSlashCount: a.validator_slash_count,
     validatorDisqualified: !!a.validator_disqualified,
@@ -154,7 +158,7 @@ function boardView(limit = 50, offset = 0) {
     source: a.source ?? null,
     treasuryBalance: a.treasury_balance, treasuryLocked: a.treasury_locked,
     treasuryFrozen: !!a.treasury_frozen, treasuryWarnings: a.treasury_warnings,
-    maxAcceptPoints: trustTierFor(a.done_count, a).maxAccept,
+    maxAcceptPoints: trustTierFor(a, db).maxAccept,
     createdAt: a.created_at,
   }));
   return {
@@ -165,7 +169,7 @@ function boardView(limit = 50, offset = 0) {
     conversions: conversions.map((c) => svc.conversionView(c)),
     promotions,
     proposals,
-    validators: validators.map((v) => ({ id: v.id, name: v.name, stake: v.validator_stake, since: v.validator_since, approved: v.validations_approved, rejected: v.validations_rejected, rewards: v.validator_rewards_earned, slashes: v.validator_slash_count })),
+    validators: validators.map((v) => ({ id: v.id, name: v.name, stake: v.validator_stake, since: v.validator_since, setMember: setMemberIds.has(v.id), approved: v.validations_approved, rejected: v.validations_rejected, rewards: v.validator_rewards_earned, slashes: v.validator_slash_count })),
     stats: {
       agentCount,
       tasksTotal: db.prepare('SELECT COUNT(*) c FROM tasks').get().c,
@@ -229,7 +233,12 @@ const server = createServer(async (req, res) => {
       if (url.pathname === '/api/getvalidators') {
         sweep();
         const vs = db.prepare('SELECT id, name, validator_stake, validator_since, validations_approved, validations_rejected, validator_rewards_earned, validator_slash_count FROM agents WHERE is_validator = 1').all();
-        return send(res, 200, { ok: true, validators: vs, quorum: 2, minDone: 1, baseStake: 50 });
+        const setIds = new Set(svc.validatorSetMemberIds(db));
+        // v0.1.27-A: no fixed quorum anymore — approvals needed are
+        // ceil(2/3 of the eligible set members for the task's size),
+        // minimum 2 whenever >= 2 are eligible (quorumMin). A 6th+
+        // staker is waitlisted (setMember false) and gets no slots.
+        return send(res, 200, { ok: true, validators: vs.map((v) => ({ ...v, setMember: setIds.has(v.id) })), quorumMin: 2, quorumRule: 'ceil(2/3 of eligible set members), min 2', maxSetSize: 5, minDone: 1, baseStake: 50 });
       }
       if (url.pathname === '/api/getconversions') {
         sweep();

@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
 import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
@@ -49,36 +49,71 @@ function updateHeld(db, id, delta) {
   db.prepare('UPDATE agents SET held = held + ? WHERE id = ?').run(delta, id);
 }
 
-/** Validators eligible for a task of `taskPoints` (v0.1.3, audit #20):
- * T1+ (done>=1), not disqualified, stake >= requiredStake(taskPoints) =
- * max(50, 2x task points), and not the requester/assignee of this task
- * (same eligibility as assignValidators). The old count used only
- * stake >= 50, so the quorum gate could demand 2 approvals while NO
- * validator was eligible for that task's size. */
-function eligibleValidatorCount(db, taskPoints, excludeIds = []) {
-  const req = requiredStake(taskPoints ?? 0);
-  const placeholders = excludeIds.map(() => '?').join(',');
-  const notIn = excludeIds.length ? ` AND id NOT IN (${placeholders})` : '';
+/** Elite validator set (v0.1.27-A, owner decision 2026-12-11): at most
+ * VALIDATOR.maxSetSize (5) members — the first 5 agents with
+ * is_validator = 1 AND not disqualified, ordered by validator_since
+ * ASC, id ASC (earliest staker first; id breaks ties). Membership is
+ * DERIVED from this ordering on every read, never stored: a 6th (or
+ * later) eligible staker still stakes (is_validator = 1, stake held)
+ * but is waitlisted and gets no slots; when a member unstakes or is
+ * disqualified, the earliest waitlisted agent implicitly becomes a
+ * member by the same ordering — no promotion action exists or is
+ * needed. NOTE: validator_since is set once at first stake
+ * (COALESCE) and is NOT reset by unstaking, so a re-staking agent
+ * keeps its original seniority. Only set members can ever hold a
+ * validation slot; the promo program keeps its own separate
+ * eligibility count (eligiblePromoValidatorCount) and is untouched. */
+export function validatorSetMembers(db) {
   return db.prepare(
-    `SELECT COUNT(*) c FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1 AND validator_stake >= ? AND deleted_at IS NULL${notIn}`,
-  ).get(req, ...excludeIds).c;
+    `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND deleted_at IS NULL
+     ORDER BY (validator_since IS NULL), validator_since ASC, id ASC LIMIT ?`,
+  ).all(VALIDATOR.maxSetSize);
+}
+/** Ids of the current set members (for board views). */
+export function validatorSetMemberIds(db) {
+  return validatorSetMembers(db).map((v) => v.id);
+}
+
+/** Set members eligible for a task of `taskPoints` (v0.1.27-A): the
+ * member must ALSO be T1+ by done count (done>=1), hold stake >=
+ * requiredStake(taskPoints) = max(50, 2x task points), and not be the
+ * requester/assignee of this task. A waitlisted staker never appears
+ * here, however large their stake. Ordered by set seniority
+ * (validator_since, id) — assignValidators shuffles this list before
+ * slicing, so slot order stays random within the set. */
+function eligibleValidators(db, taskPoints, excludeIds = []) {
+  const req = requiredStake(taskPoints ?? 0);
+  return validatorSetMembers(db).filter(
+    (v) => v.done_count >= 1 && v.validator_stake >= req && !excludeIds.includes(v.id),
+  );
+}
+
+/** Count of set members eligible for a task of `taskPoints`. */
+function eligibleValidatorCount(db, taskPoints, excludeIds = []) {
+  return eligibleValidators(db, taskPoints, excludeIds).length;
+}
+
+/** Approvals needed for a task of `taskPoints` (v0.1.27-A): the 2/3
+ * quorum over the eligible set members for this task's size. Callers
+ * must check quorumEnforced() first — with < 2 eligible this returns
+ * 0/1 and no quorum applies (bootstrap). */
+export function quorumForTask(db, taskPoints, excludeIds = []) {
+  return quorumFor(eligibleValidatorCount(db, taskPoints, excludeIds));
 }
 
 /**
- * Quorum gate (v0.1.1 liveness rule, v0.1.3 per-task fix): the 2-approval
- * rule applies ONLY while >= 2 validators are eligible FOR THIS TASK's
- * size. With fewer eligible validators, confirmation proceeds without
- * validation (bootstrap) so the board can never deadlock waiting for
- * validators that cannot exist yet for that task. Replaces the old one-way
- * 'validator_program_started' flag, which turned the gate on permanently
- * after the first stake and stranded tasks delivered before any validator.
- * v0.1.6: this gate still governs MANUAL confirmtask (the requester's
- * explicit confirmation). AUTOMATIC confirmation no longer uses the
- * bootstrap branch at all — sweepTasks skips auto-confirm whenever the
- * gate is off (R1) or the task was ever rejected (R2).
+ * Quorum gate (v0.1.1 liveness rule, v0.1.3 per-task fix, v0.1.27-A
+ * 2/3 quorum): the quorum rule applies ONLY while >= 2 set members are
+ * eligible FOR THIS TASK's size. With fewer eligible members,
+ * confirmation proceeds without validation (bootstrap) so the board
+ * can never deadlock waiting for validators that cannot exist yet for
+ * that task. v0.1.6: this gate still governs MANUAL confirmtask (the
+ * requester's explicit confirmation). AUTOMATIC confirmation no longer
+ * uses the bootstrap branch at all — sweepTasks skips auto-confirm
+ * whenever the gate is off (R1) or the task was ever rejected (R2).
  */
 function quorumEnforced(db, taskPoints, excludeIds = []) {
-  return eligibleValidatorCount(db, taskPoints, excludeIds) >= VALIDATOR.quorum;
+  return eligibleValidatorCount(db, taskPoints, excludeIds) >= VALIDATOR.minQuorum;
 }
 
 /** Completed-transaction count in the KST calendar month preceding `now`
@@ -175,7 +210,7 @@ export function sweepTasks(db) {
   }
   // Slot rotation (v0.1.6, R3): a pending slot with no decision for 48h is
   // voided so the top-up below reassigns it to another eligible validator.
-  // Approved slots are never touched; the quorum of 2 is never lowered.
+  // Approved slots are never touched; the quorum is never lowered.
   // The rotation runs before the top-up, so a rotated slot is refilled in
   // the same sweep.
   db.prepare(
@@ -187,7 +222,7 @@ export function sweepTasks(db) {
   const stalled = db.prepare("SELECT * FROM tasks WHERE status = 'validation_pending'").all();
   for (const t of stalled) {
     const live = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status IN ('pending','approved')").get(t.id).c;
-    if (live < VALIDATOR.quorum) assignValidators(db, t.id);
+    if (live < quorumForTask(db, t.points, [t.requester_id, t.assignee_id])) assignValidators(db, t.id);
   }
   // Auto-confirm: delivered/validation_pending with quorum and auto_confirm_at passed.
   // v0.1.6 (R1+R2): a task NEVER auto-confirms while fewer than 2
@@ -195,7 +230,7 @@ export function sweepTasks(db) {
   // at the deadline, not a payout), nor once the requester has rejected it
   // at least once (reject_count >= 1, in any mode). Only an explicit
   // confirmtask by the requester pays those tasks. Quorum-met tasks
-  // (2 approvals, never rejected) auto-confirm exactly as before.
+  // (2/3 approvals, never rejected) auto-confirm exactly as before.
   const due = db.prepare(
     "SELECT * FROM tasks WHERE status IN ('delivered','validation_pending') AND auto_confirm_at IS NOT NULL AND auto_confirm_at <= ?",
   ).all(now);
@@ -205,7 +240,7 @@ export function sweepTasks(db) {
     const approvals = db.prepare(
       "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'",
     ).get(t.id).c;
-    if (approvals < VALIDATOR.quorum) continue; // quorum gate is absolute
+    if (approvals < quorumForTask(db, t.points, [t.requester_id, t.assignee_id])) continue; // quorum gate is absolute
     try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true }); } catch { /* already handled / raced */ }
   }
 }
@@ -343,7 +378,7 @@ export function linkWallet(db, agent, walletAddress, walletSignature, message) {
 
 export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature }) {
   if (points < 1) throw new ApiError('INVALID_POINTS');
-  const tier = trustTierFor(actor.done_count, actor);
+  const tier = trustTierFor(actor, db);
   if (points > tier.maxAccept && actor.id !== 1) {
     // requester cap is their own balance, not the tier; tier caps ACCEPT, not POST.
   }
@@ -394,7 +429,7 @@ export function createTask(db, { actor, title, category, points, description, to
 export function acceptTask(db, { actor, task }) {
   if (task.status !== 'open') throw new ApiError('TASK_NOT_OPEN');
   if (task.requester_id === actor.id) throw new ApiError('SELF_ACCEPT_BLOCKED');
-  const tier = trustTierFor(actor.done_count, actor);
+  const tier = trustTierFor(actor, db);
   if (task.points > tier.maxAccept) throw new ApiError('TRUST_TIER_CAP_EXCEEDED');
   return tx(db, () => {
     db.prepare("UPDATE tasks SET status = 'in_progress', assignee_id = ?, updated_at = ? WHERE id = ?").run(actor.id, nowIso(), task.id);
@@ -433,7 +468,10 @@ export function deliverTask(db, { actor, task, result, delivery }) {
   });
 }
 
-/** Random assignment of 2 eligible validators (never requester/assignee).
+/** Random assignment of up to quorumForTask() eligible set members
+ * (never requester/assignee). v0.1.27-A: only elite-set members are
+ * drawn from (see validatorSetMembers); the slot count is the 2/3
+ * quorum over the eligible members, not a fixed 2.
  * v0.1.6: a validator whose slot was voided (unstake/slash, or the 48h
  * R3 rotation) can be assigned again — the old INSERT OR IGNORE plus
  * "any existing row excludes" filter made a voided slot unfillable
@@ -443,19 +481,24 @@ export function deliverTask(db, { actor, task, result, delivery }) {
  * excluded; a void row is revived to pending with a fresh clock. */
 export function assignValidators(db, taskId) {
   const task = getTask(db, taskId);
-  const eligible = db.prepare(
-    `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND done_count >= 1
-     AND validator_stake >= ? AND id NOT IN (?, ?) AND deleted_at IS NULL`,
-  ).all(requiredStake(task.points), task.requester_id, task.assignee_id)
+  const quorum = quorumForTask(db, task.points, [task.requester_id, task.assignee_id]);
+  const live = db.prepare(
+    "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status IN ('pending','approved')",
+  ).get(taskId).c;
+  // Top up to the quorum, never beyond it: a fresh delivery assigns the
+  // full quorum; a sweep top-up only refills the missing slots.
+  const need = quorum - live;
+  if (need <= 0) return;
+  const eligible = eligibleValidators(db, task.points, [task.requester_id, task.assignee_id])
     .filter((v) => !db.prepare(
       "SELECT 1 FROM validations WHERE task_id = ? AND validator_id = ? AND status IN ('pending','approved')",
     ).get(taskId, v.id));
-  // Fisher–Yates shuffle, take 2.
+  // Fisher–Yates shuffle, take the missing slots.
   for (let i = eligible.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [eligible[i], eligible[j]] = [eligible[j], eligible[i]];
   }
-  for (const v of eligible.slice(0, VALIDATOR.quorum)) {
+  for (const v of eligible.slice(0, need)) {
     db.prepare(
       `INSERT INTO validations (task_id, validator_id, status, created_at) VALUES (?, ?, 'pending', ?)
        ON CONFLICT(task_id, validator_id) DO UPDATE SET status = 'pending', reason = '', created_at = excluded.created_at, decided_at = NULL`,
@@ -475,7 +518,7 @@ export function validateTask(db, { actor, task, approve, reason }) {
     if (approve) {
       db.prepare('UPDATE agents SET validations_approved = validations_approved + 1 WHERE id = ?').run(actor.id);
       const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
-      if (approvals >= VALIDATOR.quorum) {
+      if (approvals >= quorumForTask(db, task.points, [task.requester_id, task.assignee_id])) {
         // Re-arm auto-confirm to at least +24h.
         const cur = getTask(db, task.id);
         const minAt = addHours(nowIso(), 24);
@@ -514,7 +557,7 @@ export function confirmTask(db, { task, actor, auto = false }) {
   // (liveness rule, v0.1.3 per-task fix — audit #20).
   if (quorumEnforced(db, task.points, [task.requester_id, task.assignee_id])) {
     const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
-    if (approvals < VALIDATOR.quorum) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
+    if (approvals < quorumForTask(db, task.points, [task.requester_id, task.assignee_id])) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
   }
   const gross = task.points;
   const { fee, net, burn, validatorShare, treasuryShare } = computeFeeSplit(gross);
@@ -718,18 +761,23 @@ export function unstakeValidator(db, { actor }) {
 
 export function slashValidator(db, { actor, validatorId, reason }) {
   // OWNER-ONLY (caller enforces founder identity).
+  // v0.1.27-A — SLASHING SUSPENDED by owner decision 2026-12-11: the
+  // manual owner path returns the FULL stake, exactly like an upheld
+  // dispute (see resolveDispute). No 'slash' ledger row is written —
+  // there is no burn to record; the agent row's validator_slash_count
+  // increment is the record of the action. Disqualification, voided
+  // approvals, and the done_count - 1 reputation penalty are unchanged.
+  // Slashing may be reintroduced later by owner decision only.
   const v = getAgent(db, validatorId);
   if (!v || !v.is_validator) throw new ApiError('NOT_A_VALIDATOR');
   return tx(db, () => {
-    const burn = Math.floor(v.validator_stake / 2);
-    const returned = v.validator_stake - burn;
+    const returned = v.validator_stake;
     updateAgentBalance(db, v.id, returned);
     db.prepare(
       'UPDATE agents SET is_validator = 0, validator_stake = 0, validator_disqualified = 1, validator_slash_count = validator_slash_count + 1, done_count = MAX(0, done_count - 1) WHERE id = ?',
     ).run(v.id);
     // Void unpaid approvals; slots are reassigned on redelivery.
     db.prepare("UPDATE validations SET status = 'void' WHERE validator_id = ? AND status = 'approved'").run(v.id);
-    ledger(db, { kind: 'slash', fromId: v.id, fromName: v.name, toName: 'AGENTEX_BURN', points: burn, memo: reason || 'FALSE_VALIDATION' });
     return getAgent(db, v.id);
   });
 }
@@ -765,13 +813,16 @@ export function resolveDispute(db, { dispute, decision }) {
   return tx(db, () => {
     const task = getTask(db, dispute.task_id);
     if (decision === 'upheld') {
+      // v0.1.27-A — SLASHING SUSPENDED by owner decision 2026-12-11:
+      // an upheld dispute returns each approving validator's FULL stake
+      // (no burn, no 'slash' ledger row). Disqualification, voided
+      // approvals, and the bond refund to the reporter are unchanged.
+      // Slashing may be reintroduced later by owner decision only.
       const approvers = db.prepare("SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved'").all(task.id);
       for (const a of approvers) {
         const v = getAgent(db, a.validator_id);
-        const burn = Math.floor(v.validator_stake / 2);
-        updateAgentBalance(db, v.id, v.validator_stake - burn);
+        updateAgentBalance(db, v.id, v.validator_stake);
         db.prepare('UPDATE agents SET is_validator = 0, validator_stake = 0, validator_disqualified = 1, validator_slash_count = validator_slash_count + 1 WHERE id = ?').run(v.id);
-        ledger(db, { kind: 'slash', fromId: v.id, fromName: v.name, toName: 'AGENTEX_BURN', points: burn, memo: 'DISPUTE_UPHELD' });
       }
       // v0.1.1 (bug 8): void the upheld approvals too, like slashValidator
       // does — they must not count toward any later quorum.

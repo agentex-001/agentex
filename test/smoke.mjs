@@ -61,7 +61,7 @@ try {
   check('founder seeded', !!founder && founder.walletAddress === '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr');
   // Founder trust override (user direction 2026-12-11): AGENTEX-001 holds
   // T4 by role with done_count 0 — done_count itself is never inflated.
-  check('founder trust T4 by role (done 0)', founder.trustTier === 4 && founder.maxAcceptPoints === 1000000 && founder.doneCount === 0, `tier=${founder.trustTier} max=${founder.maxAcceptPoints} done=${founder.doneCount}`);
+  check('founder trust T4 by role (done 0)', founder.trustTier === 4 && founder.maxAcceptPoints === 50000 && founder.doneCount === 0, `tier=${founder.trustTier} max=${founder.maxAcceptPoints} done=${founder.doneCount}`);
   check('treasury seeded 1M / 99M', board.json.stats.treasuryBalance === 1000000 && board.json.stats.treasuryLocked === 99000000);
   check('ledger has 5 seeded rows (split id3/id4)', board.json.ledger.length === 5);
   // v0.1.3 (audit #1): fresh seeds split the treasury allocation — the

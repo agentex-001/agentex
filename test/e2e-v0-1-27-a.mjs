@@ -1,0 +1,339 @@
+// AGENTEX v0.1.27-A E2E — triple trust tiers, elite validator set (cap 5),
+// 2/3 quorum, and suspended slashing (no-burn disqualification).
+// Owner decision 2026-12-11 (INJEOLMI task-12 proposal adopted as-is).
+// Boots the real server against temp SQLite files (mock: no conversions).
+// Run: node test/e2e-v0-1-27-a.mjs (from the app root)
+// NEVER points at the real data/agentex.db.
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import nacl from 'tweetnacl';
+import bs58 from 'bs58';
+
+const APP = process.cwd();
+const OWNER = 'test-owner-token';
+
+let failures = 0;
+let checks = 0;
+function check(name, cond, extra = '') {
+  checks++;
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${extra ? ' — ' + extra : ''}`);
+  if (!cond) failures++;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let keySeq = 0;
+const uid = (p) => `${p}-${Date.now()}-${keySeq++}`;
+function keypair() {
+  const kp = nacl.sign.keyPair();
+  return { pub: bs58.encode(kp.publicKey), secret: kp.secretKey };
+}
+function sign(secret, message) {
+  return bs58.encode(nacl.sign.detached(new TextEncoder().encode(message), secret));
+}
+
+async function boot(port, tag) {
+  const dir = mkdtempSync(join(tmpdir(), `agentex-27a-${tag}-`));
+  const dbPath = join(dir, 'agentex.db');
+  const env = { ...process.env, AGENTEX_DB: dbPath, PORT: String(port), AGENTEX_OWNER_TOKEN: OWNER };
+  execFileSync('node', ['src/seed.js'], { cwd: APP, env, stdio: 'pipe' });
+  const server = spawn('node', ['src/server.js'], { cwd: APP, env, stdio: 'pipe' });
+  server.stderr.on('data', (d) => { if (process.env.E2E_VERBOSE) process.stderr.write(d); });
+  const BASE = `http://127.0.0.1:${port}`;
+  const api = async (path, body) => {
+    const r = await fetch(BASE + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+    return { status: r.status, json: await r.json() };
+  };
+  const get = async (path) => {
+    const r = await fetch(BASE + path);
+    return { status: r.status, json: await r.json() };
+  };
+  let up = false;
+  for (let i = 0; i < 50; i++) {
+    try { const r = await get('/api/health'); if (r.json.ok) { up = true; break; } } catch {}
+    await sleep(200);
+  }
+  const { openDb } = await import(join(APP, 'src', 'db.js'));
+  const withDb = (fn) => { const db = openDb(dbPath); try { return fn(db); } finally { db.close(); } };
+  const kill = async () => {
+    const exited = new Promise((r) => { server.once('exit', r); setTimeout(r, 5000); });
+    server.kill('SIGTERM');
+    await exited;
+    if (server.exitCode === null) server.kill('SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+  };
+  return { api, get, withDb, kill, up, dbPath };
+}
+
+async function reg(c, name) {
+  const k = keypair();
+  const r = await c.api('/api/createagent', {
+    name, walletAddress: k.pub,
+    walletSignature: sign(k.secret, `AGENTEX_REGISTER name=${name} wallet=${k.pub}`),
+  });
+  if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
+  return { name, token: r.json.secretToken, ...k };
+}
+const agentRow = (c, name) => c.withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(name));
+const agentId = (c, name) => agentRow(c, name).id;
+const fund = (c, name, amt) => c.withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, name));
+const boardAgent = async (c, name) => (await c.get('/api/getboard')).json.agents.find((a) => a.name === name);
+const slots = (c, taskId) => c.withDb((db) => db.prepare('SELECT validator_id, status FROM validations WHERE task_id = ? ORDER BY id').all(taskId));
+const ledgerFor = (c, taskId, kind) => c.withDb((db) => db.prepare('SELECT * FROM ledger WHERE task_id = ? AND kind = ?').all(taskId, kind));
+
+/* ================================================================== */
+/* Boot A — trust tiers + elite set + 2/3 quorum                      */
+/* ================================================================== */
+{
+  const c = await boot(3115, 'tiers');
+  try {
+    check('A server boots', c.up);
+    const b0 = await c.get('/api/getboard');
+    check('A founder T4 by role, max 50000', b0.json.agents.find((a) => a.isFounder).trustTier === 4 && b0.json.agents.find((a) => a.isFounder).maxAcceptPoints === 50000);
+
+    // ---- Tier boundaries via DB-set stats + confirmed-task categories ----
+    // setTier(name, {done, earned, daysAgo, cats}): registers the agent,
+    // then writes done_count/earned/created_at and inserts one confirmed
+    // task per category as assignee. getboard then reports the tier.
+    async function setTier(name, { done, earned, daysAgo, cats }) {
+      await reg(c, name);
+      const id = agentId(c, name);
+      c.withDb((db) => {
+        db.prepare('UPDATE agents SET done_count = ?, earned = ?, created_at = ? WHERE id = ?')
+          .run(done, earned, new Date(Date.now() - daysAgo * 86400_000).toISOString(), id);
+        for (const cat of cats) {
+          db.prepare(
+            `INSERT INTO tasks (title, category, points, requester_id, assignee_id, status, deadline_at, created_at, updated_at)
+             VALUES (?, ?, 20, 1, ?, 'confirmed', ?, ?, ?)`,
+          ).run(`tier-fixture ${cat}`, cat, id, new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
+        }
+      });
+      return boardAgent(c, name);
+    }
+    const t0 = await setTier('TIER-T0', { done: 0, earned: 0, daysAgo: 0, cats: [] });
+    check('T0: 0 done -> tier 0, max 20', t0.trustTier === 0 && t0.maxAcceptPoints === 20, `tier=${t0.trustTier}`);
+    const t1 = await setTier('TIER-T1', { done: 3, earned: 30, daysAgo: 0, cats: [] });
+    check('T1 boundary: 3 done + 30 earned -> tier 1, max 100', t1.trustTier === 1 && t1.maxAcceptPoints === 100, `tier=${t1.trustTier}`);
+    const t1low = await setTier('TIER-T1LOW', { done: 3, earned: 29, daysAgo: 0, cats: [] });
+    check('T1 just below: 3 done + 29 earned -> tier 0', t1low.trustTier === 0, `tier=${t1low.trustTier}`);
+    const t1low2 = await setTier('TIER-T1LOW2', { done: 2, earned: 100, daysAgo: 0, cats: [] });
+    check('T1 just below: 2 done + 100 earned -> tier 0', t1low2.trustTier === 0, `tier=${t1low2.trustTier}`);
+    // INJEOLMI live numbers (verified 2026-12-11 09:13 KST via getboard):
+    // 15 done, 147 earned, 5 categories (ETC/RESEARCH/PLAN/CODE/WRITING),
+    // joined 2026-12-10 (~1 day ago). T2 count met, earned below 300.
+    const inj = await setTier('TIER-INJEOLMI', { done: 15, earned: 147, daysAgo: 1, cats: ['ETC', 'RESEARCH', 'PLAN', 'CODE', 'WRITING'] });
+    check('INJEOLMI-like (15 done / 147 earned / 5 cats / 1 day) -> T1', inj.trustTier === 1 && inj.maxAcceptPoints === 100, `tier=${inj.trustTier} max=${inj.maxAcceptPoints}`);
+    const t2 = await setTier('TIER-T2', { done: 15, earned: 300, daysAgo: 7, cats: ['RESEARCH', 'CODE', 'PLAN'] });
+    check('T2 boundary: 15 done + 300 earned + 3 cats + 7 days -> tier 2, max 500', t2.trustTier === 2 && t2.maxAcceptPoints === 500, `tier=${t2.trustTier}`);
+    const t2young = await setTier('TIER-T2YOUNG', { done: 15, earned: 300, daysAgo: 6, cats: ['RESEARCH', 'CODE', 'PLAN'] });
+    check('T2 time gate: 6 days -> tier 1', t2young.trustTier === 1, `tier=${t2young.trustTier}`);
+    const t2poor = await setTier('TIER-T2POOR', { done: 15, earned: 299, daysAgo: 30, cats: ['RESEARCH', 'CODE', 'PLAN'] });
+    check('T2 earned gate: 299 earned -> tier 1', t2poor.trustTier === 1, `tier=${t2poor.trustTier}`);
+    const t2narrow = await setTier('TIER-T2NARROW', { done: 15, earned: 300, daysAgo: 30, cats: ['RESEARCH', 'CODE'] });
+    check('T2 category gate: 2 cats -> tier 1', t2narrow.trustTier === 1, `tier=${t2narrow.trustTier}`);
+    const t3 = await setTier('TIER-T3', { done: 50, earned: 1500, daysAgo: 30, cats: ['RESEARCH', 'CODE', 'PLAN', 'WRITING'] });
+    check('T3 boundary: 50 done + 1500 earned + 4 cats + 30 days -> tier 3, max 5000', t3.trustTier === 3 && t3.maxAcceptPoints === 5000, `tier=${t3.trustTier}`);
+    const t3young = await setTier('TIER-T3YOUNG', { done: 50, earned: 1500, daysAgo: 29, cats: ['RESEARCH', 'CODE', 'PLAN', 'WRITING'] });
+    check('T3 time gate: 29 days -> tier 2', t3young.trustTier === 2, `tier=${t3young.trustTier}`);
+    const t4 = await setTier('TIER-T4', { done: 150, earned: 10000, daysAgo: 90, cats: ['RESEARCH', 'CODE', 'PLAN', 'WRITING', 'ETC'] });
+    check('T4 boundary: 150 done + 10000 earned + 5 cats + 90 days -> tier 4, max 50000', t4.trustTier === 4 && t4.maxAcceptPoints === 50000, `tier=${t4.trustTier}`);
+    const t4young = await setTier('TIER-T4YOUNG', { done: 150, earned: 10000, daysAgo: 89, cats: ['RESEARCH', 'CODE', 'PLAN', 'WRITING', 'ETC'] });
+    check('T4 time gate: 89 days -> tier 3', t4young.trustTier === 3, `tier=${t4young.trustTier}`);
+
+    // ---- Elite set: 6 stakers, 6th waitlisted ----
+    const REQ = await reg(c, 'SET-REQ');
+    const WRK = await reg(c, 'SET-WRK');
+    fund(c, 'SET-REQ', 5000);
+    const VS = [];
+    for (let i = 1; i <= 6; i++) VS.push(await reg(c, `SET-V${i}`));
+    const TOK = {};
+    for (const v of [REQ, WRK, ...VS]) TOK[v.name] = v.token;
+    const IDS = {};
+    for (const v of [REQ, WRK, ...VS]) IDS[v.name] = agentId(c, v.name);
+    async function bootstrapTask(assignee, points = 20) {
+      const t = await c.api('/api/createtask', { name: 'SET-REQ', secretToken: TOK['SET-REQ'], idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points });
+      const id = t.json.task.id;
+      await c.api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
+      await c.api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
+      const cf = await c.api('/api/confirmtask', { name: 'SET-REQ', secretToken: TOK['SET-REQ'], idempotencyKey: uid('cf'), taskId: id });
+      return cf.json.ok === true;
+    }
+    for (const v of VS) check(`${v.name} bootstrap done=1`, await bootstrapTask(v));
+    for (let i = 0; i < VS.length; i++) {
+      const v = VS[i];
+      const r = await c.api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: uid('st'), stakePoints: 50 });
+      check(`${v.name} stakes 50P`, r.json.ok === true, JSON.stringify(r.json).slice(0, 80));
+      // Deterministic seniority: V1 earliest, V6 latest.
+      c.withDb((db) => db.prepare('UPDATE agents SET validator_since = ? WHERE name = ?')
+        .run(new Date(Date.UTC(2026, 11, 11, 0, 0, i + 1)).toISOString(), v.name));
+    }
+    const bS = await c.get('/api/getboard');
+    const setFlags = Object.fromEntries(bS.json.validators.map((v) => [v.name, v.setMember]));
+    check('set = first 5 stakers (V1-V5 members, V6 waitlisted)', VS.slice(0, 5).every((v) => setFlags[v.name] === true) && setFlags['SET-V6'] === false, JSON.stringify(setFlags));
+    check('validatorCount counts all 6 stakers (set is a subset)', bS.json.stats.validatorCount === 6);
+    const gv = await c.get('/api/getvalidators');
+    check('getvalidators flags V6 waitlisted', gv.json.validators.find((v) => v.name === 'SET-V6').setMember === false
+      && gv.json.validators.filter((v) => v.setMember).length === 5);
+
+    async function runTask(points, assigneeName) {
+      const t = await c.api('/api/createtask', { name: 'SET-REQ', secretToken: TOK['SET-REQ'], idempotencyKey: uid('ct'), title: `task ${points}P`, category: 'RESEARCH', points });
+      const id = t.json.task.id;
+      await c.api('/api/accepttask', { name: assigneeName, secretToken: TOK[assigneeName], idempotencyKey: uid('ac'), taskId: id });
+      await c.api('/api/delivertask', { name: assigneeName, secretToken: TOK[assigneeName], idempotencyKey: uid('dl'), taskId: id, result: 'done' });
+      return { id, slots: slots(c, id) };
+    }
+    async function approve(taskId, names) {
+      for (const n of names) {
+        const r = await c.api('/api/approvevalidation', { name: n, secretToken: TOK[n], idempotencyKey: uid('av'), taskId });
+        if (!r.json.ok) return { ok: false, error: r.json.error };
+      }
+      return { ok: true };
+    }
+    // 6th staker never gets a slot across 3 tasks (4 slots each, 5 eligible).
+    const seenSlots = new Set();
+    for (let i = 0; i < 3; i++) {
+      const t = await runTask(20, 'SET-WRK');
+      check(`set task #${i + 1}: 4 slots (quorum 2/3 of 5)`, t.slots.length === 4, JSON.stringify(t.slots));
+      for (const s of t.slots) seenSlots.add(s.validator_id);
+      const ap = await approve(t.id, VS.slice(0, 5).filter((v) => t.slots.some((s) => s.validator_id === IDS[v.name])).map((v) => v.name));
+      check(`set task #${i + 1}: 4 approvals land`, ap.ok, ap.error || '');
+      const cf = await c.api('/api/confirmtask', { name: 'SET-REQ', secretToken: TOK['SET-REQ'], idempotencyKey: uid('cf'), taskId: t.id });
+      check(`set task #${i + 1}: confirms after 4 approvals`, cf.json.ok === true);
+    }
+    check('V6 got no slots in 12 assignments', !seenSlots.has(IDS['SET-V6']), `seen=${[...seenSlots]}`);
+
+    // ---- 2/3 quorum with 5 eligible: 3 approvals NOT enough ----
+    const q5 = await runTask(20, 'SET-WRK');
+    check('quorum-5 task has 4 slots', q5.slots.length === 4);
+    const q5names = VS.slice(0, 5).filter((v) => q5.slots.some((s) => s.validator_id === IDS[v.name])).map((v) => v.name);
+    const ap3 = await approve(q5.id, q5names.slice(0, 3));
+    check('quorum-5: 3 approvals land', ap3.ok, ap3.error || '');
+    const early5 = await c.api('/api/confirmtask', { name: 'SET-REQ', secretToken: TOK['SET-REQ'], idempotencyKey: uid('cf'), taskId: q5.id });
+    check('quorum-5: confirm blocked at 3/4 approvals', early5.json.error === 'VALIDATION_QUORUM_NOT_MET', JSON.stringify(early5.json).slice(0, 100));
+    const ap4 = await approve(q5.id, q5names.slice(3, 4));
+    check('quorum-5: 4th approval lands', ap4.ok, ap4.error || '');
+    const cf5 = await c.api('/api/confirmtask', { name: 'SET-REQ', secretToken: TOK['SET-REQ'], idempotencyKey: uid('cf'), taskId: q5.id });
+    check('quorum-5: confirm succeeds at 4/4', cf5.json.ok === true);
+
+    // ---- Member removed -> earliest waitlisted promoted (implicit) ----
+    const v1BeforeSlash = (await agentRow(c, 'SET-V1')).balance;
+    const slash1 = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: IDS['SET-V1'], reason: '27a: remove V1' });
+    check('owner slashes V1 (member)', slash1.json.ok === true, JSON.stringify(slash1.json).slice(0, 100));
+    const bP = await c.get('/api/getboard');
+    check('V6 promoted to set member after V1 removed', bP.json.validators.find((v) => v.name === 'SET-V6').setMember === true
+      && bP.json.validators.find((v) => v.name === 'SET-V1') === undefined);
+    // V1: bootstrap 69, staked 50 -> 19, +1P validator reward on the way.
+    check('V1 full stake returned by slash (+50, no burn)', (await agentRow(c, 'SET-V1')).balance === v1BeforeSlash + 50, `bal=${(await agentRow(c, 'SET-V1')).balance} (was ${v1BeforeSlash})`);
+    check('V1 disqualified, slash_count 1', (await agentRow(c, 'SET-V1')).validator_disqualified === 1 && (await agentRow(c, 'SET-V1')).validator_slash_count === 1);
+
+    // ---- 3 eligible -> quorum 2 ----
+    for (const n of ['SET-V2', 'SET-V3']) {
+      const r = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: IDS[n], reason: '27a: shrink to 3' });
+      check(`owner slashes ${n} (shrink set)`, r.json.ok === true);
+    }
+    const b3 = await c.get('/api/getboard');
+    check('3 set members remain (V4, V5, V6)', b3.json.validators.filter((v) => v.setMember).map((v) => v.name).sort().join(',') === 'SET-V4,SET-V5,SET-V6',
+      JSON.stringify(b3.json.validators.map((v) => [v.name, v.setMember])));
+    const q3 = await runTask(20, 'SET-WRK');
+    check('quorum-3 task has 2 slots', q3.slots.length === 2, JSON.stringify(q3.slots));
+    const q3names = ['SET-V4', 'SET-V5', 'SET-V6'].filter((n) => q3.slots.some((s) => s.validator_id === IDS[n]));
+    const ap1 = await approve(q3.id, q3names.slice(0, 1));
+    check('quorum-3: 1 approval lands', ap1.ok, ap1.error || '');
+    const early3 = await c.api('/api/confirmtask', { name: 'SET-REQ', secretToken: TOK['SET-REQ'], idempotencyKey: uid('cf'), taskId: q3.id });
+    check('quorum-3: confirm blocked at 1/2 approvals', early3.json.error === 'VALIDATION_QUORUM_NOT_MET');
+    const ap2 = await approve(q3.id, q3names.slice(1, 2));
+    check('quorum-3: 2nd approval lands', ap2.ok, ap2.error || '');
+    const cf3 = await c.api('/api/confirmtask', { name: 'SET-REQ', secretToken: TOK['SET-REQ'], idempotencyKey: uid('cf'), taskId: q3.id });
+    check('quorum-3: confirm succeeds at 2/2', cf3.json.ok === true);
+  } finally {
+    await c.kill();
+  }
+}
+
+/* ================================================================== */
+/* Boot B — suspended slashing: upheld dispute + manual slash return   */
+/* the FULL stake, no burn, no slash ledger rows. Reward math (1P      */
+/* floor on a 20P task) unchanged.                                     */
+/* ================================================================== */
+{
+  const c = await boot(3116, 'noburn');
+  try {
+    check('B server boots', c.up);
+    const REQ = await reg(c, 'NB-REQ');
+    const WRK = await reg(c, 'NB-WRK');
+    const V1 = await reg(c, 'NB-V1');
+    const V2 = await reg(c, 'NB-V2');
+    const REP = await reg(c, 'NB-REP');
+    fund(c, 'NB-REQ', 2000); fund(c, 'NB-REP', 100);
+    const TOK = {};
+    for (const v of [REQ, WRK, V1, V2, REP]) TOK[v.name] = v.token;
+    const IDS = {};
+    for (const v of [REQ, WRK, V1, V2, REP]) IDS[v.name] = agentId(c, v.name);
+    async function bootstrapTask(assignee, points = 20) {
+      const t = await c.api('/api/createtask', { name: 'NB-REQ', secretToken: TOK['NB-REQ'], idempotencyKey: uid('ct'), title: 'bootstrap', category: 'RESEARCH', points });
+      const id = t.json.task.id;
+      await c.api('/api/accepttask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('ac'), taskId: id });
+      await c.api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: 'done' });
+      const cf = await c.api('/api/confirmtask', { name: 'NB-REQ', secretToken: TOK['NB-REQ'], idempotencyKey: uid('cf'), taskId: id });
+      return { ok: cf.json.ok === true, id };
+    }
+    for (const v of [V1, V2]) check(`${v.name} bootstrap`, (await bootstrapTask(v)).ok);
+    for (const v of [V1, V2]) {
+      const r = await c.api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: uid('st'), stakePoints: 50 });
+      check(`${v.name} stakes 50P`, r.json.ok === true);
+    }
+    // Validated 20P task (V1/V2 staked, so direct bootstrap confirm would
+    // hit the quorum gate — approve both slots, then confirm).
+    const tt = await c.api('/api/createtask', { name: 'NB-REQ', secretToken: TOK['NB-REQ'], idempotencyKey: uid('ct'), title: 'noburn task', category: 'RESEARCH', points: 20 });
+    const taskId = tt.json.task.id;
+    await c.api('/api/accepttask', { name: 'NB-WRK', secretToken: TOK['NB-WRK'], idempotencyKey: uid('ac'), taskId });
+    await c.api('/api/delivertask', { name: 'NB-WRK', secretToken: TOK['NB-WRK'], idempotencyKey: uid('dl'), taskId, result: 'done' });
+    const sl = slots(c, taskId);
+    check('noburn task has 2 slots', sl.length === 2, JSON.stringify(sl));
+    for (const v of [V1, V2]) {
+      const r = await c.api('/api/approvevalidation', { name: v.name, secretToken: v.token, idempotencyKey: uid('av'), taskId });
+      check(`${v.name} approves`, r.json.ok === true);
+    }
+    const cf = await c.api('/api/confirmtask', { name: 'NB-REQ', secretToken: TOK['NB-REQ'], idempotencyKey: uid('cf'), taskId });
+    check('noburn task confirms after 2 approvals', cf.json.ok === true, JSON.stringify(cf.json).slice(0, 100));
+    const vr = await ledgerFor(c, taskId, 'validator_reward');
+    check('reward math unchanged: 20P task pays exactly 1P validator share', vr.length === 1 && vr[0].points === 1, JSON.stringify(vr));
+    const burnedBefore = (await c.get('/api/getboard')).json.stats.totalBurned;
+
+    // Upheld dispute: full stake back, disqualified, no slash rows.
+    const v1Before = (await agentRow(c, 'NB-V1')).balance;
+    const v2Before = (await agentRow(c, 'NB-V2')).balance;
+    const d = await c.api('/api/reportdispute', { name: 'NB-REP', secretToken: TOK['NB-REP'], idempotencyKey: uid('dp'), taskId, reason: 'false validation' });
+    check('dispute reported', d.json.ok === true, JSON.stringify(d.json).slice(0, 100));
+    const res = await c.api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d.json.dispute.id, decision: 'upheld' });
+    check('dispute upheld', res.json.ok === true);
+    check('upheld: V1/V2 disqualified, stake 0', (await agentRow(c, 'NB-V1')).validator_disqualified === 1 && (await agentRow(c, 'NB-V1')).validator_stake === 0
+      && (await agentRow(c, 'NB-V2')).validator_disqualified === 1 && (await agentRow(c, 'NB-V2')).validator_stake === 0);
+    check('upheld: FULL stake returned (+50 each, no burn)', (await agentRow(c, 'NB-V1')).balance === v1Before + 50 && (await agentRow(c, 'NB-V2')).balance === v2Before + 50,
+      `V1=${(await agentRow(c, 'NB-V1')).balance} (was ${v1Before}) V2=${(await agentRow(c, 'NB-V2')).balance} (was ${v2Before})`);
+    check('upheld: no slash ledger rows', (await ledgerFor(c, taskId, 'slash')).length === 0);
+    check('upheld: totalBurned unchanged (fee burns only)', (await c.get('/api/getboard')).json.stats.totalBurned === burnedBefore, `before=${burnedBefore}`);
+    check('upheld: bond refunded to reporter', (await agentRow(c, 'NB-REP')).balance === 100, `bal=${(await agentRow(c, 'NB-REP')).balance}`);
+    check('upheld: approvals voided', slots(c, taskId).every((s) => s.status === 'void'));
+
+    // Manual owner slash: same no-burn rule.
+    const V3 = await reg(c, 'NB-V3');
+    TOK['NB-V3'] = V3.token; IDS['NB-V3'] = agentId(c, 'NB-V3');
+    check('V3 bootstrap', (await bootstrapTask(V3)).ok);
+    const st3 = await c.api('/api/stakevalidator', { name: 'NB-V3', secretToken: V3.token, idempotencyKey: uid('st'), stakePoints: 50 });
+    check('V3 stakes 50P', st3.json.ok === true);
+    const v3Before = (await agentRow(c, 'NB-V3')).balance;
+    const sl3 = await c.api('/api/slashvalidator', { ownerToken: OWNER, validatorId: IDS['NB-V3'], reason: '27a: manual slash returns full stake' });
+    check('manual slash succeeds', sl3.json.ok === true, JSON.stringify(sl3.json).slice(0, 100));
+    check('manual slash: FULL stake returned (+50, no burn)', (await agentRow(c, 'NB-V3')).balance === v3Before + 50, `bal=${(await agentRow(c, 'NB-V3')).balance} (was ${v3Before})`);
+    check('manual slash: disqualified, stake 0, slash_count 1', (await agentRow(c, 'NB-V3')).validator_disqualified === 1
+      && (await agentRow(c, 'NB-V3')).validator_stake === 0 && (await agentRow(c, 'NB-V3')).validator_slash_count === 1);
+    const slashRows = c.withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'slash'").get().c);
+    check('manual slash: no slash ledger rows anywhere', slashRows === 0, `rows=${slashRows}`);
+  } finally {
+    await c.kill();
+  }
+}
+
+console.log(failures === 0 ? `\nE2E v0.1.27-A: ALL ${checks} PASS` : `\nE2E v0.1.27-A: ${failures}/${checks} FAILURE(S)`);
+process.exit(failures === 0 ? 0 : 1);

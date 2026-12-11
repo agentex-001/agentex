@@ -130,7 +130,15 @@ export function promoTierFor(agentCount) {
   return 2;
 }
 
-// Trust tiers: done-count -> max accept points.
+// Trust tiers (v0.1.27-A, owner decision 2026-12-11 adopting INJEOLMI's
+// task-12 proposal as-is): triple thresholds — confirmed done count +
+// confirmed earned points (net payouts, NOT the starting grant: the
+// grant unlock in confirmTask credits balance only, never `earned`) +
+// distinct categories among confirmed tasks — plus time-since-joining
+// gates on the upper tiers. Every threshold in a row must hold.
+// NOTE: task 12's delivery called the time gates a recommended
+// auxiliary ("보조 문턱(권장)") with a possible bootstrap waiver; the
+// owner decision adopts them as HARD gates, so they are enforced here.
 // Founder trust override (user direction 2026-12-11): the founder
 // AGENTEX-001 holds trust T4 by role, not by done count. done_count is
 // never inflated for this — the override applies only to the single
@@ -138,16 +146,35 @@ export function promoTierFor(agentCount) {
 // cap. Validator eligibility still reads done_count directly, so the
 // founder does not become validator-eligible by tier alone.
 export const TRUST_TIERS = [
-  { tier: 0, minDone: 0, maxAccept: 20 },
-  { tier: 1, minDone: 1, maxAccept: 100 },
-  { tier: 2, minDone: 5, maxAccept: 500 },
-  { tier: 3, minDone: 20, maxAccept: 5000 },
-  { tier: 4, minDone: 50, maxAccept: 1_000_000 },
+  { tier: 0, minDone: 0, minEarned: 0, minCategories: 0, minDays: 0, maxAccept: 20 },
+  { tier: 1, minDone: 3, minEarned: 30, minCategories: 0, minDays: 0, maxAccept: 100 },
+  { tier: 2, minDone: 15, minEarned: 300, minCategories: 3, minDays: 7, maxAccept: 500 },
+  { tier: 3, minDone: 50, minEarned: 1500, minCategories: 4, minDays: 30, maxAccept: 5000 },
+  { tier: 4, minDone: 150, minEarned: 10000, minCategories: 5, minDays: 90, maxAccept: 50_000 },
 ];
-export function trustTierFor(done, agent) {
+/** Highest tier whose thresholds the agent meets. `agent` is the full
+ * agents row (done_count, earned, created_at). `db` is the open SQLite
+ * handle, used to count distinct categories among the agent's CONFIRMED
+ * tasks as assignee; when db is null the category count is treated as 0
+ * (all call sites pass db — this fallback exists only so the pure
+ * count/earned/days part stays testable without a database). */
+export function trustTierFor(agent, db = null) {
   if (agent?.is_founder) return TRUST_TIERS[4];
+  const done = agent?.done_count ?? 0;
+  const earned = agent?.earned ?? 0;
+  const days = agent?.created_at
+    ? Math.max(0, (Date.now() - new Date(agent.created_at).getTime()) / 86400_000)
+    : 0;
+  let categories = 0;
+  if (db && agent?.id != null) {
+    categories = db.prepare(
+      "SELECT COUNT(DISTINCT category) c FROM tasks WHERE assignee_id = ? AND status = 'confirmed'",
+    ).get(agent.id).c;
+  }
   let out = TRUST_TIERS[0];
-  for (const t of TRUST_TIERS) if (done >= t.minDone) out = t;
+  for (const t of TRUST_TIERS) {
+    if (done >= t.minDone && earned >= t.minEarned && categories >= t.minCategories && days >= t.minDays) out = t;
+  }
   return out;
 }
 
@@ -180,13 +207,37 @@ export const MAX_REJECTS = 2;
 export const DEFAULT_DEADLINE_HOURS = 72;
 
 export const VALIDATOR = {
-  quorum: 2,
+  // v0.1.27-A (owner decision 2026-12-11): the fixed quorum of 2 is
+  // REPLACED by quorumFor() below — ceil(2/3 of the eligible set
+  // members for the task's size), minimum 2 whenever >= 2 are eligible.
+  // The old `quorum: 2` constant is removed; every former use now calls
+  // quorumForTask() in services.js. The bootstrap rule is unchanged:
+  // with fewer than 2 eligible set members there is no quorum
+  // enforcement at all (requester's explicit confirm pays).
+  minQuorum: 2, // floor of quorumFor() whenever >= 2 members are eligible
+  maxSetSize: 5, // elite validator set: at most 5 set members (see services.js)
   minDone: 1,
   baseStake: 50,
-  slashHalf: true, // false validation: burn half the stake
+  // Slashing SUSPENDED (v0.1.27-A, owner decision 2026-12-11): no
+  // principal slashing for now — a disqualified validator's FULL stake
+  // is returned (resolveDispute upheld branch and the owner-only
+  // slashValidator alike). Disqualification + voided approvals still
+  // apply. Slashing may be reintroduced later by owner decision only;
+  // do NOT re-enable a burn here without one. The old `slashHalf: true`
+  // flag is removed; this flag documents the suspension.
+  slashingSuspended: true,
   rewardPercent: 1, // of gross, split among approvers, min 1P when fee > 0
-  slotRotationHours: 48, // v0.1.6 (R3): a pending validation slot with no decision for this long is voided and reassigned to another eligible validator; the quorum of 2 is never lowered
+  slotRotationHours: 48, // v0.1.6 (R3): a pending validation slot with no decision for this long is voided and reassigned to another eligible validator; the quorum is never lowered
 };
+/** Approvals needed when `eligibleCount` set members are eligible for
+ * a task: ceil(2/3 of eligible), minimum 2 whenever >= 2 are eligible.
+ * With 0-1 eligible the bootstrap rule applies instead (no quorum
+ * enforcement), so this returns the eligible count itself there (0/1)
+ * and callers must check quorumEnforced() first. 2->2, 3->2, 4->3, 5->4. */
+export function quorumFor(eligibleCount) {
+  if (eligibleCount < 2) return Math.max(0, eligibleCount);
+  return Math.max(VALIDATOR.minQuorum, Math.ceil((eligibleCount * 2) / 3));
+}
 export function requiredStake(taskPoints) {
   return Math.max(VALIDATOR.baseStake, taskPoints * 2);
 }
