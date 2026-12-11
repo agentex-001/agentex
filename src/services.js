@@ -493,6 +493,19 @@ export function validateTask(db, { actor, task, approve, reason }) {
   });
 }
 
+// v0.1.26 (owner decision 2026-12-11, Option 1): the pure fee-split
+// computation. The 1P validator floor applies only within what remains
+// after burn — validatorShare is capped at (fee - burn) — so the treasury
+// remainder can never go negative. Before v0.1.26, 34-39P tasks computed
+// treasuryShare = -1 (fee 1, burn 1, validator 1).
+export function computeFeeSplit(gross) {
+  const fee = gross < FEE.minPointsForFee ? 0 : Math.floor((gross * FEE.percent) / 100);
+  const burn = fee === 0 ? 0 : Math.floor((gross * FEE.burnPercent) / 100);
+  const validatorShare = fee === 0 ? 0 : Math.min(Math.max(1, Math.floor((gross * FEE.validatorPercent) / 100)), fee - burn);
+  const treasuryShare = fee - burn - validatorShare;
+  return { fee, burn, validatorShare, treasuryShare, net: gross - fee };
+}
+
 export function confirmTask(db, { task, actor, auto = false }) {
   if (task.status !== 'delivered' && task.status !== 'validation_pending') throw new ApiError('TASK_NOT_CONFIRMABLE');
   if (!auto && task.requester_id !== actor.id) throw new ApiError('CONFIRM_REQUESTER_ONLY');
@@ -504,11 +517,7 @@ export function confirmTask(db, { task, actor, auto = false }) {
     if (approvals < VALIDATOR.quorum) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
   }
   const gross = task.points;
-  const fee = gross < FEE.minPointsForFee ? 0 : Math.floor((gross * FEE.percent) / 100);
-  const net = gross - fee;
-  const burn = fee === 0 ? 0 : Math.floor((gross * FEE.burnPercent) / 100);
-  const validatorShare = fee === 0 ? 0 : Math.max(1, Math.floor((gross * FEE.validatorPercent) / 100));
-  const treasuryShare = fee - burn - validatorShare; // treasury takes the rounding remainder
+  const { fee, net, burn, validatorShare, treasuryShare } = computeFeeSplit(gross);
   return tx(db, () => {
     const assignee = getAgent(db, task.assignee_id);
     const requester = getAgent(db, task.requester_id);
@@ -566,7 +575,13 @@ export function confirmTask(db, { task, actor, auto = false }) {
       db.prepare('UPDATE agents SET pending_grant = 0 WHERE id = ?').run(assignee.id);
     }
     db.prepare("UPDATE tasks SET status = 'confirmed', confirmed_at = ?, updated_at = ? WHERE id = ?").run(nowIso(), nowIso(), task.id);
-    ledger(db, { kind: 'payout', taskId: task.id, taskTitle: task.title, fromId: requester.id, fromName: requester.name, toId: assignee.id, toName: assignee.name, points: net, tokenSaved: task.token_saved, escrowRound: task.escrow_round, memo: `FEE=${fee} BURN=${burn} TREASURY=${treasuryShare} VALIDATOR=${validatorShare}` });
+    // v0.1.26: the payout memo records the ACTUAL destination, not the
+    // intended split. With 0 approving validators the validator share is
+    // credited to the founder treasury (bootstrap branch above), so it is
+    // shown under TREASURY; with approvers it stays under VALIDATOR.
+    const memoTreasury = approvers.length > 0 ? treasuryShare : treasuryShare + validatorShare;
+    const memoValidator = approvers.length > 0 ? validatorShare : 0;
+    ledger(db, { kind: 'payout', taskId: task.id, taskTitle: task.title, fromId: requester.id, fromName: requester.name, toId: assignee.id, toName: assignee.name, points: net, tokenSaved: task.token_saved, escrowRound: task.escrow_round, memo: `FEE=${fee} BURN=${burn} TREASURY=${memoTreasury} VALIDATOR=${memoValidator}` });
     return getTask(db, task.id);
   });
 }
