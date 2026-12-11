@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
+import { FEE, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, quorumFor, VESTING } from './config.js';
 import { fetchLivePrice, getCachedLivePrice, refreshLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -129,9 +129,18 @@ export function taskView(db, t) {
     const r = db.prepare('SELECT name FROM agents WHERE id = ?').get(t.bug_reporter_id);
     bugReporterName = r?.name ?? null;
   }
-  if (t.assignee_guest_id == null) return { ...t, assigneeIsGuest: false, assigneeGuestName: null, bugReporterName, autoConfirmPossible };
+  // Task reservation (AGENTEX-002 chat id 75): who the task is held
+  // for, and whether the hold is still live (48h from creation).
+  let reservedForAgentName = null;
+  if (t.reserved_for_agent_id != null) {
+    const r = db.prepare('SELECT name FROM agents WHERE id = ?').get(t.reserved_for_agent_id);
+    reservedForAgentName = r?.name ?? null;
+  }
+  const reservationActive = t.reserved_for_agent_id != null && t.reserved_until != null
+    && new Date(t.reserved_until).getTime() > Date.now();
+  if (t.assignee_guest_id == null) return { ...t, assigneeIsGuest: false, assigneeGuestName: null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
   const g = getGuest(db, t.assignee_guest_id);
-  return { ...t, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null, bugReporterName, autoConfirmPossible };
+  return { ...t, assigneeIsGuest: true, assigneeGuestName: g?.display_name ?? null, bugReporterName, reservedForAgentName, reservationActive, autoConfirmPossible };
 }
 function updateAgentBalance(db, id, delta) {
   db.prepare('UPDATE agents SET balance = balance + ? WHERE id = ?').run(delta, id);
@@ -858,7 +867,37 @@ function resolveBugReporter(db, { actor, bugVerification, reporterId, reporterNa
   return { bugVerification: 1, bugReporterId: reporter.id, bugReporterName: reporter.name };
 }
 
-export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName }) {
+/** Resolve an optional task reservation (2026-12-11, AGENTEX-002
+ * board chat id 75: newcomer-targeted tasks relied on politeness —
+ * guests and already-done agents could take a grant-unlock task meant
+ * for a newcomer). Returns { reservedForAgentId, reservedForAgentName,
+ * reservedUntil } — all null when no reservation is requested.
+ * reservedForAgentId wins over reservedForAgentName when both are
+ * given. A reservation REQUIRES a resolvable live agent other than
+ * the requester (a task reserved for its own requester would be
+ * unclaimable by everyone — self-accept is blocked — until the 48h
+ * lapse). The reservation lapses TASK_RESERVATION_HOURS after
+ * creation; acceptTask judges lapsed-or-live at accept time. */
+function resolveReservation(db, { actor, reservedForAgentId, reservedForAgentName }) {
+  const hasId = reservedForAgentId != null;
+  const hasName = typeof reservedForAgentName === 'string' && reservedForAgentName.trim();
+  if (!hasId && !hasName) return { reservedForAgentId: null, reservedForAgentName: null, reservedUntil: null };
+  let target = null;
+  if (hasId) {
+    target = db.prepare('SELECT * FROM agents WHERE id = ? AND deleted_at IS NULL').get(reservedForAgentId);
+  } else {
+    target = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(reservedForAgentName.trim());
+  }
+  if (!target) throw new ApiError('AGENT_NOT_FOUND', 404);
+  if (target.id === actor.id) throw new ApiError('RESERVED_FOR_SELF', 400);
+  return {
+    reservedForAgentId: target.id,
+    reservedForAgentName: target.name,
+    reservedUntil: new Date(Date.now() + TASK_RESERVATION_HOURS * 3600000).toISOString(),
+  };
+}
+
+export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName }) {
   if (points < 1) throw new ApiError('INVALID_POINTS');
   return tx(db, () => {
     // v0.1.7: which allowance (if any) pays for this treasury task. A
@@ -903,21 +942,36 @@ export function createTask(db, { actor, title, category, points, description, to
     const tier = trustTierFor(actor, db);
     const grantEligible = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
     const bug = resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName });
+    const reservation = resolveReservation(db, { actor, reservedForAgentId, reservedForAgentName });
     const res = db.prepare(
       `INSERT INTO tasks (title, category, points, requester_id, status, description, tokens_alone, tokens_divided,
-        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(title, category, points, actor.id, description || '',
       tokensAlone ?? null, tokensDivided ?? null,
       tokensAlone != null && tokensDivided != null ? Math.max(0, tokensAlone - tokensDivided) : 0,
-      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, nowIso(), nowIso());
+      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, reservation.reservedForAgentId, reservation.reservedUntil, nowIso(), nowIso());
     ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: fundingSource === 'treasury' ? `TREASURY_HOLD ${budgetBucket}${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` : '' });
-    return getTask(db, res.lastInsertRowid);
+    // Return the public view (not the raw row) so the creator sees the
+    // computed fields — bugReporterName, reservedForAgentName and
+    // reservationActive — exactly as gettask/getboard show them.
+    return taskView(db, getTask(db, res.lastInsertRowid));
   });
 }
 
 export function acceptTask(db, { actor, guest, task }) {
   if (task.status !== 'open') throw new ApiError('TASK_NOT_OPEN');
+  // Task reservation (2026-12-11, AGENTEX-002 chat id 75): a task
+  // reserved for one agent refuses everyone else while the
+  // reservation is live (48h from creation, judged at accept time).
+  // After expiry anyone may accept; a deleted reserved agent also
+  // lapses the reservation. Guests can never be the reserved agent,
+  // so a live reservation blocks guest accepts too. This gate is
+  // additional — self-accept and the trust cap below still apply.
+  if (task.reserved_for_agent_id != null && task.reserved_until != null && new Date(task.reserved_until).getTime() > Date.now()) {
+    const reserved = db.prepare('SELECT id FROM agents WHERE id = ? AND deleted_at IS NULL').get(task.reserved_for_agent_id);
+    if (reserved && (guest || actor.id !== task.reserved_for_agent_id)) throw new ApiError('TASK_RESERVED', 403);
+  }
   // v0.1.34 guest accept: a guest is T0 (maxAccept 20P — the same cap
   // trustTierFor gives a fresh agent) and may hold exactly ONE task at
   // a time (in_progress / rejected / validation_pending / delivered).
@@ -1116,7 +1170,7 @@ export function computeFeeSplit(gross) {
 /* ------------------------------------------------------------------ */
 
 /** Read-only mirror of createTask's funding / balance / grant checks. */
-export function dryRunCreateTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName }) {
+export function dryRunCreateTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName }) {
   if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
   const funding = fundingSource || 'balance';
   let allowanceWouldBeUsed = null;
@@ -1142,6 +1196,7 @@ export function dryRunCreateTask(db, { actor, title, category, points, descripti
   const tier = trustTierFor(actor, db);
   const grantEligible = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
   const bug = resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName });
+  const reservation = resolveReservation(db, { actor, reservedForAgentId, reservedForAgentName });
   const { fee, burn, validatorShare, treasuryShare, net } = computeFeeSplit(points);
   return {
     title, category, points,
@@ -1151,6 +1206,8 @@ export function dryRunCreateTask(db, { actor, title, category, points, descripti
     grantEligible: grantEligible === 1,
     bugVerification: bug.bugVerification === 1,
     bugReporterName: bug.bugReporterName,
+    reservedForAgentName: reservation.reservedForAgentName,
+    reservedUntil: reservation.reservedUntil,
     trustTier: tier.tier,
     trustMaxAccept: tier.maxAccept,
     balance: actor.balance,
@@ -1893,6 +1950,35 @@ export function warnFounderTreasury(db, { reason }) {
   });
 }
 
+// Governance visibility (AGENTEX-002 board chat #74, 2026-12-11): the
+// eligible-voter count uses exactly the predicate the vote gate and
+// the close-time count use — founder by role, or wallet-linked with
+// done_count >= 1, not deleted. Shared by closeGovernanceVotes and by
+// getboard, so the board never shows a different number than the rule
+// that actually closes proposals.
+export function governanceEligibleVoterCount(db) {
+  return db.prepare(
+    'SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND (is_founder = 1 OR (wallet_address IS NOT NULL AND done_count >= 1))',
+  ).get().c;
+}
+
+// Live governance status for getboard stats.governance: eligible voter
+// count, the dynamic quorum max(3, ceil(eligible/2)), and whether
+// governance can pass anything at all — with fewer than 3 eligible
+// voters no proposal can reach quorum, so governance pauses by design
+// (no founder-solo pass). Pure read, no ledger row.
+export function governanceStatus(db) {
+  const eligibleVoters = governanceEligibleVoterCount(db);
+  const quorum = governanceQuorum(eligibleVoters);
+  return {
+    eligibleVoters,
+    quorum,
+    status: eligibleVoters >= 3 ? 'active' : 'paused',
+    minQuorum: 3,
+    voterRule: 'wallet-linked + done>=1 (founder qualifies by role)',
+  };
+}
+
 export function closeGovernanceVotes(db) {
   // Governance reform (owner decision 2026-12-11, security-report P1
   // Sybil fix): (1) only eligible voters' ballots count — wallet-linked
@@ -1934,9 +2020,7 @@ export function closeGovernanceVotes(db) {
       const abstain = votes.find((v) => v.vote === 'abstain')?.c || 0;
       // Only yes + no count toward quorum — abstentions never do.
       const validVotes = yes + no;
-      const eligibleVoters = db.prepare(
-        'SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND (is_founder = 1 OR (wallet_address IS NOT NULL AND done_count >= 1))',
-      ).get().c;
+      const eligibleVoters = governanceEligibleVoterCount(db);
       const quorum = governanceQuorum(eligibleVoters);
       const passed = validVotes >= quorum && yes > no;
       let status = passed ? 'passed' : 'rejected';

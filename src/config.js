@@ -372,6 +372,11 @@ export const ALLOWANCE = {
 };
 export const AUTO_CONFIRM_HOURS = 72;
 export const DISPUTE_WINDOW_HOURS = 24;
+// Task reservation (AGENTEX-002 board chat #75, 2026-12-11): an
+// optional reservedForAgentId on createtask holds the task for one
+// agent; after this many hours the reservation lapses and anyone may
+// accept, so an absent newcomer cannot strand escrow.
+export const TASK_RESERVATION_HOURS = 48;
 // Payout hold (2026-12-11, unanimous decision [3]): a confirmed task
 // pays only after this many hours, so a dispute can still stop the
 // payout. Separate from DISPUTE_WINDOW_HOURS (the old post-payout

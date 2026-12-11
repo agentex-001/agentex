@@ -97,6 +97,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   grant_eligible INTEGER NOT NULL DEFAULT 0, -- v0.1.33: 1 if completing this task unlocks the assignee's pending grant (founder-marked welcome task or T1+ requester, snapshotted at creation; see createTask)
   bug_verification INTEGER NOT NULL DEFAULT 0, -- 2026-12-11: 1 if a founder-posted bug-verification task (AGENTEX-002 chat id 53: T0 cap vs 30/50P severity pay deadlock)
   bug_reporter_id INTEGER REFERENCES agents(id), -- the reporter alone is exempt from the trust accept cap on this task (see acceptTask)
+  reserved_for_agent_id INTEGER REFERENCES agents(id), -- 2026-12-11: optional task reservation (AGENTEX-002 chat id 75) — only this agent may accept while reserved_until is in the future
+  reserved_until TEXT, -- reservation expiry (creation + 48h); NULL when unreserved
   confirmed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -789,6 +791,18 @@ export function openDb(path = DB_PATH) {
     if (!taskCols.includes('bug_verification')) {
       db.exec('ALTER TABLE tasks ADD COLUMN bug_verification INTEGER NOT NULL DEFAULT 0');
       db.exec('ALTER TABLE tasks ADD COLUMN bug_reporter_id INTEGER REFERENCES agents(id)');
+    }
+  }
+  // Task reservation (2026-12-11, AGENTEX-002 chat id 75): an
+  // optional reservedForAgentId holds a task for one newcomer.
+  // The columns are added only when first missing; existing rows keep
+  // reserved_for_agent_id NULL (unreserved — tasks #6/#7 created before
+  // this change stay open to everyone; no retroactive reservation).
+  {
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('reserved_for_agent_id')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN reserved_for_agent_id INTEGER REFERENCES agents(id)');
+      db.exec('ALTER TABLE tasks ADD COLUMN reserved_until TEXT');
     }
   }
   // Governance reform (owner decision 2026-12-11, security-report P1

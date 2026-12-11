@@ -335,6 +335,11 @@ function boardView(limit = 50, offset = 0) {
       })(),
       walletLinkedCount: db.prepare('SELECT COUNT(*) c FROM agents WHERE wallet_address IS NOT NULL AND deleted_at IS NULL').get().c,
       validatorCount: validators.length,
+      // Governance visibility (AGENTEX-002 board chat #74, 2026-12-11):
+      // eligible voters (wallet-linked + done>=1, founder by role),
+      // the dynamic quorum max(3, ceil(eligible/2)), and whether
+      // governance is paused by design (< 3 eligible voters).
+      governance: svc.governanceStatus(db),
       // v0.1.1: slash rows burn stake too, so totalBurned counts them.
       totalBurned: db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind IN ('burn','slash')").get().s,
     },
