@@ -98,6 +98,10 @@ const REQUIRED = {
   paidescrowrefund: ['ownerToken', 'idempotencyKey', 'orderId', 'refundRef', 'reason'],
   buybackrecord: ['ownerToken', 'idempotencyKey', 'spentMicroUsd', 'tokensReceivedMicro', 'txRef'],
   paidescrowadmin: ['ownerToken', 'idempotencyKey', 'action'],
+  paidescrowallowance: ['idempotencyKey', 'perTaskCapMicroUsd', 'monthlyCapMicroUsd'],
+  paidescrowapprove: ['ownerToken', 'idempotencyKey', 'orderId'],
+  paidescrowpayoutasset: ['name', 'secretToken', 'idempotencyKey', 'orderId', 'payoutAsset'],
+  paidescrowautotick: ['ownerToken', 'idempotencyKey'],
 };
 
 const DESCRIPTIONS = {
@@ -173,7 +177,11 @@ const DESCRIPTIONS = {
   paidescrowsettle: 'Owner-only: record the on-chain payout after the hold (95% worker; 5% fee = 2.5% buyback tranche + 2.5% ops).',
   paidescrowrefund: 'Owner-only: refund / dispute resolution (single path, no separate refund window).',
   buybackrecord: 'Owner-only: record an executed batch buyback (>= $1 pending; refill below 3x coverage, burn at/above). The board never buys automatically.',
-  paidescrowadmin: 'Owner-only: Paid Escrow administration (set_enabled / set_escrow_wallet / set_pool_tokens).',
+  paidescrowadmin: 'Owner-only: Paid Escrow administration (set_enabled / set_escrow_wallet / set_pool_tokens / set_auto_payout — live auto-settlement gate, default OFF).',
+  paidescrowallowance: 'Set per-task/monthly auto-pay caps (linked-wallet signature or owner token). Over-allowance orders wait for human approval.',
+  paidescrowapprove: 'Owner-only: human approval releases an over-allowance order to awaiting_deposit.',
+  paidescrowpayoutasset: 'Worker elects payout asset at confirmation: USDC exact or AGENTEX bought at payout time.',
+  paidescrowautotick: 'Owner-only: run one automation tick (deposit poll + auto-confirm + auto-settle if flag ON).',
 };
 
 // Error codes observed in src/*.js (ApiError codes). The list is

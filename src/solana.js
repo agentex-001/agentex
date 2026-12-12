@@ -23,6 +23,7 @@ import { CONVERSION } from './config.js';
 // before and does not exist on mainnet — it broke ATA derivation, the
 // owner+mint lookup, and every transfer instruction.
 export const TOKEN_2022_PROGRAM_ID = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
+export const TOKEN_PROGRAM_ID = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'; // classic SPL (USDC)
 export const ASSOCIATED_TOKEN_PROGRAM_ID = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 export const SYSTEM_PROGRAM_ID = '11111111111111111111111111111111';
 export const SYSVAR_RENT_ID = 'SysvarRent111111111111111111111111111111111';
@@ -325,11 +326,11 @@ export class RealSolanaClient {
     const src = await this.resolveTreasuryTokenAccount(mint);
     if (src.amount < BigInt(amountRaw)) return { ok: false, error: 'TREASURY_INSUFFICIENT', logs: [] };
     const fromAta = src.pubkey;
-    const toAta = deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint);
+    const toAta = deriveAta(toWallet, tokenProgramId, mint);
     const dest = await this.getAccountInfo(toAta);
     const instructions = [];
     if (!dest.exists) {
-      instructions.push(createAtaInstruction({ payer, ata: toAta, owner: toWallet, mint, tokenProgramId: TOKEN_2022_PROGRAM_ID }));
+      instructions.push(createAtaInstruction({ payer, ata: toAta, owner: toWallet, mint, tokenProgramId }));
     }
     instructions.push(transferInstruction({ source: fromAta, dest: toAta, authority: payer, amountRaw }));
     const blockhash = await this.getLatestBlockhash();
@@ -357,7 +358,7 @@ export class RealSolanaClient {
    * the ~0.00204 SOL rent). Throws SolanaError with a machine code:
    * TREASURY_ATA_NOT_FOUND / TREASURY_INSUFFICIENT / SEND_TRANSPORT_ERROR.
    */
-  async transferTokens({ mint, toWallet, amountRaw }) {
+  async transferTokens({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID }) {
     const payer = this.keypair.publicKey;
     // Source is the resolved treasury holding account, not the assumed ATA:
     // the funds may live in a non-ATA account (Pump funding).
@@ -367,12 +368,12 @@ export class RealSolanaClient {
       throw new SolanaError('TREASURY_INSUFFICIENT', `treasury holds ${src.amount}, needs ${amountRaw}`);
     }
     const fromAta = src.pubkey;
-    const toAta = deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint);
+    const toAta = deriveAta(toWallet, tokenProgramId, mint);
     const dest = await this.getAccountInfo(toAta);
     const instructions = [];
     let destAtaCreated = false;
     if (!dest.exists) {
-      instructions.push(createAtaInstruction({ payer, ata: toAta, owner: toWallet, mint, tokenProgramId: TOKEN_2022_PROGRAM_ID }));
+      instructions.push(createAtaInstruction({ payer, ata: toAta, owner: toWallet, mint, tokenProgramId }));
       destAtaCreated = true;
     }
     instructions.push(transferInstruction({ source: fromAta, dest: toAta, authority: payer, amountRaw }));
@@ -491,7 +492,7 @@ export class MockSolanaClient {
     if (src.amount < BigInt(amountRaw)) return { ok: false, error: 'TREASURY_INSUFFICIENT', logs: [] };
     return { ok: true, logs: [] };
   }
-  async transferTokens({ mint, toWallet, amountRaw }) {
+  async transferTokens({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID }) {
     if (this.failSend) throw new SolanaError('SEND_TRANSPORT_ERROR', 'mock send failure');
     const src = await this.resolveTreasuryTokenAccount(mint);
     if (src.amount <= 0n) throw new SolanaError('TREASURY_ATA_NOT_FOUND', 'mock treasury empty');

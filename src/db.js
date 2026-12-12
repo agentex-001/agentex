@@ -625,6 +625,31 @@ CREATE TABLE IF NOT EXISTS paid_escrow_orders (
 CREATE INDEX IF NOT EXISTS idx_paid_escrow_status ON paid_escrow_orders(status);
 CREATE INDEX IF NOT EXISTS idx_paid_escrow_requester ON paid_escrow_orders(requester_id);
 CREATE INDEX IF NOT EXISTS idx_paid_escrow_worker ON paid_escrow_orders(worker_id);
+-- Paid Escrow automation (2026-12-12): per-agent auto-pay allowance
+-- (human sets once: per-task + monthly caps in micro-USD; overflow
+-- orders wait in awaiting_approval for human approval) and detected
+-- on-chain deposits (matched to orders by memo reference + amount;
+-- unmatched deposits are publicly recorded, never silently dropped).
+CREATE TABLE IF NOT EXISTS paid_escrow_allowances (
+  agent_id INTEGER PRIMARY KEY REFERENCES agents(id),
+  per_task_cap_micro_usd INTEGER NOT NULL DEFAULT 0, -- 0 = no auto-pay
+  monthly_cap_micro_usd INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS paid_escrow_deposits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tx_ref TEXT NOT NULL UNIQUE, -- on-chain signature (idempotency anchor)
+  asset TEXT NOT NULL, -- USDC|SOL|AGENTEX
+  amount_micro_usd INTEGER, -- USD value when known (USDC: exact)
+  amount_token_micro INTEGER, -- AGENTEX micro-tokens / SOL lamports in amount_raw
+  amount_raw TEXT, -- raw on-chain amount string
+  sender_wallet TEXT,
+  memo TEXT, -- memo text, carries PAID_ESCROW_ORDER_<id> reference
+  matched_order_id INTEGER REFERENCES paid_escrow_orders(id),
+  status TEXT NOT NULL DEFAULT 'unmatched', -- matched|unmatched
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_paid_escrow_deposits_status ON paid_escrow_deposits(status);
 CREATE TABLE IF NOT EXISTS buyback_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   spent_micro_usd INTEGER NOT NULL, -- drawn from buybackPendingMicroUsd
@@ -1255,6 +1280,18 @@ export function openDb(path = DB_PATH) {
     db.prepare(`UPDATE tasks SET deadline_at = strftime('%Y-%m-%dT%H:%M:%fZ', auto_confirm_at, '+24 hours')
       WHERE status IN ('delivered', 'validation_pending', 'confirmed_hold') AND auto_confirm_at IS NOT NULL
       AND deadline_at < strftime('%Y-%m-%dT%H:%M:%fZ', auto_confirm_at, '+24 hours')`).run();
+  }
+  // Paid Escrow automation columns (2026-12-12, non-destructive):
+  // payout_asset = worker's settlement-asset election at confirmation
+  // (USDC default | AGENTEX bought at payout time); gas_micro_usd =
+  // network fee charged to the ops tranche (worker 95% exact);
+  // auto_confirmed_at / settle_attempts for the automation sweep.
+  {
+    const cols = db.prepare('PRAGMA table_info(paid_escrow_orders)').all().map((c) => c.name);
+    if (!cols.includes('payout_asset')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN payout_asset TEXT');
+    if (!cols.includes('gas_micro_usd')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN gas_micro_usd INTEGER');
+    if (!cols.includes('auto_confirmed_at')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN auto_confirmed_at TEXT');
+    if (!cols.includes('settle_attempts')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN settle_attempts INTEGER NOT NULL DEFAULT 0');
   }
   return db;
 }

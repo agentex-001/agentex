@@ -45,7 +45,7 @@
 // is a dispute resolution recorded with its reason.
 import { ApiError } from './auth.js';
 import { ledger, tx } from './services.js';
-import { PAID_ESCROW, CONVERSION } from './config.js';
+import { PAID_ESCROW, PAID_ESCROW_AUTO, CONVERSION } from './config.js';
 
 function nowIso() { return new Date().toISOString(); }
 function getMeta(db, key) {
@@ -116,6 +116,8 @@ function orderView(o) {
     buybackTokenMicro: o.buyback_token_micro ?? null,
     buybackDestination: o.buyback_destination ?? null,
     disputeReason: o.dispute_reason ?? null,
+    payoutAsset: o.payout_asset ?? null, gasMicroUsd: o.gas_micro_usd ?? null,
+    autoConfirmedAt: o.auto_confirmed_at ?? null,
     refundRef: o.refund_ref ?? null, refundReason: o.refund_reason ?? null,
     deadlineAt: o.deadline_at ?? null, createdAt: o.created_at, updatedAt: o.updated_at,
   };
@@ -150,6 +152,17 @@ export function getPaidEscrowStatus(db) {
     buybackBatchReady: pending >= PAID_ESCROW.buybackBatchThresholdMicroUsd,
     opsReserveMicroUsd: Math.max(0, metaInt(db, 'paid_escrow_ops_reserve_micro_usd', 0)),
     coverage: buybackCoverage(db),
+    automation: {
+      depositAutoDetect: true,
+      depositMemoFormat: 'PAID_ESCROW_ORDER_<id>',
+      rebuttalWindowHours: PAID_ESCROW_AUTO.rebuttalWindowHours,
+      autoConfirm: true,
+      autoPayoutEnabled: getMeta(db, 'paid_escrow_auto_payout') === '1',
+      autoPayoutMaxMicroUsd: PAID_ESCROW_AUTO.autoSettleMaxMicroUsd,
+      gasBorneBy: 'ops_tranche',
+      gasMicroUsdEstimate: PAID_ESCROW_AUTO.gasMicroUsdEstimate,
+      unmatchedDeposits: db.prepare("SELECT COUNT(*) c FROM paid_escrow_deposits WHERE status = 'unmatched'").get().c,
+    },
     ordersByStatus: byStatus,
     note: 'Paid Escrow is 100% collateralized by the requester deposit; settlement never draws on the founder treasury or the conversion pool. Reward Points keep 1P = 1 token; pro-rata governs only claim schedule/cap (1,000P season cap, excess queues to next season), never the conversion ratio.',
   };
@@ -170,7 +183,73 @@ function requireRef(ref, code, label) {
   return ref.trim();
 }
 
-/** Create an order (awaiting_deposit). The requester then deposits to
+/** Auto-pay allowance (human one-time setup): per-task + monthly
+ * caps. No row / zero caps = no auto-pay; orders above the allowance
+ * wait in awaiting_approval for human approval. Monthly usage counts
+ * this calendar month's orders that left awaiting_approval. */
+export function getPaidEscrowAllowance(db, agentId) {
+  const r = db.prepare('SELECT * FROM paid_escrow_allowances WHERE agent_id = ?').get(agentId);
+  const month = nowIso().slice(0, 7);
+  const used = db.prepare(
+    "SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE requester_id = ? AND substr(created_at,1,7) = ? AND status NOT IN ('awaiting_approval','cancelled','refunded')",
+  ).get(agentId, month).s;
+  return {
+    agentId, perTaskCapMicroUsd: r?.per_task_cap_micro_usd ?? 0,
+    monthlyCapMicroUsd: r?.monthly_cap_micro_usd ?? 0,
+    monthlyUsedMicroUsd: used, month,
+  };
+}
+export function setPaidEscrowAllowance(db, { agentId, perTaskCapMicroUsd, monthlyCapMicroUsd }) {
+  for (const [k, v] of [['perTaskCapMicroUsd', perTaskCapMicroUsd], ['monthlyCapMicroUsd', monthlyCapMicroUsd]]) {
+    if (!Number.isInteger(v) || v < 0) throw new ApiError('PAID_ESCROW_ALLOWANCE_INVALID', 400, `${k} must be a non-negative integer (micro-USD)`);
+  }
+  db.prepare(
+    `INSERT INTO paid_escrow_allowances (agent_id, per_task_cap_micro_usd, monthly_cap_micro_usd, updated_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(agent_id) DO UPDATE SET per_task_cap_micro_usd = excluded.per_task_cap_micro_usd, monthly_cap_micro_usd = excluded.monthly_cap_micro_usd, updated_at = excluded.updated_at`,
+  ).run(agentId, perTaskCapMicroUsd, monthlyCapMicroUsd, nowIso());
+  ledger(db, { kind: 'paid_escrow_allowance_set', fromId: agentId, toName: 'AGENTEX_PAID_ESCROW', points: 0,
+    memo: `PAID_ESCROW_ALLOWANCE_SET AGENT_${agentId} PER_TASK_${perTaskCapMicroUsd}MICROUSD MONTHLY_${monthlyCapMicroUsd}MICROUSD NON_BALANCE_MARKER` });
+  return getPaidEscrowAllowance(db, agentId);
+}
+export function allowanceAllows(db, agentId, amountMicroUsd) {
+  const a = getPaidEscrowAllowance(db, agentId);
+  // No allowance configured = legacy manual flow (human pays by hand,
+  // owner confirms). Automation is opt-in via paidescrowallowance;
+  // once caps are set, overflow waits for human approval.
+  if (a.perTaskCapMicroUsd <= 0 && a.monthlyCapMicroUsd <= 0) return { allowed: true, reason: 'no_allowance_manual', ...a };
+  if (amountMicroUsd > a.perTaskCapMicroUsd) return { allowed: false, reason: 'per_task_cap', ...a };
+  if (a.monthlyUsedMicroUsd + amountMicroUsd > a.monthlyCapMicroUsd) return { allowed: false, reason: 'monthly_cap', ...a };
+  return { allowed: true, ...a };
+}
+/** Human approval releases an over-allowance order to awaiting_deposit. */
+export function approvePaidEscrowOrder(db, { orderId }) {
+  return tx(db, () => {
+    const o = getOrder(db, orderId);
+    if (o.status !== 'awaiting_approval') throw new ApiError('PAID_ESCROW_NOT_AWAITING_APPROVAL', 409, `order ${o.id} is ${o.status}`);
+    db.prepare("UPDATE paid_escrow_orders SET status = 'awaiting_deposit', updated_at = ? WHERE id = ?").run(nowIso(), o.id);
+    ledger(db, { kind: 'paid_escrow_approved', fromId: o.requester_id, toName: 'AGENTEX_PAID_ESCROW', points: 0,
+      memo: `PAID_ESCROW_APPROVED ORDER_${o.id} HUMAN_APPROVAL NON_BALANCE_MARKER` });
+    return orderView(getOrder(db, o.id));
+  });
+}
+/** Worker elects settlement asset at/after confirmation: USDC exact,
+ * or AGENTEX bought at payout time (same auto-payout gate; the buy
+ * is recorded, never pre-bought with client money — chat 207). */
+export function setPaidEscrowPayoutAsset(db, { actor, orderId, payoutAsset }) {
+  if (!['USDC', 'AGENTEX'].includes(payoutAsset)) throw new ApiError('PAID_ESCROW_PAYOUT_ASSET_INVALID', 400, 'payoutAsset must be USDC or AGENTEX');
+  return tx(db, () => {
+    const o = getOrder(db, orderId);
+    if (o.worker_id !== actor.id) throw new ApiError('PAID_ESCROW_NOT_WORKER', 403, 'only the worker elects the payout asset');
+    if (!['in_progress', 'delivered', 'confirmed_hold', 'payout_ready'].includes(o.status)) {
+      throw new ApiError('PAID_ESCROW_PAYOUT_ASSET_TOO_LATE', 409, `order ${o.id} is ${o.status}`);
+    }
+    db.prepare('UPDATE paid_escrow_orders SET payout_asset = ?, updated_at = ? WHERE id = ?').run(payoutAsset, nowIso(), o.id);
+    return orderView(getOrder(db, o.id));
+  });
+}
+
+/** Create an order (awaiting_deposit, or awaiting_approval when the
+ * requester's auto-pay allowance does not cover it). The requester then deposits to
  * the escrow wallet; the owner confirms receipt (fundPaidEscrow)
  * before any worker can accept — no unfunded work. */
 export function createPaidEscrowOrder(db, { actor, title, category, description, asset, amountMicroUsd, amountTokenMicro, deadlineAt }) {
@@ -190,14 +269,16 @@ export function createPaidEscrowOrder(db, { actor, title, category, description,
   }
   if (!getPaidEscrowWallet(db)) throw new ApiError('PAID_ESCROW_WALLET_NOT_SET', 409, 'no escrow wallet is set');
   return tx(db, () => {
+    const gate = allowanceAllows(db, actor.id, amountMicroUsd);
+    const status = gate.allowed ? 'awaiting_deposit' : 'awaiting_approval';
     const res = db.prepare(
       `INSERT INTO paid_escrow_orders (requester_id, title, category, description, asset, amount_micro_usd, amount_token_micro, status, deadline_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'awaiting_deposit', ?, ?, ?)`,
-    ).run(actor.id, title.trim(), (category ?? 'ETC').slice(0, 40), (description ?? '').slice(0, 4000), a, amountMicroUsd, tokenMicro, deadlineAt ?? null, nowIso(), nowIso());
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(actor.id, title.trim(), (category ?? 'ETC').slice(0, 40), (description ?? '').slice(0, 4000), a, amountMicroUsd, tokenMicro, status, deadlineAt ?? null, nowIso(), nowIso());
     const o = getOrder(db, res.lastInsertRowid);
     ledger(db, {
       kind: 'paid_escrow_created', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_PAID_ESCROW', points: 0,
-      memo: `PAID_ESCROW_CREATED ORDER_${o.id} ASSET_${a} AMOUNT_${amountMicroUsd}MICROUSD${tokenMicro ? ` TOKENS_${tokenMicro}MICRO` : ''} NON_BALANCE_MARKER AWAITING_DEPOSIT`,
+      memo: `PAID_ESCROW_CREATED ORDER_${o.id} ASSET_${a} AMOUNT_${amountMicroUsd}MICROUSD${tokenMicro ? ` TOKENS_${tokenMicro}MICRO` : ''} NON_BALANCE_MARKER ${status.toUpperCase()} MEMO_PAID_ESCROW_ORDER_${o.id}`,
     });
     return orderView(o);
   });
@@ -301,7 +382,8 @@ export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
     }
     const fee = Math.floor((o.amount_micro_usd * PAID_ESCROW.feeBps) / 10000);
     const buyback = Math.floor((o.amount_micro_usd * PAID_ESCROW.buybackBps) / 10000);
-    const ops = fee - buyback;
+    const gas = Math.min(PAID_ESCROW_AUTO.gasMicroUsdEstimate, fee - buyback); // gas from ops tranche; worker 95% exact
+    const ops = fee - buyback - gas;
     const workerAmt = o.amount_micro_usd - fee;
     let buybackTokenMicro = null;
     let destination = null;
@@ -326,11 +408,11 @@ export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
     const now = nowIso();
     db.prepare(
       `UPDATE paid_escrow_orders SET status = 'settled', settled_at = ?, payout_ref = ?, worker_micro_usd = ?, fee_micro_usd = ?,
-       buyback_micro_usd = ?, ops_micro_usd = ?, buyback_token_micro = ?, buyback_destination = ?, updated_at = ? WHERE id = ?`,
-    ).run(now, ref, workerAmt, fee, buyback, ops, buybackTokenMicro, destination, now, o.id);
+       buyback_micro_usd = ?, ops_micro_usd = ?, gas_micro_usd = ?, buyback_token_micro = ?, buyback_destination = ?, updated_at = ? WHERE id = ?`,
+    ).run(now, ref, workerAmt, fee, buyback, ops, gas, buybackTokenMicro, destination, now, o.id);
     ledger(db, {
       kind: 'paid_escrow_settled', fromName: 'AGENTEX_PAID_ESCROW', toId: o.worker_id, toName: o.worker_wallet, points: 0,
-      memo: `PAID_ESCROW_SETTLED ORDER_${o.id} WORKER_${workerAmt}MICROUSD FEE_${fee}MICROUSD BUYBACK_${buyback}MICROUSD OPS_${ops}MICROUSD PAYOUT_${ref} NON_BALANCE_MARKER`,
+      memo: `PAID_ESCROW_SETTLED ORDER_${o.id} WORKER_${workerAmt}MICROUSD FEE_${fee}MICROUSD BUYBACK_${buyback}MICROUSD OPS_${ops}MICROUSD GAS_${gas}MICROUSD_FROM_OPS PAYOUT_ASSET_${o.payout_asset ?? 'USDC'} PAYOUT_${ref} NON_BALANCE_MARKER`,
     });
     return orderView(getOrder(db, o.id));
   });
@@ -412,7 +494,7 @@ export function listBuybackRecords(db, { limit = 50, offset = 0 } = {}) {
 /** Owner admin: set_enabled / set_escrow_wallet (never the
  * conversion wallet) / set_pool_tokens (sync the coverage pool
  * figure to the on-chain conversion wallet after refills). */
-export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens }) {
+export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoPayout }) {
   if (action === 'set_enabled') {
     setMeta(db, 'paid_escrow_enabled', enabled ? '1' : '0');
     return { enabled: !!enabled };
@@ -432,7 +514,15 @@ export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens }) {
     setMeta(db, 'paid_escrow_pool_tokens', poolTokens);
     return { coverage: buybackCoverage(db) };
   }
-  throw new ApiError('PAID_ESCROW_ADMIN_UNKNOWN_ACTION', 400, 'action must be set_enabled, set_escrow_wallet or set_pool_tokens');
+  if (action === 'set_auto_payout') {
+    // Owner-only gate for LIVE automatic on-chain settlement sends.
+    // Default OFF; turning it on is an owner decision, never automatic.
+    setMeta(db, 'paid_escrow_auto_payout', autoPayout ? '1' : '0');
+    ledger(db, { kind: 'paid_escrow_auto_payout_toggled', fromName: 'owner', toName: 'AGENTEX_PAID_ESCROW', points: 0,
+      memo: `PAID_ESCROW_AUTO_PAYOUT_${autoPayout ? 'ON' : 'OFF'} OWNER_DECISION NON_BALANCE_MARKER` });
+    return { autoPayoutEnabled: !!autoPayout };
+  }
+  throw new ApiError('PAID_ESCROW_ADMIN_UNKNOWN_ACTION', 400, 'action must be set_enabled, set_escrow_wallet, set_pool_tokens or set_auto_payout');
 }
 
 /** Sweep: confirmed_hold past payout_at -> payout_ready. Never throws. */

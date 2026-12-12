@@ -112,12 +112,12 @@ async function main() {
   const swept = await withDb((db) => pe.sweepPaidEscrow(db));
   check('A7d sweep moves to payout_ready', swept.payoutReady === 1);
   const settled = await withDb((db) => pe.settlePaidEscrowOrder(db, { orderId: o1.id, payoutRef: 'pay-tx-1' }));
-  check('A8 settled: worker $2.85, fee $0.15, buyback $0.075, ops $0.075',
+  check('A8 settled: worker $2.85 exact, fee $0.15, buyback $0.075, gas $0.0045 from ops, ops $0.0705',
     settled.status === 'settled' && settled.workerMicroUsd === 2850000 && settled.feeMicroUsd === 150000
-    && settled.buybackMicroUsd === 75000 && settled.opsMicroUsd === 75000);
+    && settled.buybackMicroUsd === 75000 && settled.gasMicroUsd === 4500 && settled.opsMicroUsd === 70500);
   st = await withDb((db) => pe.getPaidEscrowStatus(db));
-  check('A8b buybackPendingMicroUsd = 75000, ops reserve 75000, no E-2 attribution rows',
-    st.buybackPendingMicroUsd === 75000 && st.opsReserveMicroUsd === 75000);
+  check('A8b buybackPendingMicroUsd = 75000, ops reserve 70500 (net of gas), no E-2 attribution rows',
+    st.buybackPendingMicroUsd === 75000 && st.opsReserveMicroUsd === 70500);
   const attr = await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'pool_attribution'").get().c);
   check('A8c zero pool_attribution rows (separate accounting)', attr === 0);
 

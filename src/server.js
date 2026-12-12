@@ -46,6 +46,7 @@ import { newSecretToken, newGuestToken, hashToken, sha256Hex, verifyToken, verif
 import * as svc from './services.js';
 import * as gw from './gateway.js';
 import * as pe from './paidescrow.js';
+import * as pea from './paidescrow-auto.js';
 import { createSolanaClient } from './solana.js';
 import { VESTING, GOVERNANCE, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, trustTierFor } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits } from './visits.js';
@@ -156,8 +157,17 @@ function sweep() {
 // inside settleDelayedPromoPayouts), so ordinary requests pay nothing
 // for it; a fetch failure never breaks the request (it logs and the
 // promo is retried on the next sweep).
+let lastAutomationTick = 0;
 async function sweepAsync() {
   sweep();
+  // Paid Escrow automation tick (deposit poll + auto-confirm +
+  // auto-settle), throttled to once a minute; fire-and-forget so RPC
+  // latency never slows a request. Auto-payout sends only when the
+  // owner flag is ON (default OFF).
+  if (Date.now() - lastAutomationTick > 60_000) {
+    lastAutomationTick = Date.now();
+    pea.automationTick(db).catch((e) => console.error('paidescrow automation', e));
+  }
   try { await svc.settleDelayedPromoPayouts(db, fetchPromoVerdict); } catch (e) { console.error('settleDelayedPromoPayouts', e); }
   // Live price refresh (2026-12-11): when no MANUAL pending price is
   // stored, keep the pending price fresh from the pump.fun feed so
@@ -713,7 +723,7 @@ const server = createServer(async (req, res) => {
           if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
           agentId = a.id;
         }
-        return send(res, 200, { ok: true, orders: pe.listPaidEscrowOrders(db, { agentId, limit, offset }), buybacks: pe.listBuybackRecords(db, { limit, offset }) });
+        return send(res, 200, { ok: true, orders: pe.listPaidEscrowOrders(db, { agentId, limit, offset }), buybacks: pe.listBuybackRecords(db, { limit, offset }), deposits: pea.listDeposits(db, { limit }) });
       }
       if (url.pathname === '/api/getmessages') {
         // v0.1.9: public chat read, no auth. Recent N, default 50, max 100.
@@ -1931,7 +1941,7 @@ const server = createServer(async (req, res) => {
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowcreate');
         if (cached.replay) return send(res, 200, cached.result);
         const out = pe.createPaidEscrowOrder(db, { actor: a, title: b.title, category: b.category, description: b.description, asset: b.asset, amountMicroUsd: b.amountMicroUsd, amountTokenMicro: b.amountTokenMicro, deadlineAt: b.deadlineAt });
-        const result = { ok: true, order: out, note: 'AWAITING_DEPOSIT — deposit to the Paid Escrow wallet (GET /api/paidescrow/status); the owner confirms receipt before a worker can accept' };
+        const result = { ok: true, order: out, note: out.status === 'awaiting_approval' ? 'AWAITING_APPROVAL — above the auto-pay allowance; human approval (paidescrowapprove) releases it' : `AWAITING_DEPOSIT — deposit to the Paid Escrow wallet with memo PAID_ESCROW_ORDER_${out.id}; auto-detection funds it (owner paidescrowfund is the backup)` };
         idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowcreate', result);
         return send(res, 200, result);
       }
@@ -2034,10 +2044,73 @@ const server = createServer(async (req, res) => {
         need(['ownerToken', 'idempotencyKey', 'action']);
         const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'paidescrowadmin');
         if (cached.replay) return send(res, 200, cached.result);
-        const out = pe.paidEscrowAdmin(db, { action: b.action, enabled: b.enabled === true || b.enabled === 'true', wallet: b.wallet, poolTokens: b.poolTokens });
+        const out = pe.paidEscrowAdmin(db, { action: b.action, enabled: b.enabled === true || b.enabled === 'true', wallet: b.wallet, poolTokens: b.poolTokens, autoPayout: b.autoPayout === true || b.autoPayout === 'true' });
         const result = { ok: true, paidEscrow: { ...pe.getPaidEscrowStatus(db), ...out } };
         idempotencyStore(db, b.idempotencyKey, 0, 'paidescrowadmin', result);
         return send(res, 200, result);
+      }
+      case 'paidescrowallowance': {
+        // Human one-time setup: per-task + monthly auto-pay caps.
+        // Changing caps requires the agent's wallet signature over
+        // AGENTEX_PAID_ESCROW_ALLOWANCE\nname=<name>\nperTask=<micro>\nmonthly=<micro>
+        // OR the owner token. Body: {name, secretToken, idempotencyKey,
+        // perTaskCapMicroUsd, monthlyCapMicroUsd, walletSignature?} or
+        // {ownerToken, idempotencyKey, agentName, ...caps}.
+        need(['idempotencyKey', 'perTaskCapMicroUsd', 'monthlyCapMicroUsd']);
+        let target;
+        if (b.ownerToken) {
+          requireOwner(b);
+          need(['agentName']);
+          target = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(b.agentName);
+          if (!target) throw new ApiError('AGENT_NOT_FOUND', 404);
+        } else {
+          need(['name', 'secretToken', 'walletSignature']);
+          target = agent(b.name, b.secretToken);
+          if (!target.wallet_address) throw new ApiError('PAID_ESCROW_WALLET_REQUIRED', 403, 'link a wallet before setting an auto-pay allowance');
+          const msg = `AGENTEX_PAID_ESCROW_ALLOWANCE\nname=${target.name}\nperTask=${b.perTaskCapMicroUsd}\nmonthly=${b.monthlyCapMicroUsd}`;
+          if (!verifyWalletSignature({ walletAddress: target.wallet_address, message: msg, signatureBase58: b.walletSignature })) {
+            throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403, 'allowance change requires the linked wallet signature');
+          }
+        }
+        const cached = idempotencyCheck(db, b.idempotencyKey, target.id, 'paidescrowallowance');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.setPaidEscrowAllowance(db, { agentId: target.id, perTaskCapMicroUsd: b.perTaskCapMicroUsd, monthlyCapMicroUsd: b.monthlyCapMicroUsd });
+        const result = { ok: true, allowance: out };
+        idempotencyStore(db, b.idempotencyKey, target.id, 'paidescrowallowance', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowapprove': {
+        // Human approval releases an over-allowance order.
+        // Body: {ownerToken, idempotencyKey, orderId}.
+        requireOwner(b);
+        need(['ownerToken', 'idempotencyKey', 'orderId']);
+        const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'paidescrowapprove');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.approvePaidEscrowOrder(db, { orderId: b.orderId });
+        const result = { ok: true, order: out, note: 'APPROVED — awaiting deposit (memo PAID_ESCROW_ORDER_<id>)' };
+        idempotencyStore(db, b.idempotencyKey, 0, 'paidescrowapprove', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowpayoutasset': {
+        // Worker elects USDC (exact) or AGENTEX (bought at payout).
+        // Body: {name, secretToken, idempotencyKey, orderId, payoutAsset}.
+        need(['name', 'secretToken', 'idempotencyKey', 'orderId', 'payoutAsset']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowpayoutasset');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.setPaidEscrowPayoutAsset(db, { actor: a, orderId: b.orderId, payoutAsset: b.payoutAsset });
+        const result = { ok: true, order: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowpayoutasset', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowautotick': {
+        // Owner/manual automation trigger (deposit poll + auto-confirm
+        // + auto-settle). Auto-payout sends only if the owner flag is
+        // ON. Body: {ownerToken, idempotencyKey}.
+        requireOwner(b);
+        need(['ownerToken', 'idempotencyKey']);
+        const tick = await pea.automationTick(db);
+        return send(res, 200, { ok: true, tick, paidEscrow: pe.getPaidEscrowStatus(db) });
       }
       default:
         return send(res, 404, { ok: false, error: 'UNKNOWN_ACTION' });

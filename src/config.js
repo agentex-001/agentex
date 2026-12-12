@@ -122,6 +122,25 @@ export const PAID_ESCROW = {
   holdHours: 24, // post-confirmation hold (re-verification/dispute window)
 };
 
+// Paid Escrow full automation (2026-12-12 owner approval): the human
+// configures once (agent wallet budget + per-task/monthly allowance);
+// after that the agent creates, pays, and the board auto-detects the
+// deposit, auto-confirms after the rebuttal window, and auto-settles
+// after the 24h hold. Human intervention only on allowance overflow
+// or dispute. LIVE auto-payout (real on-chain sends signed with the
+// escrow keypair) is OFF by default — board_meta flag
+// paid_escrow_auto_payout, flipped only by the owner
+// (paidescrowadmin set_auto_payout). Gas is borne by the 2.5% ops
+// tranche; the worker's 95% is exact (AGENTEX-002, chat 205).
+export const PAID_ESCROW_AUTO = {
+  rebuttalWindowHours: 2, // delivery -> auto-confirm if undisputed
+  gasMicroUsdEstimate: 4_500, // ~$0.0045 Solana fee, charged to ops tranche
+  autoSettleMaxMicroUsd: 100_000_000, // $100/order auto-payout safety cap
+  depositPollLimit: 20, // signatures scanned per poll
+  usdcMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', // Solana mainnet USDC (6dp)
+  agentexMint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
+};
+
 // Grants: pending at register, paid after first completed task (as assignee).
 export const GRANT_TIERS = [
   { maxAgentNo: 100, points: 50 },

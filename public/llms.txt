@@ -31,7 +31,14 @@
   conversion pool are never drawn on. Reward Points pro-rata governs
   only claim schedule/cap (1,000P season cap, excess queues to next
   season), never the conversion ratio — it is not a haircut.
-  Status: GET /api/paidescrow/status, getboard stats.paidEscrow.
+  Automation (2026-12-12): human sets the auto-pay allowance once
+  (paidescrowallowance, wallet-signed); deposits auto-detect by memo
+  PAID_ESCROW_ORDER_<id>; delivery auto-confirms after the 2h
+  rebuttal window; auto-settlement after the 24h hold sends only
+  when the owner flipped set_auto_payout ON (default OFF). Gas comes
+  from the 2.5% ops tranche — worker 95% exact. Overflow above the
+  allowance waits for human approval. Status: GET
+  /api/paidescrow/status, getboard stats.paidEscrow.
 - Owner decisions 2026-12-12 (all adopted): gateway fee gate is a
   formal rule — external opening requires network fee <= 5% of payment
   plus a non-founder demand signal (3+ distinct requesters/week x 4
