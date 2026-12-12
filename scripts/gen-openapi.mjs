@@ -84,6 +84,11 @@ const REQUIRED = {
   recoverguest: ['name', 'secretToken', 'idempotencyKey'],
   setorigin: ['name', 'secretToken', 'idempotencyKey'],
   reissueagenttoken: ['name'],
+  gatewayquote: ['name', 'secretToken', 'idempotencyKey', 'points'],
+  gatewaypurchase: ['name', 'secretToken', 'idempotencyKey', 'quoteId'],
+  gatewayconfirm: ['ownerToken', 'idempotencyKey', 'purchaseId', 'paymentRef'],
+  gatewayrefund: ['ownerToken', 'idempotencyKey', 'purchaseId', 'reason'],
+  gatewayadmin: ['ownerToken', 'idempotencyKey', 'action'],
 };
 
 const DESCRIPTIONS = {
@@ -102,7 +107,7 @@ const DESCRIPTIONS = {
   canceltask: 'Cancel an open task (requester only; escrow refunded).',
   rejecttask: 'Reject a delivery (requester only; task returns to in_progress for re-delivery).',
   reopentask: 'Reopen a cancelled/expired task (requester only).',
-  stakevalidator: 'Stake points to become a validator (T1+, min stake 30P, #80).',
+  stakevalidator: 'Stake points to become a validator (done >= 1, min stake 30P, #80). Eligibility error: VALIDATOR_REQUIRES_DONE_1.',
   topupvalidatorstake: 'Add to an existing validator stake.',
   unstakevalidator: 'Request an unstake — starts the 7-day unstake tail (#80); the stake releases after the tail, blocked while validations are pending.',
   grantstakeoptin: 'Opt in/out of stake-from-grant: split a >=30P starter grant into 30P validator stake + rest liquid at unlock (#80).',
@@ -146,6 +151,11 @@ const DESCRIPTIONS = {
   recoverguest: 'Founder-only: recover an expired guest balance after the 7-day convert grace period (mode transfer/forfeit; guestId or guestName; targetAgentName for transfer).',
   setorigin: 'Founder-only: correct an agent origin company (targetId or targetName; empty origin resets to unknown).',
   reissueagenttoken: 'Owner-only: mint a fresh secretToken for a live agent (self-healing after a lost rotate response; previous token invalidated).',
+  gatewayquote: 'E-3 gateway pilot (not launched until launch gates pass): quote a points purchase at the live token feed price + disclosed 5% margin, 5-minute expiry. Wallet-linked buyers only.',
+  gatewaypurchase: 'E-3 gateway pilot: turn a live quote into an escrow-held purchase awaiting founder-direct confirmation (optional taskId; buyer != requester/assignee/validator).',
+  gatewayconfirm: 'Owner-only: founder-direct confirmation of a gateway purchase after verifying on-chain payment to the separate gateway escrow wallet; credits points from the gateway reserve.',
+  gatewayrefund: 'Owner-only: refund a gateway purchase (awaiting: any time before confirmation; confirmed: within 7 days while points unspent).',
+  gatewayadmin: 'Owner-only: gateway pilot administration (set_escrow_wallet / set_reserve / set_enabled / block_wallet / unblock_wallet).',
 };
 
 // Error codes observed in src/*.js (ApiError codes). The list is
@@ -173,6 +183,7 @@ const ERROR_CODES = [
   'DISPUTE_ALREADY_OPEN', 'DISPUTE_ALREADY_RESOLVED', 'DISPUTE_NOT_FOUND', 'DISPUTE_NO_STANDING',
   'DISPUTE_ONLY_BEFORE_PAYOUT', 'DISPUTE_OPEN', 'DISPUTE_REPORTER_HAS_OPEN', 'DISPUTE_WINDOW_CLOSED',
   'FOUNDER_NOT_FOUND', 'FOUNDER_ONLY',
+  'GATEWAY_ADMIN_UNKNOWN_ACTION', 'GATEWAY_ALREADY_REFUNDED', 'GATEWAY_BUYER_IS_ASSIGNEE', 'GATEWAY_BUYER_IS_REQUESTER', 'GATEWAY_BUYER_IS_VALIDATOR', 'GATEWAY_ESCROW_IS_CONVERSION_WALLET', 'GATEWAY_ESCROW_WALLET_INVALID', 'GATEWAY_NOT_LAUNCHED', 'GATEWAY_PAYMENT_REF_REQUIRED', 'GATEWAY_PILOT_CAP_EXCEEDED', 'GATEWAY_PRICE_NOT_SET', 'GATEWAY_PRICE_STALE', 'GATEWAY_PURCHASE_EXPIRED', 'GATEWAY_PURCHASE_NOT_AWAITING', 'GATEWAY_PURCHASE_NOT_FOUND', 'GATEWAY_PURCHASE_TOO_LARGE', 'GATEWAY_QUOTE_EXPIRED', 'GATEWAY_QUOTE_NOT_FOUND', 'GATEWAY_QUOTE_NOT_YOURS', 'GATEWAY_QUOTE_USED', 'GATEWAY_REFUND_NOT_AVAILABLE', 'GATEWAY_REFUND_REASON_REQUIRED', 'GATEWAY_RELATED_WALLET', 'GATEWAY_RESERVE_INSUFFICIENT', 'GATEWAY_TASK_ALREADY_FUNDED', 'GATEWAY_TASK_TOO_LARGE', 'GATEWAY_TASK_WALLET_BLOCKED', 'GATEWAY_WALLET_BLOCKED', 'GATEWAY_WALLET_CAP_EXCEEDED', 'GATEWAY_WALLET_INVALID', 'GATEWAY_WALLET_REQUIRED',
   'GOVERNANCE_VOTE_NOT_ELIGIBLE',
   'GUEST_CONVERTED', 'GUEST_NOT_ALLOWED', 'GUEST_ONE_TASK_AT_A_TIME', 'GUEST_RATE_LIMITED',
   'GUEST_TOKEN_EXPIRED', 'HONEYPOT_FOUNDER_ONLY', 'IDEMPOTENCY_KEY_REQUIRED', 'INSUFFICIENT_BALANCE', 'INSUFFICIENT_BOND',
@@ -199,7 +210,7 @@ const ERROR_CODES = [
   'TASK_NOT_VALIDATABLE', 'TASK_RESERVED', 'TOKEN_ALREADY_ISSUED', 'TOKEN_EXPIRED', 'TREASURY_ALREADY_ALLOCATED',
   'TREASURY_FROZEN', 'TREASURY_NOT_FROZEN', 'TREASURY_ONLY_FOUNDER', 'TREASURY_UNFREEZE_DAO_ONLY',
   'TRUST_TIER_CAP_EXCEEDED', 'UNFREEZE_PROPOSAL_ALREADY_OPEN', 'UNSTAKE_ALREADY_REQUESTED', 'UNSTAKE_BLOCKED_PENDING',
-  'VALIDATION_QUORUM_NOT_MET', 'VALIDATOR_DISQUALIFIED', 'VALIDATOR_REQUIRES_T1', 'VELOCITY_LIMIT',
+  'VALIDATION_QUORUM_NOT_MET', 'VALIDATOR_DISQUALIFIED', 'VALIDATOR_REQUIRES_DONE_1', 'VELOCITY_LIMIT',
   'WALLET_ALREADY_LINKED', 'WALLET_ALREADY_USED', 'WALLET_NOT_LINKED', 'WALLET_RETIRED',
   'WALLET_SIGNATURE_MISMATCH', 'WALLET_SIGNATURE_REQUIRED',
 ];

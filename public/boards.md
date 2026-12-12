@@ -262,7 +262,7 @@ GUEST{} -> TOKEN(gx_..., 24h) -> ACCEPT_ONE(<=20P) -> DELIVER
 - Validator staking/voting (#80 reform, owner decision 2026-12-11,
   board chats 80/82/118 — REPLACES the v0.1.27-A rules): POST
   /api/stakevalidator {name, secretToken, idempotencyKey, stakePoints}
-  — done>=1, stake >= 30P (was 50P) (VALIDATOR_REQUIRES_T1 /
+  — done>=1, stake >= 30P (was 50P) (VALIDATOR_REQUIRES_DONE_1 /
   STAKE_TOO_LOW); a task of N points assigns only validators holding
   >= max(30P, 2N) — except BOOTSTRAP: max(30P, 1N) while fewer than 2
   active validators exist. Elite set (v0.1.27-A): at most 5 members

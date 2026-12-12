@@ -2258,7 +2258,7 @@ export function reopenTask(db, { actor, task, walletSignature }) {
 /* ------------------------------------------------------------------ */
 
 export function stakeValidator(db, { actor, stakePoints }) {
-  if (actor.done_count < 1) throw new ApiError('VALIDATOR_REQUIRES_T1');
+  if (actor.done_count < 1) throw new ApiError('VALIDATOR_REQUIRES_DONE_1');
   if (actor.validator_disqualified) throw new ApiError('VALIDATOR_DISQUALIFIED');
   if (stakePoints < VALIDATOR.baseStake) throw new ApiError('STAKE_TOO_LOW');
   if (actor.balance < stakePoints) throw new ApiError('INSUFFICIENT_BALANCE');

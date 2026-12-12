@@ -1184,12 +1184,17 @@ export function openDb(path = DB_PATH) {
     // validation_pending rows carry a live auto-confirm clock; a
     // rejected task's auto_confirm_at is stale from its previous
     // round and its deadline is the 48h redelivery window, so it is
-    // deliberately untouched. The WHERE clause makes this a no-op
+    // deliberately untouched. confirmed_hold rows are included
+    // (2026-12-12 consistency batch): the expiry sweep never selects
+    // confirmed_hold and the payout sweep keys off payout_at only,
+    // so extending their deadline_at cannot move a settlement — it
+    // only removes the deadline_at < auto_confirm_at inversion left
+    // on live tasks #1-#4/#8. The WHERE clause makes this a no-op
     // once every live row satisfies deadline_at >= auto_confirm_at
     // + 24h. strftime keeps the ISO 'YYYY-MM-DDTHH:MM:SS.mmmZ'
     // format the rest of the codebase compares lexicographically.
     db.prepare(`UPDATE tasks SET deadline_at = strftime('%Y-%m-%dT%H:%M:%fZ', auto_confirm_at, '+24 hours')
-      WHERE status IN ('delivered', 'validation_pending') AND auto_confirm_at IS NOT NULL
+      WHERE status IN ('delivered', 'validation_pending', 'confirmed_hold') AND auto_confirm_at IS NOT NULL
       AND deadline_at < strftime('%Y-%m-%dT%H:%M:%fZ', auto_confirm_at, '+24 hours')`).run();
   }
   return db;

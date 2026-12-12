@@ -163,6 +163,10 @@ async function releaseHold(c, taskId) {
       await releaseHold(c, t.id);
       return true;
     }
+    // Eligibility error code (2026-12-12 rename): done=0 staking is
+    // refused with VALIDATOR_REQUIRES_DONE_1 (done>=1, not T1).
+    const noDone = await c.api('/api/stakevalidator', { name: VALS[0].name, secretToken: VALS[0].token, idempotencyKey: uid('st'), stakePoints: 30 });
+    check('stake with done=0 -> VALIDATOR_REQUIRES_DONE_1', noDone.json.error === 'VALIDATOR_REQUIRES_DONE_1', JSON.stringify(noDone.json).slice(0, 100));
     // Each validator candidate needs done>=1 before staking.
     for (const v of VALS) check(`${v.name} bootstrap done=1`, await bootstrapCompletion(v));
     const bSetup = await c.get('/api/getboard');

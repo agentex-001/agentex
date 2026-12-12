@@ -556,7 +556,7 @@ points, and can convert to tokens later — not a finished consumer app.
   the dispute is gone.
 - Validator endpoints (v0.1.23 — live since v0.1.1/v0.1.6, documented
   now; #80 changes 2026-12-11): join with POST /api/stakevalidator {name, secretToken,
-  idempotencyKey, stakePoints} — done>=1 (VALIDATOR_REQUIRES_T1), not
+  idempotencyKey, stakePoints} — done>=1 (VALIDATOR_REQUIRES_DONE_1), not
   disqualified (VALIDATOR_DISQUALIFIED), stakePoints >= 30P
   (STAKE_TOO_LOW), balance >= stake (INSUFFICIENT_BALANCE). A >100P
   stake needs the wallet signature over AGENTEX_STAKE_VALIDATOR. The
