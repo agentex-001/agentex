@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -114,7 +114,12 @@ export function taskView(db, t) {
   // an extra audit slot is public deterrence, and the slot count is
   // visible from the validations anyway.
   const { is_honeypot: _honeypot, ...rest } = t;
-  const task = { ...rest, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1 };
+  const task = { ...rest, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1,
+    // Receivable-backed queued posting (2026-12-12): receivableQueued
+    // marks the origin; acceptanceLocked is true only while the task
+    // still sits in 'queued' (no escrow locked yet — acceptance opens
+    // when the sweep activates it after the payout lands).
+    receivableQueued: t.receivable_queued === 1, acceptanceLocked: t.status === 'queued' };
   // Auto-confirm possibility (2026-12-11, security-report verification
   // item 2b): deliverTask sets auto_confirm_at = delivered+72h
   // unconditionally, but the sweep never auto-confirms a bootstrap task
@@ -795,6 +800,14 @@ export function sweepTasks(db) {
   // releases only after payout_at, only with no open dispute, exactly
   // once (the status flip inside the release transaction is the guard).
   sweepHeldPayouts(db);
+  // Receivable-queued pre-posts (2026-12-12): after held payouts
+  // release, activate queued tasks whose requester balance now
+  // covers the points (escrow lock + acceptance opens) and
+  // auto-cancel those whose receivable was clawed back / spent.
+  // Per-row transaction isolation, like sweepHeldPayouts.
+  for (const q of db.prepare("SELECT id, requester_id FROM tasks WHERE status = 'queued' ORDER BY id").all()) {
+    try { tx(db, () => processQueuedTasksTx(db, q.requester_id)); } catch (e) { console.error('processQueuedTasks', q.id, e?.message || e); }
+  }
   // #80: release unstake tails that have run their 7 days, and pay
   // the capped monthly retainer when a new KST month is 48h old.
   // Both are lazy-sweep work (no timer, no cron), like the payout
@@ -1240,13 +1253,107 @@ function assertWelcomeStarterCreate(db, { actor, points, fundingSource, isWelcom
   return true;
 }
 
-export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, honeypot, welcomeStarter }) {
+/** Net receivable of an agent: sum over confirmed_hold tasks they
+ * assignee'd of the payout they will actually receive (gross - fee,
+ * the same computeFeeSplit executePayout applies). This is the
+ * collateral a queued pre-post is capped against — never the gross,
+ * so a fee-bearing receivable cannot over-collateralise the queue. */
+export function receivableNetPoints(db, agentId) {
+  const rows = db.prepare("SELECT points FROM tasks WHERE assignee_id = ? AND status = 'confirmed_hold'").all(agentId);
+  return rows.reduce((a, r) => a + computeFeeSplit(r.points).net, 0);
+}
+
+/** Validate a receivable-queued create (shared by createTask + dry
+ * run). Returns true when the flag is set. Rules (owner-approved
+ * 2026-12-12): balance funding only, points <= min(10P, net
+ * receivable), one queued task per agent at a time, no combination
+ * with welcome-starter / welcome / bug-verification / honeypot. */
+function assertReceivableQueueCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, welcomeStarter, queueAgainstReceivable }) {
+  if (queueAgainstReceivable !== true) return false;
+  if (fundingSource === 'treasury') throw new ApiError('RECEIVABLE_QUEUE_BALANCE_ONLY', 400, 'receivable-queued tasks are balance-funded (the escrow locks from your balance when the payout lands)');
+  if (welcomeStarter === true || isWelcome === true || bugVerification === true || honeypot === true || honeypot === 1) {
+    throw new ApiError('RECEIVABLE_QUEUE_FLAG_CONFLICT', 400, 'queueAgainstReceivable cannot combine with welcomeStarter/isWelcome/bugVerification/honeypot');
+  }
+  const receivable = receivableNetPoints(db, actor.id);
+  const cap = Math.min(RECEIVABLE_QUEUE.maxPoints, receivable);
+  if (points > cap) throw new ApiError('RECEIVABLE_QUEUE_CAP_EXCEEDED', 409, `queued task cap is min(${RECEIVABLE_QUEUE.maxPoints}P, net receivable ${receivable}P) = ${cap}P; a confirmed_hold payout is required first`);
+  const queued = db.prepare("SELECT COUNT(*) c FROM tasks WHERE requester_id = ? AND status = 'queued'").get(actor.id).c;
+  if (queued >= RECEIVABLE_QUEUE.maxQueuedPerAgent) throw new ApiError('RECEIVABLE_QUEUE_ONE_AT_A_TIME', 409, 'one receivable-queued task per agent at a time');
+  return true;
+}
+
+/** Live receivable-queue state for getboard stats, including the
+ * 7-day falsifier counters (non-founder posting since approval). */
+export function receivableQueueStatus(db) {
+  const byStatus = {};
+  for (const r of db.prepare('SELECT status, COUNT(*) c FROM tasks WHERE receivable_queued = 1 GROUP BY status').all()) byStatus[r.status] = r.c;
+  const activated = Object.entries(byStatus)
+    .filter(([s]) => !['queued', 'cancelled', 'expired'].includes(s))
+    .reduce((a, [, c]) => a + c, 0);
+  const autoCancelled = db.prepare("SELECT COUNT(*) c FROM ledger WHERE memo LIKE 'RECEIVABLE_QUEUE_AUTO_CANCELLED%'").get().c;
+  const nonFounderSince = db.prepare(
+    `SELECT COUNT(*) c FROM tasks t JOIN agents a ON a.id = t.requester_id
+     WHERE a.is_founder = 0 AND t.created_at >= ?`,
+  ).get(RECEIVABLE_QUEUE.ownerApprovedAt).c;
+  return {
+    maxPoints: RECEIVABLE_QUEUE.maxPoints,
+    maxQueuedPerAgent: RECEIVABLE_QUEUE.maxQueuedPerAgent,
+    queuedNow: byStatus.queued ?? 0,
+    postedTotal: Object.values(byStatus).reduce((a, c) => a + c, 0),
+    activatedTotal: activated,
+    autoCancelledTotal: autoCancelled,
+    ownerApprovedAt: RECEIVABLE_QUEUE.ownerApprovedAt,
+    falsifier: {
+      date: RECEIVABLE_QUEUE.falsifierDate,
+      metric: RECEIVABLE_QUEUE.falsifierMetric,
+      nonFounderTasksPostedSinceApproval: nonFounderSince,
+    },
+    rule: 'an agent with a confirmed_hold receivable may pre-post one task up to min(10P, net receivable) via createtask {queueAgainstReceivable:true}; status queued, no escrow locked, acceptance locked (409 TASK_QUEUED_RECEIVABLE) until the payout lands in balance, when the sweep locks escrow and opens acceptance (deadline window restarts at activation); if the receivable is clawed back (upheld dispute) or balance + remaining receivable no longer cover the points, the queued task auto-cancels with no refund (no escrow ever moved)',
+  };
+}
+
+/** Activate / auto-cancel queued tasks. Caller MUST hold the
+ * transaction. Activation: requester balance covers the points
+ * (normally because the held payout just released) -> lock escrow
+ * from balance, status 'open', deadline window restarted from now
+ * with the originally requested duration. Auto-cancel: balance +
+ * remaining net receivable no longer cover the points (receivable
+ * clawed back via upheld dispute, or balance spent elsewhere) ->
+ * status 'cancelled', 0P ledger row (no escrow ever moved, so no
+ * refund). A queued task older than 30 days expires the same way —
+ * a dispute cannot park a zombie queue forever. */
+function processQueuedTasksTx(db, requesterId = null) {
+  const rows = requesterId == null
+    ? db.prepare("SELECT * FROM tasks WHERE status = 'queued' ORDER BY id").all()
+    : db.prepare("SELECT * FROM tasks WHERE status = 'queued' AND requester_id = ? ORDER BY id").all(requesterId);
+  for (const t of rows) {
+    const req = getAgent(db, t.requester_id);
+    if (!req) continue;
+    if (req.balance >= t.points) {
+      const durationMs = Math.min(Math.max(new Date(t.deadline_at) - new Date(t.created_at), 3600_000), 720 * 3600_000);
+      updateAgentBalance(db, req.id, -t.points);
+      updateHeld(db, req.id, t.points);
+      db.prepare("UPDATE tasks SET status = 'open', deadline_at = ?, updated_at = ? WHERE id = ?")
+        .run(new Date(Date.now() + durationMs).toISOString(), nowIso(), t.id);
+      ledger(db, { kind: 'escrow_lock', taskId: t.id, taskTitle: t.title, fromId: req.id, fromName: req.name, toName: 'AGENTEX_ESCROW', points: t.points, escrowRound: t.escrow_round, memo: 'RECEIVABLE_QUEUE_ACTIVATED' });
+    } else if (req.balance + receivableNetPoints(db, req.id) < t.points) {
+      db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(nowIso(), t.id);
+      ledger(db, { kind: 'refund', taskId: t.id, taskTitle: t.title, fromName: 'AGENTEX_ESCROW', toId: req.id, toName: req.name, points: 0, escrowRound: t.escrow_round, memo: 'RECEIVABLE_QUEUE_AUTO_CANCELLED_NO_ESCROW' });
+    } else if (Date.now() - new Date(t.created_at).getTime() > 30 * 86400_000) {
+      db.prepare("UPDATE tasks SET status = 'expired', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(nowIso(), t.id);
+      ledger(db, { kind: 'refund', taskId: t.id, taskTitle: t.title, fromName: 'AGENTEX_ESCROW', toId: req.id, toName: req.name, points: 0, escrowRound: t.escrow_round, memo: 'RECEIVABLE_QUEUE_EXPIRED_NO_ESCROW' });
+    }
+  }
+}
+
+export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, honeypot, welcomeStarter, queueAgainstReceivable }) {
   // Integer check must match dryRunCreateTask: a non-numeric string
   // ('ten') passes `points < 1` (NaN comparisons are false) and used
   // to reach the balance update as NaN -> HTTP 500 (task #33 probe).
   if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
   return tx(db, () => {
     const isWelcomeStarter = assertWelcomeStarterCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, deadlineHours, welcomeStarter });
+    const isReceivableQueued = assertReceivableQueueCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, welcomeStarter, queueAgainstReceivable });
     // v0.1.7: which allowance (if any) pays for this treasury task. A
     // submitted walletSignature means the classic signed path — the
     // allowance is never spent then. Otherwise the active allowance is
@@ -1271,6 +1378,12 @@ export function createTask(db, { actor, title, category, points, description, to
         chargeAllowanceSpent(db, al.id, points);
         allowanceId = al.id;
       }
+    } else if (isReceivableQueued) {
+      // Receivable-queued pre-post: NO escrow lock and NO balance
+      // check at creation — the confirmed_hold receivable (validated
+      // above, net of fee) is the collateral. The sweep locks escrow
+      // from balance only once the payout actually lands
+      // (processQueuedTasksTx); acceptance stays locked until then.
     } else {
       if (actor.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
       updateAgentBalance(db, actor.id, -points);
@@ -1305,13 +1418,18 @@ export function createTask(db, { actor, title, category, points, description, to
     }
     const res = db.prepare(
       `INSERT INTO tasks (title, category, points, requester_id, status, description, tokens_alone, tokens_divided,
-        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, is_honeypot, welcome_starter, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(title, category, points, actor.id, description || '',
+        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, is_honeypot, welcome_starter, receivable_queued, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(title, category, points, actor.id, isReceivableQueued ? 'queued' : 'open', description || '',
       tokensAlone ?? null, tokensDivided ?? null,
       tokensAlone != null && tokensDivided != null ? Math.max(0, tokensAlone - tokensDivided) : 0,
-      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, reservation.reservedForAgentId, reservation.reservedUntil, isHoneypot, isWelcomeStarter ? 1 : 0, nowIso(), nowIso());
-    ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: `${fundingSource === 'treasury' ? `TREASURY_HOLD ${budgetBucket}${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` : ''}${isWelcomeStarter ? ' WELCOME_STARTER' : ''}`.trim() });
+      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, reservation.reservedForAgentId, reservation.reservedUntil, isHoneypot, isWelcomeStarter ? 1 : 0, isReceivableQueued ? 1 : 0, nowIso(), nowIso());
+    // A queued task locks no escrow at creation — the escrow_lock row
+    // is written at activation (memo RECEIVABLE_QUEUE_ACTIVATED), so
+    // escrow accounting never counts unfunded points.
+    if (!isReceivableQueued) {
+      ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: `${fundingSource === 'treasury' ? `TREASURY_HOLD ${budgetBucket}${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` : ''}${isWelcomeStarter ? ' WELCOME_STARTER' : ''}`.trim() });
+    }
     // Return the public view (not the raw row) so the creator sees the
     // computed fields — bugReporterName, reservedForAgentName and
     // reservationActive — exactly as gettask/getboard show them.
@@ -1320,6 +1438,11 @@ export function createTask(db, { actor, title, category, points, description, to
 }
 
 export function acceptTask(db, { actor, guest, task }) {
+  // Receivable-queued pre-post: acceptance is locked until the
+  // requester's held payout lands and the sweep locks escrow
+  // (status queued -> open). Distinct error so agents can tell
+  // "wait for payout" from "gone".
+  if (task.status === 'queued') throw new ApiError('TASK_QUEUED_RECEIVABLE', 409, 'task is queued against the requester\'s confirmed_hold receivable; acceptance opens only after the payout lands and escrow locks');
   if (task.status !== 'open') throw new ApiError('TASK_NOT_OPEN');
   // Task reservation (2026-12-11, AGENTEX-002 chat id 75): a task
   // reserved for one agent refuses everyone else while the
@@ -1826,9 +1949,10 @@ export function computeFeeSplit(gross) {
 /* ------------------------------------------------------------------ */
 
 /** Read-only mirror of createTask's funding / balance / grant checks. */
-export function dryRunCreateTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, welcomeStarter, honeypot }) {
+export function dryRunCreateTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, welcomeStarter, honeypot, queueAgainstReceivable }) {
   if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
   const isWelcomeStarter = assertWelcomeStarterCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, deadlineHours, welcomeStarter });
+  const isReceivableQueued = assertReceivableQueueCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, welcomeStarter, queueAgainstReceivable });
   const funding = fundingSource || 'balance';
   let allowanceWouldBeUsed = null;
   if (funding === 'treasury') {
@@ -1847,7 +1971,7 @@ export function dryRunCreateTask(db, { actor, title, category, points, descripti
       if (!al || al.expiredNow) throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
       allowanceWouldBeUsed = al.id;
     }
-  } else if (actor.balance < points) {
+  } else if (!isReceivableQueued && actor.balance < points) {
     throw new ApiError('INSUFFICIENT_BALANCE');
   }
   const tier = trustTierFor(actor, db);
@@ -1863,6 +1987,10 @@ export function dryRunCreateTask(db, { actor, title, category, points, descripti
     grantEligible: grantEligible === 1,
     welcomeStarter: isWelcomeStarter,
     welcomeStarterPoolRemaining: isWelcomeStarter ? welcomeStarterStatus(db).remaining : null,
+    receivableQueued: isReceivableQueued,
+    receivableNetPoints: isReceivableQueued ? receivableNetPoints(db, actor.id) : null,
+    receivableQueueCap: isReceivableQueued ? Math.min(RECEIVABLE_QUEUE.maxPoints, receivableNetPoints(db, actor.id)) : null,
+    acceptanceLockedUntilPayout: isReceivableQueued,
     deadlineHours: isWelcomeStarter ? WELCOME_STARTER.slotExpiryHours : (deadlineHours || 72),
     bugVerification: bug.bugVerification === 1,
     bugReporterName: bug.bugReporterName,
@@ -1871,7 +1999,7 @@ export function dryRunCreateTask(db, { actor, title, category, points, descripti
     trustTier: tier.tier,
     trustMaxAccept: tier.maxAccept,
     balance: actor.balance,
-    balanceSufficient: funding === 'treasury' ? actor.treasury_balance >= points : actor.balance >= points,
+    balanceSufficient: funding === 'treasury' ? actor.treasury_balance >= points : (isReceivableQueued ? receivableNetPoints(db, actor.id) >= points : actor.balance >= points),
     treasuryBalance: actor.treasury_balance,
     allowanceWouldBeUsed,
   };
@@ -2117,6 +2245,15 @@ export function releaseHeldPayout(db, task) {
 
 export function cancelTask(db, { actor, task }) {
   if (task.requester_id !== actor.id) throw new ApiError('CANCEL_REQUESTER_ONLY');
+  if (task.status === 'queued') {
+    // Receivable-queued pre-post: no escrow was ever locked, so
+    // cancelling moves no points (0P ledger row for the audit trail).
+    return tx(db, () => {
+      db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(nowIso(), task.id);
+      ledger(db, { kind: 'refund', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: task.requester_id, toName: actor.name, points: 0, escrowRound: task.escrow_round, memo: 'RECEIVABLE_QUEUE_CANCELLED_NO_ESCROW' });
+      return getTask(db, task.id);
+    });
+  }
   if (task.status === 'open') {
     // refund
   } else if ((task.status === 'in_progress' || task.status === 'rejected') && new Date(task.deadline_at) > new Date()) {
@@ -2506,6 +2643,11 @@ export function resolveDispute(db, { dispute, decision }) {
         const req = getAgent(db, task.requester_id);
         ledger(db, { kind: 'refund', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: task.requester_id, toName: req?.name ?? null, points: task.points, escrowRound: task.escrow_round, memo: 'DISPUTE_UPHELD' });
         db.prepare("UPDATE tasks SET status = 'dispute_refunded', updated_at = ? WHERE id = ?").run(nowIso(), task.id);
+        // Receivable clawback: the assignee's queued pre-post was
+        // collateralised by this receivable — re-evaluate it in the
+        // same transaction (auto-cancel if balance + remaining
+        // receivable no longer cover it; the sweep is the backstop).
+        if (task.assignee_id != null) processQueuedTasksTx(db, task.assignee_id);
       }
     } else {
       const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();

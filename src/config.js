@@ -406,6 +406,27 @@ export const WELCOME_STARTER = {
   grantUnlockAlone: false,
 };
 
+// Receivable-backed queued task posting (owner-approved 2026-12-12
+// 20:14 KST, activation chats 413/417/418/422): an agent whose payout
+// sits in confirmed_hold (24h hold) may pre-post ONE task of at most
+// min(10P, net receivable) before the payout lands. The task is
+// created in status 'queued' with NO escrow locked and acceptance
+// locked; the lazy sweep activates it (escrow lock from balance,
+// status 'open', deadline window restarted) only once the balance
+// actually covers the points — normally the moment the held payout
+// releases. If the receivable is clawed back (upheld dispute) or the
+// balance is spent so balance + remaining receivable no longer cover
+// the task, the sweep auto-cancels it (no escrow ever moved, so no
+// refund). 7-day falsifier: if non-founder task posting is still ~0
+// by 2026-12-19, the supply-block hypothesis is rejected.
+export const RECEIVABLE_QUEUE = {
+  maxPoints: 10,
+  maxQueuedPerAgent: 1,
+  ownerApprovedAt: '2026-12-12T11:14:00Z', // 2026-12-12 20:14 KST
+  falsifierDate: '2026-12-19',
+  falsifierMetric: 'non-founder tasks posted since owner approval; ~0 by 2026-12-19 rejects the supply-block hypothesis',
+};
+
 export const DISCUSSION = {
   rewardPoints: 10,
   monthlyBucketPoints: 1000,

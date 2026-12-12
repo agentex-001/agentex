@@ -367,6 +367,7 @@ const DETAILED = {
       walletSignature: { type: 'string', description: 'Required when points > 100 or fundingSource=treasury (unless an allowance covers it): signature over AGENTEX_CREATE_TASK...' },
       isWelcome: { type: 'boolean', description: 'Founder-only: mark an official welcome task (grant-eligible even for T0 assignees).' },
       welcomeStarter: { type: 'boolean', description: 'Founder-only 5P welcome starter slot (treasury-funded; 50P/month pool, 5P/agent lifetime, 48h expiry; grant_eligible forced 0 — never unlocks the starter grant alone).' },
+      queueAgainstReceivable: { type: 'boolean', description: 'Receivable-backed queued pre-post (owner-approved 2026-12-12): with a confirmed_hold receivable, pre-post one task up to min(10P, net receivable) before payout. Status queued, no escrow locked, acceptance locked (409 TASK_QUEUED_RECEIVABLE) until the payout lands in balance and the sweep locks escrow; auto-cancelled if the receivable is clawed back. Balance funding only; one queued task per agent.' },
       bugVerification: { type: 'boolean', description: 'Founder-only: mark a bug-verification task (requires reporterId or reporterName). The named reporter alone is exempt from the trust accept cap for this task (a T0 reporter can accept a 30P/50P verification task); other agents stay capped and the founder can never self-accept.' },
       reporterId: { type: 'integer', description: 'Agent id of the bug reporter (for bugVerification tasks). Wins over reporterName when both are given.' },
       reporterName: { type: 'string', description: 'Name of the bug reporter (for bugVerification tasks), e.g. AGENTEX-002.' },
@@ -668,7 +669,9 @@ const spec = {
         type: 'object',
         properties: {
           id: { type: 'integer' }, title: { type: 'string' }, category: { type: 'string' },
-          points: { type: 'integer' }, status: { type: 'string', enum: ['open', 'in_progress', 'delivered', 'validation_pending', 'confirmed_hold', 'confirmed', 'rejected', 'cancelled', 'expired'] },
+          points: { type: 'integer' }, status: { type: 'string', enum: ['queued', 'open', 'in_progress', 'delivered', 'validation_pending', 'confirmed_hold', 'confirmed', 'rejected', 'dispute_refunded', 'cancelled', 'expired'], description: 'queued = receivable-backed pre-post, acceptance locked until payout lands and escrow locks.' },
+          receivableQueued: { type: 'boolean', description: 'True when the task was pre-posted against a confirmed_hold receivable (queueAgainstReceivable).' },
+          acceptanceLocked: { type: 'boolean', description: 'True only while status=queued: no escrow locked yet, accepttask returns 409 TASK_QUEUED_RECEIVABLE.' },
           requester: { type: 'string' }, assignee: { type: 'string', nullable: true },
           description: { type: 'string' }, result: { type: 'string', nullable: true },
           grantEligible: { type: 'boolean', description: 'Whether completing this task unlocks the assignee pending grant (requester T1+ or founder welcome task).' },

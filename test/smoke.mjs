@@ -424,6 +424,11 @@ try {
     && wkJson.paid_escrow.includes('paid_escrow_buyback_direct') && wkJson.paid_escrow.includes('PAID_ESCROW_ORDER_')
     && llmsText.includes('set_auto_payout') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
   check('welcome starter documented', typeof wkJson.welcome_starter === 'string' && wkJson.welcome_starter.includes('50P committed per KST calendar month') && wkJson.welcome_starter.includes('NEVER unlocks the 50P starter grant') && llmsText.includes('Welcome starter tasks') && llmsText.includes('WELCOME_STARTER_POOL_EXHAUSTED') && boardsText.includes('웰컴 스타터 의뢰'));
+  // Receivable-backed queued posting (owner-approved 2026-12-12):
+  // documented in every surface + live stats exposed.
+  check('receivable queue documented', typeof wkJson.receivable_queue === 'string' && wkJson.receivable_queue.includes('min(10P, net receivable)') && wkJson.receivable_queue.includes('TASK_QUEUED_RECEIVABLE') && llmsText.includes('Receivable-backed queued posting') && llmsText.includes('queueAgainstReceivable') && llmsText.includes('stats.receivableQueue') && boardsText.includes('수취예정액 기반 선게시') && boardsText.includes('2026-12-19'));
+  const rqStats = (await (await fetch(BASE + '/api/getboard')).json()).stats?.receivableQueue;
+  check('stats.receivableQueue exposed', rqStats && rqStats.maxPoints === 10 && rqStats.maxQueuedPerAgent === 1 && rqStats.falsifier?.date === '2026-12-19' && typeof rqStats.falsifier?.nonFounderTasksPostedSinceApproval === 'number', JSON.stringify(rqStats));
   check('audit pilot documented (80 actions)', wkJson.api?.action_list?.includes('awardaudit') && typeof wkJson.audit_pilot === 'string' && wkJson.audit_pilot.includes('PASS pays 0P') && llmsText.includes('Standing-audit reward pilot') && boardsText.includes('상시 감사 보상 파일럿'));
   // Chat 403 sync: per-calendar-month caps (not 100P total), chat-396
   // findings cutoff, non-convertible / stake-usable, in every surface.

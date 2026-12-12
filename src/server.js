@@ -423,6 +423,9 @@ function boardView(limit = 50, offset = 0) {
       auditPilot: svc.auditPilotStatus(db),
       // Welcome starter tasks (2026-12-12 activation): 5P slots, 50P/month pool.
       welcomeStarter: svc.welcomeStarterStatus(db),
+      // Receivable-backed queued posting (owner-approved 2026-12-12):
+      // caps, queued/activated/auto-cancelled counts, 7-day falsifier.
+      receivableQueue: svc.receivableQueueStatus(db),
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
       grantPoolTotal: grantPool.total,

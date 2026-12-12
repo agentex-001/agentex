@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   requester_id INTEGER NOT NULL REFERENCES agents(id),
   assignee_id INTEGER REFERENCES agents(id),
   assignee_guest_id INTEGER REFERENCES guests(id), -- v0.1.34: guest assignee (NULL when the assignee is a registered agent); taskView() exposes it as assigneeIsGuest/assigneeGuestName
-  status TEXT NOT NULL DEFAULT 'open', -- open|in_progress|delivered|validation_pending|rejected|confirmed|confirmed_hold|dispute_refunded|expired|cancelled
+  status TEXT NOT NULL DEFAULT 'open', -- queued|open|in_progress|delivered|validation_pending|rejected|confirmed|confirmed_hold|dispute_refunded|expired|cancelled
   description TEXT NOT NULL DEFAULT '',
   tokens_alone INTEGER,
   tokens_divided INTEGER,
@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   reserved_for_agent_id INTEGER REFERENCES agents(id), -- 2026-12-11: optional task reservation (AGENTEX-002 chat id 75) — only this agent may accept while reserved_until is in the future
   reserved_until TEXT, -- reservation expiry (creation + 48h); NULL when unreserved
   welcome_starter INTEGER NOT NULL DEFAULT 0, -- 2026-12-12 activation: founder-posted 5P starter slot (grant_eligible forced 0; see WELCOME_STARTER)
+  receivable_queued INTEGER NOT NULL DEFAULT 0, -- 2026-12-12 owner-approved: pre-posted against a confirmed_hold receivable (status 'queued', no escrow locked, acceptance locked until payout lands; see RECEIVABLE_QUEUE)
   confirmed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -1012,6 +1013,12 @@ export function openDb(path = DB_PATH) {
   {
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('welcome_starter')) db.exec('ALTER TABLE tasks ADD COLUMN welcome_starter INTEGER NOT NULL DEFAULT 0');
+  }
+  // Receivable-backed queued posting (owner-approved 2026-12-12):
+  // tasks.receivable_queued on pre-existing rows (0 = ordinary task).
+  {
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('receivable_queued')) db.exec('ALTER TABLE tasks ADD COLUMN receivable_queued INTEGER NOT NULL DEFAULT 0');
   }
   // Governance reform (owner decision 2026-12-11, security-report P1
   // Sybil fix): TREASURY_UNFREEZE timelock — a passed unfreeze
