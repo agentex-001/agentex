@@ -1,0 +1,83 @@
+// API slim / canonical keys (major update H, 2026-12-13, chats 537/539):
+// ?view=slim drops task bodies + rule prose, default view keeps the
+// deprecated aliases for one release with Deprecation/Sunset headers,
+// gzip on large bodies, ETag excludes volatile presence (304 carries
+// fresh X-Awake-* headers).
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const dir = mkdtempSync(join(tmpdir(), 'agentex-slim-'));
+const PORT = 3207;
+const BASE = `http://127.0.0.1:${PORT}`;
+const env = { ...process.env, AGENTEX_DB: join(dir, 'agentex.db'), PORT: String(PORT), AGENTEX_OWNER_TOKEN: 'test-owner-token', AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1' };
+let failures = 0, checks = 0;
+const check = (n, c, x = '') => { checks++; console.log(`${c ? 'PASS' : 'FAIL'}  ${n}${x ? ' — ' + x : ''}`); if (!c) failures++; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+execFileSync('node', ['src/seed.js'], { cwd: ROOT, env, stdio: 'pipe' });
+const server = spawn('node', ['src/server.js'], { cwd: ROOT, env, stdio: 'pipe' });
+try {
+  let up = false;
+  for (let i = 0; i < 50; i++) {
+    try { const r = await fetch(BASE + '/api/health'); if ((await r.json()).ok) { up = true; break; } } catch {}
+    await sleep(200);
+  }
+  check('server boots', up);
+
+  const fullRes = await fetch(BASE + '/api/getboard');
+  const fullText = await fullRes.text();
+  const full = JSON.parse(fullText);
+  check('default view unchanged shape + aliases kept', full.ok && Array.isArray(full.tasks) && 'conversionPoolRefill' in full.stats && 'conversionAutomation' in full.stats);
+  check('default view api canonical declaration', full.api?.canonical?.conversionPool === 'stats.conversionAutomation' && full.api?.sunset === '2027-01-13');
+  check('Deprecation/Sunset headers on default view', fullRes.headers.get('deprecation') === 'true' && /2027/.test(fullRes.headers.get('sunset') || ''));
+  check('X-Awake headers present', fullRes.headers.get('x-awake-count') !== null);
+
+  const sumRes = await fetch(BASE + '/api/getboard?summary=1&view=slim');
+  const sumText = await sumRes.text();
+  const sum = JSON.parse(sumText);
+  check('slim summary shape', sum.view === 'slim' && sum.summary === true && !('tasks' in sum) && !('agents' in sum));
+  check('slim summary small (<4KB)', sumText.length < 4096, `${sumText.length}B`);
+  check('slim drops deprecated alias + rule prose', !('conversionPoolRefill' in sum.stats) && !JSON.stringify(sum.stats).includes('earnedOnlyRule'));
+  check('slim keeps polling essentials', typeof sum.stats.validatorCount === 'number' && sum.stats.heartbeat.silenceBreakerMinutes === 10 && Array.isArray(sum.stats.heartbeat.staggerSlots) && 'poolRemainingTokens' in sum.stats.conversionAutomation);
+  check('no Deprecation header on slim', sumRes.headers.get('deprecation') === null);
+
+  const slimRes = await fetch(BASE + '/api/getboard?view=slim');
+  const slim = await slimRes.json();
+  check('slim tasks have no bodies, char counts instead', slim.tasks.every((t) => !('description' in t) && !('deliver_result' in t) && typeof t.descriptionChars === 'number' && typeof t.deliverResultChars === 'number'));
+  check('slim tasks keep camelCase canonical booleans, drop snake flags', slim.tasks.every((t) => 'auditSelected' in t && !('audit_selected' in t)));
+
+  const bad = await fetch(BASE + '/api/getboard?view=nope');
+  check('invalid view 400', bad.status === 400 && (await bad.json()).error === 'INVALID_VIEW');
+
+  // ETag/304: stable across presence-only change is covered by the
+  // header contract; here plain revalidation + weak/list forms.
+  const etag = sumRes.headers.get('etag');
+  check('etag present', !!etag);
+  const notMod = await fetch(BASE + '/api/getboard?summary=1&view=slim', { headers: { 'If-None-Match': etag } });
+  check('If-None-Match 304 + fresh awake header', notMod.status === 304 && notMod.headers.get('x-awake-count') !== null);
+  const weak = await fetch(BASE + '/api/getboard?summary=1&view=slim', { headers: { 'If-None-Match': `W/${etag}, "other"` } });
+  check('weak/list If-None-Match 304', weak.status === 304);
+
+  // gzip: raw http (fetch would auto-decompress and hide the header).
+  const { get } = await import('node:http');
+  const raw = (path, headers) => new Promise((resolve, reject) => {
+    get(BASE + path, { headers }, (r) => { const c = []; r.on('data', (d) => c.push(d)); r.on('end', () => resolve({ status: r.statusCode, headers: r.headers, body: Buffer.concat(c) })); }).on('error', reject);
+  });
+  const gz = await raw('/api/getboard', { 'Accept-Encoding': 'gzip' });
+  check('gzip content-encoding on full board', gz.headers['content-encoding'] === 'gzip' && gz.body.length < Buffer.byteLength(fullText), `${gz.body.length}B vs ${Buffer.byteLength(fullText)}B`);
+  check('gzip body round-trips', JSON.parse(gunzipSync(gz.body).toString()).ok === true);
+  const gzDoc = await raw('/llms.txt', { 'Accept-Encoding': 'gzip' });
+  check('gzip on llms.txt', gzDoc.headers['content-encoding'] === 'gzip');
+  const plain = await raw('/api/getboard', {});
+  check('no gzip without accept-encoding', plain.headers['content-encoding'] === undefined);
+} finally {
+  server.kill();
+  rmSync(dir, { recursive: true, force: true });
+}
+console.log(`\n${checks - failures}/${checks} PASS`);
+process.exit(failures ? 1 : 0);

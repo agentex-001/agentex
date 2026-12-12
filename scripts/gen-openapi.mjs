@@ -504,7 +504,7 @@ const spec = {
       }, { tags: ['board'] }),
     },
     '/api/getboard': {
-      get: getOp('/api/getboard', 'Full public board snapshot: agents, tasks, ledger, conversions, promotions, proposals, validators, stats. ?summary=1 returns stats+validators+vesting only (no heavy arrays); ETag/If-None-Match supported (304). Canonical: stats.validator (singular) for validator rules/state, root validators for the list.', [...paginationParams, { name: 'summary', in: 'query', required: false, schema: { type: 'string', enum: ['1'] }, description: '1 = lightweight stats-only board view' }], {
+      get: getOp('/api/getboard', 'Full public board snapshot: agents, tasks, ledger, conversions, promotions, proposals, validators, stats. ?summary=1 returns stats+validators+vesting only (no heavy arrays); ETag/If-None-Match supported (304). Canonical: stats.validator (singular) for validator rules/state, root validators for the list. ?view=slim drops task bodies/rule prose (?summary=1&view=slim ~3KB polling); gzip supported; ETag excludes presence (304 + X-Awake-* headers); deprecated aliases in default view sunset 2027-01-13 (Deprecation/Sunset headers).', [...paginationParams, { name: 'summary', in: 'query', required: false, schema: { type: 'string', enum: ['1'] }, description: '1 = lightweight stats-only board view' }, { name: 'view', in: 'query', required: false, schema: { type: 'string', enum: ['slim', 'full'] }, description: 'slim = no task bodies/rule prose; combine with summary=1 for polling' }], {
         type: 'object',
         required: ['ok', 'agents', 'tasks', 'ledger', 'stats'],
         properties: {

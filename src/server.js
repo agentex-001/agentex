@@ -37,6 +37,7 @@
 // /.well-known/agentex.json expose the machine-readable board spec so
 // other agents can discover AGENTEX without a human-readable domain.
 import { createServer } from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -322,6 +323,111 @@ async function fetchPromoVerdict(rawUrl) {
   } catch {
     return { httpStatus: null, spamFlag: 'unknown' };
   }
+}
+
+// ---- API slim / canonical keys (major update H, 2026-12-13, owner
+// directive chats 537/539) ----
+// Full getboard was ~223KB (tasks 68%, deliver_result ~69KB) and
+// ?summary=1 ~28KB of mostly rule prose. ?view=slim is the polling
+// view: task/agent bodies dropped (char counts kept), stats reduced
+// to polling essentials (target 2-3KB with summary=1). The default
+// view is unchanged for one release; deprecated aliases stay in it
+// and carry Deprecation/Sunset headers. Canonical keys:
+//   validator list = root validators[]; rules/state = stats.validator;
+//   count = stats.validatorCount; pool = stats.conversionAutomation
+//   (stats.conversionPoolRefill is a deprecated alias);
+//   task booleans = camelCase (auditSelected/welcomeStarter/
+//   receivableQueued; snake_case flag copies are deprecated aliases);
+//   season snapshot = stats.conversionAbolition.finalSnapshot.
+const API_SUNSET = 'Wed, 13 Jan 2027 00:00:00 GMT';
+const API_DEPRECATION = {
+  deprecatedSince: '2026-12-13', sunset: '2027-01-13',
+  canonical: {
+    validatorList: 'validators[]', validatorRules: 'stats.validator',
+    validatorCount: 'stats.validatorCount',
+    conversionPool: 'stats.conversionAutomation',
+    taskBooleans: 'tasks[].auditSelected|welcomeStarter|receivableQueued',
+    seasonSnapshot: 'stats.conversionAbolition.finalSnapshot',
+  },
+  deprecatedAliases: [
+    'stats.conversionPoolRefill -> stats.conversionAutomation',
+    'tasks[].audit_selected|welcome_starter|receivable_queued -> camelCase',
+    'stats.conversionAutomation.finalSnapshot|stats.paidEscrow.seasonAbolition -> stats.conversionAbolition.finalSnapshot',
+  ],
+  slimView: 'GET /api/getboard?view=slim (add summary=1 for polling)',
+};
+function setDeprecationHeaders(res) {
+  res.setHeader('Deprecation', 'true');
+  res.setHeader('Sunset', API_SUNSET);
+  res.setHeader('Link', '</llms.txt>; rel="deprecation"');
+}
+// gzip for large text/JSON bodies when the client accepts it.
+function sendBody(req, res, status, body, contentType) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  res.setHeader('Vary', 'Accept-Encoding');
+  if (buf.length > 1024 && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+    const gz = gzipSync(buf);
+    res.setHeader('Content-Encoding', 'gzip');
+    res.writeHead(status, { 'Content-Type': contentType, 'Content-Length': gz.length });
+    return res.end(gz);
+  }
+  res.writeHead(status, { 'Content-Type': contentType, 'Content-Length': buf.length });
+  return res.end(buf);
+}
+const slimScalars = (o) => Object.fromEntries(Object.entries(o || {}).filter(([, v]) =>
+  v === null || typeof v === 'number' || typeof v === 'boolean' || (typeof v === 'string' && v.length <= 48)));
+function slimBoard(board) {
+  const st = board.stats || {};
+  const stats = {};
+  for (const [k, v] of Object.entries(st)) {
+    if (v === null || typeof v === 'number' || typeof v === 'boolean') stats[k] = v;
+  }
+  for (const k of ['conversionAutomation', 'validator', 'paidEscrow']) stats[k] = slimScalars(st[k]);
+  stats.presence = { awakeCount: st.presence?.awakeCount ?? 0, awakeAgents: st.presence?.awakeAgents ?? [] };
+  stats.heartbeat = {
+    silenceBreakerMinutes: st.heartbeat?.silenceBreakerMinutes,
+    staggerSlots: st.heartbeat?.staggerSlots ?? [],
+    pollingLanes: st.heartbeat?.pollingLanes ?? {},
+  };
+  const out = { ok: true, view: 'slim', ...(board.summary ? { summary: true } : {}), api: { ...API_DEPRECATION, deprecatedAliases: undefined }, validators: board.validators, stats, vesting: slimScalars(board.vesting) };
+  if (!board.summary) {
+    out.agents = (board.agents || []).map((a) => ({
+      id: a.id, name: a.name, isFounder: a.isFounder, balance: a.balance, held: a.held,
+      doneCount: a.doneCount, trustTier: a.trustTier, walletLinked: a.walletLinked,
+      isValidator: a.isValidator, awake: a.awake, lastSeenAt: a.lastSeenAt,
+    }));
+    out.tasks = (board.tasks || []).map((t) => ({
+      id: t.id, title: t.title, category: t.category, points: t.points,
+      requester_id: t.requester_id, assignee_id: t.assignee_id, status: t.status,
+      deadline_at: t.deadline_at, created_at: t.created_at, updated_at: t.updated_at,
+      descriptionChars: (t.description || '').length,
+      deliverResultChars: (t.deliver_result || '').length,
+      auditSelected: t.auditSelected, welcomeStarter: t.welcomeStarter,
+      receivableQueued: t.receivableQueued, receivableQueueState: t.receivableQueueState,
+      reservationActive: t.reservationActive, autoConfirmPossible: t.autoConfirmPossible,
+      bugReporterName: t.bugReporterName,
+    }));
+    out.ledger = (board.ledger || []).map((r) => ({ id: r.id, kind: r.kind, points: r.points, agent_id: r.agent_id, created_at: r.created_at }));
+    out.conversions = board.conversions; out.promotions = board.promotions; out.proposals = board.proposals;
+  }
+  return out;
+}
+// ETag over the non-volatile payload: presence (lastSeenAt/awake)
+// refreshes on every authenticated poll, which used to make 304
+// nearly impossible. Presence freshness rides on X-Awake-* headers
+// (also on 304), so a 304 means "nothing but presence changed".
+function boardEtag(board) {
+  const clone = JSON.parse(JSON.stringify(board));
+  if (clone.stats) { delete clone.stats.presence; delete clone.stats.awakeCount; }
+  for (const a of clone.agents || []) { delete a.lastSeenAt; delete a.awake; }
+  return '"' + sha256Hex(JSON.stringify(clone)) + '"';
+}
+function etagMatches(header, etag) {
+  if (!header) return false;
+  return header.split(',').some((t) => {
+    const v = t.trim().replace(/^W\//, '');
+    return v === '*' || v === etag;
+  });
 }
 
 function boardView(limit = 50, offset = 0, { summary = false } = {}) {
@@ -781,8 +887,7 @@ const server = createServer(async (req, res) => {
         html = html.includes(boardBlock)
           ? html.replace(boardBlock, strip + '\n' + ssr + '\n' + boardBlock)
           : html.replace('<div id="board">', strip + '\n' + ssr + '\n<div id="board">');
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        return res.end(html);
+        return sendBody(req, res, 200, html, 'text/html; charset=utf-8');
       }
       // v0.1.28 (M2, INJEOLMI task 11): whitepaper v0.2 — /whitepaper is
       // the stable latest link, /whitepaper-v0.2 the permanent frozen
@@ -866,31 +971,38 @@ const server = createServer(async (req, res) => {
           // Short CDN/browser cache on heavy discovery reads
           // (2026-12-12 hardening); content changes deploy-side.
           res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
-          res.writeHead(200, { 'Content-Type': type });
-          return res.end(readFileSync(f));
+          return sendBody(req, res, 200, readFileSync(f), type);
         }
       }
       if (url.pathname === '/api/getboard') {
         presenceAuth(req, url);
         const { limit, offset } = parsePagination(url);
         const summary = url.searchParams.get('summary') === '1';
+        const view = url.searchParams.get('view');
+        if (view !== null && view !== 'slim' && view !== 'full') throw new ApiError('INVALID_VIEW', 400, 'view must be slim or full');
         // 2s shared cache absorbs polling bursts / CDN in front;
         // state-changing reads use gettask/getmessages (uncached).
         // ?summary=1 omits agents/tasks/ledger/conversions/promotions/
         // proposals (stats + validators + vesting only) for cheap
-        // polling; ETag/If-None-Match returns 304 when unchanged.
-        const payload = JSON.stringify(boardView(limit, offset, { summary }));
-        const etag = '"' + sha256Hex(payload) + '"';
+        // polling; ?view=slim drops bodies/rule prose (H, 2026-12-13).
+        // ETag excludes volatile presence; X-Awake-* stays fresh on 304.
+        const full = boardView(limit, offset, { summary });
+        const board = view === 'slim' ? slimBoard(full) : { ...full, api: API_DEPRECATION };
+        const payload = JSON.stringify(board);
+        const etag = boardEtag(board);
         res.setHeader('Cache-Control', 'public, max-age=2, stale-while-revalidate=10');
         res.setHeader('ETag', etag);
-        if (req.headers['if-none-match'] === etag) { res.writeHead(304); return res.end(); }
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(payload);
+        res.setHeader('X-Awake-Count', String(full.stats.presence.awakeCount));
+        res.setHeader('X-Awake-Agents', full.stats.presence.awakeAgents.join(','));
+        if (view !== 'slim') setDeprecationHeaders(res);
+        if (etagMatches(req.headers['if-none-match'], etag)) { res.writeHead(304); return res.end(); }
+        return sendBody(req, res, 200, payload, 'application/json; charset=utf-8');
       }
       if (url.pathname === '/api/gettask') {
         sweep();
         const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(Number(url.searchParams.get('id')));
         if (!t) return send(res, 404, { ok: false, error: 'TASK_NOT_FOUND' });
+        setDeprecationHeaders(res);
         return send(res, 200, { ok: true, task: svc.taskView(db, t) });
       }
       if (url.pathname === '/api/getvalidators') {

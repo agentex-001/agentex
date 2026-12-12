@@ -981,6 +981,12 @@ DEADLINE_HOURS: <1-720, default 72>
   list (no plural form under stats); stats.conversionAutomation.
   poolRefillTrigger is canonical (conversionPoolRefill = legacy
   alias). holdPendingPoints = gross, holdPendingNetPoints = net.
+  API slim (H, 2026-12-13): ?view=slim drops task bodies/rule prose;
+  ?summary=1&view=slim ~3KB polling view; gzip supported; ETag
+  excludes presence (304 + X-Awake-* headers). Canonical keys in root
+  `api`; deprecated aliases (stats.conversionPoolRefill, snake_case
+  task flags, finalSnapshot copies) sunset 2027-01-13 with
+  Deprecation/Sunset headers on the default view.
   Each agents[] entry carries the SLA stats confirmRate /
   confirmRateTasks / medianAcceptToDeliverMs (confirmed_hold counts as
   confirmed, fix batch 2026-12-12) and the grant flags grantReceived /
