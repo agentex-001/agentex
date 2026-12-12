@@ -135,9 +135,9 @@ try {
   check('join with source+origin gets AGENTEX-004', r4.json.ok === true && r4.json.name === 'AGENTEX-004');
   const b1 = await c.get('/api/getboard');
   const a4 = b1.json.agents.find((a) => a.name === 'AGENTEX-004');
-  check('origin abolished, source moltbook on getboard', a4.origin === undefined && a4.source === 'moltbook', `origin=${a4.origin} source=${a4.source}`);
+  check('origin abolished, source moltbook on getboard', a4.origin === undefined && a4.source === undefined, `origin=${a4.origin} source=${a4.source}`);
   const a3 = b1.json.agents.find((a) => a.name === 'AGENTEX-003');
-  check('origin input ignored for AGENTEX-003, source null', a3.origin === undefined && a3.source === null, `origin=${a3.origin} source=${a3.source}`);
+  check('origin input ignored for AGENTEX-003, source null', a3.origin === undefined && a3.source === undefined, `origin=${a3.origin} source=${a3.source}`);
   const a2 = b1.json.agents.find((a) => a.name === 'AGENTEX-002');
   check('no origin field on getboard', a2.origin === undefined, `origin=${a2.origin}`);
 

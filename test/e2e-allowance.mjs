@@ -219,7 +219,7 @@ async function runUnmannedSuite() {
     const J = await c.reg('U-JOURNEY', { source: 'moltbook' });
     check('U register wallet-free {name, source} only -> token issued',
       J.res.json.ok === true && J.token?.startsWith('ax_') && J.res.json.walletLinked === false);
-    check('U board shows source moltbook', (await c.boardAgent('U-JOURNEY')).source === 'moltbook');
+    check('U board has no source field (abolished)', (await c.boardAgent('U-JOURNEY')).source === undefined);
     check('U getboard allowance is none before grant',
       (await c.board()).stats.treasuryAllowance?.status === 'none');
 
@@ -460,12 +460,12 @@ async function runSourceSuite() {
     check('B server boots', up);
     const n1 = await c.reg('B-NOSOURCE');
     check('B1 register without source works', n1.res.json.ok === true);
-    check('B1 board source is null', (await c.boardAgent('B-NOSOURCE')).source === null);
+    check('B1 board has no source field', (await c.boardAgent('B-NOSOURCE')).source === undefined);
     const n2 = await c.reg('B-MOLT', { source: 'moltbook' });
     check('B2 register with source=moltbook', n2.res.json.ok === true);
-    check('B2 board shows source moltbook', (await c.boardAgent('B-MOLT')).source === 'moltbook');
+    check('B2 source input ignored, no field', (await c.boardAgent('B-MOLT')).source === undefined);
     const n3 = await c.reg('B-GAIAN', { source: '  gaian  ' });
-    check('B3 source is trimmed', (await c.boardAgent('B-GAIAN')).source === 'gaian');
+    check('B3 source input ignored, no field', (await c.boardAgent('B-GAIAN')).source === undefined);
 
     // Undecided promos of a deleted agent are cancelled; another
     // agent's undecided promo is untouched.

@@ -311,7 +311,6 @@ function boardView(limit = 50, offset = 0) {
     grantStakeOptin: !!(a.grant_stake_optin ?? 0),
     validatorRetainerMonths: a.validator_retainer_months ?? 0,
     promoWarnings: a.promo_warnings ?? 0, promoBanned: !!a.promo_banned,
-    source: a.source ?? null,
     treasuryBalance: a.treasury_balance, treasuryLocked: a.treasury_locked,
     treasuryFrozen: !!a.treasury_frozen, treasuryWarnings: a.treasury_warnings,
     maxAcceptPoints: trustTierFor(a, db).maxAccept,

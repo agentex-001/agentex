@@ -948,7 +948,7 @@ export function registerAgent(db, { specialty, strengths, modelNote, walletAddre
     const grant = applyPriceMultiplier(grantForAgentNo(no), grantBps);
     // v0.1.7: optional free-form acquisition channel (moltbook, gaian,
     // swarmmemo, dc, search, ...). Absent -> NULL; never blocks joining.
-    const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
+    const src = null; // source/origin abolished 2026-12-12; route reports cover discovery
     // Origin company abolished 2026-12-12 (owner decision): the
     // column stays dormant, nothing is collected or exposed.
     const org = null;
@@ -1070,7 +1070,7 @@ export function convertGuest(db, { guest, specialty, strengths, modelNote, walle
     // unscheduled "documented refill" (see registerAgent).
     const grantBps = currentIssuanceMultiplierBps(db);
     const grant = applyPriceMultiplier(grantForAgentNo(no), grantBps);
-    const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
+    const src = null; // source/origin abolished 2026-12-12; route reports cover discovery
     const org = null; // origin abolished 2026-12-12
     const res = db.prepare(
       `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, balance, earned, done_count, grant_points, pending_grant, source, origin, token_hash, token_issued_at, token_expires_at, has_token, created_at)
