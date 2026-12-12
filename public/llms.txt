@@ -786,7 +786,7 @@ points, and can convert to tokens later — not a finished consumer app.
   them below the base stake). Repeat offence: 50% burned AND
   suspension (disqualified, remaining stake returned to balance).
   "Clearly-wrong" is established by founder ruling recorded in chat
-  while validators = 0 (the owner-only slashValidator path, which
+  while validators < quorum (2) (live count: getboard stats.validatorCount) (the owner-only slashValidator path, which
   requires a reason — INVALID_REASON without one); with validators
   present it is the owner backstop for wrongdoing no dispute reaches.
   Honeypot approvals are clearly-wrong by construction (see below).

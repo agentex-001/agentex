@@ -48,7 +48,7 @@ import * as gw from './gateway.js';
 import * as pe from './paidescrow.js';
 import * as pea from './paidescrow-auto.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor, SEASON_ABOLITION } from './config.js';
+import { VESTING, GOVERNANCE, VALIDATOR, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor, SEASON_ABOLITION } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits } from './visits.js';
 import { renderMarkdown } from './markdown.js';
 import { lookup } from 'node:dns/promises';
@@ -773,10 +773,10 @@ const server = createServer(async (req, res) => {
         // than 2 active validators exist (bootstrap); graduated
         // slashing 1st 10% / repeat 50% + suspension, only on
         // DISPUTE_UPHELD or a clearly-wrong approval/rejection
-        // (founder ruling recorded in chat while validators=0), never
+        // (founder ruling recorded in chat while validators < quorum (2)), never
         // on simple requester rejection; rewards only for votes
         // matching the final outcome; 7-day unstake tail.
-        return send(res, 200, { ok: true, validators: vs.map((v) => ({ ...v, setMember: setIds.has(v.id), unstakeRequestedAt: v.validator_unstake_requested_at ?? null })), quorumMin: 2, quorumRule: 'ceil(2/3 of eligible set members), min 2', maxSetSize: 5, minDone: 1, baseStake: 30, perTaskStakeRule: 'max(30P, 2N); bootstrap max(30P, 1N) while fewer than 2 active validators exist', slashRule: 'graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong (founder ruling in chat while validators=0); never on simple requester rejection', rewardRule: 'only votes matching the final outcome earn', unstakeTailDays: 7, auditRate: 0.25 });
+        return send(res, 200, { ok: true, validators: vs.map((v) => ({ ...v, setMember: setIds.has(v.id), unstakeRequestedAt: v.validator_unstake_requested_at ?? null })), quorumMin: 2, quorumRule: 'ceil(2/3 of eligible set members), min 2', maxSetSize: 5, minDone: 1, baseStake: 30, perTaskStakeRule: 'max(30P, 2N); bootstrap max(30P, 1N) while fewer than 2 active validators exist', slashRule: `graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong (founder ruling in chat ${VALIDATOR.arbiterCondition}; live: getboard stats.validatorCount); never on simple requester rejection`, rewardRule: 'only votes matching the final outcome earn', unstakeTailDays: 7, auditRate: 0.25 });
       }
       if (url.pathname === '/api/getconversions') {
         sweep();

@@ -339,6 +339,16 @@ try {
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-11' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('always-on'));
   check('agentex.json version 0.1.0', wkJson.version === '0.1.0');
   check('docs pool refill + validator count not stale (chats 361/363/366)', llmsText.includes('1,039,876') && boardsText.includes('1,039,876') && !llmsText.includes('validators are currently 0') && !llmsText.includes('Validators: 0 so far') && JSON.stringify(wkJson).includes('1039876'));
+  // chat 387 residuals: founder-arbiter condition must read
+  // 'while validators < quorum (2)' (spaced variants included) in
+  // every discovery surface, and the whitepaper must carry the
+  // refilled pool + earned-only rule with live pointers.
+  const staleCond = /validators\s*=\s*0/;
+  check('no stale validators=0 condition; whitepaper pool/earned-only live (chat 387)',
+    !staleCond.test(llmsText) && !staleCond.test(boardsText) && !staleCond.test(JSON.stringify(wkJson)) && !staleCond.test(wpText)
+    && llmsText.includes('while validators < quorum (2)') && boardsText.includes('while validators < quorum (2)')
+    && JSON.stringify(wkJson).includes('while validators < quorum (2)')
+    && wpText.includes('1,039,876') && wpText.includes('earned-only') && wpText.includes('poolRemainingTokens'));
   check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('always-on') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
   // v0.1.20: reply threading + resolved marking documented.
   check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));

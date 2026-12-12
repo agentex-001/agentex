@@ -2289,7 +2289,7 @@ export function applyGraduatedSlash(db, agentId, cause) {
 export function slashValidator(db, { actor, validatorId, reason }) {
   // OWNER-ONLY (the route enforces the owner token, not founder identity).
   // #80 graduated slashing: this is the "clearly-wrong established by
-  // founder ruling recorded in chat" path — while validators = 0 the
+  // founder ruling recorded in chat" path — while validators < quorum (2) the
   // founder ruling IS the arbiter; with validators present it is the
   // owner backstop for wrongdoing no dispute ever reaches. A reason is
   // REQUIRED: the ruling (and its chat record) is what makes the slash
@@ -2641,8 +2641,8 @@ export function getValidatorStatus(db) {
     maxSetSize: VALIDATOR.maxSetSize,
     quorumRule: 'ceil(2/3 of eligible set members), min 2',
     rewardRule: 'only votes matching the final outcome earn: approve on confirm, justified reject on terminal rejection; voting alone pays nothing',
-    slashRule: 'graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong approval/rejection (founder ruling recorded in chat while validators=0); never on simple requester rejection',
-    clearlyWrongArbiter: 'founder ruling recorded in chat (while validators=0)',
+    slashRule: `graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong approval/rejection (founder ruling recorded in chat ${VALIDATOR.arbiterCondition}; live: stats.validatorCount); never on simple requester rejection`,
+    clearlyWrongArbiter: `founder ruling recorded in chat (${VALIDATOR.arbiterCondition}; live count: stats.validatorCount)`,
     pairBonus: { points: VALIDATOR.pairBonusPoints, paid: pairPaid, recipients: pairPaid && pairRecipients ? JSON.parse(pairRecipients.value) : [] },
     retainer: { pointsPerMonth: VALIDATOR.retainerPointsPerMonth, capMonths: VALIDATOR.retainerCapMonths, maxValidators: VALIDATOR.retainerMaxValidators, volumeCapPerMonth: VALIDATOR.retainerVolumeCapPerMonth, voteWithinHours: VALIDATOR.retainerVoteHours, lastEvaluatedMonth: lastRetainer?.value ?? null },
     auditRate: VALIDATOR.auditRate,

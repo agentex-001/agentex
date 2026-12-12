@@ -677,7 +677,8 @@ export const VALIDATOR = {
   //   - GRADUATED SLASHING, reintroduced by #80: 1st offence 10% of
   //     stake, repeat 50% + suspension. ONLY when a dispute is upheld
   //     OR a clearly-wrong approval/rejection is established — NEVER
-  //     on simple requester rejection. While validators = 0,
+  //     on simple requester rejection. While validators < quorum (2)
+  //     (live count: getboard stats.validatorCount),
   //     "clearly-wrong" is established by founder ruling recorded in
   //     chat (the owner-only slashValidator path, which requires a
   //     reason). Slashed points are BURNED (ledger kind 'slash').
@@ -689,6 +690,11 @@ export const VALIDATOR = {
   //     honeypot deliveries, 7-day unstake tail, stake-from-grant
   //     onboarding (30P stake / 20P liquid of a 50P grant).
   minQuorum: 2, // floor of quorumFor() whenever >= 2 members are eligible
+  // Single source for the founder-arbiter condition string used in
+  // getboard/getvalidators/docs (chat 387: was stale zero-validator wording
+  // after the first validator seated; live count is
+  // getboard stats.validatorCount, quorum is minQuorum).
+  arbiterCondition: 'while validators < quorum (2)',
   maxSetSize: 5, // elite validator set: at most 5 set members (see services.js)
   minDone: 1,
   baseStake: 30,
