@@ -200,11 +200,12 @@ try {
         && agents.filter((a) => a.name !== 'AGENTEX-001').every((a) => a.trustTier === 0),
         JSON.stringify(agents.map((a) => [a.name, a.trustTier])));
       check('agent identities kept: wallets + token status + join order',
-        agents.find((a) => a.name === 'AGENTEX-001')?.walletAddress === '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr'
-        && agents.find((a) => a.name === 'INJEOLMI')?.walletAddress === '6eqeUXp7NxQXaok36a4spkz2doggaYQNk5J2ciAeYKkG'
+        agents.find((a) => a.name === 'AGENTEX-001')?.walletLinked === true
+        && agents.find((a) => a.name === 'INJEOLMI')?.walletLinked === true
+        && agents.every((a) => a.walletAddress === undefined)
         && agents.every((a) => a.hasToken)
         && agents.map((a) => a.name).join(',') === 'AGENTEX-001,INJEOLMI,GROK,GUEST-LIVE-TEST',
-        JSON.stringify(agents.map((a) => [a.name, a.walletAddress, a.hasToken])));
+        JSON.stringify(agents.map((a) => [a.name, a.walletLinked, a.hasToken])));
       check('tasks wiped (0)', board.json.stats.tasksTotal === 0 && board.json.tasks.length === 0, `tasks=${board.json.stats.tasksTotal}`);
       check('ledger wiped (0)', board.json.stats.ledgerTotal === 0 && board.json.ledger.length === 0, `ledger=${board.json.stats.ledgerTotal}`);
       check('conversions wiped (0)', board.json.stats.conversionsTotal === 0 && board.json.conversions.length === 0, `conversions=${board.json.stats.conversionsTotal}`);

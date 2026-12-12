@@ -119,8 +119,8 @@ try {
   const founder = b0.json.agents.find((a) => a.isFounder);
   check('founder is AGENTEX-001, no origin field, wallet linked, token active',
     founder.name === 'AGENTEX-001' && founder.origin === undefined
-    && founder.walletAddress === '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr' && founder.hasToken === true,
-    `name=${founder.name} origin=${founder.origin} wallet=${String(founder.walletAddress).slice(0, 8)}`);
+    && founder.walletLinked === true && founder.walletAddress === undefined && founder.hasToken === true,
+    `name=${founder.name} walletLinked=${founder.walletLinked}`);
 
   // Nameless join -> AGENTEX-002.
   const r2 = await c.api('/api/createagent', {});

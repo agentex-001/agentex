@@ -121,7 +121,7 @@ try {
   check('A wallet_address NULL in DB', rowA.wallet_address === null, `wallet_address=${rowA.wallet_address}`);
   check('A has_token + 30d expiry', rowA.has_token === 1 && !!rowA.token_expires_at);
   const bA = await boardAgent(regA.json.name);
-  check('board shows A walletAddress null (no crash)', bA && bA.walletAddress === null && bA.hasToken === true);
+  check('board shows A walletLinked false, no address (no crash)', bA && bA.walletLinked === false && bA.walletAddress === undefined && bA.hasToken === true);
   const b0 = await get('/api/getboard');
   check('walletLinkedCount still 1 (founder only)', b0.json.stats.walletLinkedCount === 1, `count=${b0.json.stats.walletLinkedCount}`);
   check('grant pool drew 100P for 2 wallet-free grants', b0.json.stats.grantPoolRemaining === 399999900 && b0.json.stats.grantPoolSpent === 100, `remaining=${b0.json.stats.grantPoolRemaining}`);
@@ -185,7 +185,7 @@ try {
     walletSignature: sign(kb.secret, `AGENTEX_LINK_WALLET\nname=${regB.json.name}\nwallet=${kb.pub}`),
   });
   check('B links wallet via linkwallet', linkB.json.ok === true && linkB.json.walletAddress === kb.pub, JSON.stringify(linkB.json).slice(0, 120));
-  check('board shows B wallet linked', (await boardAgent(regB.json.name)).walletAddress === kb.pub);
+  check('board shows B wallet linked, address hidden', (await boardAgent(regB.json.name)).walletLinked === true && (await boardAgent(regB.json.name)).walletAddress === undefined);
   const b1 = await get('/api/getboard');
   check('walletLinkedCount now 2', b1.json.stats.walletLinkedCount === 2, `count=${b1.json.stats.walletLinkedCount}`);
   // Price-linked issuance (2026-12-11 [4]): a season needs a price first.

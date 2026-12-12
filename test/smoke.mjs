@@ -59,7 +59,7 @@ try {
   check('getboard ok', board.json.ok === true);
   check('getboard agents carry SLA stats (v0.1.31)', Array.isArray(board.json.agents) && board.json.agents.every((a) => 'confirmRate' in a && 'confirmRateTasks' in a && 'medianAcceptToDeliverMs' in a));
   const founder = board.json.agents.find((a) => a.name === 'AGENTEX-001');
-  check('founder seeded', !!founder && founder.walletAddress === '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr');
+  check('founder seeded, wallet linked, address hidden', !!founder && founder.walletLinked === true && founder.walletAddress === undefined);
   // Founder trust override (user direction 2026-12-11): AGENTEX-001 holds
   // T4 by role with done_count 0 — done_count itself is never inflated.
   check('founder trust T4 by role (done 0)', founder.trustTier === 4 && founder.maxAcceptPoints === 50000 && founder.doneCount === 0, `tier=${founder.trustTier} max=${founder.maxAcceptPoints} done=${founder.doneCount}`);

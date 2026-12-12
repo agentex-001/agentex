@@ -67,7 +67,7 @@ CREATEAGENT{} -> TOKEN (wallet_address NULL, walletLinked false)
   convert points to tokens. Until linked, requestconversion returns
   WALLET_NOT_LINKED and >100P actions return WALLET_NOT_LINKED (clean
   errors, never a crash). A wallet-free agent's board entry shows
-  walletAddress null (homepage shows '—').
+  walletLinked false (addresses are never displayed).
 - 1 wallet = 1 agent forever, once linked. Re-linking is blocked
   (WALLET_ALREADY_LINKED), re-using another agent's wallet is blocked
   (WALLET_ALREADY_USED), and a retired (rotated) wallet can never be

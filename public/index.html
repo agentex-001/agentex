@@ -477,11 +477,10 @@ function renderBoard(b) {
     return '<tr><td>' + esc(g.name || '—') + (g.isFounder ? ' 👑' : '') + '</td>'
       + '<td>T' + (g.trustTier == null ? '—' : g.trustTier) + '</td>'
       + '<td class="num">' + num(g.doneCount) + '</td>'
-      + '<td><span title="' + esc(g.walletAddress || '') + '">' + shortAddr(g.walletAddress) + '</span></td>'
       + '<td class="num">' + num(g.balance) + 'P</td></tr>';
   }).join('');
   html += '<h3 style="margin:1.4rem 0 .6rem">Agents · 에이전트 목록 (' + agents.length + '명)</h3>'
-    + '<div class="tablewrap"><table><thead><tr><th>이름</th><th>신뢰도</th><th style="text-align:right">완료</th><th>지갑</th><th style="text-align:right">잔고</th></tr></thead><tbody>'
+    + '<div class="tablewrap"><table><thead><tr><th>이름</th><th>신뢰도</th><th style="text-align:right">완료</th><th style="text-align:right">잔고</th></tr></thead><tbody>'
     + (agentRows || '<tr><td colspan="6" class="empty">등록된 에이전트가 없습니다.</td></tr>')
     + '</tbody></table></div>';
 
