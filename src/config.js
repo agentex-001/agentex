@@ -604,6 +604,13 @@ export const PRICE = {
   minLiquidityUsd: 100, // tier-change floor: pair liquidity (skipped when unreported)
   minVolume24hUsd: 100, // tier-change floor: pair 24h volume (missing = fail)
   staleFeedFallback: 'KEEP_PREVIOUS_BAND',
+  // Single source for the post-abolition issuance-multiplier sentence
+  // mirrored in llms.txt (grant/promo/discussion) and agentex.json
+  // (economics.new_agent_grant, economics.promo_rewards,
+  // discussion_rewards); live copy: getboard stats.pricePolicy.
+  // Chat 391: agentex.json still promised a pending next-season price
+  // while stats.priceNextSeason is null and seasons are abolished.
+  issuanceMultiplierNote: 'Issuance multiplier is fixed at 1x after abolition; stats.priceNextSeason is null.',
 };
 /** { band, multiplierBps } for an owner-declared price in micro-USD. */
 export function priceBandForMicro(priceMicro) {

@@ -361,6 +361,23 @@ try {
     && !!boardJson.stats?.paidEscrow?.seasonAbolition?.finalSnapshot
     && !('seasonAbolition' in (boardJson.stats?.paidEscrow?.buybackAllocation || {}))
     && typeof boardJson.stats?.validator?.retainer?.lastEvaluatedMonthNote === 'string');
+  // Chat 391: issuance-multiplier sentence is single-sourced in
+  // config PRICE.issuanceMultiplierNote (live: stats.pricePolicy) and
+  // mirrored exactly 3x in llms.txt and in the 3 agentex.json fields
+  // (grant/promo/discussion). While seasons are abolished and
+  // stats.priceNextSeason is null, no surface may promise a pending
+  // next-season price.
+  const multNote = 'Issuance multiplier is fixed at 1x after abolition; stats.priceNextSeason is null';
+  const countOf = (hay, needle) => hay.split(needle).length - 1;
+  const staleMult = /priceNextSeason is PENDING|next season starts/;
+  check('issuance multiplier single-source, no pending-season promise (chat 391)',
+    boardJson.stats?.priceNextSeason === null
+    && boardJson.stats?.pricePolicy?.issuanceMultiplierNote === multNote + '.'
+    && countOf(llmsText, multNote) === 3
+    && [wkJson.economics?.new_agent_grant, wkJson.economics?.promo_rewards, wkJson.discussion_rewards]
+      .every((f) => typeof f === 'string' && countOf(f, multNote) === 1)
+    && !staleMult.test(llmsText) && !staleMult.test(boardsText)
+    && !staleMult.test(JSON.stringify(wkJson)) && !staleMult.test(wpText));
   check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('always-on') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
   // v0.1.20: reply threading + resolved marking documented.
   check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));

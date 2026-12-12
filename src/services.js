@@ -567,6 +567,7 @@ export function getPricePolicy() {
     minLiquidityUsd: PRICE.minLiquidityUsd,
     minVolume24hUsd: PRICE.minVolume24hUsd,
     staleFeedFallback: PRICE.staleFeedFallback,
+    issuanceMultiplierNote: PRICE.issuanceMultiplierNote,
   };
 }
 
