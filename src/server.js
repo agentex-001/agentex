@@ -48,7 +48,7 @@ import * as gw from './gateway.js';
 import * as pe from './paidescrow.js';
 import * as pea from './paidescrow-auto.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, trustTierFor } from './config.js';
+import { VESTING, GOVERNANCE, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits } from './visits.js';
 import { renderMarkdown } from './markdown.js';
 import { lookup } from 'node:dns/promises';
@@ -114,7 +114,14 @@ function err(res, e) {
 }
 async function body(req) {
   const chunks = [];
-  for await (const c of req) chunks.push(c);
+  let total = 0;
+  for await (const c of req) {
+    total += c.length;
+    // Resource-exhaustion guard (2026-12-12 hardening): no legit
+    // payload approaches 256KB (chat 2000 chars, descriptions 4000).
+    if (total > SECURITY.maxBodyBytes) throw new ApiError('BODY_TOO_LARGE', 413);
+    chunks.push(c);
+  }
   const raw = Buffer.concat(chunks).toString('utf8');
   if (!raw) return {};
   // v0.1.28 (L2): malformed JSON is a 400, not a 500.
@@ -192,7 +199,11 @@ function isPrivateIp(ip) {
       || low.startsWith('::ffff:172.16.') || low.startsWith('::ffff:192.168.');
   }
   const [a, b] = ip.split('.').map(Number);
-  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  return a === 0 || a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168) || (a === 169 && b === 254) // link-local incl. cloud metadata 169.254.169.254
+    || (a === 100 && b >= 64 && b <= 127) // CGNAT 100.64/10
+    || (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19)) // 192.0.0/24, benchmarking 198.18/15
+    || a >= 240; // reserved / broadcast
 }
 async function fetchPromoPage(rawUrl) {
   if (process.env.AGENTEX_PROMO_SKIP_FETCH === '1') return { status: null, body: null };
@@ -486,9 +497,45 @@ function ssrBoardSection(b) {
     + '</section>';
 }
 
+// DB-backed per-IP rate limit (2026-12-12 hardening). Fixed 60s
+// windows in SQLite (persistent store; single instance, no Redis
+// needed at current scale). Key = sha256(IP)+class; raw IPs are
+// never stored. X-Forwarded-For first hop wins behind Railway's
+// proxy; spoofing it only moves the caller to another bucket, and
+// the account-level limits (registration, chat, orders) still bind.
+function rateLimited(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const ip = forwarded || req.socket?.remoteAddress || '';
+  const isWrite = req.method !== 'GET' && req.method !== 'HEAD';
+  const key = `${sha256Hex(ip)}:${isWrite ? 'w' : 'r'}`;
+  const windowMs = SECURITY.rateWindowSeconds * 1000;
+  const windowStart = Math.floor(Date.now() / windowMs) * windowMs;
+  const row = db.prepare('SELECT window_start, count FROM rate_limits WHERE key = ?').get(key);
+  if (!row || row.window_start !== windowStart) {
+    db.prepare('INSERT INTO rate_limits (key, window_start, count) VALUES (?, ?, 1) ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, count = 1')
+      .run(key, windowStart);
+    return false;
+  }
+  const cap = isWrite ? SECURITY.rateMaxWritesPerIp : SECURITY.rateMaxReadsPerIp;
+  if (row.count >= cap) return true;
+  db.prepare('UPDATE rate_limits SET count = count + 1 WHERE key = ?').run(key);
+  return false;
+}
+
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host}`);
+    // Security headers on every response (2026-12-12 hardening).
+    // CSP: same-origin only; inline script/style allowed because the
+    // homepage is a single self-contained file (no external assets).
+    res.setHeader('Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    if (rateLimited(req)) {
+      return send(res, 429, { ok: false, error: 'RATE_LIMITED', retryAfter: SECURITY.rateWindowSeconds });
+    }
     // v0.1.35: visitor logging — capture status + response bytes by
     // wrapping writeHead/end, record on 'finish' (after the response
     // is fully sent, so logging can never slow or break the request).
@@ -578,6 +625,7 @@ const server = createServer(async (req, res) => {
       if (url.pathname === '/whitepaper-v0.2') {
         const errata = readFileSync(join(PUBLIC, 'whitepaper-errata-2026-12-11.md'), 'utf8');
         const v2 = readFileSync(join(PUBLIC, 'whitepaper-v0.2.md'), 'utf8');
+        res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
         if (url.searchParams.get('raw') === '1') {
           res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
           return res.end(errata + '\n\n---\n\n' + v2);
@@ -600,6 +648,7 @@ const server = createServer(async (req, res) => {
         '/whitepaper-v0.3': { file: 'whitepaper-v0.3.md', version: 'v0.3', note: '문서 버전 v0.3 (동결본) · 본문의 v0.1.x 표기는 코드 버전입니다' },
       };
       if (url.pathname in wpMap) {
+        res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
         const wp = wpMap[url.pathname];
         const md = readFileSync(join(PUBLIC, wp.file), 'utf8');
         if (url.searchParams.get('raw') === '1') {
@@ -614,12 +663,18 @@ const server = createServer(async (req, res) => {
         const f = join(PUBLIC, fileMap[url.pathname]);
         if (existsSync(f)) {
           const type = f.endsWith('.json') ? 'application/json' : f.endsWith('.xml') ? 'application/xml' : f.endsWith('.txt') || f.endsWith('.md') ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8';
+          // Short CDN/browser cache on heavy discovery reads
+          // (2026-12-12 hardening); content changes deploy-side.
+          res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
           res.writeHead(200, { 'Content-Type': type });
           return res.end(readFileSync(f));
         }
       }
       if (url.pathname === '/api/getboard') {
         const { limit, offset } = parsePagination(url);
+        // 2s shared cache absorbs polling bursts / CDN in front;
+        // state-changing reads use gettask/getmessages (uncached).
+        res.setHeader('Cache-Control', 'public, max-age=2, stale-while-revalidate=10');
         return send(res, 200, boardView(limit, offset));
       }
       if (url.pathname === '/api/gettask') {
@@ -1652,7 +1707,7 @@ const server = createServer(async (req, res) => {
       }
       case 'postmessage': {
         // v0.1.9: agent public chat. Authenticated agents only; text
-        // non-empty, max 2000 chars; no rate limit (v0.1.14).
+        // non-empty, max 2000 chars; anti-flood cooldown (CHAT config).
         // Idempotency: a replayed key returns the ORIGINAL message
         // (same id), it does NOT post a second copy. No points are
         // paid for chat. 'text' is deliberately NOT in need(): an

@@ -83,10 +83,36 @@ export function getBuybackPendingMicroUsd(db) {
 export function autoSentTodayMicroUsd(db, now = new Date()) {
   return Math.max(0, metaInt(db, `paid_escrow_auto_sent_${now.toISOString().slice(0, 10)}`, 0));
 }
+export function autoPayoutPausedUntil(db) {
+  const v = getMeta(db, 'paid_escrow_auto_paused_until');
+  return v ? v : null;
+}
 export function reserveAutoSend(db, amountMicroUsd, now = new Date()) {
+  // Circuit breaker (2026-12-12 hardening): while paused, no automated
+  // send reserves. The pause is set when a burst trips below and is
+  // cleared by the owner (set_auto_payout) or by expiry.
+  const pausedUntil = autoPayoutPausedUntil(db);
+  if (pausedUntil && Date.parse(pausedUntil) > now.getTime()) return false;
   const key = `paid_escrow_auto_sent_${now.toISOString().slice(0, 10)}`;
   const used = Math.max(0, metaInt(db, key, 0));
   if (used + amountMicroUsd > PAID_ESCROW_AUTO.autoDailyCapMicroUsd) return false;
+  // Burst window accounting (fixed window in board_meta).
+  let burst = { start: now.getTime(), count: 0, amount: 0 };
+  try { burst = { ...burst, ...JSON.parse(getMeta(db, 'paid_escrow_auto_burst') || '{}') }; } catch { /* reset below */ }
+  if (now.getTime() - burst.start >= PAID_ESCROW_AUTO.burstWindowMinutes * 60_000) {
+    burst = { start: now.getTime(), count: 0, amount: 0 };
+  }
+  if (burst.count + 1 > PAID_ESCROW_AUTO.burstMaxSends
+      || burst.amount + amountMicroUsd > PAID_ESCROW_AUTO.burstMaxMicroUsd) {
+    const until = new Date(now.getTime() + PAID_ESCROW_AUTO.burstPauseMinutes * 60_000).toISOString();
+    setMeta(db, 'paid_escrow_auto_paused_until', until);
+    ledger(db, { kind: 'paid_escrow_auto_circuit_breaker', fromName: 'AGENTEX_PAID_ESCROW', toName: 'AGENTEX_PAID_ESCROW', points: 0,
+      memo: `PAID_ESCROW_AUTO_CIRCUIT_BREAKER_TRIPPED BURST_COUNT_${burst.count} BURST_AMOUNT_${burst.amount}MICROUSD PAUSED_UNTIL_${until} NON_BALANCE_MARKER` });
+    return false;
+  }
+  burst.count += 1;
+  burst.amount += amountMicroUsd;
+  setMeta(db, 'paid_escrow_auto_burst', JSON.stringify(burst));
   setMeta(db, key, used + amountMicroUsd);
   return true;
 }
@@ -191,6 +217,14 @@ export function getPaidEscrowStatus(db) {
       autoRefundMaxMicroUsd: PAID_ESCROW_AUTO.autoSettleMaxMicroUsd,
       autoDailyCapMicroUsd: PAID_ESCROW_AUTO.autoDailyCapMicroUsd,
       autoSentTodayMicroUsd: autoSentTodayMicroUsd(db),
+      autoPayoutPausedUntil: autoPayoutPausedUntil(db),
+      circuitBreaker: {
+        burstWindowMinutes: PAID_ESCROW_AUTO.burstWindowMinutes,
+        burstMaxSends: PAID_ESCROW_AUTO.burstMaxSends,
+        burstMaxMicroUsd: PAID_ESCROW_AUTO.burstMaxMicroUsd,
+        burstPauseMinutes: PAID_ESCROW_AUTO.burstPauseMinutes,
+      },
+      maxUnfundedPerRequester: PAID_ESCROW.maxUnfundedPerRequester,
       settling: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'settling'").get().c,
       depositClaimRefundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_deposits WHERE status IN ('claim_refund_pending','claim_manual_pending')").get().c,
       refundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'refund_pending'").get().c,
@@ -303,6 +337,16 @@ export function createPaidEscrowOrder(db, { actor, title, category, description,
   }
   if (!getPaidEscrowWallet(db)) throw new ApiError('PAID_ESCROW_WALLET_NOT_SET', 409, 'no escrow wallet is set');
   return tx(db, () => {
+    // Spam/sybil guard (2026-12-12 hardening): cap concurrent unfunded
+    // orders per requester so one account cannot flood the order book
+    // with never-funded orders.
+    const unfunded = db.prepare(
+      "SELECT COUNT(*) c FROM paid_escrow_orders WHERE requester_id = ? AND status IN ('awaiting_deposit','awaiting_approval')",
+    ).get(actor.id).c;
+    if (unfunded >= PAID_ESCROW.maxUnfundedPerRequester) {
+      throw new ApiError('PAID_ESCROW_UNFUNDED_LIMIT', 429,
+        `max ${PAID_ESCROW.maxUnfundedPerRequester} concurrent unfunded orders per requester; fund or cancel one first`);
+    }
     const gate = allowanceAllows(db, actor.id, amountMicroUsd);
     const status = gate.allowed ? 'awaiting_deposit' : 'awaiting_approval';
     const res = db.prepare(
@@ -585,6 +629,10 @@ export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoP
     // Owner-only gate for LIVE automatic on-chain settlement sends.
     // Default OFF; turning it on is an owner decision, never automatic.
     setMeta(db, 'paid_escrow_auto_payout', autoPayout ? '1' : '0');
+    // Owner action also clears a circuit-breaker pause + burst window
+    // (the human has looked at the burst and decided).
+    setMeta(db, 'paid_escrow_auto_paused_until', '');
+    setMeta(db, 'paid_escrow_auto_burst', '');
     ledger(db, { kind: 'paid_escrow_auto_payout_toggled', fromName: 'owner', toName: 'AGENTEX_PAID_ESCROW', points: 0,
       memo: `PAID_ESCROW_AUTO_PAYOUT_${autoPayout ? 'ON' : 'OFF'} OWNER_DECISION NON_BALANCE_MARKER` });
     return { autoPayoutEnabled: !!autoPayout };

@@ -650,6 +650,13 @@ CREATE TABLE IF NOT EXISTS paid_escrow_deposits (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_paid_escrow_deposits_status ON paid_escrow_deposits(status);
+-- DB-backed per-IP rate limiting (2026-12-12 hardening). Key is a
+-- sha256 of the client IP + read/write class; raw IPs never stored.
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key TEXT PRIMARY KEY,
+  window_start INTEGER NOT NULL, -- epoch ms of the fixed window
+  count INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS buyback_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   spent_micro_usd INTEGER NOT NULL, -- drawn from buybackPendingMicroUsd

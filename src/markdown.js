@@ -30,7 +30,7 @@ export function renderMarkdown(md, { docVersion, docNote }) {
       return `\u0000${stash.length - 1}\u0000`;
     });
     out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
-      const safe = /^https?:\/\//.test(href) || href.startsWith('/') || href.startsWith('#')
+      const safe = /^https:\/\//.test(href) || href.startsWith('/') || href.startsWith('#')
         ? href : '#';
       return `<a href="${safe}">${label}</a>`;
     });

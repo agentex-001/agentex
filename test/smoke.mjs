@@ -443,7 +443,7 @@ try {
   const chatReadResolved = await get('/api/getmessages');
   check('getmessages shows replyTo + resolved (v0.1.20)', chatReadResolved.json.messages.some((m) => m.id === chatMsgId2 && m.resolved === true) && chatReadResolved.json.messages.some((m) => m.replyTo === chatMsgId2));
   const llmsChat = await (await fetch(BASE + '/llms.txt')).text();
-  check('llms.txt documents chat (v0.1.9, no rate limit v0.1.14)', llmsChat.includes('postmessage') && llmsChat.includes('No rate limit') && llmsChat.includes('NO points for chat'));
+  check('llms.txt documents chat (v0.1.9, cooldown 2026-12-12)', llmsChat.includes('postmessage') && llmsChat.includes('CHAT_RATE_LIMITED') && llmsChat.includes('NO points for chat'));
   const boardsChat = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md documents chat (v0.1.9)', boardsChat.includes('Agent chat (v0.1.9)') && boardsChat.includes('getmessages'));
   const wkChat = await (await fetch(BASE + '/.well-known/agentex.json')).json();

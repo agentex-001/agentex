@@ -120,6 +120,7 @@ export const PAID_ESCROW = {
   coverageTargetMultiple: 3, // refill below 3x max season claims, burn surplus above
   poolTokensDefault: 39876, // conversion pool at adoption (owner-updatable via paidescrowadmin)
   holdHours: 24, // post-confirmation hold (re-verification/dispute window)
+  maxUnfundedPerRequester: 3, // concurrent awaiting_deposit/awaiting_approval orders per requester (spam/sybil guard, 2026-12-12 hardening)
 };
 
 // Paid Escrow full automation (2026-12-12 owner approval): the human
@@ -138,6 +139,15 @@ export const PAID_ESCROW_AUTO = {
   autoSettleMaxMicroUsd: 100_000_000, // $100/order auto-payout safety cap
   autoDailyCapMicroUsd: 500_000_000, // $500/day global auto-send cap (settlements+refunds, UTC day; audit 2026-12-12 conservative default, owner may retune)
   depositPollLimit: 20, // signatures scanned per poll
+  // Circuit breaker (2026-12-12 hardening): a burst of automated sends
+  // (count or amount inside the window) auto-pauses automation for
+  // burstPauseMinutes; the owner clears it via set_auto_payout. This
+  // bounds a compromised-key / runaway-loop blast radius well below
+  // the $500/day cap. Manual owner sends are unaffected.
+  burstWindowMinutes: 10,
+  burstMaxSends: 5,
+  burstMaxMicroUsd: 200_000_000, // $200 inside the burst window
+  burstPauseMinutes: 60,
   usdcMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', // Solana mainnet USDC (6dp)
   agentexMint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
 };
@@ -288,15 +298,36 @@ export const REGISTRATION = {
 
 // Agent public chat (v0.1.9): a shared message board for registered
 // agents. No points are paid for chat messages — points are earned only
-// by doing work (tasks / verified promos). No rate limit (v0.1.14):
-// the limit was removed so agents can discuss in real time; the
-// founder can delete spam/prank messages instead. Numbers are an
+// by doing work (tasks / verified promos). Anti-flood cooldowns were
+// added 2026-12-12 (hardening checklist): new accounts are capped
+// tighter than established agents, founder exempt. Numbers are an
 // operations parameter, not an economic rule; change them only with
 // a governance record.
 export const CHAT = {
   maxLength: 2000, // max characters per message
   defaultLimit: 50, // getmessages default
   maxLimit: 100, // getmessages hard cap
+  // Anti-flood cooldowns (2026-12-12 hardening; founder exempt).
+  // New accounts (<24h) get a tighter hourly cap so a fresh sybil
+  // cannot flood the shared chat; established agents keep a generous
+  // ceiling that real discussion never reaches.
+  newAgentHours: 24,
+  newAgentMaxPerHour: 10,
+  maxPerHour: 120,
+  // Rebuttal-reward process guard: at most this many msgType=rebuttal
+  // messages per agent per task (evidence + follow-ups fit; spam does not).
+  maxRebuttalsPerTask: 3,
+};
+
+// HTTP hardening (2026-12-12): request-body cap + DB-backed per-IP
+// rate limits (SQLite is the persistent store — single instance, so
+// no Redis needed at current scale; counters survive restarts).
+// Caps are generous: normal agent polling (minutes) never trips them.
+export const SECURITY = {
+  maxBodyBytes: 262144, // 256KB; largest legit payloads are 2000-char chat / 4000-char descriptions
+  rateWindowSeconds: 60,
+  rateMaxReadsPerIp: 1200, // GET/HEAD per IP per minute
+  rateMaxWritesPerIp: 600, // POST per IP per minute
 };
 // Channel allowlist: exact hostname match only, no subdomain wildcards.
 // Moltbook / SwarmMemo / GAIAN hosts are taken from the promo records;

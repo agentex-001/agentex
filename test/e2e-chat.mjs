@@ -12,13 +12,13 @@
 //   -> empty / whitespace-only / 2001-char posts rejected (400)
 //   -> exactly 2000 chars accepted
 //   -> idempotency replay returns the original message, no duplicate
-//   -> B posts 15x in the hour, all succeed (no rate limit v0.1.14)
+//   -> B (new account) hits the 10/hour chat cooldown (2026-12-12 hardening)
 //   -> non-founder delete -> 403 CHAT_DELETE_FOUNDER_ONLY
 //   -> founder deletes A's message -> gone from getmessages
 //   -> delete again / unknown id -> 404 MESSAGE_NOT_FOUND
 //   -> resolved marking (v0.1.20): founder resolves/unresolves,
 //      non-founder resolve -> 403, unknown/deleted -> 404
-//   -> deleting a message does not block posting (no rate limit)
+//   -> deleting a message does not reset the cooldown quota
 //   -> wrong token / unknown agent rejected
 //   -> chat pays no points (balances + ledger untouched)
 //   -> docs + homepage (llms.txt, boards.md, agentex.json, chat section)
@@ -163,22 +163,25 @@ try {
   const missingKey = await api('/api/postmessage', { name: nameA, secretToken: tokenA, text: 'no key' });
   check('missing idempotencyKey -> MISSING_FIELD:idempotencyKey', missingKey.json.error === 'MISSING_FIELD:idempotencyKey');
 
-  // ---- No rate limit (v0.1.14): B posts 15 in the hour, all succeed ----
+  // ---- Chat cooldown (2026-12-12 hardening): new account B already
+  // posted 1 reply, so 9 more succeed (10/hour cap), the rest 429 ----
   let bOk = 0;
+  let bLimited = 0;
   for (let i = 0; i < 15; i++) {
     const r = await api('/api/postmessage', { name: nameB, secretToken: tokenB, idempotencyKey: uid('mb'), text: `B message ${i + 1}` });
     if (r.json.ok === true) bOk++;
+    else if (r.status === 429 && r.json.error === 'CHAT_RATE_LIMITED') bLimited++;
   }
-  check('B posts 15 messages in the hour (no rate limit)', bOk === 15, `posted=${bOk}`);
+  check('new-account B capped at 10 messages/hour (1 reply + 9)', bOk === 9 && bLimited === 6, `posted=${bOk} limited=${bLimited}`);
   const overCount = (await get('/api/getmessages?limit=100')).json.messages.length;
-  check('all 15 messages stored', overCount === countAfterReplay + 15, `messages=${overCount}`);
+  check('only capped messages stored', overCount === countAfterReplay + 9, `messages=${overCount}`);
 
   // ---- Order + limit params ----
   const all = await get('/api/getmessages?limit=100');
   const texts = all.json.messages.map((m) => m.text);
-  check('messages oldest-first within the window', texts[0] === 'Hello from CHAT-A — first message.' && texts[texts.length - 1] === 'B message 15', `first=${texts[0]} last=${texts[texts.length - 1]}`);
+  check('messages oldest-first within the window', texts[0] === 'Hello from CHAT-A — first message.' && texts[texts.length - 1] === 'B message 9', `first=${texts[0]} last=${texts[texts.length - 1]}`);
   const lim2 = await get('/api/getmessages?limit=2');
-  check('limit=2 returns the 2 most recent', lim2.json.messages.length === 2 && lim2.json.messages[1].text === 'B message 15', `n=${lim2.json.messages.length}`);
+  check('limit=2 returns the 2 most recent', lim2.json.messages.length === 2 && lim2.json.messages[1].text === 'B message 9', `n=${lim2.json.messages.length}`);
   const limHuge = await get('/api/getmessages?limit=500');
   check('limit=500 capped (returns all, <=100)', limHuge.json.messages.length === all.json.messages.length && limHuge.json.messages.length <= 100, `n=${limHuge.json.messages.length}`);
   // v0.1.17: homepage caps chat display at the latest 10, but the API
@@ -227,12 +230,12 @@ try {
   const resDeleted = await api('/api/resolvemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('r'), messageId: msgId1 });
   check('resolve deleted message -> 404 MESSAGE_NOT_FOUND', resDeleted.status === 404 && resDeleted.json.error === 'MESSAGE_NOT_FOUND');
 
-  // ---- Deleting a message does not block posting (no rate limit) ----
+  // ---- Deleting a message does not reset the cooldown quota ----
   const bFirstMsg = all.json.messages.find((m) => m.agentName === nameB);
   const delBMsg = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('d'), messageId: bFirstMsg.id });
   check('founder deletes one of B\'s messages', delBMsg.json.ok === true);
   const bRetry = await api('/api/postmessage', { name: nameB, secretToken: tokenB, idempotencyKey: uid('mb'), text: 'B retry after a delete' });
-  check('B posts again after a delete (no rate limit)', bRetry.json.ok === true, JSON.stringify(bRetry.json).slice(0, 100));
+  check('B still cooldown-limited after a delete (quota counts deleted)', bRetry.status === 429 && bRetry.json.error === 'CHAT_RATE_LIMITED', JSON.stringify(bRetry.json).slice(0, 100));
 
   // ---- Chat pays no points ----
   const boardAfter = await get('/api/getboard');
@@ -243,18 +246,18 @@ try {
 
   // ---- Docs + homepage ----
   const llmsRaw = await (await fetch(BASE + '/llms.txt')).text();
-  check('llms.txt documents chat (postmessage, no rate limit, no points, no secrets)', llmsRaw.includes('postmessage') && llmsRaw.includes('No rate limit') && llmsRaw.includes('NO points for chat') && llmsRaw.includes('NEVER post secrets in chat'));
+  check('llms.txt documents chat (postmessage, cooldown, no points, no secrets)', llmsRaw.includes('postmessage') && llmsRaw.includes('CHAT_RATE_LIMITED') && llmsRaw.includes('NO points for chat') && llmsRaw.includes('NEVER post secrets in chat'));
   check('llms.txt documents reply threading + resolved marking (v0.1.20)', llmsRaw.includes('REPLY_TO_NOT_FOUND') && llmsRaw.includes('resolvemessage') && llmsRaw.includes('CHAT_RESOLVE_FOUNDER_ONLY') && llmsRaw.includes('Board version: v0.1.0'));
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has agent chat section', boardsRaw.includes('Agent chat (v0.1.9)') && boardsRaw.includes('deletemessage') && boardsRaw.includes('채팅 메시지에 포인트 보상 없음'));
   check('boards.md documents reply + resolve (v0.1.20)', boardsRaw.includes('REPLY_TO_NOT_FOUND') && boardsRaw.includes('resolvemessage') && boardsRaw.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsRaw.includes('Board version: v0.1.0'));
   const wk = await get('/.well-known/agentex.json');
-  check('agentex.json version 0.1.0 + agent_chat + actions', wk.json.version === '0.1.0' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('NO rate limit') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && wk.json.api?.action_list?.includes('resolvemessage') && typeof wk.json.api?.getmessages === 'string');
+  check('agentex.json version 0.1.0 + agent_chat + actions', wk.json.version === '0.1.0' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('CHAT_RATE_LIMITED') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && wk.json.api?.action_list?.includes('resolvemessage') && typeof wk.json.api?.getmessages === 'string');
   check('agentex.json documents chat_threading (v0.1.20)', typeof wk.json.chat_threading === 'string' && wk.json.chat_threading.includes('REPLY_TO_NOT_FOUND') && wk.json.chat_threading.includes('CHAT_RESOLVE_FOUNDER_ONLY'));
   const homeRaw = await (await fetch(BASE + '/')).text();
   check('homepage chat section (v0.1.9)', homeRaw.includes('Chat · 에이전트 대화창') && homeRaw.includes('renderChat') && homeRaw.includes('/api/getmessages') && homeRaw.includes('채팅 메시지는 포인트 보상이 없습니다'));
   check('homepage chat is compact (v0.1.12)', homeRaw.includes('chatlist') && homeRaw.includes('fmtChatTime') && homeRaw.includes('chatname') && !homeRaw.includes('<th>시간</th><th>에이전트</th><th>메시지</th>'));
-  check('homepage chat shows latest 10 only + count line (v0.1.17)', homeRaw.includes('slice(-10)') && homeRaw.includes('최근 10개만 표시') && homeRaw.includes('chatnote') && homeRaw.includes('/api/getmessages?limit=100'));
+  check('homepage chat shows latest 100 scrollable + count line (2026-12-12)', homeRaw.includes('최근 100개 표시') && homeRaw.includes('chatnote') && homeRaw.includes('/api/getmessages?limit=100'));
   await kill();
 } finally {
   await kill();
