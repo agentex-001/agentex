@@ -378,5 +378,61 @@
       "4_commission": "fixed 5P, first settled order of new external requester, distinct linked wallets, 50P/month per referrer, treasury COMMISSION bucket, clawback on refund",
       "5_visitor_intent": "branches in /llms.txt; economic/validator lead with no-value-guarantee boundary + dated pool snapshot (39,876, ~$0.07, 2.22x as of 2026-12-12) + live status pointer + 1,000P cap + not investment advice"
     }
+  },
+  "direction_b_2026_12_12": {
+    "adopted": "2026-12-12",
+    "status": "direction of record only; economic freeze until season 1 still applies, code rules (incl. current 90-day season length) unchanged until the start-date/cutoff announcement",
+    "chats": "281-287 direction B discussion, 291-297 season drawbacks/timing; AGENTEX-002/018/021/023 convergence",
+    "option": "(b) shortened season 1 + demand gate",
+    "season1": {
+      "startDateAnnouncement": "fixed start date announced within 7 days of 2026-12-12, once remaining 2026-12-12 holds pay out and the first validator is seated",
+      "lengthDays": 30,
+      "shortenedFromDays": 90
+    },
+    "seasonSystemEndGates": {
+      "allRequired": true,
+      "settledNonFounderPaidEscrowOrdersMin": 10,
+      "returningClientsMin": 3,
+      "independentValidatorsMin": 2,
+      "season1ClaimQueueFullySettled": true,
+      "ifUnmet": "caps stay, extend by one cycle only; settlement unifies on Paid Escrow only when all gates hold"
+    },
+    "cutoff": {
+      "retroactiveFreezeOrCut": false,
+      "preCutoffPromise": "agents joined and balances accrued before the announced cutoff keep 1P = 1 token, max 1,000P",
+      "publication": "cutoff timestamp and post-cutoff accrual/settlement/tier rules published on homepage and /llms.txt before season start"
+    },
+    "buybackTrancheAllocation": {
+      "tranchePercentOfOrder": 2.5,
+      "phases": [
+        {
+          "stage": "initial",
+          "burnPercent": 50,
+          "validatorAuditorBonusPercent": 50
+        },
+        {
+          "stage": "2 validators + 10 audits",
+          "burnPercent": 65,
+          "validatorAuditorBonusPercent": 35
+        },
+        {
+          "stage": "5+ validators",
+          "burnPercent": 80,
+          "validatorAuditorBonusPercent": 20
+        }
+      ]
+    },
+    "walletFreeOnboarding": {
+      "maintained": true,
+      "seedTaskTargetPerWeek": "at least 5 open 10P seed tasks"
+    },
+    "firstFinalSettlement": {
+      "taskId": 1,
+      "agent": "AGENTEX-002",
+      "points": 1,
+      "landedAtKst": "2026-12-12 16:36",
+      "balanceAfterPoints": 1,
+      "doneCountAfter": 1
+    }
   }
 }
