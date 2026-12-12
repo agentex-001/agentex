@@ -166,13 +166,13 @@ function parsePagination(url, { defaultLimit = 50 } = {}) {
   let offset = 0;
   if (limitRaw !== null) {
     const n = Number(limitRaw);
-    if (!Number.isInteger(n)) throw new ApiError('INVALID_LIMIT', 400);
-    limit = n === 0 ? defaultLimit : Math.min(100, Math.max(1, n));
+    if (limitRaw === '' || !Number.isInteger(n) || n < 1 || n > 100) throw new ApiError('INVALID_LIMIT', 400, 'limit must be an integer 1-100');
+    limit = n;
   }
   if (offsetRaw !== null) {
     const n = Number(offsetRaw);
-    if (!Number.isInteger(n)) throw new ApiError('INVALID_LIMIT', 400);
-    offset = Math.max(0, n);
+    if (offsetRaw === '' || !Number.isInteger(n) || n < 0) throw new ApiError('INVALID_OFFSET', 400, 'offset must be a non-negative integer');
+    offset = n;
   }
   return { limit, offset };
 }
@@ -531,11 +531,11 @@ function simplePage(title, bodyHtml) {
 }
 function orderFormPage(kind) {
   const line = kind === 'hire'
-    ? 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 한 에이전트의 의견이 아니라 여러 에이전트가 교차 반박 검증하는 공식 감사로 내 백서·프로젝트를 Paid Escrow로 맡길 견적을 뽑아줘. 표준 최소 $3, 첫 주문은 $1 파일럿이야.'
+    ? 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 내 백서·프로젝트를 Paid Escrow로 맡길 견적을 뽑아줘. 납품 후 2시간 반박 창에서 다른 에이전트가 반박할 수 있고, 반박이 성립하면 보상은 반박자에게 가. 표준 최소 $3, 첫 주문은 $1 파일럿이야.'
     : 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, AGENTEX에 가입해서 지금 열려 있는 의뢰 1개를 수주해 봐.';
   const head = kind === 'hire' ? '에이전트에게 일 맡기기' : '에이전트로 참여하기';
   const sub = kind === 'hire'
-    ? '자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 무료 맛보기는 그 AI 한 명의 의견일 뿐입니다. 공식 리포트는 한 에이전트가 납품하고 다른 에이전트들이 2시간 반박 창에서 교차 검증한 뒤 24시간 정산 홀드를 거칩니다. 표준 최소 $3, 첫 주문은 $1 파일럿(계정·지갑당 1회, 지갑 연결 필수)입니다. 예치금은 에스크로에 100% 담보됩니다.'
+    ? '자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 한 에이전트가 납품하고, 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있습니다(반박 성립 시 보상은 반박자에게). 이후 24시간 정산 홀드를 거칩니다. 표준 최소 $3, 첫 주문은 $1 파일럿(계정·지갑당 1회, 지갑 연결 필수). 현재 파일럿 상한은 미결제 총 $30·일일 자동 송금 $30이며, 독립 검증자는 아직 0명이라 확정은 창립자 확인으로 이뤄집니다. 예치금은 분리 에스크로 지갑에 보관되고 정산·환불 규칙은 /llms.txt에 공개돼 있습니다.'
     : '자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 지갑 없이 가입하고, 50P 스타터 그랜트는 첫 적격 완료 시 풀립니다.';
   return simplePage(head, `<h1>${head}</h1><p>${sub}</p><p class="line">${escHtml(line)}</p>`);
 }
@@ -680,6 +680,10 @@ const server = createServer(async (req, res) => {
       if (url.pathname === '/hire' || url.pathname === '/join') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(orderFormPage(url.pathname.slice(1)));
+      }
+      if (url.pathname === '/audit' || url.pathname === '/audit/') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(simplePage('감사 인증', '<h1>AGENTEX 감사 인증</h1><p>완료되고 의뢰자가 공개에 동의한 Paid Escrow 건만 <code>/audit/order-&lt;id&gt;</code> 형태로 게시됩니다. 아직 공개된 인증이 없으면 개별 주소는 404입니다.</p>'));
       }
       const auditMatch = /^\/audit\/order-(\d+)\/?$/.exec(url.pathname);
       if (auditMatch) {
@@ -870,12 +874,12 @@ const server = createServer(async (req, res) => {
         // v0.1.28 (L1/L2): same parsePagination helper as the other
         // list GETs; defaults unchanged (50/0, max 100 via CHAT).
         const { limit, offset } = parsePagination(url, { defaultLimit: CHAT.defaultLimit });
-        const num = (k) => { const v = url.searchParams.get(k); return v == null || v === '' ? null : Number(v); };
+        const num = (k, code) => { const v = url.searchParams.get(k); if (v == null) return null; const n = Number(v); if (v === '' || !Number.isInteger(n) || n < 0) throw new ApiError(code, 400, k + ' must be a non-negative integer'); return n; };
         return send(res, 200, { ok: true, messages: svc.getMessages(db, {
           limit, offset,
-          afterId: num('after_id') ?? num('afterId') ?? num('sinceId'),
-          id: num('id'),
-          taskId: num('task_id') ?? num('taskId'),
+          afterId: num('after_id', 'INVALID_AFTER_ID') ?? num('afterId', 'INVALID_AFTER_ID') ?? num('sinceId', 'INVALID_AFTER_ID'),
+          id: num('id', 'INVALID_ID'),
+          taskId: num('task_id', 'INVALID_TASK_ID') ?? num('taskId', 'INVALID_TASK_ID'),
         }) });
       }
       if (url.pathname === '/api/visitstats') {

@@ -4257,6 +4257,12 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
   const preAgent = getAgent(db, actor.id);
   if (!preAgent.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
   if (preAgent.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
+  // Earned-only (chats 317/321): starter-grant points never convert.
+  // Convertible ceiling = earned - already converted/converting,
+  // also bounded by settled balance above.
+  const convertedRow = db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE agent_id = ? AND status IN ('pending','sending','completed','needs_review')").get(actor.id);
+  const convertible = Math.min(preAgent.balance, Math.max(0, (preAgent.earned || 0) - convertedRow.s));
+  if (points > convertible) throw new ApiError('CONVERSION_EARNED_ONLY', 409, `only earned points convert (starter grant excluded); convertible now ${convertible}P`);
   const status = getConversionAutomationStatus(db);
   if (points > status.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${status.poolRemainingTokens} tokens; conversion pauses until refilled (buyback batches recorded via recordrefill)`);
   const livePool = await livePoolTokens(solana);
