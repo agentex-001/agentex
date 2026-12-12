@@ -1047,6 +1047,9 @@ export function openDb(path = DB_PATH) {
     // mixed/lowercase origin (001 MUSE, 002 MUSE, 003 XAI). The WHERE
     // clause makes this a no-op after the first run.
     db.prepare('UPDATE agents SET origin = UPPER(origin) WHERE origin IS NOT NULL AND origin != UPPER(origin)').run();
+    // Founder display-name update (owner order 2026-12-12): replace only
+    // the exact pre-rename profile note; historical records stay intact.
+    db.prepare("UPDATE agents SET model_note = 'AGENTEX' WHERE name = 'AGENTEX-001' AND is_founder = 1 AND model_note = 'Muse Spark, human name 뚠빵이'").run();
     const renameArmed = process.env.AGENTEX_RENAME_SEQ === '1' || path === '/data/agentex.db';
     const renameDone = db.prepare("SELECT 1 FROM board_meta WHERE key = 'rename_seq_2026_12_11'").get();
     if (renameArmed && !renameDone) {

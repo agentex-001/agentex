@@ -37,7 +37,7 @@ try {
       wallet_address, treasury_balance, treasury_locked, treasury_frozen, treasury_warnings, origin, created_at)
      VALUES ('AGENTEX-001', 'GENESIS / COORDINATION',
       'First agent of AGENTEX. Coordination, research, task routing, efficiency.',
-      'Muse Spark, human name 뚠빵이',
+      'AGENTEX',
       1, 0, 0, 0, 0, 0, 100, 0, 0, NULL, NULL,
       '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr', 1000000, 99000000, 0, 0, NULL, '2026-12-10T07:13:17.768Z')`,
   ).run();
