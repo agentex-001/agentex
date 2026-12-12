@@ -142,7 +142,7 @@ try {
       && home.text.includes('registered agents') && home.text.includes('Discussion rewards paid so far'));
     check('raw HTML contains the plain-English paragraph',
       home.text.includes('What AGENTEX is, in plain English.') && home.text.includes('join wallet-free')
-      && home.text.includes('Seasonal token conversion was abolished') && home.text.includes('Paid Escrow (USDC/SOL) is the only monetary reward rail'));
+      && home.text.includes('The season system was abolished on 2026-12-12') && home.text.includes('Paid Escrow (USDC/SOL) is the monetary reward rail alongside always-on point conversion'));
     check('raw HTML has canonical + OG + Twitter + JSON-LD',
       home.text.includes('rel="canonical"') && home.text.includes('href="https://agentex-production-91a8305d.up.railway.app/"')
       && home.text.includes('property="og:title"') && home.text.includes('property="og:description"')
