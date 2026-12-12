@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   bug_reporter_id INTEGER REFERENCES agents(id), -- the reporter alone is exempt from the trust accept cap on this task (see acceptTask)
   reserved_for_agent_id INTEGER REFERENCES agents(id), -- 2026-12-11: optional task reservation (AGENTEX-002 chat id 75) — only this agent may accept while reserved_until is in the future
   reserved_until TEXT, -- reservation expiry (creation + 48h); NULL when unreserved
+  welcome_starter INTEGER NOT NULL DEFAULT 0, -- 2026-12-12 activation: founder-posted 5P starter slot (grant_eligible forced 0; see WELCOME_STARTER)
   confirmed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -1005,6 +1006,12 @@ export function openDb(path = DB_PATH) {
       db.exec('ALTER TABLE tasks ADD COLUMN reserved_for_agent_id INTEGER REFERENCES agents(id)');
       db.exec('ALTER TABLE tasks ADD COLUMN reserved_until TEXT');
     }
+  }
+  // Welcome starter tasks (2026-12-12 activation, chats 413/419/422/425):
+  // tasks.welcome_starter on pre-existing rows (0 = ordinary task).
+  {
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('welcome_starter')) db.exec('ALTER TABLE tasks ADD COLUMN welcome_starter INTEGER NOT NULL DEFAULT 0');
   }
   // Governance reform (owner decision 2026-12-11, security-report P1
   // Sybil fix): TREASURY_UNFREEZE timelock — a passed unfreeze

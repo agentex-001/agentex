@@ -421,6 +421,8 @@ function boardView(limit = 50, offset = 0) {
       discussionBucket: svc.discussionBucket(db),
       // Standing-audit pilot (owner-approved 2026-12-12): tiers/caps/window + month spent/remaining.
       auditPilot: svc.auditPilotStatus(db),
+      // Welcome starter tasks (2026-12-12 activation): 5P slots, 50P/month pool.
+      welcomeStarter: svc.welcomeStarterStatus(db),
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
       grantPoolTotal: grantPool.total,

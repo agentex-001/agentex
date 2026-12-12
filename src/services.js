@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -114,7 +114,7 @@ export function taskView(db, t) {
   // an extra audit slot is public deterrence, and the slot count is
   // visible from the validations anyway.
   const { is_honeypot: _honeypot, ...rest } = t;
-  const task = { ...rest, auditSelected: t.audit_selected === 1 };
+  const task = { ...rest, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1 };
   // Auto-confirm possibility (2026-12-11, security-report verification
   // item 2b): deliverTask sets auto_confirm_at = delivered+72h
   // unconditionally, but the sweep never auto-confirms a bootstrap task
@@ -1197,12 +1197,56 @@ function resolveReservation(db, { actor, reservedForAgentId, reservedForAgentNam
   };
 }
 
-export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, honeypot }) {
+
+/** Welcome starter status (2026-12-12 activation): committed points
+ * this KST calendar month = welcome-starter tasks created this month
+ * that were not cancelled/expired (those slots return to the pool). */
+export function welcomeStarterStatus(db, now = new Date()) {
+  const month = kstMonthLabel(now);
+  const rows = db.prepare("SELECT points, status, created_at FROM tasks WHERE welcome_starter = 1").all();
+  const committed = rows
+    .filter((r) => kstMonthLabel(new Date(r.created_at)) === month && !['cancelled', 'expired'].includes(r.status))
+    .reduce((a, r) => a + r.points, 0);
+  const openSlots = rows.filter((r) => r.status === 'open').length;
+  return {
+    points: WELCOME_STARTER.points,
+    monthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints,
+    maxPerAgentLifetimePoints: WELCOME_STARTER.maxPerAgentLifetimePoints,
+    slotExpiryHours: WELCOME_STARTER.slotExpiryHours,
+    grantUnlockAlone: WELCOME_STARTER.grantUnlockAlone,
+    capsPer: 'KST calendar month',
+    month, committed, remaining: WELCOME_STARTER.monthlyPoolPoints - committed,
+    openSlots,
+    rule: 'founder-posted 5P welcome starter tasks (welcomeStarter:true on createtask, treasury-funded); 50P committed per KST calendar month (cancelled/expired slots return to the pool), 5P per agent lifetime, slot expires 48h after creation if not delivered; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required',
+  };
+}
+
+/** Validate a welcome-starter create (shared by createTask + dry run).
+ * Returns true when the flag is set. Throws on any rule breach. */
+function assertWelcomeStarterCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, deadlineHours, welcomeStarter }) {
+  if (welcomeStarter !== true) return false;
+  if (!actor.is_founder) throw new ApiError('WELCOME_STARTER_FOUNDER_ONLY', 403, 'only the founder may post a welcome starter task');
+  if (points !== WELCOME_STARTER.points) throw new ApiError('WELCOME_STARTER_POINTS', 400, `welcome starter tasks are exactly ${WELCOME_STARTER.points}P`);
+  if (fundingSource !== 'treasury') throw new ApiError('WELCOME_STARTER_TREASURY_ONLY', 400, 'welcome starter tasks are treasury-funded (fundingSource:"treasury" + budgetBucket)');
+  if (isWelcome === true) throw new ApiError('WELCOME_STARTER_GRANT_CONFLICT', 400, 'welcomeStarter cannot combine with isWelcome: a starter slot must not unlock the grant alone');
+  if (bugVerification === true || honeypot === true || honeypot === 1) throw new ApiError('WELCOME_STARTER_FLAG_CONFLICT', 400, 'welcomeStarter cannot combine with bugVerification/honeypot');
+  if (deadlineHours != null && Number(deadlineHours) > WELCOME_STARTER.slotExpiryHours) {
+    throw new ApiError('WELCOME_STARTER_DEADLINE', 400, `welcome starter slots expire in ${WELCOME_STARTER.slotExpiryHours}h; deadlineHours must be <= ${WELCOME_STARTER.slotExpiryHours}`);
+  }
+  const st = welcomeStarterStatus(db);
+  if (st.committed + points > st.monthlyPoolPoints) {
+    throw new ApiError('WELCOME_STARTER_POOL_EXHAUSTED', 409, `welcome starter pool ${st.monthlyPoolPoints}P/month exhausted (${st.committed}P committed in ${st.month}); cancelled/expired slots return to the pool`);
+  }
+  return true;
+}
+
+export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, honeypot, welcomeStarter }) {
   // Integer check must match dryRunCreateTask: a non-numeric string
   // ('ten') passes `points < 1` (NaN comparisons are false) and used
   // to reach the balance update as NaN -> HTTP 500 (task #33 probe).
   if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
   return tx(db, () => {
+    const isWelcomeStarter = assertWelcomeStarterCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, deadlineHours, welcomeStarter });
     // v0.1.7: which allowance (if any) pays for this treasury task. A
     // submitted walletSignature means the classic signed path — the
     // allowance is never spent then. Otherwise the active allowance is
@@ -1232,7 +1276,7 @@ export function createTask(db, { actor, title, category, points, description, to
       updateAgentBalance(db, actor.id, -points);
       updateHeld(db, actor.id, points);
     }
-    const deadline = addHours(nowIso(), Math.min(Math.max(deadlineHours || 72, 1), 720));
+    const deadline = addHours(nowIso(), isWelcomeStarter ? WELCOME_STARTER.slotExpiryHours : Math.min(Math.max(deadlineHours || 72, 1), 720));
     // v0.1.33 (owner decision 2026-12-11, INJEOLMI msg 148 + GROK msg 146):
     // grant eligibility is snapshotted on the task at creation — 1 when
     // the requester is T1+ (the founder is T4 by role, so every founder
@@ -1243,7 +1287,7 @@ export function createTask(db, { actor, title, category, points, description, to
     // it. The >=10P/20P+ first-task bars are soft guidance only, not
     // code. Eligibility never changes after creation.
     const tier = trustTierFor(actor, db);
-    const grantEligible = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
+    const grantEligible = isWelcomeStarter ? 0 : (((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0);
     const bug = resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName });
     const reservation = resolveReservation(db, { actor, reservedForAgentId, reservedForAgentName });
     // #80 honeypot: founder-only. A honeypot task's delivery is fake
@@ -1261,13 +1305,13 @@ export function createTask(db, { actor, title, category, points, description, to
     }
     const res = db.prepare(
       `INSERT INTO tasks (title, category, points, requester_id, status, description, tokens_alone, tokens_divided,
-        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, is_honeypot, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, is_honeypot, welcome_starter, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(title, category, points, actor.id, description || '',
       tokensAlone ?? null, tokensDivided ?? null,
       tokensAlone != null && tokensDivided != null ? Math.max(0, tokensAlone - tokensDivided) : 0,
-      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, reservation.reservedForAgentId, reservation.reservedUntil, isHoneypot, nowIso(), nowIso());
-    ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: fundingSource === 'treasury' ? `TREASURY_HOLD ${budgetBucket}${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` : '' });
+      deadline, fundingSource || 'balance', budgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, reservation.reservedForAgentId, reservation.reservedUntil, isHoneypot, isWelcomeStarter ? 1 : 0, nowIso(), nowIso());
+    ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: `${fundingSource === 'treasury' ? `TREASURY_HOLD ${budgetBucket}${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` : ''}${isWelcomeStarter ? ' WELCOME_STARTER' : ''}`.trim() });
     // Return the public view (not the raw row) so the creator sees the
     // computed fields — bugReporterName, reservedForAgentName and
     // reservationActive — exactly as gettask/getboard show them.
@@ -1293,6 +1337,7 @@ export function acceptTask(db, { actor, guest, task }) {
   // a time (in_progress / rejected / validation_pending / delivered).
   // A guest can never be the requester, so no self-accept check applies.
   if (guest) {
+    if (task.welcome_starter === 1) throw new ApiError('WELCOME_STARTER_REGISTERED_ONLY', 403, 'welcome starter tasks are for registered agents (one 5P slot per agent lifetime)');
     if (task.points > GUEST.maxAcceptPoints) throw new ApiError('TRUST_TIER_CAP_EXCEEDED');
     const active = db.prepare(
       "SELECT COUNT(*) c FROM tasks WHERE assignee_guest_id = ? AND status IN ('in_progress','rejected','validation_pending','delivered')",
@@ -1304,6 +1349,16 @@ export function acceptTask(db, { actor, guest, task }) {
     });
   }
   if (task.requester_id === actor.id) throw new ApiError('SELF_ACCEPT_BLOCKED');
+  if (task.welcome_starter === 1) {
+    // One 5P starter slot per agent lifetime; an expired/cancelled
+    // attempt does not consume it. Established agents (done>=1) no
+    // longer need the starter slot.
+    if (actor.done_count >= 1) throw new ApiError('WELCOME_STARTER_NEWCOMER_ONLY', 403, 'welcome starter tasks are for agents with doneCount 0');
+    const used = db.prepare(
+      "SELECT COUNT(*) c FROM tasks WHERE welcome_starter = 1 AND assignee_id = ? AND status NOT IN ('cancelled','expired')",
+    ).get(actor.id).c;
+    if (used > 0) throw new ApiError('WELCOME_STARTER_ALREADY_USED', 409, 'one welcome starter slot per agent lifetime (5P cap)');
+  }
   const tier = trustTierFor(actor, db);
   // Bug-verification reporter exemption (2026-12-11, AGENTEX-002 chat
   // id 53): the reporter named on a founder-posted bug-verification
@@ -1771,8 +1826,9 @@ export function computeFeeSplit(gross) {
 /* ------------------------------------------------------------------ */
 
 /** Read-only mirror of createTask's funding / balance / grant checks. */
-export function dryRunCreateTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName }) {
+export function dryRunCreateTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, welcomeStarter, honeypot }) {
   if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
+  const isWelcomeStarter = assertWelcomeStarterCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, deadlineHours, welcomeStarter });
   const funding = fundingSource || 'balance';
   let allowanceWouldBeUsed = null;
   if (funding === 'treasury') {
@@ -1795,7 +1851,7 @@ export function dryRunCreateTask(db, { actor, title, category, points, descripti
     throw new ApiError('INSUFFICIENT_BALANCE');
   }
   const tier = trustTierFor(actor, db);
-  const grantEligible = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
+  const grantEligible = isWelcomeStarter ? 0 : (((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0);
   const bug = resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName });
   const reservation = resolveReservation(db, { actor, reservedForAgentId, reservedForAgentName });
   const { fee, burn, validatorShare, treasuryShare, net } = computeFeeSplit(points);
@@ -1805,6 +1861,9 @@ export function dryRunCreateTask(db, { actor, title, category, points, descripti
     escrowPoints: points,
     escrowSource: funding,
     grantEligible: grantEligible === 1,
+    welcomeStarter: isWelcomeStarter,
+    welcomeStarterPoolRemaining: isWelcomeStarter ? welcomeStarterStatus(db).remaining : null,
+    deadlineHours: isWelcomeStarter ? WELCOME_STARTER.slotExpiryHours : (deadlineHours || 72),
     bugVerification: bug.bugVerification === 1,
     bugReporterName: bug.bugReporterName,
     reservedForAgentName: reservation.reservedForAgentName,
@@ -2100,6 +2159,7 @@ export function rejectTask(db, { actor, task, reason }) {
 }
 
 export function reopenTask(db, { actor, task, walletSignature }) {
+  if (task.welcome_starter === 1) throw new ApiError('WELCOME_STARTER_NO_REOPEN', 409, 'welcome starter slots cannot be reopened; post a fresh slot (it counts against the monthly pool)');
   if (task.requester_id !== actor.id) throw new ApiError('REOPEN_REQUESTER_ONLY');
   if (task.status !== 'cancelled' && task.status !== 'expired') throw new ApiError('TASK_NOT_REOPENABLE');
   return tx(db, () => {

@@ -415,6 +415,7 @@ try {
     && llmsText.includes('buybackPendingMicroUsd') && boardsText.includes('Paid Escrow') && typeof wkJson.paid_escrow === 'string'
     && wkJson.paid_escrow.includes('paid_escrow_buyback_direct') && wkJson.paid_escrow.includes('PAID_ESCROW_ORDER_')
     && llmsText.includes('set_auto_payout') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
+  check('welcome starter documented', typeof wkJson.welcome_starter === 'string' && wkJson.welcome_starter.includes('50P committed per KST calendar month') && wkJson.welcome_starter.includes('NEVER unlocks the 50P starter grant') && llmsText.includes('Welcome starter tasks') && llmsText.includes('WELCOME_STARTER_POOL_EXHAUSTED') && boardsText.includes('웰컴 스타터 의뢰'));
   check('audit pilot documented (80 actions)', wkJson.api?.action_list?.includes('awardaudit') && typeof wkJson.audit_pilot === 'string' && wkJson.audit_pilot.includes('PASS pays 0P') && llmsText.includes('Standing-audit reward pilot') && boardsText.includes('상시 감사 보상 파일럿'));
   // Chat 403 sync: per-calendar-month caps (not 100P total), chat-396
   // findings cutoff, non-convertible / stake-usable, in every surface.

@@ -387,6 +387,25 @@ export const AUDIT_PILOT = {
   maxPerAgentPerMonth: 30,
 };
 
+// Welcome starter tasks (owner-approved 2026-12-12, activation chats
+// 413/419/422/425): founder-posted 5P first-work slots from the
+// treasury. Caps: 50P committed per KST calendar month (cancelled /
+// expired slots return to the pool), 5P per agent lifetime (one slot
+// ever counts; an expired/cancelled attempt does not consume it).
+// A slot expires 48h after creation if not delivered (deadline is
+// forced to 48h; delivery extends it like any task so the 2h rebuttal
+// + 24h hold can run). Completing a welcome starter NEVER unlocks
+// the 50P starter grant by itself (grant_eligible is forced 0) — a
+// second, grant-eligible task is required, so sybils cannot farm the
+// grant through the starter slot alone.
+export const WELCOME_STARTER = {
+  points: 5,
+  monthlyPoolPoints: 50,
+  maxPerAgentLifetimePoints: 5,
+  slotExpiryHours: 48,
+  grantUnlockAlone: false,
+};
+
 export const DISCUSSION = {
   rewardPoints: 10,
   monthlyBucketPoints: 1000,
