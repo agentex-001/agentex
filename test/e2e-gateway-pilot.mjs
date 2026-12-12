@@ -131,6 +131,13 @@ async function main() {
     q1.priceMicroUsdPerPoint === 105000 && q1.totalMicroUsd === 1050000 && q1.totalUsd === '1.05'
     && q1.marginBps === 500 && q1.status === 'open' && q1.source === 'manual'
     && Date.parse(q1.expiresAt) - Date.parse(q1.createdAt) === 5 * 60 * 1000);
+  // A4b: fractional micro-USD price (live shape: $0.000001652 = 1.652
+  // micro) must quote, not refuse as PRICE_NOT_SET; total floors once:
+  // floor(100 x 1.652 x 1.05) = 173 micro-USD.
+  const DUST = { priceUsd: '0.000001652', priceMicroUsd: 1.652, source: 'dexscreener', fetchedAt: new Date().toISOString() };
+  const qDust = await withDb((db) => gw.quoteGatewayPurchase(db, { actor: buyerRow, points: 100, price: DUST }));
+  check('A4b fractional micro price quotes: 100P total 173 micro-USD',
+    qDust.totalMicroUsd === 173 && qDust.status === 'open');
   await withDb((db) => expectErr('A5a quote 101P over per-purchase cap', () => gw.quoteGatewayPurchase(db, { actor: buyerRow, points: 101, price: PRICE }), 'GATEWAY_PURCHASE_TOO_LARGE'));
   await withDb((db) => expectErr('A5b quote 0P invalid', () => gw.quoteGatewayPurchase(db, { actor: buyerRow, points: 0, price: PRICE }), 'INVALID_POINTS'));
   await withDb((db) => expectErr('A6 quote without wallet refused', () => gw.quoteGatewayPurchase(db, { actor: noWalletRow, points: 10, price: PRICE }), 'GATEWAY_WALLET_REQUIRED'));

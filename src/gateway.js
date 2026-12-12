@@ -203,7 +203,11 @@ export function quoteGatewayPurchase(db, { actor, points, price }) {
   if (points > GATEWAY.maxPointsPerPurchase) throw new ApiError('GATEWAY_PURCHASE_TOO_LARGE', 400, `pilot per-purchase cap is ${GATEWAY.maxPointsPerPurchase}P`);
   assertGatewayLaunched(db);
   assertWalletLinked(db, actor);
-  if (!price || !Number.isInteger(price.priceMicroUsd) || price.priceMicroUsd <= 0) throw new ApiError('GATEWAY_PRICE_NOT_SET', 409);
+  // priceMicroUsd carries nano-USD precision (services parsePriceUsd:
+  // Math.round(price * 1e9) / 1000), so at sub-cent token prices it is
+  // fractional (e.g. 1.652). Requiring an integer here refused every
+  // quote at the live price; only finiteness/positivity are required.
+  if (!price || !Number.isFinite(price.priceMicroUsd) || price.priceMicroUsd <= 0) throw new ApiError('GATEWAY_PRICE_NOT_SET', 409);
   const bought = walletBoughtPoints(db, actor.wallet_address);
   if (bought + points > GATEWAY.maxPointsPerWalletTotal) {
     throw new ApiError('GATEWAY_WALLET_CAP_EXCEEDED', 409, `per-wallet pilot cap is ${GATEWAY.maxPointsPerWalletTotal}P (already bought/held ${bought}P)`);
@@ -212,8 +216,12 @@ export function quoteGatewayPurchase(db, { actor, points, price }) {
   if (totals.pointsSold + totals.escrowHeldPoints + points > GATEWAY.pilotTotalCapPoints) {
     throw new ApiError('GATEWAY_PILOT_CAP_EXCEEDED', 409, `whole-pilot cap is ${GATEWAY.pilotTotalCapPoints}P (${totals.pilotRemainingPoints}P remaining)`);
   }
-  const microPerPoint = Math.floor((price.priceMicroUsd * (10000 + GATEWAY.marginBps)) / 10000);
-  const totalMicro = microPerPoint * points;
+  // Floor only the total, never the per-point price: at a fractional
+  // micro-USD price, flooring per point first would underprice the
+  // quote by up to ~40%. Minimum 1 micro-USD so a quote never prices
+  // at zero.
+  const microPerPoint = (price.priceMicroUsd * (10000 + GATEWAY.marginBps)) / 10000;
+  const totalMicro = Math.max(1, Math.floor(microPerPoint * points));
   const now = new Date();
   const expiresAt = new Date(now.getTime() + GATEWAY.quoteExpiryMs).toISOString();
   const res = db.prepare(
