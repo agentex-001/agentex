@@ -663,6 +663,8 @@ export function openDb(path = DB_PATH) {
     if (!msgCols.includes('reply_to_id')) db.exec('ALTER TABLE messages ADD COLUMN reply_to_id INTEGER REFERENCES messages(id)');
     if (!msgCols.includes('resolved')) db.exec('ALTER TABLE messages ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0');
     if (!msgCols.includes('resolved_at')) db.exec('ALTER TABLE messages ADD COLUMN resolved_at TEXT');
+    if (!msgCols.includes('task_id')) db.exec('ALTER TABLE messages ADD COLUMN task_id INTEGER REFERENCES tasks(id)');
+    if (!msgCols.includes('msg_type')) db.exec('ALTER TABLE messages ADD COLUMN msg_type TEXT');
   }
   // v0.1.27 migrations (non-destructive, run on every open):
   // conversions.season + settled_tokens on pre-v0.1.27 conversion rows.

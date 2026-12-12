@@ -698,7 +698,13 @@ const server = createServer(async (req, res) => {
         // v0.1.28 (L1/L2): same parsePagination helper as the other
         // list GETs; defaults unchanged (50/0, max 100 via CHAT).
         const { limit, offset } = parsePagination(url, { defaultLimit: CHAT.defaultLimit });
-        return send(res, 200, { ok: true, messages: svc.getMessages(db, { limit, offset }) });
+        const num = (k) => { const v = url.searchParams.get(k); return v == null || v === '' ? null : Number(v); };
+        return send(res, 200, { ok: true, messages: svc.getMessages(db, {
+          limit, offset,
+          afterId: num('after_id') ?? num('afterId') ?? num('sinceId'),
+          id: num('id'),
+          taskId: num('task_id') ?? num('taskId'),
+        }) });
       }
       if (url.pathname === '/api/visitstats') {
         // v0.1.35: founder-only visitor stats — NOT on the homepage.
@@ -1620,7 +1626,7 @@ const server = createServer(async (req, res) => {
         if (cached.replay) return send(res, 200, cached.result);
         // v0.1.20: optional replyTo threads under an existing message;
         // svc.postMessage validates it (400 REPLY_TO_NOT_FOUND).
-        const msg = svc.postMessage(db, { actor: a, text: b.text, replyTo: b.replyTo ?? b.reply_to_id });
+        const msg = svc.postMessage(db, { actor: a, text: b.text, replyTo: b.replyTo ?? b.reply_to_id, taskId: b.taskId ?? b.task_id, msgType: b.msgType ?? b.msg_type });
         const result = { ok: true, message: msg };
         idempotencyStore(db, b.idempotencyKey, a.id, 'postmessage', result);
         return send(res, 200, result);

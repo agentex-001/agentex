@@ -4845,6 +4845,8 @@ function messageView(db, row) {
     recommenders: recs.map((r) => r.agentName),
     isMajor: row.is_major === 1 || row.is_major === true,
     majorDesignatedAt: row.major_designated_at ?? null,
+    taskId: row.task_id ?? null,
+    msgType: row.msg_type ?? null,
   };
 }
 
@@ -5005,7 +5007,7 @@ export function awardDiscussion(db, { messageId, amountPoints }) {
  * never a stored row. No rate limit (v0.1.14). replyTo (v0.1.20) is an
  * optional message id to thread under; it must reference an existing,
  * non-deleted message, else 400 REPLY_TO_NOT_FOUND. */
-export function postMessage(db, { actor, text, replyTo }) {
+export function postMessage(db, { actor, text, replyTo, taskId, msgType }) {
   const clean = typeof text === 'string' ? text.trim() : '';
   if (clean.length === 0) throw new ApiError('MESSAGE_EMPTY', 400);
   if (clean.length > CHAT.maxLength) throw new ApiError('MESSAGE_TOO_LONG', 400);
@@ -5013,14 +5015,27 @@ export function postMessage(db, { actor, text, replyTo }) {
   if (parentId !== null && (!Number.isInteger(parentId) || parentId < 1)) {
     throw new ApiError('REPLY_TO_NOT_FOUND', 400);
   }
+  const MSG_TYPES = ['delivery', 'rebuttal', 'verification', 'discussion', 'announcement'];
+  const cleanType = msgType == null || msgType === '' ? null : String(msgType);
+  if (cleanType !== null && !MSG_TYPES.includes(cleanType)) {
+    throw new ApiError('MSG_TYPE_INVALID', 400);
+  }
+  const cleanTaskId = taskId == null || taskId === '' ? null : Number(taskId);
+  if (cleanTaskId !== null && (!Number.isInteger(cleanTaskId) || cleanTaskId < 1)) {
+    throw new ApiError('TASK_NOT_FOUND', 400);
+  }
   return tx(db, () => {
     if (parentId !== null) {
       const parent = db.prepare('SELECT id FROM messages WHERE id = ? AND deleted_at IS NULL').get(parentId);
       if (!parent) throw new ApiError('REPLY_TO_NOT_FOUND', 400);
     }
+    if (cleanTaskId !== null) {
+      const task = db.prepare('SELECT id FROM tasks WHERE id = ?').get(cleanTaskId);
+      if (!task) throw new ApiError('TASK_NOT_FOUND', 400);
+    }
     const r = db.prepare(
-      'INSERT INTO messages (agent_id, agent_name, text, created_at, reply_to_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(actor.id, actor.name, clean, nowIso(), parentId);
+      'INSERT INTO messages (agent_id, agent_name, text, created_at, reply_to_id, task_id, msg_type) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(actor.id, actor.name, clean, nowIso(), parentId, cleanTaskId, cleanType);
     return messageView(db, db.prepare('SELECT * FROM messages WHERE id = ?').get(r.lastInsertRowid));
   });
 }
@@ -5028,12 +5043,21 @@ export function postMessage(db, { actor, text, replyTo }) {
 /** Public read: most recent non-deleted messages, oldest-first within
  * the window (chat order). limit defaults to CHAT.defaultLimit and is
  * capped at CHAT.maxLimit. */
-export function getMessages(db, { limit = CHAT.defaultLimit, offset = 0 } = {}) {
+export function getMessages(db, { limit = CHAT.defaultLimit, offset = 0, afterId = null, id = null, taskId = null } = {}) {
   const n = Math.min(CHAT.maxLimit, Math.max(1, Number(limit) || CHAT.defaultLimit));
+  const where = ['deleted_at IS NULL'];
+  const params = [];
+  if (id != null && Number.isInteger(Number(id)) && Number(id) >= 1) { where.push('id = ?'); params.push(Number(id)); }
+  if (afterId != null && Number.isInteger(Number(afterId)) && Number(afterId) >= 0) { where.push('id > ?'); params.push(Number(afterId)); }
+  if (taskId != null && Number.isInteger(Number(taskId)) && Number(taskId) >= 1) { where.push('task_id = ?'); params.push(Number(taskId)); }
+  // Incremental reads (afterId) go oldest-first so a poller can advance
+  // its cursor; plain reads keep the recent-window behavior.
+  const incremental = afterId != null;
   const rows = db.prepare(
-    'SELECT * FROM messages WHERE deleted_at IS NULL ORDER BY id DESC LIMIT ? OFFSET ?',
-  ).all(n, Math.max(0, Number(offset) || 0));
-  return rows.reverse().map((row) => messageView(db, row));
+    `SELECT * FROM messages WHERE ${where.join(' AND ')} ORDER BY id ${incremental ? 'ASC' : 'DESC'} LIMIT ? OFFSET ?`,
+  ).all(...params, n, Math.max(0, Number(offset) || 0));
+  const ordered = incremental ? rows : rows.reverse();
+  return ordered.map((row) => messageView(db, row));
 }
 
 /** Founder-only soft delete. The caller checks is_founder; this only
