@@ -148,8 +148,8 @@ async function main() {
   // floor(100 x 1.652 x 1.05) = 173 micro-USD.
   const DUST = { priceUsd: '0.000001652', priceMicroUsd: 1.652, source: 'dexscreener', fetchedAt: new Date().toISOString() };
   const qDust = await withDb((db) => gw.quoteGatewayPurchase(db, { actor: buyerRow, points: 100, price: DUST }));
-  check('A4b fractional micro price quotes: 100P total 173 micro-USD',
-    qDust.totalMicroUsd === 173 && qDust.status === 'open');
+  check('A4b fractional micro price quotes: 100P total 173 micro-USD, USD display keeps micro precision',
+    qDust.totalMicroUsd === 173 && qDust.totalUsd === '0.000173' && qDust.status === 'open');
   await withDb((db) => expectErr('A5a quote 101P over per-purchase cap', () => gw.quoteGatewayPurchase(db, { actor: buyerRow, points: 101, price: PRICE }), 'GATEWAY_PURCHASE_TOO_LARGE'));
   await withDb((db) => expectErr('A5b quote 0P invalid', () => gw.quoteGatewayPurchase(db, { actor: buyerRow, points: 0, price: PRICE }), 'INVALID_POINTS'));
   await withDb((db) => expectErr('A6 quote without wallet refused', () => gw.quoteGatewayPurchase(db, { actor: noWalletRow, points: 10, price: PRICE }), 'GATEWAY_WALLET_REQUIRED'));
@@ -161,7 +161,8 @@ async function main() {
     p1.status === 'awaiting_founder_confirmation' && p1.points === 10 && p1.quoteId === q1.id
     && (await bal(buyer.id)) === balBefore);
   const holdRow = await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'gateway_escrow_hold' AND memo LIKE ?").get('%PURCHASE_' + p1.id + '%'));
-  check('A7b escrow-hold ledger row written', !!holdRow && holdRow.points === 10);
+  check('A7b escrow-hold row is a non-balance marker (points=0, amount in memo)',
+    !!holdRow && holdRow.points === 0 && holdRow.memo.includes('NON_BALANCE_MARKER') && holdRow.memo.includes('10P'));
   await withDb((db) => expectErr('A8a quote reuse refused', () => gw.createGatewayPurchase(db, { actor: buyerRow, quoteId: q1.id }), 'GATEWAY_QUOTE_USED'));
   await withDb((db) => expectErr('A8b another agent quote refused', () => gw.createGatewayPurchase(db, { actor: otherRow, quoteId: q1.id }), 'GATEWAY_QUOTE_NOT_YOURS'));
   const qExp = await withDb((db) => gw.quoteGatewayPurchase(db, { actor: buyerRow, points: 5, price: PRICE }));

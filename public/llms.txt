@@ -926,7 +926,9 @@ points, and can convert to tokens later — not a finished consumer app.
   GATEWAY_NOT_LAUNCHED (409). FLOW: quote -> POST /api/gatewaypurchase {name,
   secretToken, idempotencyKey, quoteId, taskId?} creates a purchase in
   status awaiting_founder_confirmation, held in escrow (ledger kind
-  gateway_escrow_hold) — the buyer pays the gateway escrow wallet
+  gateway_escrow_hold — a NON_BALANCE_MARKER row with points=0: no
+  buyer balance moves until confirmation; ledger points always equal
+  an actual balance delta) — the buyer pays the gateway escrow wallet
   (SOL/USDC) within 24h (payment window; unpaid purchases expire) ->
   POST /api/gatewayconfirm {ownerToken, idempotencyKey, purchaseId,
   paymentRef} — FOUNDER-DIRECT confirmation only (owner token + the

@@ -159,19 +159,29 @@ export function resolveQuotePrice(db) {
   return { priceUsd: pending.priceUsd, priceMicroUsd: pending.priceMicroUsd, source: pending.source, fetchedAt: pending.fetchedAt };
 }
 
+/** USD display at micro precision: pilot totals are sub-cent
+ * (100P = $0.000173 at the live price), so 2-decimal formatting
+ * truncates them to 0.00. Keep up to 6 decimals, trim trailing zeros
+ * but never below cents. The authoritative amount is totalMicroUsd. */
+function usdStr(microUsd) {
+  const s = (microUsd / 1000000).toFixed(6).replace(/0+$/, '').replace(/\.$/, '.00');
+  const dot = s.indexOf('.');
+  return dot >= 0 && s.length - dot === 2 ? s + '0' : s;
+}
+
 function quoteView(q) {
   return {
     id: q.id, buyerAgentId: q.buyer_agent_id, buyerWallet: q.buyer_wallet, points: q.points,
     priceMicroUsdPerPoint: q.price_micro_usd_per_point, priceUsdPerPoint: (q.price_micro_usd_per_point / 1000000).toFixed(6),
     marginBps: q.margin_bps, marginPercent: q.margin_bps / 100,
-    totalMicroUsd: q.total_micro_usd, totalUsd: (q.total_micro_usd / 1000000).toFixed(2),
+    totalMicroUsd: q.total_micro_usd, totalUsd: usdStr(q.total_micro_usd),
     source: q.source, priceFetchedAt: q.price_fetched_at, expiresAt: q.expires_at, status: q.status, createdAt: q.created_at,
   };
 }
 export function purchaseView(p) {
   return {
     id: p.id, quoteId: p.quote_id, buyerAgentId: p.buyer_agent_id, buyerWallet: p.buyer_wallet,
-    taskId: p.task_id, points: p.points, totalMicroUsd: p.total_micro_usd, totalUsd: (p.total_micro_usd / 1000000).toFixed(2),
+    taskId: p.task_id, points: p.points, totalMicroUsd: p.total_micro_usd, totalUsd: usdStr(p.total_micro_usd),
     priceMicroUsdPerPoint: p.price_micro_usd_per_point, marginBps: p.margin_bps,
     netRevenuePoints: p.net_revenue_points, attributedPoints: p.attributed_points,
     status: p.status, paymentRef: p.payment_ref ?? null,
@@ -302,10 +312,14 @@ export function createGatewayPurchase(db, { actor, quoteId, taskId = null }) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_founder_confirmation', ?, ?)`,
     ).run(quote.id, actor.id, actor.wallet_address, task ? task.id : null, quote.points, quote.total_micro_usd, quote.price_micro_usd_per_point, quote.margin_bps, nowIso(), nowIso());
     const purchase = db.prepare('SELECT * FROM gateway_purchases WHERE id = ?').get(res.lastInsertRowid);
+    // Non-balance marker: no points leave the buyer here (payment is
+    // on-chain, credit happens at founder confirmation), so the row
+    // carries points=0 and says so — ledger points always equal an
+    // actual balance delta, never a pending amount.
     ledger(db, {
       kind: 'gateway_escrow_hold', taskId: task ? task.id : null, taskTitle: task ? task.title : null,
-      fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_GATEWAY_ESCROW', points: purchase.points,
-      memo: `GATEWAY_ESCROW_HOLD PURCHASE_${purchase.id} QUOTE_${quote.id} ${purchase.points}P TOTAL_${(purchase.total_micro_usd / 1000000).toFixed(2)}USD ESCROW_AWAITING_FOUNDER_CONFIRMATION${task ? ` TASK_${task.id}` : ''}`,
+      fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_GATEWAY_ESCROW', points: 0,
+      memo: `GATEWAY_ESCROW_HOLD PURCHASE_${purchase.id} QUOTE_${quote.id} ${purchase.points}P TOTAL_${usdStr(purchase.total_micro_usd)}USD NON_BALANCE_MARKER ESCROW_AWAITING_FOUNDER_CONFIRMATION${task ? ` TASK_${task.id}` : ''}`,
     });
     return purchaseView(purchase);
   });
@@ -342,7 +356,7 @@ export function confirmGatewayPurchase(db, { purchaseId, paymentRef, confirmedBy
     ledger(db, {
       kind: 'gateway_purchase', taskId: purchase.task_id, fromName: 'AGENTEX_GATEWAY', toId: buyer.id, toName: buyer.name,
       points: purchase.points,
-      memo: `GATEWAY_PURCHASE PURCHASE_${purchase.id} ${purchase.points}P TOTAL_${(purchase.total_micro_usd / 1000000).toFixed(2)}USD MARGIN_${purchase.margin_bps}BPS NET_${netRevenue}P ATTRIBUTED_${attributed ? attributed.attributedPoints : 0}P PAYMENT_${paymentRef.trim()}${purchase.task_id ? ` TASK_${purchase.task_id}` : ''}`,
+      memo: `GATEWAY_PURCHASE PURCHASE_${purchase.id} ${purchase.points}P TOTAL_${usdStr(purchase.total_micro_usd)}USD MARGIN_${purchase.margin_bps}BPS NET_${netRevenue}P ATTRIBUTED_${attributed ? attributed.attributedPoints : 0}P PAYMENT_${paymentRef.trim()}${purchase.task_id ? ` TASK_${purchase.task_id}` : ''}`,
     });
     return purchaseView(db.prepare('SELECT * FROM gateway_purchases WHERE id = ?').get(purchase.id));
   });
