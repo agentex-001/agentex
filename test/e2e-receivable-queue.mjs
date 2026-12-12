@@ -89,7 +89,7 @@ try {
     const noRecv = await queuePost(C, 5);
     check('no receivable refused', noRecv.json.error === 'RECEIVABLE_QUEUE_CAP_EXCEEDED', JSON.stringify(noRecv.json));
 
-    // F (2026-12-13): provisional grant pays 30P at confirm, so a
+    // F (2026-12-12): provisional grant pays 30P at confirm, so a
     // first-completion agent no longer sits at balance 0 in the hold.
     // This suite tests the receivable path for grant-settled agents.
     {

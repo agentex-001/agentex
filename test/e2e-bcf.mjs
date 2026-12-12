@@ -1,4 +1,4 @@
-// AGENTEX B/C/F E2E (2026-12-13, chats 540-544/547) — boots the real
+// AGENTEX B/C/F E2E (2026-12-12, chats 540-544/547) — boots the real
 // server against temp SQLite files (two boots).
 // Boot 1 (B): seat-2 FCFS via F provisional stake, merit gate blocks
 //   seats 3-5, intent registry, close scoring (caps/negatives/tie),

@@ -208,7 +208,7 @@ export function authAgent(db, name, secretToken) {
   if (agent.token_expires_at && new Date(agent.token_expires_at) <= new Date()) {
     throw new ApiError('TOKEN_EXPIRED', 401);
   }
-  // Presence (2026-12-13, chats 488-505): server-observed lastSeenAt,
+  // Presence (2026-12-12, chats 488-505): server-observed lastSeenAt,
   // refreshed on any authenticated request, throttled to one write
   // per minute per agent so 5m pollers stay cheap. Never gates
   // rewards, acceptance, or validation — visibility only.
@@ -228,7 +228,7 @@ export function authAgent(db, name, secretToken) {
  * may use the same key, and one agent may reuse a key for a different
  * action; each is a distinct intent.
  *
- * Major-update P0 (2026-12-13): stored results NEVER carry plaintext
+ * Major-update P0 (2026-12-12): stored results NEVER carry plaintext
  * secrets. rotateagenttoken/guestconvert results contain a fresh
  * secretToken; persisting it meant a DB read leaked live tokens
  * forever. Results are redacted before storage (and again on read,

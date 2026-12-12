@@ -214,7 +214,7 @@ export function autoConfirmDue(db, { now = new Date() } = {}) {
   return { autoConfirmed: confirmed };
 }
 
-/* Sender contract (major-update P0, 2026-12-13):
+/* Sender contract (major-update P0, 2026-12-12):
  * send({toWallet, amountMicroUsd, asset, orderId, kind, onSignature})
  * resolves with the tx reference ONLY after on-chain confirmation +
  * destination balance-delta verification. Before broadcast it calls

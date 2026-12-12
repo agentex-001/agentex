@@ -20,7 +20,7 @@
 //     itself, and every assertion on it, goes through the real API.
 //   - The H suite re-points the founder's linked wallet to a generated
 //     test keypair (temp DB only). Hold-release auth (owner decision
-//     2026-12-12, D/E docs/memo correction 2026-12-13 chat 537): while
+//     2026-12-12, D/E docs/memo correction 2026-12-12 chat 537): while
 //     validators < quorum the founder token ALONE releases (drought,
 //     memo HOLD_RELEASE_FOUNDER_DROUGHT); dual-auth (owner token +
 //     wallet signature, memo HOLD_RELEASE_OWNER_DUAL) applies only
@@ -741,7 +741,7 @@ async function runTaskSuite() {
     if (cf5.json.ok) await releaseHold(t4.id);
     check('G5 only an explicit confirm pays it', cf5.json.ok === true && (await taskRow(t4.id)).status === 'confirmed' && (await agentRow('G-FAKE-C')).balance === 19);
 
-    // ---- G6: C relaxation (2026-12-13): <=20P + 2 eligible = 1-of-2,
+    // ---- G6: C relaxation (2026-12-12): <=20P + 2 eligible = 1-of-2,
     // so ONE approval is quorum and auto-confirm may fire into the hold ----
     for (const v of [V1, V2]) {
       const t = await doTask(REQ, v, 20, { confirmBy: REQ });

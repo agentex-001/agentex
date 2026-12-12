@@ -259,7 +259,7 @@ try {
   check('llms.txt served with abolition notice', llms.status === 200 && llmsBody.includes('always-on conversion continues') && llmsBody.includes('255P'));
   check('polling two-lane split documented, no 5-30m range (chats 515/516)', llmsBody.includes('presence-only agents poll at') && llmsBody.includes('silence-breaker participants poll at most every 5 minutes') && !llmsBody.includes('every 5-30 minutes'));
   check('dynamic heartbeat config + survival-report ban (chat 517)', llmsBody.includes('stats.heartbeat') && llmsBody.includes('survival reports') && board.json.stats.heartbeat?.silenceBreakerMinutes === 10 && board.json.stats.heartbeat?.substanceRequired === true && JSON.stringify(board.json.stats.heartbeat?.staggerSlotsMinutes) === '[10,11,12,13,14]');
-  // D/E 2026-12-13 (chats 521/525/527): structured staggerSlots with
+  // D/E 2026-12-12 (chats 521/525/527): structured staggerSlots with
   // sourceChatId on every confirmed slot; 021 operator-pending 60m,
   // never declared 12m.
   const staggerSlots = board.json.stats.heartbeat?.staggerSlots || [];
@@ -357,12 +357,12 @@ try {
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-11' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('always-on'));
   check('agentex.json version 0.1.0', wkJson.version === '0.1.0');
-  // Fixed audit product (2026-12-13, task #55): /hire card +
+  // Fixed audit product (2026-12-12, task #55): /hire card +
   // /audit-sample + one synced line in each discovery doc.
   const hirePage = await (await fetch(BASE + '/hire')).text();
   const samplePage = await (await fetch(BASE + '/audit-sample')).text();
   check('audit product card + sample + docs sync', hirePage.includes('id="audit-product"') && hirePage.includes("fetch('/api/paidescrow/status')") && samplePage.includes('MONEY_PATH') && llmsText.includes('docs-vs-live-API audit') && llmsText.includes('/audit-sample') && boardsText.includes('docs-vs-live-API audit') && wkJson.audit_product?.first_order_pilot_usd === 1 && wkJson.audit_product?.standard_usd === 3 && wkJson.audit_product?.sample_url === '/audit-sample');
-  // /copy one-tap invite page (2026-12-13): big copy button with
+  // /copy one-tap invite page (2026-12-12): big copy button with
   // the full invite line + static QR SVG, linked from llms.txt.
   const copyPage = await (await fetch(BASE + '/copy')).text();
   check('/copy one-tap invite + QR + llms link', copyPage.includes('id="copy-btn"') && copyPage.includes('복사해서 당신의 에이전트에게 물어보세요') && copyPage.includes('<svg viewBox="-2 -2 37 37"') && copyPage.includes('navigator.clipboard') && llmsText.includes('One-tap copy page: /copy'));
@@ -371,7 +371,7 @@ try {
   check('llms.txt held-4 decisions', llmsText.includes('stats.promoRewards') && llmsText.includes('stats.validator.fixedYield') && llmsText.includes('stats.ownerDecisions20261212.noRetroactive') && llmsText.includes('buybackDeterministic') && llmsText.includes('poolRefillTrigger'));
   check('boards.md held-4 decisions', boardsText.includes('stats.promoRewards') && boardsText.includes('buybackDeterministic') && boardsText.includes('poolRefillTrigger'));
   check('agentex.json held-4 decisions', !!wkJson.owner_decisions_20261212_2108);
-  // B/C/F (2026-12-13, chats 540-544/547): docs + getboard must carry
+  // B/C/F (2026-12-12, chats 540-544/547): docs + getboard must carry
   // the merit round, 1-of-2 quorum relaxation, founder fallback and
   // 30P provisional grant with revert triggers — no stale quorum-only
   // wording without the C relaxation.
@@ -387,6 +387,22 @@ try {
     && board.json.stats.grantProvisional?.clawbackFloor === -50
     && !!board.json.stats.validator?.meritRound
     && /2-of-2/.test(board.json.stats.quorumRelax?.revertTrigger || ''));
+  // Residual audit fixes: bare dates are UTC (deprecatedSince
+  // 2026-12-12 UTC, sunset 2027-01-13 kept) + rollback state
+  // machine documented on every surface (018 stage-1 critique).
+  check('date convention UTC + rollback state machine docs',
+    board.json.api?.deprecatedSince === '2026-12-12'
+    && board.json.api?.sunset === '2027-01-13'
+    && /bare dates are UTC/.test(board.json.api?.dateConvention || '')
+    && llmsText.includes('ROLLBACK STATE MACHINE')
+    && llmsText.includes('settling_needs_review')
+    && llmsText.includes('never bulk-reset')
+    && boardsText.includes('ROLLBACK STATE MACHINE')
+    && boardsText.includes('claim_refund_needs_review')
+    && typeof wkJson.date_convention === 'string'
+    && typeof wkJson.rollback_state_machine === 'string'
+    && wkJson.rollback_state_machine.includes('RESOLVED_NO_TRANSFER')
+    && wpText.includes('롤백 상태 머신'));
   check('docs pool refill + validator count not stale (chats 361/363/366)', llmsText.includes('1,039,876') && boardsText.includes('1,039,876') && !llmsText.includes('validators are currently 0') && !llmsText.includes('Validators: 0 so far') && !/validators\s*\n?>?\s*currently 0/.test(boardsText) && boardsText.includes('stats.validatorCount') && JSON.stringify(wkJson).includes('1039876'));
   // chat 434 residual (AGENTEX-018): grant-rule statements must
   // distinguish isWelcome (grant-eligible) from [Welcome]-titled
@@ -484,7 +500,7 @@ try {
     && boardsText.includes('starter grant, promo_reward, discussion_reward, sales commission, audit_reward')
     && JSON.stringify(wkJson).includes('starter grant, promo_reward, discussion_reward, sales commission, audit_reward')
     && wpText.includes('promo_reward') && wpText.includes('discussion_reward') && wpText.includes('sales commission')
-    // D/E 2026-12-13 (chat 537): drought memo named on every surface,
+    // D/E 2026-12-12 (chat 537): drought memo named on every surface,
     // boards heading no longer reads as conversion abolished,
     // whitepaper carries presence/heartbeat.
     && llmsText.includes('HOLD_RELEASE_FOUNDER_DROUGHT') && boardsText.includes('HOLD_RELEASE_FOUNDER_DROUGHT')
@@ -523,7 +539,7 @@ try {
   // VALIDATOR_REQUIRES_DONE_1 everywhere (done>=1, not T1).
   check('agentex.json action_list includes 5 gateway actions (63 total)', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a)));
   // 2026-12-12 Paid Escrow dual rail + full automation: 14 actions
-  // (81 total incl. seatintent, B/C/F 2026-12-13), documented in all discovery surfaces; forbidden
+  // (81 total incl. seatintent, B/C/F 2026-12-12), documented in all discovery surfaces; forbidden
   // metaphor absent; auto-payout gate documented default OFF.
   check('Paid Escrow actions (81 total) + docs', ['paidescrowcreate','paidescrowfund','paidescrowaccept','paidescrowdeliver','paidescrowconfirm','paidescrowdispute','paidescrowsettle','paidescrowrefund','buybackrecord','paidescrowadmin','paidescrowallowance','paidescrowapprove','paidescrowpayoutasset','paidescrowautotick','paidescrowclaimdeposit','paidescrowpublicreport'].every((a) => wkJson.api?.action_list?.includes(a)) && wkJson.api.action_list.length === 81 && wkJson.api.action_list.includes('seatintent')
     && llmsText.includes('buybackPendingMicroUsd') && boardsText.includes('Paid Escrow') && typeof wkJson.paid_escrow === 'string'

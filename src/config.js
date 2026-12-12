@@ -880,7 +880,7 @@ export const VALIDATOR = {
  * With 0-1 eligible the bootstrap rule applies instead (no quorum
  * enforcement), so this returns the eligible count itself there (0/1)
  * and callers must check quorumEnforced() first. 2->2, 3->2, 4->3, 5->4. */
-/** B/C/F converged numbers (owner directive 2026-12-13; board chats
+/** B/C/F converged numbers (owner directive 2026-12-12; board chats
  * 540-544 consensus, 547 converged announcement = merit window open).
  * Single source: docs/getboard read these, never restate by hand. */
 export const SEAT_MERIT = {

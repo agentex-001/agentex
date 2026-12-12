@@ -256,7 +256,7 @@ try {
   check('converted guest accept -> GUEST_CONVERTED (401)',
     accDead.status === 401 && accDead.json.error === 'GUEST_CONVERTED', JSON.stringify(accDead.json).slice(0, 100));
   const convReplay = await api('/api/guestconvert', { guestToken: guestToken1, idempotencyKey: convKey });
-  // Major-update P0 (2026-12-13): replay returns the same agent but
+  // Major-update P0 (2026-12-12): replay returns the same agent but
   // NEVER the token again — stored results are secret-redacted.
   check('convert replay with same key returns same agent, token redacted',
     convReplay.json.ok === true && convReplay.json.id === worker.id

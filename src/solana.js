@@ -199,7 +199,7 @@ export function createAtaInstruction({ payer, ata, owner, mint, tokenProgramId }
 
 export function transferInstruction({ source, dest, authority, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID }) {
   return {
-    // Asset program matters (major-update P0, 2026-12-13): AGENTEX is
+    // Asset program matters (major-update P0, 2026-12-12): AGENTEX is
     // Token-2022, USDC is classic SPL. Hardcoding Token-2022 here made
     // every Paid Escrow USDC auto-send structurally invalid.
     programId: tokenProgramId,
@@ -397,7 +397,7 @@ export class RealSolanaClient {
     const message = compileMessage({ payer, instructions, blockhash });
     const signature = nacl.sign.detached(message, this.keypair.secretKey);
     const txBytes = Buffer.concat([shortvec(1), Buffer.from(signature), message]);
-    // Signature pre-record (major-update P0, 2026-12-13): the tx
+    // Signature pre-record (major-update P0, 2026-12-12): the tx
     // signature is deterministic once signed, so hand it to the
     // caller BEFORE broadcast. The caller persists it (payout_ref /
     // refund_ref) while still in the claim state, so a crash or an

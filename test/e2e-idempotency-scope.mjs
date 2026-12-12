@@ -113,7 +113,7 @@ try {
   const msgIdB = postB.json.message?.id;
   const readBoth = await get('/api/getmessages?limit=100');
   check('H1: B\'s message was actually stored (not swallowed as a replay)', readBoth.json.messages.some((m) => m.id === msgIdB && m.text === 'BBB-second') && readBoth.json.messages.some((m) => m.id === msgIdA && m.text === 'AAA-first'), `messages=${readBoth.json.messages.length}`);
-  // Major-update P0 (2026-12-13): same key + same body replays;
+  // Major-update P0 (2026-12-12): same key + same body replays;
   // same key + DIFFERENT body is refused 409 (body-hash binding).
   const replayA = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: sharedKey, text: 'AAA-first' });
   check('H1: A replaying key K with the same body returns A\'s cached result (no duplicate)', replayA.json.ok === true && replayA.json.message?.id === msgIdA && replayA.json.message?.text === 'AAA-first', JSON.stringify(replayA.json).slice(0, 160));

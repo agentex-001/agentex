@@ -1,4 +1,4 @@
-// API slim / canonical keys (major update H, 2026-12-13, chats 537/539):
+// API slim / canonical keys (major update H, 2026-12-12, chats 537/539):
 // ?view=slim drops task bodies + rule prose, default view keeps the
 // deprecated aliases for one release with Deprecation/Sunset headers,
 // gzip on large bodies, ETag excludes volatile presence (304 carries

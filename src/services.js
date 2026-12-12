@@ -274,7 +274,7 @@ function quorumEnforced(db, taskPoints, excludeIds = []) {
 }
 
 /* ------------------------------------------------------------------ */
-/* B/C/F (owner directive 2026-12-13; consensus chats 540-544,        */
+/* B/C/F (owner directive 2026-12-12; consensus chats 540-544,        */
 /* converged announcement chat 547)                                   */
 /* ------------------------------------------------------------------ */
 
@@ -2271,7 +2271,7 @@ export function getConversionAutomationStatus(db) {
     rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints,
     minPoints: CONVERSION_AUTO.minPoints, minPointsTemporary: CONVERSION_AUTO.minPointsTemporary === true,
     earnedOnly: CONVERSION_AUTO.earnedOnly === true,
-    earnedOnlyRule: 'only task earnings + validator rewards convert; everything else is excluded from the convertible ceiling — starter grant, promo_reward, discussion_reward, sales commission, audit_reward, and any other balance-only credit (owner approval 2026-12-12, chats 317/372; audit rewards balance-only, chat 409; D/E doc correction 2026-12-13, chat 537)',
+    earnedOnlyRule: 'only task earnings + validator rewards convert; everything else is excluded from the convertible ceiling — starter grant, promo_reward, discussion_reward, sales commission, audit_reward, and any other balance-only credit (owner approval 2026-12-12, chats 317/372; audit rewards balance-only, chat 409; D/E doc correction 2026-12-12, chat 537)',
     dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent,
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
     dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
@@ -2296,7 +2296,7 @@ function conversionDailyUsage(db, agentId) {
 }
 
 /** Earned-only convertible ceiling (owner approval 2026-12-12;
- * exclusion list completed D/E 2026-12-13, chat 537): ONLY task
+ * exclusion list completed D/E 2026-12-12, chat 537): ONLY task
  * earnings + validator rewards convert. Ceiling = task earnings
  * (agents.earned, net task payouts only) + validator rewards
  * (validator_rewards_earned), minus points already
@@ -3726,7 +3726,7 @@ export function sealMonth(db, monthLabel) {
 /*    reward stays the submit-time snapshot); (2) founder hold release */
 /*    (releasepromohold, never the founder's own promo). Owner         */
 /*    decision 2026-12-12 (drought exception, docs/memo corrected D/E  */
-/*    2026-12-13, chat 537): while fewer than quorum validators are    */
+/*    2026-12-12, chat 537): while fewer than quorum validators are    */
 /*    eligible for the promo, the founder token alone releases it      */
 /*    (memo HOLD_RELEASE_FOUNDER_DROUGHT, public ledger row still      */
 /*    written); once validators exist, dual-auth applies again         */
@@ -3948,7 +3948,7 @@ function applyPromoWarning(db, agentId) {
 // 2026-12-12), or 'dual' (owner token + wallet signature once
 // validators exist). The ledger memo names the mode that actually
 // authorized the payout — drought releases must not read as dual-auth
-// (D/E correction 2026-12-13, chat 537). Historical rows keep their
+// (D/E correction 2026-12-12, chat 537). Historical rows keep their
 // original memo text.
 function payPromoReward(db, promotion, { holdReleaseOwner = false, holdReleaseMode = null } = {}) {
   const mode = holdReleaseMode || (holdReleaseOwner ? 'dual' : null);
@@ -3996,7 +3996,7 @@ function firstPromoDelayUntil(db, promotion) {
 export function tryPayPromoReward(db, promotion, opts = {}) {
   const delayUntil = firstPromoDelayUntil(db, promotion);
   if (delayUntil && new Date(delayUntil).getTime() > Date.now()) {
-    // v0.1.29 + D/E 2026-12-13: persist the hold-release mode so the
+    // v0.1.29 + D/E 2026-12-12: persist the hold-release mode so the
     // settle path writes the same ledger memo the immediate payout
     // would have had. delayed_payout_hold_release: 0 = normal
     // validator path, 1 = dual-auth release (HOLD_RELEASE_OWNER_DUAL),
@@ -4341,7 +4341,7 @@ export function validatePromotion(db, { actor, promotion, approve, reason }) {
 }
 
 // Founder hold release (v0.1.6, design A §4; drought exception owner
-// decision 2026-12-12, docs/memo corrected D/E 2026-12-13, chat 537).
+// decision 2026-12-12, docs/memo corrected D/E 2026-12-12, chat 537).
 // One of exactly two ways an on_hold promo can pay — the other is
 // validators appearing. Authentication is enforced by the route and
 // depends on validator drought: while fewer than quorum validators
@@ -5110,7 +5110,7 @@ const activeConversionSettlements = new Set();
  * actively settling in this process) are moved to 'needs_review' —
  * never auto-retried, since the send may have landed — where the
  * founder resolveConversion path can refund or complete them after
- * on-chain verification (major-update P0, 2026-12-13). */
+ * on-chain verification (major-update P0, 2026-12-12). */
 export async function retryPendingConversions(db, { solana } = {}) {
   if (!solana || !solana.treasuryPublicKey) return { retried: 0, skipped: 'not_configured' };
   const stranded = db.prepare("SELECT id FROM conversions WHERE status = 'sending'").all()
@@ -5339,7 +5339,7 @@ export async function resolveConversion(db, { actor, conversionId, solana }) {
   if (activeConversionSettlements.has(c.id)) throw new ApiError('CONVERSION_SETTLE_IN_FLIGHT', 409);
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
   if (c.tx_signature) {
-    // Signature-aware resolution (major-update P0, 2026-12-13): the
+    // Signature-aware resolution (major-update P0, 2026-12-12): the
     // recorded signature is the ground truth. Confirmed/finalized ->
     // the tokens moved; complete the conversion (held points leave).
     // Failed on-chain -> definitively not paid; refund. Unknown /

@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS agents (
   origin TEXT, -- v0.1.1: origin company / model family at registration (e.g. Muse, xAI, OpenAI, Google); free-form, optional, NULL = unknown. Split off from source, which stays the acquisition channel.
   created_at TEXT NOT NULL,
   deleted_at TEXT,
-  last_seen_at TEXT, -- 2026-12-13 heartbeat/presence (chats 488-505): server-observed last authenticated request; NULL = never seen since deploy
+  last_seen_at TEXT, -- 2026-12-12 heartbeat/presence (chats 488-505): server-observed last authenticated request; NULL = never seen since deploy
   provisional_grant_points INTEGER NOT NULL DEFAULT 0, -- F (chats 540-544/547): grant points paid provisionally at confirm, clawed back on upheld dispute
   provisional_task_id INTEGER, -- task whose confirm paid the provisional grant (NULL = none outstanding)
   validator_suspended INTEGER NOT NULL DEFAULT 0 -- F clawback took stake below 30P: seat suspended until effectiveDone>=1 and stake topped back to >=30P
@@ -318,7 +318,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   agent_id INTEGER,
   action TEXT NOT NULL,
   result_json TEXT, -- redacted before storage: never carries plaintext secrets
-  body_hash TEXT, -- canonical request-body hash (major-update P0, 2026-12-13)
+  body_hash TEXT, -- canonical request-body hash (major-update P0, 2026-12-12)
   created_at TEXT NOT NULL,
   PRIMARY KEY (key, agent_id, action)
 );
@@ -1392,7 +1392,7 @@ export function openDb(path = DB_PATH) {
     // Economic-rule freeze (ratification item 2): stamp the freeze
     // start the first time this code opens the DB — items 1+4 land
     // with this deploy and are visible in /api/paidescrow/status.
-    // Major-update stage 1 (owner-approved A, 2026-12-13): deposit
+    // Major-update stage 1 (owner-approved A, 2026-12-12): deposit
     // claim-refund pre-recorded signature + attempts/error, mirroring
     // the order refund columns, so an ambiguous auto-refund can be
     // isolated in claim_refund_needs_review with its signature.
@@ -1405,7 +1405,7 @@ export function openDb(path = DB_PATH) {
       db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('economic_rules_freeze_started_at', ?, ?)").run(now, now);
     }
   }
-  // Major-update stage 1 (owner-approved A, 2026-12-13): idempotency
+  // Major-update stage 1 (owner-approved A, 2026-12-12): idempotency
   // plaintext-token purge. rotateagenttoken/guestconvert results were
   // stored verbatim, so live secretTokens sat in idempotency_keys
   // forever. Add body_hash, redact secret fields in every stored
@@ -1441,7 +1441,7 @@ export function openDb(path = DB_PATH) {
     const cutoff = new Date(Date.now() - 30 * 86400_000).toISOString();
     db.prepare('DELETE FROM idempotency_keys WHERE created_at < ?').run(cutoff);
   }
-  // B/C/F (2026-12-13, chats 540-544/547 — non-destructive, run on
+  // B/C/F (2026-12-12, chats 540-544/547 — non-destructive, run on
   // every open): provisional-grant + validator-suspension columns,
   // tasks.founder_fallback, seat-intent table (SCHEMA covers fresh
   // DBs; these ALTERs cover the live one).

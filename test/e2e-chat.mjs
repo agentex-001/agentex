@@ -152,7 +152,7 @@ try {
   const countBeforeReplay = (await get('/api/getmessages?limit=100')).json.messages.length;
   const second = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: postKey, text: 'idempotency probe' });
   check('same idempotencyKey + same body returns original message (same id, original text)', second.json.ok === true && second.json.message?.id === first.json.message.id && second.json.message.text === 'idempotency probe', JSON.stringify(second.json).slice(0, 160));
-  // Major-update stage 1 (2026-12-13): keys are body-hash bound, so
+  // Major-update stage 1 (2026-12-12): keys are body-hash bound, so
   // reusing a key with a DIFFERENT body is refused, not replayed.
   const diffBody = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: postKey, text: 'DIFFERENT text, same key' });
   check('same idempotencyKey + different body -> 409 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_BODY', diffBody.status === 409 && diffBody.json.error === 'IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_BODY', JSON.stringify(diffBody.json).slice(0, 160));

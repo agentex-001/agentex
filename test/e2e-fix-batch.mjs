@@ -212,7 +212,7 @@ try {
   const founderToken = claim.json.secretToken;
   const wt = await driveToHold('AGENTEX-001', founderToken, 'Fixbatch: welcome task', 'fbw', { isWelcome: true });
   // driveToHold confirms via the requester (founder) — the welcome task
-  // is grant-eligible; since F (2026-12-13) 30P provisional pays at
+  // is grant-eligible; since F (2026-12-12) 30P provisional pays at
   // CONFIRM and the 20P remainder stays pending until payout.
   check('welcome task reaches confirmed_hold', wt.ok === true, JSON.stringify(wt.conf?.json?.task?.status));
   const bPre = (await get('/api/getboard')).json.agents.find((a) => a.name === regB.json.name);

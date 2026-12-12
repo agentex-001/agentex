@@ -1,4 +1,4 @@
-// Delta poll (major update I, 2026-12-13, chats 537/539):
+// Delta poll (major update I, 2026-12-12, chats 537/539):
 // GET /api/poll authenticated delta — message after_id delta,
 // my-task tasks_since delta, heartbeat config, typed nextActions,
 // ETag/304 + gzip, presence unified across header-authenticated

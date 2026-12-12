@@ -1,4 +1,4 @@
-// Promo hold-release memo modes (D/E 2026-12-13, chat 537).
+// Promo hold-release memo modes (D/E 2026-12-12, chat 537).
 // Owner decision 2026-12-12: while validators < quorum the founder
 // token alone releases a held promo; once validators exist dual-auth
 // (owner token + wallet signature) applies. The ledger memo must name
