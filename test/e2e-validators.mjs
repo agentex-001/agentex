@@ -503,7 +503,7 @@ try {
   check('SLA stats (v0.1.31): REP (no tasks) has null rate/median, 0 denominator', repF.confirmRate === null && repF.confirmRateTasks === 0 && repF.medianAcceptToDeliverMs === null, `rate=${repF.confirmRate} n=${repF.confirmRateTasks} median=${repF.medianAcceptToDeliverMs}`);
   check('final treasury 999997 / locked 99M', bF.stats.treasuryBalance === 999997 && bF.stats.treasuryLocked === 99000000);
   const gv = await get('/api/getvalidators');
-  check('getvalidators quorumMin 2, 2/3 rule, maxSetSize 5', gv.json.quorumMin === 2 && gv.json.quorumRule === 'ceil(2/3 of eligible set members), min 2' && gv.json.maxSetSize === 5, JSON.stringify(gv.json).slice(0, 200));
+  check('getvalidators quorumMin 2, 2/3 rule, maxSetSize 5', gv.json.quorumMin === 2 && gv.json.quorumRule.includes('ceil(2/3 of eligible set members), min 2') && gv.json.quorumRule.includes('1 approval') && gv.json.maxSetSize === 5, JSON.stringify(gv.json).slice(0, 200));
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later

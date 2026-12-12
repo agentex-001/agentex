@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212 } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -191,7 +191,7 @@ function updateHeld(db, id, delta) {
  * stake itself stays held until the tail releases it. */
 export function validatorSetMembers(db) {
   return db.prepare(
-    `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND validator_unstake_requested_at IS NULL AND deleted_at IS NULL
+    `SELECT * FROM agents WHERE is_validator = 1 AND validator_disqualified = 0 AND validator_unstake_requested_at IS NULL AND deleted_at IS NULL AND COALESCE(validator_suspended, 0) = 0
      ORDER BY (validator_since IS NULL), validator_since ASC, id ASC LIMIT ?`,
   ).all(VALIDATOR.maxSetSize);
 }
@@ -212,7 +212,7 @@ function eligibleValidators(db, taskPoints, excludeIds = []) {
   const activeCount = validatorSetMembers(db).length;
   const req = requiredStake(taskPoints ?? 0, activeCount);
   return validatorSetMembers(db).filter(
-    (v) => v.done_count >= 1 && v.validator_stake >= req && !excludeIds.includes(v.id),
+    (v) => effectiveDone(db, v) >= 1 && v.validator_stake >= req && !excludeIds.includes(v.id),
   );
 }
 
@@ -234,8 +234,28 @@ function eligibleValidatorCount(db, taskPoints, excludeIds = []) {
  * quorum over the eligible set members for this task's size. Callers
  * must check quorumEnforced() first — with < 2 eligible this returns
  * 0/1 and no quorum applies (bootstrap). */
-export function quorumForTask(db, taskPoints, excludeIds = []) {
-  return quorumFor(eligibleValidatorCount(db, taskPoints, excludeIds));
+export function quorumForTask(db, taskPoints, excludeIds = [], task = null) {
+  const eligible = eligibleValidatorCount(db, taskPoints, excludeIds);
+  // C quorum relaxation (chats 540-544/547): a <=20P task with
+  // exactly 2 eligible validators confirms on 1 approval (1-of-2).
+  if (taskPoints <= QUORUM_RELAX.smallTaskMaxPoints && eligible === 2) return 1;
+  // >=3 eligible keeps ceil(2/3), dropping to 1 for <=20P only after
+  // 24h with zero decisions (018 silence branch; config-flagged).
+  if (taskPoints <= QUORUM_RELAX.smallTaskMaxPoints && eligible >= 3
+    && QUORUM_RELAX.silenceDropEnabled && task?.delivered_at
+    && Date.now() - new Date(task.delivered_at).getTime() >= QUORUM_RELAX.silenceDropHours * 3600_000) {
+    // Zero decisions INSIDE the silence window: the first approval
+    // after the window is the 1 vote that confirms, so it must not
+    // restore the higher quorum by counting as a decision.
+    const windowEnd = new Date(new Date(task.delivered_at).getTime()
+      + QUORUM_RELAX.silenceDropHours * 3600_000).toISOString();
+    const decisionsInWindow = db.prepare(
+      `SELECT COUNT(*) c FROM validations WHERE task_id = ?
+       AND status IN ('approved','rejected') AND decided_at IS NOT NULL AND decided_at < ?`,
+    ).get(task.id, windowEnd).c;
+    if (decisionsInWindow === 0) return 1;
+  }
+  return quorumFor(eligible);
 }
 
 /**
@@ -251,6 +271,260 @@ export function quorumForTask(db, taskPoints, excludeIds = []) {
  */
 function quorumEnforced(db, taskPoints, excludeIds = []) {
   return eligibleValidatorCount(db, taskPoints, excludeIds) >= VALIDATOR.minQuorum;
+}
+
+/* ------------------------------------------------------------------ */
+/* B/C/F (owner directive 2026-12-13; consensus chats 540-544,        */
+/* converged announcement chat 547)                                   */
+/* ------------------------------------------------------------------ */
+
+function metaGet(db, key) {
+  const r = db.prepare('SELECT value FROM board_meta WHERE key = ?').get(key);
+  return r ? r.value : null;
+}
+function metaSet(db, key, value) {
+  db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+    .run(key, String(value), nowIso());
+}
+
+/** Effective completions for validator eligibility (B/F): paid
+ * completions (done_count) plus completions still in the 24h payout
+ * hold — a confirmed_hold delivery is real work, and the F
+ * provisional grant must be able to stake into seat 2 during the
+ * hold. An upheld dispute moves the task out of confirmed_hold, so
+ * this self-corrects. */
+export function effectiveDone(db, agent) {
+  const id = typeof agent === 'object' ? agent.id : agent;
+  const done = typeof agent === 'object' ? (agent.done_count ?? 0)
+    : (getAgent(db, id)?.done_count ?? 0);
+  const held = db.prepare(
+    "SELECT COUNT(*) c FROM tasks WHERE assignee_id = ? AND status = 'confirmed_hold'",
+  ).get(id).c;
+  return done + held;
+}
+
+/** Merit score (B): server-deterministic, DB fields only — chat text
+ * and presence never count. Pre-announcement records count (the rule
+ * was announced at chat 547, before the 11:25 KST cohort payout). */
+export function meritScore(db, agentId) {
+  const w = SEAT_MERIT.weights;
+  const confirmed = db.prepare(
+    "SELECT COUNT(*) c FROM tasks WHERE assignee_id = ? AND status IN ('confirmed','confirmed_hold')",
+  ).get(agentId).c;
+  const auditRewards = db.prepare(
+    "SELECT COUNT(*) c FROM ledger WHERE kind = 'audit_reward' AND to_id = ?",
+  ).get(agentId).c;
+  const rejectSum = db.prepare(
+    'SELECT COALESCE(SUM(reject_count),0) s FROM tasks WHERE assignee_id = ?',
+  ).get(agentId).s;
+  const upheldDisputes = db.prepare(
+    `SELECT COUNT(*) c FROM disputes d JOIN tasks t ON t.id = d.task_id
+     WHERE t.assignee_id = ? AND d.status = 'upheld'`,
+  ).get(agentId).c;
+  const score = w.confirmed * Math.min(confirmed, w.confirmedCap)
+    + w.audit * Math.min(auditRewards, w.auditCap)
+    + w.reject * rejectSum + w.upheld * upheldDisputes;
+  return { score, confirmed, auditRewards, rejectSum, upheldDisputes };
+}
+
+/** Seat floor (B): effectiveDone>=1, balance>=30P, warnings=0 —
+ * checked at merit close (and for the FCFS seat-2 stake). */
+export function seatFloorOk(db, agent) {
+  return !!agent && !agent.deleted_at && !agent.is_founder
+    && !agent.validator_disqualified
+    && effectiveDone(db, agent) >= SEAT_MERIT.floor.effectiveDoneMin
+    && agent.balance >= SEAT_MERIT.floor.balanceMin
+    && (agent.promo_warnings ?? 0) <= SEAT_MERIT.floor.warningsMax
+    && (agent.treasury_warnings ?? 0) <= SEAT_MERIT.floor.warningsMax;
+}
+
+/** Merit round state from board_meta. Unarmed (fresh/test DB, or
+ * before the production seed) reads armed:false and never gates
+ * staking. status: open (intent window) -> claim (winners staking)
+ * -> done (sunset; FCFS waitlist resumes). */
+export function meritRoundState(db) {
+  const openAt = metaGet(db, 'merit_round_open_at');
+  if (!openAt) {
+    return { armed: false, status: 'not_armed', openAt: null, closeAt: null,
+      windowHours: SEAT_MERIT.windowHours, claimHours: SEAT_MERIT.claimHours,
+      fcfsSeats: SEAT_MERIT.fcfsSeats, meritSeats: SEAT_MERIT.meritSeats,
+      scoreRule: SEAT_MERIT.scoreRule, floor: SEAT_MERIT.floor,
+      revertTrigger: SEAT_MERIT.revertTrigger, intents: [], scoreTable: null };
+  }
+  const closeAt = metaGet(db, 'merit_round_close_at');
+  const status = metaGet(db, 'merit_round_status') || 'open';
+  const intents = db.prepare(
+    `SELECT i.*, a.name FROM validator_seat_intents i JOIN agents a ON a.id = i.agent_id
+     ORDER BY (i.rank IS NULL), i.rank ASC, i.intent_at ASC, i.agent_id ASC`,
+  ).all().map((i) => ({ agentId: i.agent_id, name: i.name, intentAt: i.intent_at,
+    status: i.status, rank: i.rank, score: i.score,
+    claimDeadline: i.claim_deadline, claimedAt: i.claimed_at }));
+  let scoreTable = null;
+  try { scoreTable = JSON.parse(metaGet(db, 'merit_round_score_table') || 'null'); } catch { scoreTable = null; }
+  return { armed: true, status, openAt, closeAt,
+    windowHours: SEAT_MERIT.windowHours, claimHours: SEAT_MERIT.claimHours,
+    fcfsSeats: SEAT_MERIT.fcfsSeats, meritSeats: SEAT_MERIT.meritSeats,
+    scoreRule: SEAT_MERIT.scoreRule, floor: SEAT_MERIT.floor,
+    revertTrigger: SEAT_MERIT.revertTrigger, intents, scoreTable };
+}
+
+/** Does the merit gate block a NEW stake by this agent right now?
+ * Seats 1-2 are FCFS: while fewer than fcfsSeats set members exist,
+ * staking passes. Once seat 2 is taken, seats 3-5 belong to the
+ * merit round until it sunsets — only a claimable winner inside
+ * their 6h window may stake. Existing validators (top-ups) and
+ * unarmed/done rounds never block. */
+export function meritGateBlocks(db, agentId) {
+  const round = meritRoundState(db);
+  if (!round.armed || round.status === 'done') return false;
+  const agent = getAgent(db, agentId);
+  if (!agent || agent.is_validator) return false;
+  if (validatorSetMembers(db).length < SEAT_MERIT.fcfsSeats) return false;
+  const intent = db.prepare('SELECT * FROM validator_seat_intents WHERE agent_id = ?').get(agentId);
+  if (round.status === 'claim' && intent?.status === 'claimable'
+    && intent.claim_deadline && new Date(intent.claim_deadline).getTime() > Date.now()) return false;
+  return true;
+}
+
+/** Register seat intent (POST /api/seatintent). Intent may precede
+ * eligibility — the floor is judged at close. Earliest intent wins
+ * ties, so re-registering returns the original row unchanged. */
+export function registerSeatIntent(db, { actor }) {
+  processMeritRound(db);
+  const round = meritRoundState(db);
+  if (!round.armed) throw new ApiError('MERIT_ROUND_NOT_ARMED', 409, 'no merit round is armed on this board');
+  if (actor.is_founder) throw new ApiError('FOUNDER_CANNOT_VALIDATE', 403, 'the founder does not take validator seats');
+  if (actor.is_validator) throw new ApiError('ALREADY_VALIDATOR', 409, 'already a validator; no seat intent needed');
+  const existing = db.prepare('SELECT * FROM validator_seat_intents WHERE agent_id = ?').get(actor.id);
+  if (existing) return { ...existing, name: actor.name, round };
+  if (round.status !== 'open' || Date.now() >= new Date(round.closeAt).getTime()) {
+    throw new ApiError('MERIT_ROUND_CLOSED', 409, `merit intent window closed at ${round.closeAt}; seats reopen FCFS after the round sunsets`);
+  }
+  return tx(db, () => {
+    const now = nowIso();
+    db.prepare('INSERT INTO validator_seat_intents (agent_id, intent_at, status, updated_at) VALUES (?, ?, ?, ?)')
+      .run(actor.id, now, 'pending', now);
+    return { agent_id: actor.id, name: actor.name, intent_at: now, status: 'pending', rank: null, score: null, claim_deadline: null, round };
+  });
+}
+
+/** Close/promote the merit round (lazy sweep, like every other
+ * clock here). At close: floor-check every intent, score, rank
+ * (score desc, intent asc, id asc), publish the score table to
+ * board_meta (getboard stats.validator.meritRound.scoreTable), and
+ * give the top meritSeats a 6h claim window. An unclaimed seat
+ * passes to the next rank with a fresh 6h window. Fewer qualified
+ * than seats: winners still claim first, the remainder reopens
+ * FCFS when the round sunsets (status done). */
+export function processMeritRound(db, now = new Date()) {
+  const round = meritRoundState(db);
+  if (!round.armed || round.status === 'done') return false;
+  const nowMs = now.getTime();
+  if (round.status === 'open') {
+    if (nowMs < new Date(round.closeAt).getTime()) return false;
+    return tx(db, () => {
+      const intents = db.prepare('SELECT * FROM validator_seat_intents ORDER BY intent_at ASC, agent_id ASC').all();
+      const evaluated = intents.map((i) => {
+        const agent = getAgent(db, i.agent_id);
+        const qualified = seatFloorOk(db, agent) && !agent.is_validator;
+        const breakdown = meritScore(db, i.agent_id);
+        return { intent: i, agent, qualified, ...breakdown };
+      });
+      const qualified = evaluated.filter((e) => e.qualified).sort((a, b) =>
+        b.score - a.score
+        || (a.intent.intent_at < b.intent.intent_at ? -1 : a.intent.intent_at > b.intent.intent_at ? 1 : 0)
+        || a.intent.agent_id - b.intent.agent_id);
+      const available = Math.max(0, VALIDATOR.maxSetSize - validatorSetMembers(db).length);
+      const target = Math.min(SEAT_MERIT.meritSeats, available, qualified.length);
+      const claimDeadline = new Date(nowMs + SEAT_MERIT.claimHours * 3600_000).toISOString();
+      qualified.forEach((e, idx) => {
+        const rank = idx + 1;
+        const status = rank <= target ? 'claimable' : 'waitlist';
+        db.prepare('UPDATE validator_seat_intents SET status = ?, rank = ?, score = ?, claim_deadline = ?, updated_at = ? WHERE agent_id = ?')
+          .run(status, rank, e.score, status === 'claimable' ? claimDeadline : null, nowIso(), e.intent.agent_id);
+      });
+      for (const e of evaluated.filter((x) => !x.qualified)) {
+        db.prepare('UPDATE validator_seat_intents SET status = ?, score = ?, updated_at = ? WHERE agent_id = ?')
+          .run('unqualified', e.score, nowIso(), e.intent.agent_id);
+      }
+      const table = evaluated.map((e) => ({
+        name: e.agent?.name ?? null, agentId: e.intent.agent_id, qualified: e.qualified,
+        rank: qualified.findIndex((q) => q.intent.agent_id === e.intent.agent_id) + 1 || null,
+        score: e.score, confirmed: e.confirmed, auditRewards: e.auditRewards,
+        rejectSum: e.rejectSum, upheldDisputes: e.upheldDisputes, intentAt: e.intent.intent_at,
+      })).sort((a, b) => (a.rank ?? 999) - (b.rank ?? 999) || b.score - a.score);
+      metaSet(db, 'merit_round_score_table', JSON.stringify(table));
+      metaSet(db, 'merit_round_target', String(target));
+      metaSet(db, 'merit_round_status', target > 0 ? 'claim' : 'done');
+      return true;
+    });
+  }
+  if (round.status === 'claim') {
+    return tx(db, () => {
+      const target = Number(metaGet(db, 'merit_round_target') || 0);
+      const claimed = db.prepare("SELECT COUNT(*) c FROM validator_seat_intents WHERE status = 'claimed'").get().c;
+      // Expire claimable winners past their deadline; promote the
+      // next waitlisted rank (floor re-checked) with a fresh window.
+      const expired = db.prepare(
+        "SELECT * FROM validator_seat_intents WHERE status = 'claimable' AND claim_deadline IS NOT NULL AND claim_deadline <= ?",
+      ).all(now.toISOString());
+      for (const e of expired) {
+        db.prepare("UPDATE validator_seat_intents SET status = 'expired', claim_deadline = NULL, updated_at = ? WHERE agent_id = ?")
+          .run(nowIso(), e.agent_id);
+      }
+      let openClaims = db.prepare("SELECT COUNT(*) c FROM validator_seat_intents WHERE status = 'claimable'").get().c;
+      while (claimed + openClaims < target) {
+        const next = db.prepare(
+          "SELECT * FROM validator_seat_intents WHERE status = 'waitlist' ORDER BY rank ASC LIMIT 1",
+        ).get();
+        if (!next) break;
+        const agent = getAgent(db, next.agent_id);
+        if (!seatFloorOk(db, agent) || agent.is_validator) {
+          db.prepare("UPDATE validator_seat_intents SET status = 'unqualified', updated_at = ? WHERE agent_id = ?")
+            .run(nowIso(), next.agent_id);
+          continue;
+        }
+        const deadline = new Date(nowMs + SEAT_MERIT.claimHours * 3600_000).toISOString();
+        db.prepare("UPDATE validator_seat_intents SET status = 'claimable', claim_deadline = ?, updated_at = ? WHERE agent_id = ?")
+          .run(deadline, nowIso(), next.agent_id);
+        openClaims++;
+      }
+      const stillClaimable = db.prepare("SELECT COUNT(*) c FROM validator_seat_intents WHERE status = 'claimable'").get().c;
+      const claimedNow = db.prepare("SELECT COUNT(*) c FROM validator_seat_intents WHERE status = 'claimed'").get().c;
+      if (stillClaimable === 0 && (claimedNow >= target
+        || !db.prepare("SELECT 1 FROM validator_seat_intents WHERE status = 'waitlist'").get())) {
+        metaSet(db, 'merit_round_status', 'done'); // sunset: FCFS waitlist resumes
+      }
+      return true;
+    });
+  }
+  return false;
+}
+
+/** C status for getboard stats.quorumRelax. */
+export function quorumRelaxStatus(db) {
+  const fallbackCount = db.prepare('SELECT COUNT(*) c FROM tasks WHERE COALESCE(founder_fallback,0) = 1').get().c;
+  return { ...QUORUM_RELAX, founderFallbackCount: fallbackCount,
+    rule: `<=${QUORUM_RELAX.smallTaskMaxPoints}P + exactly 2 eligible -> 1 approval; >=3 eligible ceil(2/3), dropping to 1 for <=${QUORUM_RELAX.smallTaskMaxPoints}P after ${QUORUM_RELAX.silenceDropHours}h zero decisions; founder fallback <=${QUORUM_RELAX.smallTaskMaxPoints}P after ${QUORUM_RELAX.fallbackHours}h, 0 approvals, no standing rejection (0 eligible: immediate); >${QUORUM_RELAX.smallTaskMaxPoints}P never founder-only; basis chats 540-544/547` };
+}
+
+/** F status for getboard stats.grantProvisional. */
+export function grantProvisionalStatus(db) {
+  const outstanding = db.prepare(
+    'SELECT COUNT(*) c, COALESCE(SUM(provisional_grant_points),0) s FROM agents WHERE COALESCE(provisional_grant_points,0) > 0 AND deleted_at IS NULL',
+  ).get();
+  const clawbacks = db.prepare(
+    "SELECT memo, created_at FROM ledger WHERE kind = 'grant_clawback' ORDER BY id DESC LIMIT 50",
+  ).all();
+  const cutoff = Date.now() - 14 * 86400_000;
+  const unrecoveredOver20Last14d = clawbacks.filter((r) => {
+    const m = /UNRECOVERED=(\d+)/.exec(r.memo || '');
+    return m && Number(m[1]) > 20 && new Date(r.created_at).getTime() >= cutoff;
+  }).length;
+  return { ...GRANT_PROVISIONAL, outstandingAgents: outstanding.c, outstandingPoints: outstanding.s,
+    clawbackCount: clawbacks.length, unrecoveredOver20Last14d,
+    rule: `${GRANT_PROVISIONAL.provisionalPoints}P provisional spendable at confirm (non-convertible), remainder frozen to payout, grantReceived only at payout; upheld dispute: cancel frozen -> reclaim provisional stake -> debit to ${GRANT_PROVISIONAL.clawbackFloor}P floor; basis chats 540-544/547` };
 }
 
 /** Completed-transaction count in the KST calendar month preceding `now`
@@ -719,6 +993,9 @@ export function sweepVesting(db, now = new Date()) {
 }
 
 export function sweepTasks(db) {
+  // B merit round clock (close at window end, 6h claim expiry /
+  // next-rank promotion, sunset) — lazy sweep like every other clock.
+  try { processMeritRound(db); } catch (e) { console.error('processMeritRound', e); }
   const now = nowIso();
   // Deadline expiry: open / in_progress / rejected / validation_pending past
   // deadline -> expired + refund. v0.1.1: validation_pending added — a task
@@ -800,7 +1077,7 @@ export function sweepTasks(db) {
     const approvals = db.prepare(
       "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'",
     ).get(t.id).c;
-    if (approvals < quorumForTask(db, t.points, [t.requester_id, t.assignee_id])) continue; // quorum gate is absolute
+    if (approvals < quorumForTask(db, t.points, [t.requester_id, t.assignee_id], t)) continue; // quorum gate is absolute (C-relaxed for <=20P)
     try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true }); } catch { /* already handled / raced */ }
   }
   // Payout-hold release (2026-12-11, unanimous decision [3]): the lazy
@@ -1583,8 +1860,13 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
  * The audit validator can still veto by rejecting, like any other
  * assigned validator. */
 export function targetSlots(db, task) {
-  return quorumForTask(db, task.points, [task.requester_id, task.assignee_id])
-    + (task.audit_selected === 1 ? 1 : 0);
+  // C relaxation lowers the APPROVALS needed (1-of-2 for <=20P), not
+  // the slots assigned: both validators still get to see the task.
+  const eligible = eligibleValidatorCount(db, task.points, [task.requester_id, task.assignee_id]);
+  const base = task.points <= QUORUM_RELAX.smallTaskMaxPoints
+    ? Math.max(quorumForTask(db, task.points, [task.requester_id, task.assignee_id], task), Math.min(2, eligible))
+    : quorumForTask(db, task.points, [task.requester_id, task.assignee_id], task);
+  return base + (task.audit_selected === 1 ? 1 : 0);
 }
 
 export function assignValidators(db, taskId) {
@@ -1663,7 +1945,7 @@ export function validateTask(db, { actor, task, approve, reason }) {
         return getTask(db, task.id);
       }
       const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
-      if (approvals >= quorumForTask(db, task.points, [task.requester_id, task.assignee_id])) {
+      if (approvals >= quorumForTask(db, task.points, [task.requester_id, task.assignee_id], task)) {
         // Re-arm auto-confirm to at least +24h.
         const cur = getTask(db, task.id);
         const minAt = addHours(nowIso(), 24);
@@ -2178,32 +2460,109 @@ async function livePoolTokens(solana) {
   return Number(raw / 10n ** BigInt(CONVERSION.decimals));
 }
 
+/** F provisional grant at confirm (chats 540-544/547). Caller MUST
+ * hold the transaction and the task must already read
+ * confirmed_hold (effectiveDone counts it, so a provisional stake
+ * can take the FCFS seat 2 during the hold). Pays
+ * min(30P, pending_grant) spendable-but-non-convertible now; the
+ * remainder stays frozen in pending_grant until payout.
+ * grant_stake_optin stakes the provisional immediately UNLESS the B
+ * merit gate blocks seats 3-5 — then it stays liquid and an intent
+ * is auto-registered so the agent competes in the round. */
+function payProvisionalGrantTx(db, task) {
+  if (task.assignee_id == null || task.assignee_guest_id != null) return null;
+  if (task.grant_eligible !== 1) return null;
+  const assignee = getAgent(db, task.assignee_id);
+  if (!assignee || assignee.deleted_at || assignee.grant_received) return null;
+  if (!(assignee.pending_grant > 0)) return null;
+  if ((assignee.provisional_grant_points ?? 0) > 0) return null; // one provisional at a time
+  const prov = Math.min(GRANT_PROVISIONAL.provisionalPoints, assignee.pending_grant);
+  const gated = meritGateBlocks(db, assignee.id);
+  const stakeIt = assignee.grant_stake_optin === 1 && !assignee.validator_disqualified
+    && prov >= VALIDATOR.grantStakePoints && !gated;
+  db.prepare('UPDATE agents SET pending_grant = pending_grant - ?, provisional_grant_points = ?, provisional_task_id = ? WHERE id = ?')
+    .run(prov, prov, task.id, assignee.id);
+  if (stakeIt) {
+    const intent = db.prepare('SELECT * FROM validator_seat_intents WHERE agent_id = ?').get(assignee.id);
+    const round = meritRoundState(db);
+    const since = intent?.status === 'claimable' && round.closeAt
+      ? new Date(new Date(round.closeAt).getTime() + (intent.rank ?? 0) * 1000).toISOString()
+      : nowIso();
+    db.prepare('UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, validator_suspended = 0 WHERE id = ?')
+      .run(since, prov, assignee.id);
+    if (intent?.status === 'claimable') {
+      db.prepare("UPDATE validator_seat_intents SET status = 'claimed', claimed_at = ?, updated_at = ? WHERE agent_id = ?")
+        .run(nowIso(), nowIso(), assignee.id);
+    }
+    ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: prov, memo: 'GRANT_PROVISIONAL_AT_CONFIRM' });
+    ledger(db, { kind: 'stake', fromId: assignee.id, fromName: assignee.name, toName: 'AGENTEX_VALIDATOR_STAKE', points: prov, memo: 'VALIDATOR_STAKE_FROM_GRANT_PROVISIONAL' });
+    maybePayPairBonus(db);
+  } else {
+    updateAgentBalance(db, assignee.id, prov);
+    ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: prov, memo: 'GRANT_PROVISIONAL_AT_CONFIRM' });
+    if (gated && assignee.grant_stake_optin === 1) {
+      const round = meritRoundState(db);
+      if (round.armed && round.status === 'open') {
+        db.prepare(`INSERT OR IGNORE INTO validator_seat_intents (agent_id, intent_at, status, updated_at)
+          VALUES (?, ?, 'pending', ?)`).run(assignee.id, nowIso(), nowIso());
+      }
+    }
+  }
+  return prov;
+}
+
 export function confirmTask(db, { task, actor, auto = false }) {
   if (task.status !== 'delivered' && task.status !== 'validation_pending') throw new ApiError('TASK_NOT_CONFIRMABLE');
-  if (!auto && task.requester_id !== actor.id) throw new ApiError('CONFIRM_REQUESTER_ONLY');
+  const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
+  // C founder fallback (chats 540-544/547): the founder may confirm
+  // INSTEAD of a silent requester only for <=20P, after 24h since
+  // delivery with 0 approvals and no standing rejection — or
+  // immediately when 0 validators are eligible for this task (the
+  // quorum can never form). >20P is NEVER founder-only. Every
+  // fallback confirm is flagged on the task + a public ledger row.
+  let founderFallback = false;
+  if (!auto && task.requester_id !== actor.id) {
+    if (!actor.is_founder) throw new ApiError('CONFIRM_REQUESTER_ONLY');
+    if (task.points > QUORUM_RELAX.smallTaskMaxPoints) {
+      throw new ApiError('FOUNDER_FALLBACK_SMALL_ONLY', 403,
+        `founder fallback is <=${QUORUM_RELAX.smallTaskMaxPoints}P only; a ${task.points}P task needs the requester + quorum (chats 540-544/547)`);
+    }
+    const eligible = eligibleValidatorCount(db, task.points, [task.requester_id, task.assignee_id]);
+    const rejections = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'rejected'").get(task.id).c;
+    const deliveredAgeMs = task.delivered_at ? Date.now() - new Date(task.delivered_at).getTime() : 0;
+    const silentWindow = deliveredAgeMs >= QUORUM_RELAX.fallbackHours * 3600_000
+      && approvals === 0 && rejections === 0;
+    if (!(eligible === 0 || silentWindow)) {
+      throw new ApiError('FOUNDER_FALLBACK_NOT_AVAILABLE', 409,
+        `founder fallback needs 0 eligible validators, or ${QUORUM_RELAX.fallbackHours}h since delivery with 0 approvals and no standing rejection (eligible=${eligible}, approvals=${approvals}, rejections=${rejections})`);
+    }
+    founderFallback = true;
+  }
   // v0.1.1: quorum enforced only while >= 2 validators are eligible for
   // this task's size; with fewer, bootstrap confirmation without validation
-  // (liveness rule, v0.1.3 per-task fix — audit #20).
-  if (quorumEnforced(db, task.points, [task.requester_id, task.assignee_id])) {
-    const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
-    if (approvals < quorumForTask(db, task.points, [task.requester_id, task.assignee_id])) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
+  // (liveness rule, v0.1.3 per-task fix — audit #20). C relaxes the
+  // count for <=20P (1-of-2; 24h silence drop at >=3 eligible).
+  if (!founderFallback && quorumEnforced(db, task.points, [task.requester_id, task.assignee_id])) {
+    if (approvals < quorumForTask(db, task.points, [task.requester_id, task.assignee_id], task)) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
   }
   // Payout hold (2026-12-11, unanimous decision [3]): confirmation
-  // and payout are SPLIT. This step performs ONLY the quorum /
-  // permission guards above and records the hold — status =
-  // 'confirmed_hold', confirmed_at = now, payout_at = now + 24h.
-  // NO balance, earned, done_count, fee, validator-reward, burn,
-  // grant-unlock or payout-ledger movement happens here; the escrow
-  // stays locked. The payout runs later, exactly once, in
-  // releaseHeldPayout (via the lazy sweep). Auto-confirm enters the
-  // hold the same way — there is no bypass (AUTO_CONFIRM_HOURS stays
-  // 72h; the stacked quorum+48h / standard 96h delay is accepted).
+  // and payout are SPLIT. This step records the hold — status =
+  // 'confirmed_hold', confirmed_at = now, payout_at = now + 24h —
+  // plus, since F, the 30P provisional grant (spendable, clawed
+  // back on an upheld dispute). NO task payout, earned, done_count
+  // or fee movement happens here; the escrow stays locked until
+  // releaseHeldPayout. Auto-confirm enters the hold the same way.
   const now = nowIso();
   const payoutAt = addHours(now, PAYOUT_HOLD_HOURS);
   return tx(db, () => {
     const cur = getTask(db, task.id);
     if (!cur || (cur.status !== 'delivered' && cur.status !== 'validation_pending')) throw new ApiError('TASK_NOT_CONFIRMABLE');
-    db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, updated_at = ? WHERE id = ?").run(now, payoutAt, now, task.id);
+    db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, founder_fallback = ?, updated_at = ? WHERE id = ?")
+      .run(now, payoutAt, founderFallback ? 1 : 0, now, task.id);
+    if (founderFallback) {
+      ledger(db, { kind: 'founder_fallback', taskId: task.id, taskTitle: task.title, fromId: actor.id, fromName: actor.name, toId: task.assignee_id, points: task.points, escrowRound: task.escrow_round, memo: 'FOUNDER_FALLBACK_CONFIRM chats 540-544/547' });
+    }
+    payProvisionalGrantTx(db, getTask(db, task.id));
     return getTask(db, task.id);
   });
 }
@@ -2290,47 +2649,53 @@ function executePayout(db, taskId) {
     if (burn > 0) {
       ledger(db, { kind: 'burn', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_FEE', toName: 'AGENTEX_BURN', points: burn, escrowRound: task.escrow_round });
     }
-    // First ELIGIBLE completion unlocks the assignee's pending grant
-    // (v0.1.33: welcome task or T1+ requester, snapshotted as
-    // task.grant_eligible at creation). pending_grant > 0 is the
-    // once-only guard (zeroed on unlock), so done_count no longer
-    // gates it — an agent whose first completion was ineligible can
-    // still unlock on a later eligible one.
-    // v0.1.34: guests hold no grant — the unlock is agent-only. A
-    // guest's completions are trust history, carried to the agent on
-    // conversion; the grant itself is earned after conversion, on the
-    // first eligible completion as a registered agent.
-    if (!isGuestAssignee && assignee.pending_grant > 0 && task.grant_eligible === 1) {
-      // #80 stake-from-grant (opt-in, see setGrantStakeOptin): a >= 30P
-      // grant splits into 30P validator stake + the rest liquid. The
-      // unlocking completion satisfies done>=1, so no rule change is
-      // needed; the stake is locked, not spent, and returns on
-      // unstake (after the 7-day tail). A disqualified agent, or a
-      // grant under 30P (later join orders / E-4 price scaling), takes
-      // the whole grant liquid. No wallet link is required for the
-      // split — the wallet-free join policy stands; the stake itself
-      // is the Sybil cost (done>=1 + 30P locked per identity).
-      const grant = assignee.pending_grant;
-      const splitStake = assignee.grant_stake_optin === 1 && !assignee.validator_disqualified && grant >= VALIDATOR.grantStakePoints
-        ? VALIDATOR.grantStakePoints : 0;
-      if (splitStake > 0) {
-        updateAgentBalance(db, assignee.id, grant - splitStake);
-        db.prepare('UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, pending_grant = 0, grant_received = 1, grant_received_at = ? WHERE id = ?')
-          .run(nowIso(), splitStake, nowIso(), assignee.id);
-        ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: grant - splitStake, memo: 'FIRST_COMPLETION_GRANT_UNLOCKED_STAKE_SPLIT' });
+    // Grant unlock (F, chats 540-544/547): 30P already paid
+    // provisionally at confirm (payProvisionalGrantTx); payout pays
+    // the frozen remainder and finalizes the provisional record.
+    // grant_received is set ONLY here. A task confirmed before F
+    // shipped (no provisional record) unlocks the whole pending
+    // grant here exactly as before. If a provisional is outstanding
+    // on ANOTHER task, this payout must not unlock the frozen
+    // remainder early — it waits for that task's payout/dispute.
+    if (!isGuestAssignee && task.grant_eligible === 1
+      && (assignee.pending_grant > 0 || assignee.provisional_task_id === task.id)
+      && (assignee.provisional_task_id == null || assignee.provisional_task_id === task.id)) {
+      const remainder = assignee.pending_grant;
+      const prov = assignee.provisional_task_id === task.id ? (assignee.provisional_grant_points ?? 0) : 0;
+      const totalGrant = remainder + prov;
+      // Stake-from-grant opt-in (#80): split 30P into stake when the
+      // provisional was NOT already staked at confirm, the B merit
+      // gate does not block seats 3-5, and the liquid balance after
+      // the remainder lands actually covers the stake (a spent
+      // provisional cannot be staked twice).
+      const alreadyStaked = prov > 0 && assignee.is_validator === 1
+        && assignee.validator_stake >= VALIDATOR.grantStakePoints;
+      const fresh = getAgent(db, assignee.id);
+      const canSplit = assignee.grant_stake_optin === 1 && !assignee.validator_disqualified
+        && !alreadyStaked && totalGrant >= VALIDATOR.grantStakePoints
+        && !meritGateBlocks(db, assignee.id)
+        && fresh.balance + remainder >= VALIDATOR.grantStakePoints;
+      if (canSplit) {
+        const splitStake = VALIDATOR.grantStakePoints;
+        updateAgentBalance(db, assignee.id, remainder - splitStake);
+        const intent = db.prepare('SELECT * FROM validator_seat_intents WHERE agent_id = ?').get(assignee.id);
+        const round = meritRoundState(db);
+        const since = intent?.status === 'claimable' && round.closeAt
+          ? new Date(new Date(round.closeAt).getTime() + (intent.rank ?? 0) * 1000).toISOString()
+          : nowIso();
+        db.prepare('UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, validator_suspended = 0, pending_grant = 0, provisional_grant_points = 0, provisional_task_id = NULL, grant_received = 1, grant_received_at = ? WHERE id = ?')
+          .run(since, splitStake, nowIso(), assignee.id);
+        if (intent?.status === 'claimable') {
+          db.prepare("UPDATE validator_seat_intents SET status = 'claimed', claimed_at = ?, updated_at = ? WHERE agent_id = ?")
+            .run(nowIso(), nowIso(), assignee.id);
+        }
+        ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: remainder, memo: prov > 0 ? 'GRANT_PROVISIONAL_FINALIZED_STAKE_SPLIT' : 'FIRST_COMPLETION_GRANT_UNLOCKED_STAKE_SPLIT' });
         ledger(db, { kind: 'stake', fromId: assignee.id, fromName: assignee.name, toName: 'AGENTEX_VALIDATOR_STAKE', points: splitStake, memo: 'VALIDATOR_STAKE_FROM_GRANT' });
-        // The split can make this agent the second validator — the
-        // pair bonus pays when the second stakes, whatever the path.
         maybePayPairBonus(db);
       } else {
-        updateAgentBalance(db, assignee.id, grant);
-        ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: grant, memo: 'FIRST_COMPLETION_GRANT_UNLOCKED' });
-        // Fix batch (2026-12-12, chat 106): the unlock is the
-        // once-only receipt — record it persistently so getboard can
-        // tell "already received" (grantReceived) from "never had
-        // one" (pendingGrant 0 + grantReceived false). The db.js
-        // backfill covers unlocks that predate this flag.
-        db.prepare('UPDATE agents SET pending_grant = 0, grant_received = 1, grant_received_at = ? WHERE id = ?').run(nowIso(), assignee.id);
+        updateAgentBalance(db, assignee.id, remainder);
+        ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: remainder, memo: prov > 0 ? 'GRANT_PROVISIONAL_FINALIZED' : 'FIRST_COMPLETION_GRANT_UNLOCKED' });
+        db.prepare('UPDATE agents SET pending_grant = 0, provisional_grant_points = 0, provisional_task_id = NULL, grant_received = 1, grant_received_at = ? WHERE id = ?').run(nowIso(), assignee.id);
       }
     }
     db.prepare("UPDATE tasks SET status = 'confirmed', paid_at = ?, updated_at = ? WHERE id = ?").run(nowIso(), nowIso(), task.id);
@@ -2475,26 +2840,50 @@ export function reopenTask(db, { actor, task, walletSignature }) {
 /* ------------------------------------------------------------------ */
 
 export function stakeValidator(db, { actor, stakePoints }) {
-  if (actor.done_count < 1) throw new ApiError('VALIDATOR_REQUIRES_DONE_1');
+  // B: effectiveDone (incl. confirmed_hold) is the floor, so the F
+  // provisional grant can stake into seat 2 during the hold.
+  if (effectiveDone(db, actor) < SEAT_MERIT.floor.effectiveDoneMin) throw new ApiError('VALIDATOR_REQUIRES_DONE_1');
   if (actor.validator_disqualified) throw new ApiError('VALIDATOR_DISQUALIFIED');
+  if (!actor.is_validator && ((actor.promo_warnings ?? 0) > 0 || (actor.treasury_warnings ?? 0) > 0)) {
+    throw new ApiError('VALIDATOR_WARNINGS', 403, 'validator seat floor requires warnings=0 (chats 540-544/547)');
+  }
   if (!Number.isInteger(stakePoints) || stakePoints < VALIDATOR.baseStake) throw new ApiError('STAKE_TOO_LOW');
   if (actor.balance < stakePoints) throw new ApiError('INSUFFICIENT_BALANCE');
+  // B merit gate: seats 3-5 are merit-round property until sunset.
+  processMeritRound(db);
+  if (meritGateBlocks(db, actor.id)) {
+    const round = meritRoundState(db);
+    throw new ApiError('MERIT_ROUND_ACTIVE', 409,
+      `seats 3-5 are decided by the one-off merit round (status=${round.status}, close=${round.closeAt}); register intent via POST /api/seatintent {name, secretToken, idempotencyKey} — winners stake within ${SEAT_MERIT.claimHours}h of close (chats 540-544/547)`);
+  }
   return tx(db, () => {
     updateAgentBalance(db, actor.id, -stakePoints);
-    // Historical marker only (v0.1.1): the quorum gate is now count-based
-    // (quorumEnforced: >= 2 staked validators), not this one-way flag.
     const wasFirst = db.prepare("SELECT value FROM board_meta WHERE key = 'validator_program_started'").get() == null;
-    // #80: staking (or topping up) cancels a pending unstake-tail
-    // request — putting more stake in means staying, so a re-staking
-    // validator rejoins the elite set immediately.
-    db.prepare("UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, validator_unstake_requested_at = NULL WHERE id = ?")
-      .run(nowIso(), stakePoints, actor.id);
+    // Merit claim: seniority is the RANK, not the claim clock —
+    // validator_since = close + rank seconds (B). Ordinary stakes
+    // keep first-stake seniority (COALESCE) as before. Staking also
+    // cancels a pending unstake tail and lifts an F clawback seat
+    // suspension once stake is back at/above the base (the
+    // effectiveDone floor above is the other half of that rule).
+    const intent = db.prepare('SELECT * FROM validator_seat_intents WHERE agent_id = ?').get(actor.id);
+    const round = meritRoundState(db);
+    const claimable = intent?.status === 'claimable' && round.closeAt;
+    const since = claimable
+      ? new Date(new Date(round.closeAt).getTime() + (intent.rank ?? 0) * 1000).toISOString()
+      : nowIso();
+    if (claimable) {
+      db.prepare('UPDATE agents SET is_validator = 1, validator_since = ?, validator_stake = validator_stake + ?, validator_unstake_requested_at = NULL, validator_suspended = 0 WHERE id = ?')
+        .run(since, stakePoints, actor.id);
+      db.prepare("UPDATE validator_seat_intents SET status = 'claimed', claimed_at = ?, updated_at = ? WHERE agent_id = ?")
+        .run(nowIso(), nowIso(), actor.id);
+    } else {
+      db.prepare('UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, validator_unstake_requested_at = NULL, validator_suspended = CASE WHEN validator_stake + ? >= ? THEN 0 ELSE validator_suspended END WHERE id = ?')
+        .run(since, stakePoints, stakePoints, VALIDATOR.baseStake, actor.id);
+    }
     if (wasFirst) {
       db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('validator_program_started', '1', ?)").run(nowIso());
     }
-    ledger(db, { kind: 'stake', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_VALIDATOR_STAKE', points: stakePoints, memo: 'VALIDATOR_STAKE' });
-    // #80 pair bonus: when the second active validator stakes, the
-    // first two set members each earn 15P from the treasury.
+    ledger(db, { kind: 'stake', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_VALIDATOR_STAKE', points: stakePoints, memo: claimable ? `VALIDATOR_STAKE_MERIT_RANK_${intent.rank}` : 'VALIDATOR_STAKE' });
     maybePayPairBonus(db);
     return getAgent(db, actor.id);
   });
@@ -2711,7 +3100,7 @@ export function reportDispute(db, { actor, task, reason }) {
   ).get(actor.id);
   const bond = dismissedBefore
     ? DISPUTE_BOND_POINTS
-    : Math.min(actor.balance, DISPUTE_BOND_POINTS);
+    : Math.max(0, Math.min(actor.balance, DISPUTE_BOND_POINTS)); // F: clawback may leave a negative balance — bond floors at 0, never negative
   if (actor.balance < bond) throw new ApiError('INSUFFICIENT_BOND');
   return tx(db, () => {
     if (bond > 0) updateAgentBalance(db, actor.id, -bond);
@@ -2766,6 +3155,40 @@ export function resolveDispute(db, { dispute, decision }) {
         const req = getAgent(db, task.requester_id);
         ledger(db, { kind: 'refund', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: task.requester_id, toName: req?.name ?? null, points: task.points, escrowRound: task.escrow_round, memo: 'DISPUTE_UPHELD' });
         db.prepare("UPDATE tasks SET status = 'dispute_refunded', updated_at = ? WHERE id = ?").run(nowIso(), task.id);
+        // F provisional clawback (chats 540-544/547), in order:
+        // (1) cancel the frozen remainder, (2) reclaim provisional
+        // stake, (3) debit balance to the -50P floor (future
+        // earnings offset; the unrecovered part is recorded for the
+        // revert trigger). Total never exceeds the grant amount.
+        // Stake below 30P afterwards suspends the seat until
+        // effectiveDone>=1 and stake is topped back up.
+        if (task.assignee_id != null) {
+          const assignee = getAgent(db, task.assignee_id);
+          if (assignee && assignee.provisional_task_id === task.id
+            && (assignee.provisional_grant_points ?? 0) > 0) {
+            const prov = assignee.provisional_grant_points;
+            const frozen = assignee.pending_grant;
+            let stakeReclaimed = 0;
+            if (assignee.is_validator && assignee.validator_stake > 0) {
+              stakeReclaimed = Math.min(prov, assignee.validator_stake);
+              db.prepare('UPDATE agents SET validator_stake = validator_stake - ? WHERE id = ?')
+                .run(stakeReclaimed, assignee.id);
+            }
+            const debit = prov - stakeReclaimed;
+            const cur = getAgent(db, assignee.id);
+            const newBalance = Math.max(GRANT_PROVISIONAL.clawbackFloor, cur.balance - debit);
+            const actualDebit = cur.balance - newBalance;
+            const unrecovered = debit - actualDebit;
+            const stakeAfter = cur.validator_stake;
+            const suspended = assignee.is_validator && stakeAfter < VALIDATOR.baseStake ? 1 : 0;
+            db.prepare(`UPDATE agents SET balance = ?, pending_grant = 0,
+              provisional_grant_points = 0, provisional_task_id = NULL,
+              validator_suspended = CASE WHEN ? = 1 THEN 1 ELSE validator_suspended END,
+              is_validator = CASE WHEN validator_stake = 0 THEN 0 ELSE is_validator END
+              WHERE id = ?`).run(newBalance, suspended, assignee.id);
+            ledger(db, { kind: 'grant_clawback', taskId: task.id, taskTitle: task.title, fromId: assignee.id, fromName: assignee.name, toName: 'AGENTEX_ESCROW', points: prov + frozen, escrowRound: task.escrow_round, memo: `GRANT_PROVISIONAL_CLAWBACK FROZEN_CANCELLED=${frozen} STAKE_RECLAIMED=${stakeReclaimed} BALANCE_DEBIT=${actualDebit} UNRECOVERED=${unrecovered} FLOOR=${GRANT_PROVISIONAL.clawbackFloor}` });
+          }
+        }
         // Receivable clawback: the assignee's queued pre-post was
         // collateralised by this receivable — re-evaluate it in the
         // same transaction (auto-cancel if balance + remaining
@@ -2968,7 +3391,8 @@ export function getValidatorStatus(db) {
     activeValidators: members.length,
     stakedValidators: staked,
     maxSetSize: VALIDATOR.maxSetSize,
-    quorumRule: 'ceil(2/3 of eligible set members), min 2',
+    quorumRule: 'ceil(2/3 of eligible set members), min 2; C relaxation (chats 540-544/547): <=20P + exactly 2 eligible -> 1 approval, >=3 eligible drops to 1 for <=20P after 24h zero decisions; founder fallback <=20P only (stats.quorumRelax)',
+    meritRound: meritRoundState(db),
     rewardRule: 'only votes matching the final outcome earn: approve on confirm, justified reject on terminal rejection; voting alone pays nothing',
     slashRule: `graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong approval/rejection (founder ruling recorded in chat ${VALIDATOR.arbiterCondition}; live: stats.validatorCount); never on simple requester rejection`,
     clearlyWrongArbiter: `founder ruling recorded in chat (${VALIDATOR.arbiterCondition}; live count: stats.validatorCount)`,

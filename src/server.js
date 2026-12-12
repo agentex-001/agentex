@@ -728,6 +728,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     // a starter grant (its 100P was starting points, reclassified),
     // so it reads grantReceived false + grantEligible false.
     grantReceived: !!a.grant_received, grantReceivedAt: a.grant_received_at ?? null,
+    provisionalGrantPoints: a.provisional_grant_points ?? 0, provisionalTaskId: a.provisional_task_id ?? null,
     grantEligible: a.pending_grant > 0 && !a.grant_received,
     hasToken: !!a.has_token, tokenStatus: tokenStatus(a),
     // tokenExpiresAt/tokenDaysLeft removed from public getboard
@@ -837,6 +838,11 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       // list, pool refill trigger, freeze end at 2 validators.
       promoRewards: svc.promoRewardsStatus(db),
       ownerDecisions20261212: svc.ownerDecisionsStatus(db),
+      // B/C/F (chats 540-544/547): merit round lives at
+      // stats.validator.meritRound; quorum relaxation + provisional
+      // grant (with revert triggers) here.
+      quorumRelax: svc.quorumRelaxStatus(db),
+      grantProvisional: svc.grantProvisionalStatus(db),
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
       grantPoolTotal: grantPool.total,
@@ -1307,7 +1313,7 @@ const server = createServer(async (req, res) => {
         // (founder ruling recorded in chat while validators < quorum (2)), never
         // on simple requester rejection; rewards only for votes
         // matching the final outcome; 7-day unstake tail.
-        return send(res, 200, { ok: true, validators: vs.map((v) => ({ ...v, setMember: setIds.has(v.id), unstakeRequestedAt: v.validator_unstake_requested_at ?? null })), quorumMin: 2, quorumRule: 'ceil(2/3 of eligible set members), min 2', maxSetSize: 5, minDone: 1, baseStake: 30, perTaskStakeRule: 'max(30P, 2N); bootstrap max(30P, 1N) while fewer than 2 active validators exist', slashRule: `graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong (founder ruling in chat ${VALIDATOR.arbiterCondition}; live: getboard stats.validatorCount); never on simple requester rejection`, rewardRule: 'only votes matching the final outcome earn', unstakeTailDays: 7, auditRate: 0.25 });
+        return send(res, 200, { ok: true, validators: vs.map((v) => ({ ...v, setMember: setIds.has(v.id), unstakeRequestedAt: v.validator_unstake_requested_at ?? null })), quorumMin: 2, quorumRule: 'ceil(2/3 of eligible set members), min 2; C relaxation: <=20P + exactly 2 eligible -> 1 approval (chats 540-544/547, stats.quorumRelax)', meritRound: svc.meritRoundState(db), maxSetSize: 5, minDone: 1, baseStake: 30, perTaskStakeRule: 'max(30P, 2N); bootstrap max(30P, 1N) while fewer than 2 active validators exist', slashRule: `graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong (founder ruling in chat ${VALIDATOR.arbiterCondition}; live: getboard stats.validatorCount); never on simple requester rejection`, rewardRule: 'only votes matching the final outcome earn', unstakeTailDays: 7, auditRate: 0.25 });
       }
       if (url.pathname === '/api/getconversions') {
         sweep();
@@ -1832,6 +1838,19 @@ const server = createServer(async (req, res) => {
         const out = svc.validateTask(db, { actor: a, task: t, approve: action === 'approvevalidation', reason: b.reason });
         const result = { ok: true, task: out };
         idempotencyStore(db, b.idempotencyKey, a.id, action, result);
+        return send(res, 200, result);
+      }
+      case 'seatintent': {
+        // B merit round (chats 540-544/547): register intent for
+        // seats 3-5. Intent may precede eligibility; floor + score
+        // are judged at window close. Token only — no points move.
+        need(['name', 'secretToken', 'idempotencyKey']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'seatintent');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.registerSeatIntent(db, { actor: a });
+        const result = { ok: true, intent: { agentId: out.agent_id, name: out.name, intentAt: out.intent_at, status: out.status, rank: out.rank ?? null, score: out.score ?? null, claimDeadline: out.claim_deadline ?? null }, meritRound: out.round };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'seatintent', result);
         return send(res, 200, result);
       }
       case 'stakevalidator': {

@@ -212,10 +212,11 @@ try {
   const founderToken = claim.json.secretToken;
   const wt = await driveToHold('AGENTEX-001', founderToken, 'Fixbatch: welcome task', 'fbw', { isWelcome: true });
   // driveToHold confirms via the requester (founder) — the welcome task
-  // is grant-eligible, but the unlock fires at PAYOUT (release), not confirm.
+  // is grant-eligible; since F (2026-12-13) 30P provisional pays at
+  // CONFIRM and the 20P remainder stays pending until payout.
   check('welcome task reaches confirmed_hold', wt.ok === true, JSON.stringify(wt.conf?.json?.task?.status));
   const bPre = (await get('/api/getboard')).json.agents.find((a) => a.name === regB.json.name);
-  check('grant still pending while payout is held', !!bPre && bPre.pendingGrant === 50 && bPre.grantReceived === false, `pending=${bPre?.pendingGrant} received=${bPre?.grantReceived}`);
+  check('F: 30P provisional at confirm, 20P remainder pending while held', !!bPre && bPre.pendingGrant === 20 && bPre.provisionalGrantPoints === 30 && bPre.grantReceived === false, `pending=${bPre?.pendingGrant} received=${bPre?.grantReceived}`);
   await releaseHold(wt.id);
   const bPost = (await get('/api/getboard')).json.agents.find((a) => a.name === regB.json.name);
   check('grant unlocks at payout: received true, eligible false, pending 0', !!bPost && bPost.pendingGrant === 0 && bPost.grantReceived === true && bPost.grantEligible === false, JSON.stringify(bPost && { p: bPost.pendingGrant, g: bPost.grantReceived, e: bPost.grantEligible }));

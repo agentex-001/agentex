@@ -89,6 +89,14 @@ try {
     const noRecv = await queuePost(C, 5);
     check('no receivable refused', noRecv.json.error === 'RECEIVABLE_QUEUE_CAP_EXCEEDED', JSON.stringify(noRecv.json));
 
+    // F (2026-12-13): provisional grant pays 30P at confirm, so a
+    // first-completion agent no longer sits at balance 0 in the hold.
+    // This suite tests the receivable path for grant-settled agents.
+    {
+      const db = openDb(dbPath);
+      db.prepare('UPDATE agents SET grant_received = 1, pending_grant = 0 WHERE name IN (?, ?, ?)').run(A.name, B.name, C.name);
+      db.close();
+    }
     const hold1 = await completeToHold(A, 10);
     check('A in confirmed_hold', hold1.conf.json.ok && hold1.conf.json.task.status === 'confirmed_hold', JSON.stringify(hold1.conf.json));
     const rowA0 = await agentRow(A.name);
@@ -127,8 +135,8 @@ try {
     const q1After = await taskRow(q1.json.task.id);
     check('activated to open after payout', q1After.status === 'open' && q1After.acceptanceLocked === false, JSON.stringify(q1After));
     const rowA2 = await agentRow(A.name);
-    // Payout 10P + grant unlock 50P - escrow lock 10P = balance 50, held 10.
-    check('escrow locked from payout (held 10)', rowA2.balance === 50 && rowA2.held === 10 && rowA2.grantReceived === true, JSON.stringify(rowA2));
+    // Payout 10P - escrow lock 10P = balance 0, held 10 (grant pre-settled, see F note above).
+    check('escrow locked from payout (held 10)', rowA2.balance === 0 && rowA2.held === 10 && rowA2.grantReceived === true, JSON.stringify(rowA2));
     const accB2 = await api('/api/accepttask', { name: B.name, secretToken: B.token, idempotencyKey: uid('ac'), taskId: q1.json.task.id });
     check('accept after activation ok', accB2.json.ok, JSON.stringify(accB2.json));
 

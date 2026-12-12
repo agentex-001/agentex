@@ -741,7 +741,8 @@ async function runTaskSuite() {
     if (cf5.json.ok) await releaseHold(t4.id);
     check('G5 only an explicit confirm pays it', cf5.json.ok === true && (await taskRow(t4.id)).status === 'confirmed' && (await agentRow('G-FAKE-C')).balance === 19);
 
-    // ---- G6: with validators, 1/2 approvals never auto-confirm ----
+    // ---- G6: C relaxation (2026-12-13): <=20P + 2 eligible = 1-of-2,
+    // so ONE approval is quorum and auto-confirm may fire into the hold ----
     for (const v of [V1, V2]) {
       const t = await doTask(REQ, v, 20, { confirmBy: REQ });
       check(`G6 bootstrap 20P for ${v.name}`, t.ok);
@@ -759,14 +760,9 @@ async function runTaskSuite() {
     await c.api('/api/approvevalidation', { name: one6.name, secretToken: one6.token, idempotencyKey: uid('av'), taskId: t6.id });
     await setTaskField(t6.id, 'auto_confirm_at', new Date(Date.now() - 3600_000).toISOString());
     await c.get('/api/getboard'); // sweep
-    check('G6 1/2 approvals: no auto-confirm (quorum gate)', (await taskRow(t6.id)).status !== 'confirmed', (await taskRow(t6.id)).status);
-    const ap6 = await approveAll(t6.id, [V1, V2]);
-    check('G6 2nd approval lands', ap6.ok, ap6.error || '');
-    const t6row = await taskRow(t6.id);
-    check('G6 delivered, auto_confirm_at re-armed >= quorum+24h', t6row.status === 'delivered' && new Date(t6row.auto_confirm_at).getTime() > Date.now() + 23 * 3600_000, t6row.auto_confirm_at);
-    const cf6 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t6.id });
-    check('G6 REQ confirms manually', cf6.json.ok === true);
-    if (cf6.json.ok) await releaseHold(t6.id);
+    check('G6 1 approval = quorum (1-of-2): auto-confirm enters hold, not payout', (await taskRow(t6.id)).status === 'confirmed_hold', (await taskRow(t6.id)).status);
+    await releaseHold(t6.id);
+    check('G6 payout after hold', (await taskRow(t6.id)).status === 'confirmed');
 
     // ---- R3: a 48h-silent slot is voided and reassigned ----
     const tR = await doTask(REQ, WRK, 20);

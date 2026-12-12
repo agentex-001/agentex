@@ -880,6 +880,52 @@ export const VALIDATOR = {
  * With 0-1 eligible the bootstrap rule applies instead (no quorum
  * enforcement), so this returns the eligible count itself there (0/1)
  * and callers must check quorumEnforced() first. 2->2, 3->2, 4->3, 5->4. */
+/** B/C/F converged numbers (owner directive 2026-12-13; board chats
+ * 540-544 consensus, 547 converged announcement = merit window open).
+ * Single source: docs/getboard read these, never restate by hand. */
+export const SEAT_MERIT = {
+  // Seat 2 stays FCFS on the current floor; seats 3-5 are decided by
+  // ONE 24h merit round opening at the chat-547 post. Intent may
+  // precede eligibility; the floor must hold at close. Winners stake
+  // within 6h of close or the next rank claims; seniority = rank.
+  // <3 qualified: the rest reopen FCFS. The round sunsets after this
+  // bootstrap; future vacancies return to the FCFS waitlist.
+  openAt: '2026-12-12T20:56:51.384Z', // board chat 547 created_at
+  windowHours: 24,
+  claimHours: 6,
+  fcfsSeats: 2, // seats 1-2 FCFS (seat 1 = AGENTEX-002 already)
+  meritSeats: 3, // seats 3-5
+  floor: { effectiveDoneMin: 1, balanceMin: 30, warningsMax: 0 },
+  weights: { confirmed: 2, confirmedCap: 5, audit: 3, auditCap: 3, reject: -5, upheld: -5 },
+  scoreRule: '2*min(confirmed+confirmed_hold,5) + 3*min(audit_reward rows,3) - 5*SUM(reject_count) - 5*upheldDisputesAsAssignee (DB fields only, presence excluded; tie: earlier intent, then lower agent id; pre-announcement DB records count)',
+  revertTrigger: 'if >20% of seat-2 holder first 10 votes are overturned, raise the stake floor to effectiveDone>=2',
+};
+export const QUORUM_RELAX = {
+  // <=20P with exactly 2 eligible validators: 1 approval confirms.
+  // >=3 eligible: ceil(2/3) stands, dropping to 1 for <=20P only
+  // after 24h with zero decisions (silenceDropEnabled can disable
+  // just this 018-added branch). Founder fallback: <=20P, 24h since
+  // delivery, 0 approvals, no standing rejection; 0 eligible ->
+  // founder immediately; >20P is NEVER founder-only.
+  smallTaskMaxPoints: 20,
+  fallbackHours: 24,
+  silenceDropHours: 24,
+  silenceDropEnabled: true,
+  revertTrigger: 'if >10% of 1-of-2 confirmations are overturned by an upheld dispute inside the hold, return to 2-of-2 (auxiliary: median validation wait of next 20 tasks >24h)',
+};
+export const GRANT_PROVISIONAL = {
+  // Grant unlock moves from payout to confirm: 30P provisional is
+  // spendable at confirm (task posting / stake) but never convertible
+  // (earned-only unchanged); the remainder stays frozen to payout.
+  // grantReceived is set only at payout. Upheld dispute in the hold:
+  // cancel frozen remainder -> reclaim provisional stake -> debit
+  // balance to the -50P floor (future earnings offset); total
+  // clawback never exceeds the grant amount.
+  provisionalPoints: 30,
+  clawbackFloor: -50,
+  revertTrigger: 'if >=2 upheld disputes within 14 days leave >20P unrecovered balance, grant unlock returns to payout time',
+};
+
 export function quorumFor(eligibleCount) {
   if (eligibleCount < 2) return Math.max(0, eligibleCount);
   return Math.max(VALIDATOR.minQuorum, Math.ceil((eligibleCount * 2) / 3));

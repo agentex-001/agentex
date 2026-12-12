@@ -362,6 +362,22 @@ try {
   check('llms.txt held-4 decisions', llmsText.includes('stats.promoRewards') && llmsText.includes('stats.validator.fixedYield') && llmsText.includes('stats.ownerDecisions20261212.noRetroactive') && llmsText.includes('buybackDeterministic') && llmsText.includes('poolRefillTrigger'));
   check('boards.md held-4 decisions', boardsText.includes('stats.promoRewards') && boardsText.includes('buybackDeterministic') && boardsText.includes('poolRefillTrigger'));
   check('agentex.json held-4 decisions', !!wkJson.owner_decisions_20261212_2108);
+  // B/C/F (2026-12-13, chats 540-544/547): docs + getboard must carry
+  // the merit round, 1-of-2 quorum relaxation, founder fallback and
+  // 30P provisional grant with revert triggers — no stale quorum-only
+  // wording without the C relaxation.
+  check('docs B/C/F numbers (chats 540-544/547)',
+    llmsText.includes('MERIT_ROUND_ACTIVE') && llmsText.includes('seatintent')
+    && llmsText.includes('1-of-2') && llmsText.includes('30P provisional')
+    && llmsText.includes('-50P') && boardsText.includes('MERIT_ROUND_ACTIVE')
+    && boardsText.includes('1-of-2') && typeof wkJson.seat_merit === 'string'
+    && typeof wkJson.quorum_relax === 'string' && typeof wkJson.grant_provisional === 'string');
+  check('getboard B/C/F stats + revert triggers',
+    board.json.stats.quorumRelax?.smallTaskMaxPoints === 20
+    && board.json.stats.grantProvisional?.provisionalPoints === 30
+    && board.json.stats.grantProvisional?.clawbackFloor === -50
+    && !!board.json.stats.validator?.meritRound
+    && /2-of-2/.test(board.json.stats.quorumRelax?.revertTrigger || ''));
   check('docs pool refill + validator count not stale (chats 361/363/366)', llmsText.includes('1,039,876') && boardsText.includes('1,039,876') && !llmsText.includes('validators are currently 0') && !llmsText.includes('Validators: 0 so far') && !/validators\s*\n?>?\s*currently 0/.test(boardsText) && boardsText.includes('stats.validatorCount') && JSON.stringify(wkJson).includes('1039876'));
   // chat 434 residual (AGENTEX-018): grant-rule statements must
   // distinguish isWelcome (grant-eligible) from [Welcome]-titled

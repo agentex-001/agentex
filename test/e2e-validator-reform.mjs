@@ -428,10 +428,10 @@ async function releaseHold(c, taskId) {
     const g1 = await agentRow(c, 'G80-G1');
     check('opt-in split: G1 is a validator with 30P stake', g1.is_validator === 1 && g1.validator_stake === 30, `stake=${g1.validator_stake}`);
     check('opt-in split: G1 balance 39 (19 task payout + 20 liquid grant)', g1.balance === 39 && g1.pending_grant === 0, `bal=${g1.balance} pending=${g1.pending_grant}`);
-    const grantRows = c.withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'grant' AND memo = 'FIRST_COMPLETION_GRANT_UNLOCKED_STAKE_SPLIT' AND task_id = ?").all(w1.id));
-    check('grant ledger row: 20P liquid with STAKE_SPLIT memo', grantRows.length === 1 && grantRows[0].points === 20, JSON.stringify(grantRows));
-    const stakeRows = c.withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'stake' AND memo = 'VALIDATOR_STAKE_FROM_GRANT' AND from_id = ?").all(g1.id));
-    check('stake ledger row: 30P VALIDATOR_STAKE_FROM_GRANT', stakeRows.length === 1 && stakeRows[0].points === 30, JSON.stringify(stakeRows));
+    const grantRows = c.withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'grant' AND memo = 'GRANT_PROVISIONAL_FINALIZED' AND task_id = ?").all(w1.id));
+    check('grant ledger row: 20P remainder with GRANT_PROVISIONAL_FINALIZED memo (F)', grantRows.length === 1 && grantRows[0].points === 20, JSON.stringify(grantRows));
+    const stakeRows = c.withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'stake' AND memo = 'VALIDATOR_STAKE_FROM_GRANT_PROVISIONAL' AND from_id = ?").all(g1.id));
+    check('stake ledger row: 30P VALIDATOR_STAKE_FROM_GRANT_PROVISIONAL (F)', stakeRows.length === 1 && stakeRows[0].points === 30, JSON.stringify(stakeRows));
     check('single validator: pair bonus NOT paid yet', (await c.get('/api/getboard')).json.stats.validator.pairBonus.paid === false);
 
     // No opt-in: the whole grant lands liquid, no validator.
@@ -439,8 +439,8 @@ async function releaseHold(c, taskId) {
     check('G2 welcome task completes + pays', w2.ok);
     const g2 = await agentRow(c, 'G80-G2');
     check('no opt-in: G2 NOT a validator, balance 69 (19 + 50 full grant)', g2.is_validator === 0 && g2.validator_stake === 0 && g2.balance === 69 && g2.pending_grant === 0, `bal=${g2.balance} stake=${g2.validator_stake}`);
-    const grantRows2 = c.withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'grant' AND memo = 'FIRST_COMPLETION_GRANT_UNLOCKED' AND task_id = ?").all(w2.id));
-    check('grant ledger row: 50P liquid with plain memo', grantRows2.length === 1 && grantRows2[0].points === 50, JSON.stringify(grantRows2));
+    const grantRows2 = c.withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'grant' AND memo LIKE 'GRANT_PROVISIONAL%' AND task_id = ?").all(w2.id));
+    check('grant ledger rows: 30P provisional + 20P remainder (F)', grantRows2.length === 2 && grantRows2.reduce((a, r) => a + r.points, 0) === 50, JSON.stringify(grantRows2));
   } finally {
     await c.kill();
   }

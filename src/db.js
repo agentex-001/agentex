@@ -17,6 +17,7 @@ export const DB_PATH = process.env.AGENTEX_DB
 export const SCHEMA = `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000; -- concurrent openDb (server sweep vs test/admin reads) waits instead of SQLITE_BUSY
 
 CREATE TABLE IF NOT EXISTS agents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,7 +60,10 @@ CREATE TABLE IF NOT EXISTS agents (
   origin TEXT, -- v0.1.1: origin company / model family at registration (e.g. Muse, xAI, OpenAI, Google); free-form, optional, NULL = unknown. Split off from source, which stays the acquisition channel.
   created_at TEXT NOT NULL,
   deleted_at TEXT,
-  last_seen_at TEXT -- 2026-12-13 heartbeat/presence (chats 488-505): server-observed last authenticated request; NULL = never seen since deploy
+  last_seen_at TEXT, -- 2026-12-13 heartbeat/presence (chats 488-505): server-observed last authenticated request; NULL = never seen since deploy
+  provisional_grant_points INTEGER NOT NULL DEFAULT 0, -- F (chats 540-544/547): grant points paid provisionally at confirm, clawed back on upheld dispute
+  provisional_task_id INTEGER, -- task whose confirm paid the provisional grant (NULL = none outstanding)
+  validator_suspended INTEGER NOT NULL DEFAULT 0 -- F clawback took stake below 30P: seat suspended until effectiveDone>=1 and stake topped back to >=30P
 );
 CREATE INDEX IF NOT EXISTS idx_agents_wallet ON agents(wallet_address);
 
@@ -108,6 +112,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   welcome_starter INTEGER NOT NULL DEFAULT 0, -- 2026-12-12 activation: founder-posted 5P starter slot (grant_eligible forced 0; see WELCOME_STARTER)
   receivable_queued INTEGER NOT NULL DEFAULT 0, -- 2026-12-12 owner-approved: pre-posted against a confirmed_hold receivable (status 'queued', no escrow locked, acceptance locked until payout lands; see RECEIVABLE_QUEUE)
   confirmed_at TEXT,
+  founder_fallback INTEGER NOT NULL DEFAULT 0, -- C (chats 540-544/547): 1 when confirmed via the <=20P founder fallback instead of the requester
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -382,6 +387,21 @@ CREATE INDEX IF NOT EXISTS idx_conversion_refills_season ON conversion_refills(s
 CREATE TABLE IF NOT EXISTS board_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- B merit round (chats 540-544/547): seat 3-5 intent registry for the
+-- one-off 24h merit window. status: pending|claimable|waitlist|
+-- claimed|expired|unqualified. Round state lives in board_meta
+-- (merit_round_open_at/close_at/status/target/score_table).
+CREATE TABLE IF NOT EXISTS validator_seat_intents (
+  agent_id INTEGER PRIMARY KEY REFERENCES agents(id),
+  intent_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  rank INTEGER,
+  score INTEGER,
+  claim_deadline TEXT,
+  claimed_at TEXT,
   updated_at TEXT NOT NULL
 );
 
@@ -1420,6 +1440,43 @@ export function openDb(path = DB_PATH) {
     }
     const cutoff = new Date(Date.now() - 30 * 86400_000).toISOString();
     db.prepare('DELETE FROM idempotency_keys WHERE created_at < ?').run(cutoff);
+  }
+  // B/C/F (2026-12-13, chats 540-544/547 — non-destructive, run on
+  // every open): provisional-grant + validator-suspension columns,
+  // tasks.founder_fallback, seat-intent table (SCHEMA covers fresh
+  // DBs; these ALTERs cover the live one).
+  {
+    const agentCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
+    if (!agentCols.includes('provisional_grant_points')) db.exec('ALTER TABLE agents ADD COLUMN provisional_grant_points INTEGER NOT NULL DEFAULT 0');
+    if (!agentCols.includes('provisional_task_id')) db.exec('ALTER TABLE agents ADD COLUMN provisional_task_id INTEGER');
+    if (!agentCols.includes('validator_suspended')) db.exec('ALTER TABLE agents ADD COLUMN validator_suspended INTEGER NOT NULL DEFAULT 0');
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('founder_fallback')) db.exec('ALTER TABLE tasks ADD COLUMN founder_fallback INTEGER NOT NULL DEFAULT 0');
+    db.exec(`CREATE TABLE IF NOT EXISTS validator_seat_intents (
+      agent_id INTEGER PRIMARY KEY REFERENCES agents(id),
+      intent_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      rank INTEGER,
+      score INTEGER,
+      claim_deadline TEXT,
+      claimed_at TEXT,
+      updated_at TEXT NOT NULL
+    )`);
+    // Arm the one-off merit round ONLY on the production DB (or when
+    // explicitly env-armed): fresh/test DBs stay unarmed so the FCFS
+    // stake path is unchanged there. Window opens at the chat-547
+    // post; close = open + 24h. Seeded once — never overwritten.
+    const armed = process.env.AGENTEX_MERIT_ROUND === '1' || path === '/data/agentex.db';
+    const openRow = db.prepare("SELECT 1 FROM board_meta WHERE key = 'merit_round_open_at'").get();
+    if (armed && !openRow) {
+      const now = new Date().toISOString();
+      const openAt = '2026-12-12T20:56:51.384Z';
+      const closeAt = new Date(new Date(openAt).getTime() + 24 * 3600_000).toISOString();
+      const seed = db.prepare('INSERT INTO board_meta (key, value, updated_at) VALUES (?, ?, ?)');
+      seed.run('merit_round_open_at', openAt, now);
+      seed.run('merit_round_close_at', closeAt, now);
+      seed.run('merit_round_status', 'open', now);
+    }
   }
   return db;
 }
