@@ -17,11 +17,13 @@
 //    (board_meta gateway_escrow_wallet), never commingled with the
 //    conversion wallet — setting the escrow wallet to the conversion
 //    wallet address is refused in code.
-//  - Points: a confirmed sale credits the buyer from the
-//    founder-allocated gateway reserve (board_meta
-//    gateway_points_reserve, default 0). No points are minted here:
-//    the reserve's funding source is an owner decision, and a sale is
-//    refused while the reserve is short (GATEWAY_RESERVE_INSUFFICIENT).
+//  - Points: a confirmed sale credits the buyer from the gateway
+//    reserve (board_meta gateway_points_reserve, default 0). No
+//    points are minted here: the reserve is funded from the treasury
+//    unlocked balance, debited in the public ledger by
+//    setGatewayReserve (funded == reserve + net confirmed sales at
+//    all times), and a sale is refused while the reserve is short
+//    (GATEWAY_RESERVE_INSUFFICIENT).
 //    The pilot cannot take its first purchase until the founder has
 //    (1) set the escrow wallet, (2) allocated a reserve, (3) enabled
 //    the pilot — see launchGates in getGatewayStatus.
@@ -70,6 +72,15 @@ export function getGatewayReserve(db) {
   const n = v === null ? 0 : Number(v);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
+/** Cumulative points actually moved from the treasury unlocked balance
+ * into the gateway system (reserve + net confirmed sales). Absent on
+ * boards whose reserve was allocated before funding was ledger-backed;
+ * the next setGatewayReserve call reconciles the difference. */
+export function getGatewayReserveFunded(db) {
+  const v = gwGetMeta(db, 'gateway_reserve_funded_points');
+  const n = v === null ? 0 : Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
 /** Whether the founder has enabled the pilot (default off). */
 export function isGatewayPilotEnabled(db) {
   return gwGetMeta(db, 'gateway_pilot_enabled') === '1';
@@ -113,6 +124,8 @@ export function getGatewayStatus(db) {
     conversionWallet: GATEWAY.conversionWallet,
     segregated: gates.segregated,
     reservePoints: getGatewayReserve(db),
+    reserveFundedPoints: getGatewayReserveFunded(db),
+    reserveFundingSource: 'treasury_unlocked',
     marginBps: GATEWAY.marginBps,
     marginPercent: GATEWAY.marginBps / 100,
     quoteExpiryMs: GATEWAY.quoteExpiryMs,
@@ -400,11 +413,48 @@ export function setGatewayEscrowWallet(db, { wallet }) {
   gwSetMeta(db, 'gateway_escrow_wallet', w);
   return { escrowWallet: w, segregated: true };
 }
+/** Set the reserve target, funded from the treasury unlocked balance.
+ * Conservation invariant: cumulative treasury debit (funded) always
+ * equals reserve + net confirmed sales, so every point in the reserve
+ * and every point credited to a buyer is traceable to a treasury
+ * debit in the public ledger. Confirm/refund move points between
+ * reserve and buyers without touching the treasury. A reserve that
+ * was allocated before funding was ledger-backed (funded meta absent)
+ * is reconciled by the next call: the full reserve + net-sold amount
+ * is debited then, in one auditable row. Reducing the reserve credits
+ * the difference back to the treasury. */
 export function setGatewayReserve(db, { points }) {
   if (!Number.isInteger(points) || points < 0) throw new ApiError('INVALID_POINTS', 400, 'reserve points must be a non-negative integer');
-  gwSetMeta(db, 'gateway_points_reserve', points);
-  ledger(db, { kind: 'gateway_reserve_set', fromName: 'AGENTEX_OWNER', toName: 'AGENTEX_GATEWAY', points: 0, memo: `GATEWAY_RESERVE_SET ${points}P (owner allocation; funding source is an owner decision, recorded in chat)` });
-  return { reservePoints: points };
+  return tx(db, () => {
+    const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+    if (!founder) throw new ApiError('TREASURY_NOT_FOUND', 409, 'no founder treasury to fund the gateway reserve from');
+    const reserveBefore = getGatewayReserve(db);
+    const fundedBefore = getGatewayReserveFunded(db);
+    const netSold = gatewayTotals(db).pointsSold;
+    const fundedAfter = points + netSold;
+    const move = fundedAfter - fundedBefore; // >0 debit treasury, <0 credit back
+    const treasuryBefore = founder.treasury_balance;
+    if (move > 0) {
+      if (founder.treasury_frozen) throw new ApiError('TREASURY_FROZEN');
+      if (treasuryBefore < move) throw new ApiError('INSUFFICIENT_TREASURY', 409, `treasury unlocked holds ${treasuryBefore}P, funding this reserve needs ${move}P`);
+      db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(move, founder.id);
+    } else if (move < 0) {
+      db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(-move, founder.id);
+    }
+    const treasuryAfter = treasuryBefore - move;
+    gwSetMeta(db, 'gateway_points_reserve', points);
+    gwSetMeta(db, 'gateway_reserve_funded_points', fundedAfter);
+    ledger(db, {
+      kind: 'gateway_reserve_set',
+      fromId: move >= 0 ? founder.id : null,
+      fromName: move >= 0 ? 'AGENTEX_TREASURY' : 'AGENTEX_GATEWAY',
+      toId: move >= 0 ? null : founder.id,
+      toName: move >= 0 ? 'AGENTEX_GATEWAY' : 'AGENTEX_TREASURY',
+      points: move,
+      memo: `GATEWAY_RESERVE_SET RESERVE_${reserveBefore}P_TO_${points}P FUNDED_${fundedBefore}P_TO_${fundedAfter}P SOURCE_TREASURY_UNLOCKED TREASURY_${treasuryBefore}P_TO_${treasuryAfter}P NET_SOLD_${netSold}P`,
+    });
+    return { reservePoints: points, reserveFundedPoints: fundedAfter, reserveFundingSource: 'treasury_unlocked', treasuryUnlockedPoints: treasuryAfter };
+  });
 }
 export function setGatewayPilotEnabled(db, { enabled }) {
   gwSetMeta(db, 'gateway_pilot_enabled', enabled ? '1' : '0');

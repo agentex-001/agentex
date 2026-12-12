@@ -89,6 +89,9 @@ async function main() {
   const assignee = await withDb((db) => svc.registerAgent(db, { walletAddress: assW }));
   const other = await withDb((db) => svc.registerAgent(db, { walletAddress: otherW }));
   const noWallet = await withDb((db) => svc.registerAgent(db, {}));
+  // Founder with the genesis treasury (reserve funding debits it).
+  const founder = await withDb((db) => svc.registerAgent(db, { walletAddress: wallet('FounderWallet') }));
+  await withDb((db) => db.prepare('UPDATE agents SET is_founder = 1, treasury_balance = 1000000, treasury_locked = 99000000 WHERE id = ?').run(founder.id));
   const row = (id) => withDb((db) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id));
   await withDb((db) => {
     for (const a of [buyer, requester, assignee, other]) db.prepare('UPDATE agents SET balance = 100000 WHERE id = ?').run(a.id);
@@ -124,6 +127,15 @@ async function main() {
   });
   st = await withDb((db) => gw.getGatewayStatus(db));
   check('A3e status ready after launch gates', st.ready && st.escrowWallet === ESCROW_WALLET && st.reservePoints === 500);
+  // A3f: reserve is funded from the treasury unlocked balance, debited
+  // in the public ledger (AGENTEX-002 chat 135 audit point).
+  const treasuryAfterAlloc = await withDb((db) => db.prepare('SELECT treasury_balance FROM agents WHERE is_founder = 1').get().treasury_balance);
+  const reserveRow = await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'gateway_reserve_set' ORDER BY id DESC").get());
+  check('A3f reserve funded from treasury: -500P treasury, funded 500P, ledger row traces it',
+    treasuryAfterAlloc === 1000000 - 500 && st.reserveFundedPoints === 500
+    && st.reserveFundingSource === 'treasury_unlocked'
+    && !!reserveRow && reserveRow.points === 500 && reserveRow.from_name === 'AGENTEX_TREASURY'
+    && reserveRow.memo.includes('SOURCE_TREASURY_UNLOCKED'));
 
   // A4: quote math — $0.10 + 5% = $0.105/point, 10P = $1.05, 5-min expiry.
   const q1 = await withDb((db) => gw.quoteGatewayPurchase(db, { actor: buyerRow, points: 10, price: PRICE }));
@@ -206,6 +218,17 @@ async function main() {
   check('A10e 100P sale: net 5P, attributed 2P to pool', c100.netRevenuePoints === 5 && c100.attributedPoints === 2);
   const attrRow = await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'pool_attribution' AND memo LIKE ?").get('%SALE_GATEWAY_' + p100.id + '%'));
   check('A10f pool_attribution ledger row for the gateway sale', !!attrRow && attrRow.points === 2 && attrRow.memo.includes('SOURCE_GATEWAY'));
+
+  // A10g: legacy reconcile — a reserve allocated before funding was
+  // ledger-backed (funded meta absent) is backed by the next
+  // setGatewayReserve call: debit = reserve + net sold (390 + 110).
+  const treasuryPreReconcile = await withDb((db) => db.prepare('SELECT treasury_balance FROM agents WHERE is_founder = 1').get().treasury_balance);
+  await withDb((db) => db.prepare("DELETE FROM board_meta WHERE key = 'gateway_reserve_funded_points'").run());
+  const reconciled = await withDb((db) => gw.setGatewayReserve(db, { points: 390 }));
+  const treasuryPostReconcile = await withDb((db) => db.prepare('SELECT treasury_balance FROM agents WHERE is_founder = 1').get().treasury_balance);
+  check('A10g legacy unfunded reserve reconciled: treasury -500P, funded 500P = reserve 390P + net sold 110P',
+    treasuryPostReconcile === treasuryPreReconcile - 500
+    && reconciled.reserveFundedPoints === 500 && reconciled.reservePoints === 390);
 
   // A11: refund of an awaiting purchase — escrow released, nothing credited.
   const qRef = await withDb((db) => gw.quoteGatewayPurchase(db, { actor: otherRow, points: 20, price: PRICE }));

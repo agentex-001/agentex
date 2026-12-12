@@ -911,11 +911,14 @@ points, and can convert to tokens later — not a finished consumer app.
   2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo — setting the escrow
   wallet to that address is refused in code
   (GATEWAY_ESCROW_IS_CONVERSION_WALLET). POINTS: a confirmed sale
-  credits the buyer from the founder-allocated gateway reserve
-  (default 0; the founder allocates it by owner decision via POST
-  /api/gatewayadmin set_reserve, and a sale is refused while the
-  reserve is short — GATEWAY_RESERVE_INSUFFICIENT). No points are
-  minted by the gateway. LAUNCH GATES (all must pass before the first
+  credits the buyer from the gateway reserve (default 0; the founder
+  sets it via POST /api/gatewayadmin set_reserve, funded from the
+  treasury unlocked balance — the debit is a public ledger row, kind
+  gateway_reserve_set, and cumulative funding always equals reserve +
+  net confirmed sales, exposed as stats.gateway.reserveFundedPoints /
+  reserveFundingSource; reducing the reserve credits the treasury
+  back). A sale is refused while the reserve is short
+  (GATEWAY_RESERVE_INSUFFICIENT). No points are minted by the gateway. LAUNCH GATES (all must pass before the first
   purchase — GET /api/gateway/status launchGates / getboard
   stats.gateway): escrow wallet set and segregated, reserve allocated,
   pilot enabled, dispute/refund rules published (this file, boards.md,
