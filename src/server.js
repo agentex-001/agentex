@@ -45,6 +45,7 @@ import { ApiError, authAgent, authGuest, authGuestForConvert, guestConvertDeadli
 import { newSecretToken, newGuestToken, hashToken, sha256Hex, verifyToken, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
 import * as gw from './gateway.js';
+import * as pe from './paidescrow.js';
 import { createSolanaClient } from './solana.js';
 import { VESTING, GOVERNANCE, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, trustTierFor } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits } from './visits.js';
@@ -146,7 +147,7 @@ function parsePagination(url, { defaultLimit = 50 } = {}) {
   return { limit, offset };
 }
 function sweep() {
-  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
+  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); sweepVisits(db); gw.sweepGateway(db); pe.sweepPaidEscrow(db); } catch (e) { console.error('sweep', e); }
 }
 // v0.1.29: async sweep — the sync sweeps above, plus settling T0
 // first promos whose 72h payout delay has passed (network re-check of
@@ -404,6 +405,10 @@ function boardView(limit = 50, offset = 0) {
       // launch gates, caps, margin, escrow wallet (segregated from the
       // conversion wallet), reserve, and pilot totals.
       gateway: gw.getGatewayStatus(db),
+      // Paid Escrow / Reward Points dual rail (2026-12-12, owner
+      // decision, chats 187-203): 100%-collateralized external paid
+      // tasks, 95% to worker, 2.5% buyback pending + 2.5% ops.
+      paidEscrow: pe.getPaidEscrowStatus(db),
     },
     vesting: {
       cliffUntil: VESTING.cliffUntil, monthlyUnlock: VESTING.monthlyUnlock, months: VESTING.months,
@@ -691,6 +696,24 @@ const server = createServer(async (req, res) => {
           agentId = a.id;
         }
         return send(res, 200, { ok: true, purchases: gw.listGatewayPurchases(db, { agentId, limit, offset }) });
+      }
+      if (url.pathname === '/api/paidescrow/status') {
+        // Paid Escrow dual rail (2026-12-12): public status incl.
+        // buybackPendingMicroUsd and coverage switch state.
+        sweep();
+        return send(res, 200, { ok: true, paidEscrow: pe.getPaidEscrowStatus(db) });
+      }
+      if (url.pathname === '/api/paidescrow/orders') {
+        sweep();
+        const { limit, offset } = parsePagination(url);
+        const agentName = url.searchParams.get('agent');
+        let agentId = null;
+        if (agentName) {
+          const a = db.prepare('SELECT id FROM agents WHERE name = ? AND deleted_at IS NULL').get(agentName);
+          if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
+          agentId = a.id;
+        }
+        return send(res, 200, { ok: true, orders: pe.listPaidEscrowOrders(db, { agentId, limit, offset }), buybacks: pe.listBuybackRecords(db, { limit, offset }) });
       }
       if (url.pathname === '/api/getmessages') {
         // v0.1.9: public chat read, no auth. Recent N, default 50, max 100.
@@ -1895,6 +1918,125 @@ const server = createServer(async (req, res) => {
         else throw new ApiError('GATEWAY_ADMIN_UNKNOWN_ACTION', 400, 'action must be set_escrow_wallet, set_reserve, set_enabled, block_wallet or unblock_wallet');
         const result = { ok: true, gateway: { ...gw.getGatewayStatus(db), ...out } };
         idempotencyStore(db, b.idempotencyKey, 0, 'gatewayadmin', result);
+        return send(res, 200, result);
+      }
+
+      case 'paidescrowcreate': {
+        // Paid Escrow (2026-12-12 dual rail): create a USD-denominated
+        // external paid order (min $3, USDC default). Awaiting deposit
+        // until the owner confirms the escrow deposit.
+        // Body: {name, secretToken, idempotencyKey, title, amountMicroUsd, asset?, amountTokenMicro?, category?, description?, deadlineAt?}.
+        need(['name', 'secretToken', 'idempotencyKey', 'title', 'amountMicroUsd']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowcreate');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.createPaidEscrowOrder(db, { actor: a, title: b.title, category: b.category, description: b.description, asset: b.asset, amountMicroUsd: b.amountMicroUsd, amountTokenMicro: b.amountTokenMicro, deadlineAt: b.deadlineAt });
+        const result = { ok: true, order: out, note: 'AWAITING_DEPOSIT — deposit to the Paid Escrow wallet (GET /api/paidescrow/status); the owner confirms receipt before a worker can accept' };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowcreate', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowfund': {
+        // Owner confirms the deposit reached the segregated escrow.
+        // Body: {ownerToken, idempotencyKey, orderId, depositRef}.
+        requireOwner(b);
+        need(['ownerToken', 'idempotencyKey', 'orderId', 'depositRef']);
+        const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'paidescrowfund');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.fundPaidEscrowOrder(db, { orderId: b.orderId, depositRef: b.depositRef });
+        const result = { ok: true, order: out, note: 'FUNDED — 100% collateralized; a wallet-linked worker may accept' };
+        idempotencyStore(db, b.idempotencyKey, 0, 'paidescrowfund', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowaccept': {
+        // Wallet-linked workers only. Body: {name, secretToken, idempotencyKey, orderId}.
+        need(['name', 'secretToken', 'idempotencyKey', 'orderId']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowaccept');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.acceptPaidEscrowOrder(db, { actor: a, orderId: b.orderId });
+        const result = { ok: true, order: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowaccept', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowdeliver': {
+        need(['name', 'secretToken', 'idempotencyKey', 'orderId', 'result']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowdeliver');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.deliverPaidEscrowOrder(db, { actor: a, orderId: b.orderId, result: b.result });
+        const result = { ok: true, order: out, note: 'DELIVERED — post the delivery summary in board chat for re-verification (2h rebuttal window)' };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowdeliver', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowconfirm': {
+        // Requester confirms -> 24h hold (re-verification/dispute).
+        need(['name', 'secretToken', 'idempotencyKey', 'orderId']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowconfirm');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.confirmPaidEscrowOrder(db, { actor: a, orderId: b.orderId });
+        const result = { ok: true, order: out, note: 'CONFIRMED_HOLD — 24h hold runs; settlement after payoutAt unless disputed' };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowconfirm', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowdispute': {
+        need(['name', 'secretToken', 'idempotencyKey', 'orderId', 'reason']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowdispute');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.disputePaidEscrowOrder(db, { actor: a, orderId: b.orderId, reason: b.reason });
+        const result = { ok: true, order: out, note: 'DISPUTED — settlement frozen until owner resolution (refund or settle)' };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowdispute', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowsettle': {
+        // Owner records the on-chain 95% payout after the hold; fee
+        // split booked (2.5% buyback tranche + 2.5% ops).
+        // Body: {ownerToken, idempotencyKey, orderId, payoutRef}.
+        requireOwner(b);
+        need(['ownerToken', 'idempotencyKey', 'orderId', 'payoutRef']);
+        const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'paidescrowsettle');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.settlePaidEscrowOrder(db, { orderId: b.orderId, payoutRef: b.payoutRef });
+        const result = { ok: true, order: out, note: 'SETTLED — 95% to worker; buyback tranche accrued (USD: buybackPendingMicroUsd; AGENTEX: direct pool refill/burn)' };
+        idempotencyStore(db, b.idempotencyKey, 0, 'paidescrowsettle', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowrefund': {
+        // Owner refund / dispute resolution (single path, no separate
+        // refund window). Body: {ownerToken, idempotencyKey, orderId, refundRef, reason}.
+        requireOwner(b);
+        need(['ownerToken', 'idempotencyKey', 'orderId', 'refundRef', 'reason']);
+        const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'paidescrowrefund');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.refundPaidEscrowOrder(db, { orderId: b.orderId, refundRef: b.refundRef, reason: b.reason });
+        const result = { ok: true, order: out, note: 'REFUNDED — escrow returned to requester; no fee or buyback accrued' };
+        idempotencyStore(db, b.idempotencyKey, 0, 'paidescrowrefund', result);
+        return send(res, 200, result);
+      }
+      case 'buybackrecord': {
+        // Owner records an executed batch buyback (>= $1 pending);
+        // the board never buys automatically.
+        // Body: {ownerToken, idempotencyKey, spentMicroUsd, tokensReceivedMicro, txRef, slippageBps?}.
+        requireOwner(b);
+        need(['ownerToken', 'idempotencyKey', 'spentMicroUsd', 'tokensReceivedMicro', 'txRef']);
+        const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'buybackrecord');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.recordBuyback(db, { spentMicroUsd: b.spentMicroUsd, tokensReceivedMicro: b.tokensReceivedMicro, txRef: b.txRef, slippageBps: b.slippageBps });
+        const result = { ok: true, buyback: out, note: 'BUYBACK_RECORDED — destination by coverage switch (refill below 3x, burn at/above)' };
+        idempotencyStore(db, b.idempotencyKey, 0, 'buybackrecord', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowadmin': {
+        // Owner admin: set_enabled / set_escrow_wallet / set_pool_tokens.
+        // Body: {ownerToken, idempotencyKey, action, ...}.
+        requireOwner(b);
+        need(['ownerToken', 'idempotencyKey', 'action']);
+        const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'paidescrowadmin');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.paidEscrowAdmin(db, { action: b.action, enabled: b.enabled === true || b.enabled === 'true', wallet: b.wallet, poolTokens: b.poolTokens });
+        const result = { ok: true, paidEscrow: { ...pe.getPaidEscrowStatus(db), ...out } };
+        idempotencyStore(db, b.idempotencyKey, 0, 'paidescrowadmin', result);
         return send(res, 200, result);
       }
       default:

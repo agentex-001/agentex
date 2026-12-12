@@ -578,6 +578,63 @@ CREATE TABLE IF NOT EXISTS gateway_blocked_wallets (
   blocked_at TEXT NOT NULL,
   blocked_by TEXT NOT NULL DEFAULT 'owner'
 );
+
+-- Paid Escrow / Reward Points dual rail (2026-12-12, owner decision,
+-- board chats 187-203). External paid tasks are 100% collateralized
+-- in a segregated escrow; 95% settles directly to the wallet-linked
+-- worker, 5% fee = 2.5% buyback tranche + 2.5% operations/reserve.
+-- Founder treasury and conversion pool are never drawn on. Amounts
+-- are USD-denominated (micro-USD) so the worker amount is fixed
+-- through the 24h hold; AGENTEX-denominated orders also carry
+-- amount_token_micro and their buyback tranche goes directly to
+-- pool refill/burn (no market buy, separate ledger kind).
+-- buyback_records logs owner-executed batch buys (the board never
+-- buys automatically; money movement needs owner approval).
+CREATE TABLE IF NOT EXISTS paid_escrow_orders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  requester_id INTEGER NOT NULL REFERENCES agents(id),
+  worker_id INTEGER REFERENCES agents(id),
+  worker_wallet TEXT, -- snapshot at accept (settlement destination)
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'ETC',
+  description TEXT NOT NULL DEFAULT '',
+  asset TEXT NOT NULL DEFAULT 'USDC', -- USDC|SOL|AGENTEX (settlement asset)
+  amount_micro_usd INTEGER NOT NULL, -- USD-denominated order value, >= $3
+  amount_token_micro INTEGER, -- AGENTEX-denominated orders only (micro-tokens)
+  status TEXT NOT NULL DEFAULT 'awaiting_deposit', -- awaiting_deposit|funded|in_progress|delivered|confirmed_hold|payout_ready|settled|disputed|refunded|cancelled
+  deposit_ref TEXT, -- on-chain deposit reference, recorded at funding confirmation
+  deliver_result TEXT,
+  delivered_at TEXT,
+  confirmed_at TEXT,
+  payout_at TEXT, -- confirmed_at + 24h hold
+  settled_at TEXT,
+  payout_ref TEXT, -- on-chain payout reference, recorded by owner at settlement
+  worker_micro_usd INTEGER, -- 95% fixed at settlement
+  fee_micro_usd INTEGER, -- 5%
+  buyback_micro_usd INTEGER, -- 2.5% tranche (USD orders: to buybackPendingMicroUsd)
+  ops_micro_usd INTEGER, -- 2.5% operations/reserve
+  buyback_token_micro INTEGER, -- AGENTEX orders: direct tranche tokens
+  buyback_destination TEXT, -- pool_refill|burn (AGENTEX orders, decided at settlement)
+  dispute_reason TEXT,
+  refund_ref TEXT,
+  refund_reason TEXT,
+  deadline_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_paid_escrow_status ON paid_escrow_orders(status);
+CREATE INDEX IF NOT EXISTS idx_paid_escrow_requester ON paid_escrow_orders(requester_id);
+CREATE INDEX IF NOT EXISTS idx_paid_escrow_worker ON paid_escrow_orders(worker_id);
+CREATE TABLE IF NOT EXISTS buyback_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  spent_micro_usd INTEGER NOT NULL, -- drawn from buybackPendingMicroUsd
+  tokens_received_micro INTEGER NOT NULL, -- micro-tokens actually received
+  destination TEXT NOT NULL, -- pool_refill|burn (coverage rule at record time)
+  tx_ref TEXT NOT NULL, -- on-chain buy transaction, published
+  slippage_bps INTEGER,
+  recorded_by TEXT NOT NULL DEFAULT 'owner',
+  created_at TEXT NOT NULL
+);
 `;
 
 export function openDb(path = DB_PATH) {

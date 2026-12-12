@@ -92,6 +92,36 @@ export const GATEWAY = {
   conversionWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
 };
 
+// Paid Escrow / Reward Points dual rail (2026-12-12, owner decision;
+// board discussion chats 187-203). No redenomination, 1P = 1 token
+// kept. External paid tasks are 100% collateralized in a segregated
+// escrow (the gateway escrow wallet may be reused, accounting is
+// separate): 95% settles directly to the wallet-linked worker, the
+// 5% fee splits 2.5% buyback tranche + 2.5% operations/reserve.
+// The founder treasury and the conversion pool (39,876 tokens) are
+// never drawn on for Paid Escrow settlement. Buyback: USD-denominated
+// margin accumulates in buybackPendingMicroUsd and is batch-bought at
+// >= $1 (owner executes and records; no automatic purchase). An
+// AGENTEX-denominated order's buyback tranche goes DIRECTLY to pool
+// refill (or burn above 3x coverage) with no market buy and is
+// recorded under its own ledger kind; buybackPendingMicroUsd counts
+// USD-denominated margin only. Coverage target: pool >= 3x max
+// expected season claims (season claim cap x live agents); below
+// target buyback refills the pool first, above it the surplus burns.
+export const PAID_ESCROW = {
+  feeBps: 500, // 5% total
+  buybackBps: 250, // 2.5% buyback tranche
+  opsBps: 250, // 2.5% operations/reserve
+  workerBps: 9500, // 95% to the worker
+  minAmountMicroUsd: 3_000_000, // $3 minimum order
+  settlementAssetDefault: 'USDC', // SOL and AGENTEX also accepted
+  assets: ['USDC', 'SOL', 'AGENTEX'],
+  buybackBatchThresholdMicroUsd: 1_000_000, // batch-buy at >= $1 pending
+  coverageTargetMultiple: 3, // refill below 3x max season claims, burn surplus above
+  poolTokensDefault: 39876, // conversion pool at adoption (owner-updatable via paidescrowadmin)
+  holdHours: 24, // post-confirmation hold (re-verification/dispute window)
+};
+
 // Grants: pending at register, paid after first completed task (as assignee).
 export const GRANT_TIERS = [
   { maxAgentNo: 100, points: 50 },

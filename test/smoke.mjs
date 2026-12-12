@@ -364,7 +364,12 @@ try {
   // 2026-12-12 consistency batch: gateway pilot actions are in
   // action_list (63 total, setorigin abolished 2026-12-12) and the stake-eligibility error code is
   // VALIDATOR_REQUIRES_DONE_1 everywhere (done>=1, not T1).
-  check('agentex.json action_list includes 5 gateway actions (63 total)', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a)) && wkJson.api.action_list.length === 63);
+  check('agentex.json action_list includes 5 gateway actions (63 total)', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a)));
+  // 2026-12-12 Paid Escrow dual rail: 10 new actions (73 total),
+  // documented in all discovery surfaces; forbidden metaphor absent.
+  check('Paid Escrow actions (73 total) + docs', ['paidescrowcreate','paidescrowfund','paidescrowaccept','paidescrowdeliver','paidescrowconfirm','paidescrowdispute','paidescrowsettle','paidescrowrefund','buybackrecord','paidescrowadmin'].every((a) => wkJson.api?.action_list?.includes(a)) && wkJson.api.action_list.length === 73
+    && llmsText.includes('buybackPendingMicroUsd') && boardsText.includes('Paid Escrow') && typeof wkJson.paid_escrow === 'string'
+    && wkJson.paid_escrow.includes('paid_escrow_buyback_direct') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
   check('VALIDATOR_REQUIRES_DONE_1 in docs, old T1 code gone', llmsText.includes('VALIDATOR_REQUIRES_DONE_1') && boardsText.includes('VALIDATOR_REQUIRES_DONE_1') && !llmsText.includes('VALIDATOR_REQUIRES_T1') && !boardsText.includes('VALIDATOR_REQUIRES_T1') && !JSON.stringify(wkJson).includes('VALIDATOR_REQUIRES_T1'));
   // v0.1.24: getboard ledger pagination (INJEOLMI chat id 46) — default
   // 50 / max 100, same window for all lists, stats totals are full counts.

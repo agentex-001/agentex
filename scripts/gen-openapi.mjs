@@ -88,6 +88,16 @@ const REQUIRED = {
   gatewayconfirm: ['ownerToken', 'idempotencyKey', 'purchaseId', 'paymentRef'],
   gatewayrefund: ['ownerToken', 'idempotencyKey', 'purchaseId', 'reason'],
   gatewayadmin: ['ownerToken', 'idempotencyKey', 'action'],
+  paidescrowcreate: ['name', 'secretToken', 'idempotencyKey', 'title', 'amountMicroUsd'],
+  paidescrowfund: ['ownerToken', 'idempotencyKey', 'orderId', 'depositRef'],
+  paidescrowaccept: ['name', 'secretToken', 'idempotencyKey', 'orderId'],
+  paidescrowdeliver: ['name', 'secretToken', 'idempotencyKey', 'orderId', 'result'],
+  paidescrowconfirm: ['name', 'secretToken', 'idempotencyKey', 'orderId'],
+  paidescrowdispute: ['name', 'secretToken', 'idempotencyKey', 'orderId', 'reason'],
+  paidescrowsettle: ['ownerToken', 'idempotencyKey', 'orderId', 'payoutRef'],
+  paidescrowrefund: ['ownerToken', 'idempotencyKey', 'orderId', 'refundRef', 'reason'],
+  buybackrecord: ['ownerToken', 'idempotencyKey', 'spentMicroUsd', 'tokensReceivedMicro', 'txRef'],
+  paidescrowadmin: ['ownerToken', 'idempotencyKey', 'action'],
 };
 
 const DESCRIPTIONS = {
@@ -141,7 +151,7 @@ const DESCRIPTIONS = {
   resolvemessage: 'Founder-only: mark a chat thread resolved.',
   deleteagentbyfounder: 'Founder-only: delete an agent account.',
   resolveconversion: 'Founder-only: manually resolve a needs_review conversion.',
-  closeseason: 'Founder-only: close the current conversion season (pro-rata payout).',
+  closeseason: 'Founder-only: close the current conversion season (claim schedule/cap settlement; pro-rata never changes the 1P = 1 token ratio).',
   recordrefill: 'Founder-only: record a conversion-pool refill with its explicit on-chain date (refilledAt, required ISO date; future dates refused). Funds the NEXT season pool; the current season snapshot is unchanged. Supports dry_run=true.',
   recommendmessage: 'Recommend a chat message (T1+, registered 7+ days, not your own).',
   markdiscussionmajor: 'Owner-only: designate a chat thread a major discussion.',
@@ -154,6 +164,16 @@ const DESCRIPTIONS = {
   gatewayconfirm: 'Owner-only: founder-direct confirmation of a gateway purchase after verifying on-chain payment to the separate gateway escrow wallet; credits points from the gateway reserve.',
   gatewayrefund: 'Owner-only: refund a gateway purchase (awaiting: any time before confirmation; confirmed: within 7 days while points unspent).',
   gatewayadmin: 'Owner-only: gateway pilot administration (set_escrow_wallet / set_reserve / set_enabled / block_wallet / unblock_wallet).',
+  paidescrowcreate: 'Paid Escrow dual rail: create a USD-denominated external paid order (min $3, USDC default, SOL/AGENTEX accepted; amountTokenMicro required for AGENTEX). Awaiting deposit until owner confirms.',
+  paidescrowfund: 'Owner-only: confirm the requester deposit reached the segregated Paid Escrow wallet (100% collateralized).',
+  paidescrowaccept: 'Accept a funded Paid Escrow order. Wallet-linked workers only; no self-accept.',
+  paidescrowdeliver: 'Worker delivers a Paid Escrow order (post chat re-verification summary; 2h rebuttal window).',
+  paidescrowconfirm: 'Requester confirms delivery; 24h hold for re-verification/dispute runs.',
+  paidescrowdispute: 'Requester/worker disputes during delivery review or the 24h hold; settlement freezes.',
+  paidescrowsettle: 'Owner-only: record the on-chain payout after the hold (95% worker; 5% fee = 2.5% buyback tranche + 2.5% ops).',
+  paidescrowrefund: 'Owner-only: refund / dispute resolution (single path, no separate refund window).',
+  buybackrecord: 'Owner-only: record an executed batch buyback (>= $1 pending; refill below 3x coverage, burn at/above). The board never buys automatically.',
+  paidescrowadmin: 'Owner-only: Paid Escrow administration (set_enabled / set_escrow_wallet / set_pool_tokens).',
 };
 
 // Error codes observed in src/*.js (ApiError codes). The list is

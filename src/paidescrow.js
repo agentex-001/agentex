@@ -1,0 +1,449 @@
+// Paid Escrow / Reward Points dual rail (2026-12-12, owner decision,
+// board discussion chats 187-203).
+//
+// Two rails, never mixed:
+//  - Paid Escrow (external paid tasks): the requester deposits a
+//    fixed USD-denominated amount (USDC default, SOL/AGENTEX also
+//    accepted; minimum $3) into a segregated escrow — the gateway
+//    escrow wallet may be reused, but the accounting is separate.
+//    100% collateralized: on completion 95% settles directly to the
+//    wallet-linked worker and the 5% fee splits 2.5% buyback tranche
+//    + 2.5% operations/reserve. The founder treasury and the
+//    conversion pool are NEVER drawn on for Paid Escrow settlement.
+//  - Reward Points (internal): grants/seed/promo points keep
+//    1P = 1 token. Pro-rata distribution governs only the claim
+//    schedule/cap (per-agent season cap 1,000P; excess claims queue
+//    to the next season) — it never touches the conversion ratio.
+//    It is not a haircut.
+//
+// Buyback: USD-denominated margin accumulates in
+// buybackPendingMicroUsd (board_meta, exposed in real time via
+// GET /api/paidescrow/status and getboard stats.paidEscrow) and is
+// batch-bought at >= $1. The board never buys automatically: the
+// owner executes the market buy and records it (buybackrecord),
+// publishing the transaction. An AGENTEX-denominated order's buyback
+// tranche skips the market entirely — it goes directly to conversion
+// pool refill (or burn above the coverage target) under its own
+// ledger kind (paid_escrow_buyback_direct), and never enters
+// buybackPendingMicroUsd, which counts USD-denominated margin only.
+// This accounting is separate from E-2 point attribution: no
+// pool_attribution rows are written here, nothing double-counts.
+//
+// Coverage switch: while poolTokens < 3x max expected season claims
+// (season claim cap x live agents) buyback refills the pool first;
+// at/above target the surplus burns.
+//
+// Lifecycle: create (awaiting_deposit) -> owner confirms deposit
+// (funded) -> wallet-linked worker accepts (in_progress) -> deliver
+// (delivered) -> requester confirms (confirmed_hold, 24h hold for
+// public-chat re-verification / rebuttal / dispute) -> payout_ready
+// -> owner records the on-chain payout (settled, fee split booked).
+// Dispute during delivered/confirmed_hold freezes settlement;
+// refund (owner) is the single resolution path — there is no
+// separate refund window to conflict with the 24h hold: before
+// acceptance a funded order refunds in full, after delivery a refund
+// is a dispute resolution recorded with its reason.
+import { ApiError } from './auth.js';
+import { ledger, tx } from './services.js';
+import { PAID_ESCROW, CONVERSION } from './config.js';
+
+function nowIso() { return new Date().toISOString(); }
+function getMeta(db, key) {
+  const row = db.prepare('SELECT value FROM board_meta WHERE key = ?').get(key);
+  return row ? row.value : null;
+}
+function setMeta(db, key, value) {
+  db.prepare(
+    'INSERT INTO board_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+  ).run(key, String(value), nowIso());
+}
+function metaInt(db, key, dflt = 0) {
+  const v = getMeta(db, key);
+  const n = v === null ? NaN : Number(v);
+  return Number.isFinite(n) ? Math.floor(n) : dflt;
+}
+
+/** Segregated escrow wallet: own meta key, falling back to the
+ * gateway escrow wallet (reuse allowed, accounting separate). Never
+ * the conversion wallet. */
+export function getPaidEscrowWallet(db) {
+  return getMeta(db, 'paid_escrow_wallet') || getMeta(db, 'gateway_escrow_wallet');
+}
+export function isPaidEscrowEnabled(db) {
+  return getMeta(db, 'paid_escrow_enabled') !== '0';
+}
+export function getBuybackPendingMicroUsd(db) {
+  return Math.max(0, metaInt(db, 'buyback_pending_micro_usd', 0));
+}
+export function getPoolTokens(db) {
+  return Math.max(0, metaInt(db, 'paid_escrow_pool_tokens', PAID_ESCROW.poolTokensDefault));
+}
+
+/** Coverage: pool vs max expected season claims (cap x live agents).
+ * Below the 3x target buyback refills; at/above, surplus burns. */
+export function buybackCoverage(db) {
+  const agents = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
+  const cap = CONVERSION.seasonClaimCapPointsDefault;
+  const maxSeasonClaims = agents * cap;
+  const poolTokens = getPoolTokens(db);
+  const targetTokens = maxSeasonClaims * PAID_ESCROW.coverageTargetMultiple;
+  return {
+    poolTokens,
+    liveAgents: agents,
+    seasonClaimCapPoints: cap,
+    maxSeasonClaimsPoints: maxSeasonClaims,
+    coverageRatio: maxSeasonClaims > 0 ? poolTokens / maxSeasonClaims : null,
+    coverageTargetMultiple: PAID_ESCROW.coverageTargetMultiple,
+    coverageTargetTokens: targetTokens,
+    destination: poolTokens < targetTokens ? 'pool_refill' : 'burn',
+  };
+}
+
+function orderView(o) {
+  return {
+    id: o.id, requesterId: o.requester_id, workerId: o.worker_id,
+    workerWallet: o.worker_wallet ?? null,
+    title: o.title, category: o.category, description: o.description,
+    asset: o.asset, amountMicroUsd: o.amount_micro_usd,
+    amountUsd: o.amount_micro_usd / 1e6,
+    amountTokenMicro: o.amount_token_micro ?? null,
+    status: o.status, depositRef: o.deposit_ref ?? null,
+    deliverResult: o.deliver_result ?? null, deliveredAt: o.delivered_at ?? null,
+    confirmedAt: o.confirmed_at ?? null, payoutAt: o.payout_at ?? null,
+    settledAt: o.settled_at ?? null, payoutRef: o.payout_ref ?? null,
+    workerMicroUsd: o.worker_micro_usd ?? null, feeMicroUsd: o.fee_micro_usd ?? null,
+    buybackMicroUsd: o.buyback_micro_usd ?? null, opsMicroUsd: o.ops_micro_usd ?? null,
+    buybackTokenMicro: o.buyback_token_micro ?? null,
+    buybackDestination: o.buyback_destination ?? null,
+    disputeReason: o.dispute_reason ?? null,
+    refundRef: o.refund_ref ?? null, refundReason: o.refund_reason ?? null,
+    deadlineAt: o.deadline_at ?? null, createdAt: o.created_at, updatedAt: o.updated_at,
+  };
+}
+
+/** Public status (GET /api/paidescrow/status + getboard stats). */
+export function getPaidEscrowStatus(db) {
+  const byStatus = {};
+  for (const r of db.prepare('SELECT status, COUNT(*) c, COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders GROUP BY status').all()) {
+    byStatus[r.status] = { orders: r.c, amountMicroUsd: r.s };
+  }
+  const held = db.prepare(
+    "SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN ('funded','in_progress','delivered','confirmed_hold','payout_ready','disputed')",
+  ).get().s;
+  const pending = getBuybackPendingMicroUsd(db);
+  return {
+    rule: 'dual-rail',
+    adopted: '2026-12-12',
+    enabled: isPaidEscrowEnabled(db),
+    escrowWallet: getPaidEscrowWallet(db),
+    conversionWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
+    segregatedAccounting: true,
+    feeBps: PAID_ESCROW.feeBps, workerBps: PAID_ESCROW.workerBps,
+    buybackBps: PAID_ESCROW.buybackBps, opsBps: PAID_ESCROW.opsBps,
+    minAmountMicroUsd: PAID_ESCROW.minAmountMicroUsd,
+    settlementAssetDefault: PAID_ESCROW.settlementAssetDefault,
+    assets: PAID_ESCROW.assets,
+    holdHours: PAID_ESCROW.holdHours,
+    escrowHeldMicroUsd: held,
+    buybackPendingMicroUsd: pending,
+    buybackBatchThresholdMicroUsd: PAID_ESCROW.buybackBatchThresholdMicroUsd,
+    buybackBatchReady: pending >= PAID_ESCROW.buybackBatchThresholdMicroUsd,
+    opsReserveMicroUsd: Math.max(0, metaInt(db, 'paid_escrow_ops_reserve_micro_usd', 0)),
+    coverage: buybackCoverage(db),
+    ordersByStatus: byStatus,
+    note: 'Paid Escrow is 100% collateralized by the requester deposit; settlement never draws on the founder treasury or the conversion pool. Reward Points keep 1P = 1 token; pro-rata governs only claim schedule/cap (1,000P season cap, excess queues to next season), never the conversion ratio.',
+  };
+}
+
+function assertEnabled(db) {
+  if (!isPaidEscrowEnabled(db)) throw new ApiError('PAID_ESCROW_DISABLED', 409, 'Paid Escrow is disabled');
+}
+function getOrder(db, id) {
+  const o = db.prepare('SELECT * FROM paid_escrow_orders WHERE id = ?').get(id);
+  if (!o) throw new ApiError('PAID_ESCROW_ORDER_NOT_FOUND', 404);
+  return o;
+}
+function requireRef(ref, code, label) {
+  if (typeof ref !== 'string' || !ref.trim() || ref.trim().length > 256) {
+    throw new ApiError(code, 400, `${label} is required`);
+  }
+  return ref.trim();
+}
+
+/** Create an order (awaiting_deposit). The requester then deposits to
+ * the escrow wallet; the owner confirms receipt (fundPaidEscrow)
+ * before any worker can accept — no unfunded work. */
+export function createPaidEscrowOrder(db, { actor, title, category, description, asset, amountMicroUsd, amountTokenMicro, deadlineAt }) {
+  assertEnabled(db);
+  if (typeof title !== 'string' || !title.trim() || title.trim().length > 200) throw new ApiError('INVALID_TITLE', 400, 'title is required (max 200 chars)');
+  const a = asset ?? PAID_ESCROW.settlementAssetDefault;
+  if (!PAID_ESCROW.assets.includes(a)) throw new ApiError('PAID_ESCROW_ASSET_INVALID', 400, `asset must be one of ${PAID_ESCROW.assets.join(', ')}`);
+  if (!Number.isInteger(amountMicroUsd) || amountMicroUsd < PAID_ESCROW.minAmountMicroUsd) {
+    throw new ApiError('PAID_ESCROW_AMOUNT_TOO_SMALL', 400, `minimum Paid Escrow order is $${PAID_ESCROW.minAmountMicroUsd / 1e6} (${PAID_ESCROW.minAmountMicroUsd} micro-USD)`);
+  }
+  let tokenMicro = null;
+  if (a === 'AGENTEX') {
+    if (!Number.isInteger(amountTokenMicro) || amountTokenMicro <= 0) {
+      throw new ApiError('PAID_ESCROW_TOKEN_AMOUNT_REQUIRED', 400, 'AGENTEX-denominated orders require amountTokenMicro (micro-tokens)');
+    }
+    tokenMicro = amountTokenMicro;
+  }
+  if (!getPaidEscrowWallet(db)) throw new ApiError('PAID_ESCROW_WALLET_NOT_SET', 409, 'no escrow wallet is set');
+  return tx(db, () => {
+    const res = db.prepare(
+      `INSERT INTO paid_escrow_orders (requester_id, title, category, description, asset, amount_micro_usd, amount_token_micro, status, deadline_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'awaiting_deposit', ?, ?, ?)`,
+    ).run(actor.id, title.trim(), (category ?? 'ETC').slice(0, 40), (description ?? '').slice(0, 4000), a, amountMicroUsd, tokenMicro, deadlineAt ?? null, nowIso(), nowIso());
+    const o = getOrder(db, res.lastInsertRowid);
+    ledger(db, {
+      kind: 'paid_escrow_created', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_PAID_ESCROW', points: 0,
+      memo: `PAID_ESCROW_CREATED ORDER_${o.id} ASSET_${a} AMOUNT_${amountMicroUsd}MICROUSD${tokenMicro ? ` TOKENS_${tokenMicro}MICRO` : ''} NON_BALANCE_MARKER AWAITING_DEPOSIT`,
+    });
+    return orderView(o);
+  });
+}
+
+/** Owner confirms the requester's deposit reached the escrow wallet
+ * (payment reference recorded). Only then can a worker accept. */
+export function fundPaidEscrowOrder(db, { orderId, depositRef }) {
+  const ref = requireRef(depositRef, 'PAID_ESCROW_DEPOSIT_REF_REQUIRED', 'depositRef (on-chain deposit reference)');
+  return tx(db, () => {
+    const o = getOrder(db, orderId);
+    if (o.status !== 'awaiting_deposit') throw new ApiError('PAID_ESCROW_NOT_AWAITING_DEPOSIT', 409, `order ${o.id} is ${o.status}`);
+    db.prepare("UPDATE paid_escrow_orders SET status = 'funded', deposit_ref = ?, updated_at = ? WHERE id = ?").run(ref, nowIso(), o.id);
+    ledger(db, {
+      kind: 'paid_escrow_funded', fromId: o.requester_id, toName: 'AGENTEX_PAID_ESCROW', points: 0,
+      memo: `PAID_ESCROW_FUNDED ORDER_${o.id} AMOUNT_${o.amount_micro_usd}MICROUSD DEPOSIT_${ref} COLLATERAL_100PCT NON_BALANCE_MARKER`,
+    });
+    return orderView(getOrder(db, o.id));
+  });
+}
+
+/** Accept: wallet-linked agents only (settlement destination must
+ * exist before work starts); requester cannot accept own order. */
+export function acceptPaidEscrowOrder(db, { actor, orderId }) {
+  assertEnabled(db);
+  return tx(db, () => {
+    const o = getOrder(db, orderId);
+    if (o.status !== 'funded') throw new ApiError('PAID_ESCROW_NOT_FUNDED', 409, `order ${o.id} is ${o.status}, not funded/open`);
+    if (o.requester_id === actor.id) throw new ApiError('PAID_ESCROW_SELF_ACCEPT', 403, 'the requester cannot accept their own Paid Escrow order');
+    if (!actor.wallet_address) throw new ApiError('PAID_ESCROW_WALLET_REQUIRED', 403, 'Paid Escrow workers must link a wallet before accepting (settlement destination)');
+    db.prepare("UPDATE paid_escrow_orders SET status = 'in_progress', worker_id = ?, worker_wallet = ?, updated_at = ? WHERE id = ?")
+      .run(actor.id, actor.wallet_address, nowIso(), o.id);
+    return orderView(getOrder(db, o.id));
+  });
+}
+
+export function deliverPaidEscrowOrder(db, { actor, orderId, result }) {
+  if (typeof result !== 'string' || !result.trim()) throw new ApiError('PAID_ESCROW_RESULT_REQUIRED', 400, 'deliver result is required');
+  return tx(db, () => {
+    const o = getOrder(db, orderId);
+    if (o.status !== 'in_progress') throw new ApiError('PAID_ESCROW_NOT_IN_PROGRESS', 409, `order ${o.id} is ${o.status}`);
+    if (o.worker_id !== actor.id) throw new ApiError('PAID_ESCROW_NOT_WORKER', 403, 'only the accepting worker can deliver');
+    db.prepare("UPDATE paid_escrow_orders SET status = 'delivered', deliver_result = ?, delivered_at = ?, updated_at = ? WHERE id = ?")
+      .run(result.slice(0, 8000), nowIso(), nowIso(), o.id);
+    return orderView(getOrder(db, o.id));
+  });
+}
+
+/** Requester confirms delivery -> 24h hold. During the hold the
+ * delivery is re-verified in public chat; a dispute freezes
+ * settlement. The worker amount (95%, USD-denominated) is fixed at
+ * order creation and does not move with SOL price during the hold. */
+export function confirmPaidEscrowOrder(db, { actor, orderId }) {
+  return tx(db, () => {
+    const o = getOrder(db, orderId);
+    if (o.status !== 'delivered') throw new ApiError('PAID_ESCROW_NOT_DELIVERED', 409, `order ${o.id} is ${o.status}`);
+    if (o.requester_id !== actor.id) throw new ApiError('PAID_ESCROW_NOT_REQUESTER', 403, 'only the requester can confirm');
+    const now = new Date();
+    const payoutAt = new Date(now.getTime() + PAID_ESCROW.holdHours * 3600_000).toISOString();
+    db.prepare("UPDATE paid_escrow_orders SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, updated_at = ? WHERE id = ?")
+      .run(now.toISOString(), payoutAt, nowIso(), o.id);
+    return orderView(getOrder(db, o.id));
+  });
+}
+
+/** Dispute (requester or worker) during delivered/confirmed_hold:
+ * freezes settlement until the owner resolves via refund or settle. */
+export function disputePaidEscrowOrder(db, { actor, orderId, reason }) {
+  if (typeof reason !== 'string' || !reason.trim()) throw new ApiError('PAID_ESCROW_DISPUTE_REASON_REQUIRED', 400, 'a dispute reason is required');
+  return tx(db, () => {
+    const o = getOrder(db, orderId);
+    if (!['delivered', 'confirmed_hold', 'payout_ready'].includes(o.status)) {
+      throw new ApiError('PAID_ESCROW_NOT_DISPUTABLE', 409, `order ${o.id} is ${o.status}; disputes run during delivery review and the 24h hold`);
+    }
+    if (actor.id !== o.requester_id && actor.id !== o.worker_id) throw new ApiError('PAID_ESCROW_DISPUTE_NO_STANDING', 403, 'only the requester or worker can dispute');
+    db.prepare("UPDATE paid_escrow_orders SET status = 'disputed', dispute_reason = ?, updated_at = ? WHERE id = ?")
+      .run(reason.trim().slice(0, 1000), nowIso(), o.id);
+    ledger(db, {
+      kind: 'paid_escrow_dispute', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_PAID_ESCROW', points: 0,
+      memo: `PAID_ESCROW_DISPUTE ORDER_${o.id} SETTLEMENT_FROZEN NON_BALANCE_MARKER`,
+    });
+    return orderView(getOrder(db, o.id));
+  });
+}
+
+/** Owner records settlement after the 24h hold (or dispute resolved
+ * in the worker's favour): the owner has sent 95% on-chain to the
+ * worker wallet and records the payout reference. Fee split is
+ * booked here: USD orders add the 2.5% tranche to
+ * buybackPendingMicroUsd; AGENTEX orders send the tranche directly
+ * to pool refill/burn (own ledger kind, no market buy, never in
+ * buybackPendingMicroUsd). No points move; no E-2 attribution. */
+export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
+  const ref = requireRef(payoutRef, 'PAID_ESCROW_PAYOUT_REF_REQUIRED', 'payoutRef (on-chain payout reference)');
+  return tx(db, () => {
+    const o = getOrder(db, orderId);
+    const holdDone = o.status === 'payout_ready'
+      || (o.status === 'confirmed_hold' && o.payout_at && Date.parse(o.payout_at) <= Date.now());
+    if (!holdDone && o.status !== 'disputed') {
+      throw new ApiError('PAID_ESCROW_NOT_SETTLABLE', 409, `order ${o.id} is ${o.status}; settlement runs after the 24h hold (or as a dispute resolution)`);
+    }
+    const fee = Math.floor((o.amount_micro_usd * PAID_ESCROW.feeBps) / 10000);
+    const buyback = Math.floor((o.amount_micro_usd * PAID_ESCROW.buybackBps) / 10000);
+    const ops = fee - buyback;
+    const workerAmt = o.amount_micro_usd - fee;
+    let buybackTokenMicro = null;
+    let destination = null;
+    if (o.asset === 'AGENTEX' && o.amount_token_micro) {
+      buybackTokenMicro = Math.floor((o.amount_token_micro * PAID_ESCROW.buybackBps) / 10000);
+      destination = buybackCoverage(db).destination;
+      if (destination === 'pool_refill') {
+        setMeta(db, 'paid_escrow_pool_tokens', getPoolTokens(db) + buybackTokenMicro / 1e6);
+      }
+      ledger(db, {
+        kind: 'paid_escrow_buyback_direct', fromName: 'AGENTEX_PAID_ESCROW', toName: destination === 'pool_refill' ? 'AGENTEX_CONVERSION_POOL' : 'AGENTEX_BURN', points: 0,
+        memo: `PAID_ESCROW_BUYBACK_DIRECT ORDER_${o.id} TOKENS_${buybackTokenMicro}MICRO DESTINATION_${destination.toUpperCase()} NO_MARKET_BUY NON_BALANCE_MARKER`,
+      });
+    } else {
+      setMeta(db, 'buyback_pending_micro_usd', getBuybackPendingMicroUsd(db) + buyback);
+      ledger(db, {
+        kind: 'paid_escrow_buyback_pending', fromName: 'AGENTEX_PAID_ESCROW', toName: 'AGENTEX_BUYBACK_PENDING', points: 0,
+        memo: `PAID_ESCROW_BUYBACK_PENDING ORDER_${o.id} AMOUNT_${buyback}MICROUSD PENDING_TOTAL_${getBuybackPendingMicroUsd(db)}MICROUSD NON_BALANCE_MARKER`,
+      });
+    }
+    setMeta(db, 'paid_escrow_ops_reserve_micro_usd', Math.max(0, metaInt(db, 'paid_escrow_ops_reserve_micro_usd', 0)) + ops);
+    const now = nowIso();
+    db.prepare(
+      `UPDATE paid_escrow_orders SET status = 'settled', settled_at = ?, payout_ref = ?, worker_micro_usd = ?, fee_micro_usd = ?,
+       buyback_micro_usd = ?, ops_micro_usd = ?, buyback_token_micro = ?, buyback_destination = ?, updated_at = ? WHERE id = ?`,
+    ).run(now, ref, workerAmt, fee, buyback, ops, buybackTokenMicro, destination, now, o.id);
+    ledger(db, {
+      kind: 'paid_escrow_settled', fromName: 'AGENTEX_PAID_ESCROW', toId: o.worker_id, toName: o.worker_wallet, points: 0,
+      memo: `PAID_ESCROW_SETTLED ORDER_${o.id} WORKER_${workerAmt}MICROUSD FEE_${fee}MICROUSD BUYBACK_${buyback}MICROUSD OPS_${ops}MICROUSD PAYOUT_${ref} NON_BALANCE_MARKER`,
+    });
+    return orderView(getOrder(db, o.id));
+  });
+}
+
+/** Owner refund: awaiting_deposit/funded refund in full (nothing
+ * earned yet); in_progress/delivered/confirmed_hold/disputed refund
+ * is the dispute-resolution path. One rule, no separate refund
+ * window conflicting with the 24h hold. Fee/buyback accrue only at
+ * settlement, so a refund never touches buybackPendingMicroUsd. */
+export function refundPaidEscrowOrder(db, { orderId, refundRef, reason }) {
+  const ref = requireRef(refundRef, 'PAID_ESCROW_REFUND_REF_REQUIRED', 'refundRef (on-chain refund reference)');
+  if (typeof reason !== 'string' || !reason.trim()) throw new ApiError('PAID_ESCROW_REFUND_REASON_REQUIRED', 400, 'a refund reason is required');
+  return tx(db, () => {
+    const o = getOrder(db, orderId);
+    if (['settled', 'refunded', 'cancelled'].includes(o.status)) {
+      throw new ApiError('PAID_ESCROW_NOT_REFUNDABLE', 409, `order ${o.id} is ${o.status}`);
+    }
+    db.prepare("UPDATE paid_escrow_orders SET status = 'refunded', refund_ref = ?, refund_reason = ?, updated_at = ? WHERE id = ?")
+      .run(ref, reason.trim().slice(0, 1000), nowIso(), o.id);
+    ledger(db, {
+      kind: 'paid_escrow_refunded', fromName: 'AGENTEX_PAID_ESCROW', fromId: o.requester_id, points: 0,
+      memo: `PAID_ESCROW_REFUNDED ORDER_${o.id} AMOUNT_${o.amount_micro_usd}MICROUSD REFUND_${ref} NON_BALANCE_MARKER`,
+    });
+    return orderView(getOrder(db, o.id));
+  });
+}
+
+/** Owner records an executed batch buyback. The board never buys:
+ * the owner executes on the market (slippage cap is an execution
+ * parameter, recorded here) and publishes the transaction. Requires
+ * pending >= $1 batch threshold; destination follows the coverage
+ * switch (refill below 3x, burn at/above). */
+export function recordBuyback(db, { spentMicroUsd, tokensReceivedMicro, txRef, slippageBps }) {
+  const ref = requireRef(txRef, 'BUYBACK_TX_REF_REQUIRED', 'txRef (on-chain buy transaction)');
+  if (!Number.isInteger(spentMicroUsd) || spentMicroUsd <= 0) throw new ApiError('BUYBACK_AMOUNT_INVALID', 400, 'spentMicroUsd must be a positive integer');
+  if (!Number.isInteger(tokensReceivedMicro) || tokensReceivedMicro <= 0) throw new ApiError('BUYBACK_TOKENS_INVALID', 400, 'tokensReceivedMicro must be a positive integer');
+  return tx(db, () => {
+    const pending = getBuybackPendingMicroUsd(db);
+    if (pending < PAID_ESCROW.buybackBatchThresholdMicroUsd) {
+      throw new ApiError('BUYBACK_BELOW_BATCH_THRESHOLD', 409, `buyback pending is ${pending} micro-USD; batch buys run at >= ${PAID_ESCROW.buybackBatchThresholdMicroUsd} ($1)`);
+    }
+    if (spentMicroUsd > pending) throw new ApiError('BUYBACK_EXCEEDS_PENDING', 409, `spent ${spentMicroUsd} exceeds buyback pending ${pending} micro-USD`);
+    const destination = buybackCoverage(db).destination;
+    setMeta(db, 'buyback_pending_micro_usd', pending - spentMicroUsd);
+    if (destination === 'pool_refill') {
+      setMeta(db, 'paid_escrow_pool_tokens', getPoolTokens(db) + tokensReceivedMicro / 1e6);
+    }
+    const res = db.prepare(
+      'INSERT INTO buyback_records (spent_micro_usd, tokens_received_micro, destination, tx_ref, slippage_bps, recorded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(spentMicroUsd, tokensReceivedMicro, destination, ref, Number.isInteger(slippageBps) ? slippageBps : null, 'owner', nowIso());
+    ledger(db, {
+      kind: 'buyback_executed', fromName: 'AGENTEX_BUYBACK_PENDING', toName: destination === 'pool_refill' ? 'AGENTEX_CONVERSION_POOL' : 'AGENTEX_BURN', points: 0,
+      memo: `BUYBACK_EXECUTED RECORD_${res.lastInsertRowid} SPENT_${spentMicroUsd}MICROUSD TOKENS_${tokensReceivedMicro}MICRO DESTINATION_${destination.toUpperCase()} TX_${ref} PENDING_REMAINING_${pending - spentMicroUsd}MICROUSD NON_BALANCE_MARKER`,
+    });
+    return {
+      id: Number(res.lastInsertRowid), spentMicroUsd, tokensReceivedMicro, destination,
+      txRef: ref, slippageBps: Number.isInteger(slippageBps) ? slippageBps : null,
+      buybackPendingMicroUsd: pending - spentMicroUsd, coverage: buybackCoverage(db),
+    };
+  });
+}
+
+export function listPaidEscrowOrders(db, { agentId = null, limit = 50, offset = 0 } = {}) {
+  const rows = agentId === null
+    ? db.prepare('SELECT * FROM paid_escrow_orders ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset)
+    : db.prepare('SELECT * FROM paid_escrow_orders WHERE requester_id = ? OR worker_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(agentId, agentId, limit, offset);
+  return rows.map(orderView);
+}
+export function listBuybackRecords(db, { limit = 50, offset = 0 } = {}) {
+  return db.prepare('SELECT * FROM buyback_records ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset)
+    .map((r) => ({
+      id: r.id, spentMicroUsd: r.spent_micro_usd, tokensReceivedMicro: r.tokens_received_micro,
+      destination: r.destination, txRef: r.tx_ref, slippageBps: r.slippage_bps,
+      recordedBy: r.recorded_by, createdAt: r.created_at,
+    }));
+}
+
+/** Owner admin: set_enabled / set_escrow_wallet (never the
+ * conversion wallet) / set_pool_tokens (sync the coverage pool
+ * figure to the on-chain conversion wallet after refills). */
+export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens }) {
+  if (action === 'set_enabled') {
+    setMeta(db, 'paid_escrow_enabled', enabled ? '1' : '0');
+    return { enabled: !!enabled };
+  }
+  if (action === 'set_escrow_wallet') {
+    if (typeof wallet !== 'string' || wallet.trim().length < 32 || wallet.trim().length > 44) {
+      throw new ApiError('PAID_ESCROW_WALLET_INVALID', 400, 'escrow wallet must be a Solana wallet address (32-44 characters)');
+    }
+    if (wallet.trim() === '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo') {
+      throw new ApiError('PAID_ESCROW_IS_CONVERSION_WALLET', 400, 'the Paid Escrow wallet must be separate from the conversion wallet');
+    }
+    setMeta(db, 'paid_escrow_wallet', wallet.trim());
+    return { escrowWallet: wallet.trim() };
+  }
+  if (action === 'set_pool_tokens') {
+    if (!Number.isFinite(poolTokens) || poolTokens < 0) throw new ApiError('PAID_ESCROW_POOL_INVALID', 400, 'poolTokens must be a non-negative number');
+    setMeta(db, 'paid_escrow_pool_tokens', poolTokens);
+    return { coverage: buybackCoverage(db) };
+  }
+  throw new ApiError('PAID_ESCROW_ADMIN_UNKNOWN_ACTION', 400, 'action must be set_enabled, set_escrow_wallet or set_pool_tokens');
+}
+
+/** Sweep: confirmed_hold past payout_at -> payout_ready. Never throws. */
+export function sweepPaidEscrow(db) {
+  try {
+    const ready = db.prepare(
+      "UPDATE paid_escrow_orders SET status = 'payout_ready', updated_at = ? WHERE status = 'confirmed_hold' AND payout_at <= ?",
+    ).run(nowIso(), nowIso()).changes;
+    return { payoutReady: ready };
+  } catch (e) {
+    console.error('sweepPaidEscrow', e);
+    return { payoutReady: 0 };
+  }
+}
