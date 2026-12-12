@@ -23,6 +23,7 @@ import { ledger, tx } from './services.js';
 import { PAID_ESCROW, PAID_ESCROW_AUTO } from './config.js';
 import {
   getPaidEscrowWallet, settlePaidEscrowOrder, refundPaidEscrowOrder, sweepPaidEscrow,
+  reserveAutoSend, releaseAutoSend,
 } from './paidescrow.js';
 
 function nowIso() { return new Date().toISOString(); }
@@ -104,7 +105,24 @@ export function parseDepositsFromTx(txResult, escrowWallet, signature) {
   const out = [];
   if (!txResult?.meta || txResult.meta.err) return out;
   const memo = (txResult.meta.logMessages ?? []).join(' ').match(/PAID_ESCROW_ORDER_\d+/)?.[0] ?? null;
+  const keys = txResult.transaction?.message?.accountKeys ?? [];
+  const keyAt = (i) => (typeof keys[i] === 'string' ? keys[i] : keys[i]?.pubkey);
+  const feePayer = keyAt(0) ?? null;
   const pre = new Map((txResult.meta.preTokenBalances ?? []).map((b) => [b.accountIndex, b]));
+  const postByIdx = new Map((txResult.meta.postTokenBalances ?? []).map((b) => [b.accountIndex, b]));
+  // Sender extraction (audit 2026-12-12): the token owner whose
+  // balance of the same mint decreased; fee payer as fallback. A
+  // recorded sender wallet is what makes an unmatched deposit
+  // claimable/refundable instead of stranded.
+  const tokenSender = (mint) => {
+    for (const b of txResult.meta.preTokenBalances ?? []) {
+      if (b.mint !== mint || b.owner === escrowWallet) continue;
+      const before = BigInt(b.uiTokenAmount?.amount ?? '0');
+      const after = BigInt(postByIdx.get(b.accountIndex)?.uiTokenAmount?.amount ?? '0');
+      if (after < before) return b.owner;
+    }
+    return feePayer !== escrowWallet ? feePayer : null;
+  };
   for (const post of txResult.meta.postTokenBalances ?? []) {
     if (post.owner !== escrowWallet) continue;
     const before = BigInt(pre.get(post.accountIndex)?.uiTokenAmount?.amount ?? '0');
@@ -112,17 +130,16 @@ export function parseDepositsFromTx(txResult, escrowWallet, signature) {
     const delta = after - before;
     if (delta <= 0n) continue;
     if (post.mint === PAID_ESCROW_AUTO.usdcMint) {
-      out.push({ txRef: signature, asset: 'USDC', amountMicroUsd: Number(delta), amountRaw: delta.toString(), memo });
+      out.push({ txRef: signature, asset: 'USDC', amountMicroUsd: Number(delta), amountRaw: delta.toString(), memo, senderWallet: tokenSender(post.mint) });
     } else if (post.mint === PAID_ESCROW_AUTO.agentexMint) {
-      out.push({ txRef: signature, asset: 'AGENTEX', amountTokenMicro: Number(delta), amountRaw: delta.toString(), memo });
+      out.push({ txRef: signature, asset: 'AGENTEX', amountTokenMicro: Number(delta), amountRaw: delta.toString(), memo, senderWallet: tokenSender(post.mint) });
     }
   }
   // Native SOL inflow (lamports delta on the escrow account, fee aside).
-  const keys = txResult.transaction?.message?.accountKeys ?? [];
   const idx = keys.findIndex((k) => (typeof k === 'string' ? k : k.pubkey) === escrowWallet);
   if (idx >= 0 && out.length === 0) {
     const delta = (txResult.meta.postBalances?.[idx] ?? 0) - (txResult.meta.preBalances?.[idx] ?? 0);
-    if (delta > 0) out.push({ txRef: signature, asset: 'SOL', amountRaw: String(delta), memo });
+    if (delta > 0) out.push({ txRef: signature, asset: 'SOL', amountRaw: String(delta), memo, senderWallet: feePayer !== escrowWallet ? feePayer : null });
   }
   return out;
 }
@@ -136,7 +153,16 @@ export async function pollDeposits(db, { fetchImpl = fetch, rpcUrl = process.env
   let ingested = 0; let matched = 0;
   for (const s of sigs ?? []) {
     if (s.err) continue;
-    if (db.prepare('SELECT 1 FROM paid_escrow_deposits WHERE tx_ref = ?').get(s.signature)) continue;
+    const existing = db.prepare('SELECT id, sender_wallet FROM paid_escrow_deposits WHERE tx_ref = ?').get(s.signature);
+    if (existing && existing.sender_wallet) continue;
+    if (existing) {
+      // Backfill sender_wallet for deposits recorded before sender
+      // extraction existed (audit 2026-12-12, ledger #59).
+      const txr = await rpc(rpcUrl, 'getTransaction', [s.signature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0, commitment: 'confirmed' }], fetchImpl);
+      const sender = parseDepositsFromTx(txr, wallet, s.signature).find((d) => d.senderWallet)?.senderWallet;
+      if (sender) db.prepare('UPDATE paid_escrow_deposits SET sender_wallet = ? WHERE id = ? AND sender_wallet IS NULL').run(sender, existing.id);
+      continue;
+    }
     const txr = await rpc(rpcUrl, 'getTransaction', [s.signature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0, commitment: 'confirmed' }], fetchImpl);
     for (const d of parseDepositsFromTx(txr, wallet, s.signature)) {
       const r = ingestDeposit(db, d);
@@ -239,6 +265,14 @@ export async function liveSender(db) {
     },
     async send({ toWallet, amountMicroUsd, asset }) {
       if (asset !== 'USDC') throw new Error(`live auto-payout supports USDC only (got ${asset}); settle manually`);
+      // ATA rent guard (audit 2026-12-12): creating the recipient's
+      // USDC ATA costs ~0.00204 SOL rent paid by escrow — more than
+      // the whole 2.5% ops tranche on a $3 order ($0.075). Auto-send
+      // therefore requires the recipient ATA to already exist; the
+      // owner may still manual-settle (rent from escrow SOL float).
+      const destAta = deriveAta(toWallet, TOKEN_PROGRAM_ID, PAID_ESCROW_AUTO.usdcMint);
+      const dest = await client.getAccountInfo(destAta);
+      if (!dest.exists) throw new Error('DEST_ATA_MISSING: recipient has no USDC token account; auto-send would pay ATA rent exceeding the ops tranche — recipient creates the account or owner manual-settles');
       const r = await client.transferTokens({ mint: PAID_ESCROW_AUTO.usdcMint, toWallet, amountRaw: BigInt(amountMicroUsd), tokenProgramId: TOKEN_PROGRAM_ID });
       return r.signature;
     },
@@ -271,17 +305,46 @@ export async function autoSettleDue(db, { sender = null } = {}) {
     if (!o.worker_wallet || worker?.wallet_address !== o.worker_wallet) {
       result.skipped.push({ orderId: o.id, reason: 'worker_wallet_mismatch' }); continue;
     }
+    const payoutAsset = o.payout_asset ?? 'USDC';
+    if (payoutAsset !== 'USDC') {
+      // The board never auto-buys AGENTEX (whitepaper rule): an
+      // AGENTEX election settles manually — owner buys at payout
+      // time and records paidescrowsettle. Auto sweep skips it.
+      result.skipped.push({ orderId: o.id, reason: 'payout_asset_manual_settlement' }); continue;
+    }
     const balance = await send.balanceMicroUsd();
     if (balance < workerAmt) { result.skipped.push({ orderId: o.id, reason: 'insufficient_escrow_balance' }); continue; }
-    // Claim atomically before sending: only one settler can win.
-    const claimed = db.prepare(
-      "UPDATE paid_escrow_orders SET settle_attempts = settle_attempts + 1, updated_at = ? WHERE id = ? AND status = 'payout_ready'",
-    ).run(nowIso(), o.id).changes;
-    if (!claimed) { result.skipped.push({ orderId: o.id, reason: 'already_claimed' }); continue; }
-    const payoutAsset = o.payout_asset ?? 'USDC';
-    const ref = await send.send({ toWallet: o.worker_wallet, amountMicroUsd: workerAmt, asset: payoutAsset, orderId: o.id });
-    settlePaidEscrowOrder(db, { orderId: o.id, payoutRef: ref });
-    result.settled++;
+    // Atomic claim (audit 2026-12-12): payout_ready -> settling in
+    // one conditional UPDATE together with the daily-cap
+    // reservation, inside a BEGIN IMMEDIATE tx. While 'settling', a
+    // dispute can no longer freeze the order mid-send (disputes run
+    // in delivered/confirmed_hold/payout_ready), and no second
+    // settler can claim it. Send failure returns it to payout_ready
+    // with settle_error recorded and the reservation released. A
+    // crash mid-send leaves 'settling' for owner manual resolution
+    // (paidescrowsettle with the payout ref) — never auto-retried
+    // blind, since the send may have landed.
+    const claimed = tx(db, () => {
+      if (!reserveAutoSend(db, workerAmt)) return 'daily_cap';
+      const changed = db.prepare(
+        "UPDATE paid_escrow_orders SET status = 'settling', settle_attempts = settle_attempts + 1, settle_error = NULL, updated_at = ? WHERE id = ? AND status = 'payout_ready'",
+      ).run(nowIso(), o.id).changes;
+      if (!changed) { releaseAutoSend(db, workerAmt); return 'already_claimed'; }
+      return 'ok';
+    });
+    if (claimed !== 'ok') { result.skipped.push({ orderId: o.id, reason: claimed === 'daily_cap' ? 'daily_auto_cap' : 'already_claimed' }); continue; }
+    try {
+      const ref = await send.send({ toWallet: o.worker_wallet, amountMicroUsd: workerAmt, asset: payoutAsset, orderId: o.id });
+      settlePaidEscrowOrder(db, { orderId: o.id, payoutRef: ref });
+      result.settled++;
+    } catch (e) {
+      tx(db, () => {
+        releaseAutoSend(db, workerAmt);
+        db.prepare("UPDATE paid_escrow_orders SET status = 'payout_ready', settle_error = ?, updated_at = ? WHERE id = ? AND status = 'settling'")
+          .run(String(e.message).slice(0, 500), nowIso(), o.id);
+      });
+      result.skipped.push({ orderId: o.id, reason: 'send_failed', error: String(e.message).slice(0, 200) });
+    }
   }
   return result;
 }
@@ -319,18 +382,74 @@ export async function autoRefundDue(db, { sender = null } = {}) {
     if (!walletOk) { result.skipped.push({ orderId: o.id, reason: 'refund_wallet_mismatch' }); continue; }
     const balance = await send.balanceMicroUsd();
     if (balance < o.amount_micro_usd) { result.skipped.push({ orderId: o.id, reason: 'insufficient_escrow_balance' }); continue; }
-    const claimed = db.prepare(
-      "UPDATE paid_escrow_orders SET refund_attempts = refund_attempts + 1, updated_at = ? WHERE id = ? AND status = 'refund_pending'",
-    ).run(nowIso(), o.id).changes;
-    if (!claimed) { result.skipped.push({ orderId: o.id, reason: 'already_claimed' }); continue; }
+    // Atomic claim refund_pending -> refund_sending + daily-cap
+    // reservation (same pattern as auto-settlement).
+    const claimed = tx(db, () => {
+      if (!reserveAutoSend(db, o.amount_micro_usd)) return 'daily_cap';
+      const changed = db.prepare(
+        "UPDATE paid_escrow_orders SET status = 'refund_sending', refund_attempts = refund_attempts + 1, refund_error = NULL, updated_at = ? WHERE id = ? AND status = 'refund_pending'",
+      ).run(nowIso(), o.id).changes;
+      if (!changed) { releaseAutoSend(db, o.amount_micro_usd); return 'already_claimed'; }
+      return 'ok';
+    });
+    if (claimed !== 'ok') { result.skipped.push({ orderId: o.id, reason: claimed === 'daily_cap' ? 'daily_auto_cap' : 'already_claimed' }); continue; }
     try {
       const ref = await send.send({ toWallet: o.refund_wallet, amountMicroUsd: o.amount_micro_usd, asset: 'USDC', orderId: o.id, kind: 'refund' });
       refundPaidEscrowOrder(db, { orderId: o.id, refundRef: ref, reason: o.refund_reason ?? 'refund decided', mode: 'auto' });
       result.refunded++;
     } catch (e) {
-      db.prepare('UPDATE paid_escrow_orders SET refund_error = ?, updated_at = ? WHERE id = ? AND status = ?')
-        .run(String(e.message).slice(0, 500), nowIso(), o.id, 'refund_pending');
+      tx(db, () => {
+        releaseAutoSend(db, o.amount_micro_usd);
+        db.prepare("UPDATE paid_escrow_orders SET status = 'refund_pending', refund_error = ?, updated_at = ? WHERE id = ? AND status = 'refund_sending'")
+          .run(String(e.message).slice(0, 500), nowIso(), o.id);
+      });
       result.skipped.push({ orderId: o.id, reason: 'send_failed', error: String(e.message).slice(0, 200) });
+    }
+  }
+  return result;
+}
+
+/** Auto-refund claimed unmatched USDC deposits to the sender wallet
+ * (audit 2026-12-12). Same guards: flag, $100 cap, daily cap,
+ * balance, atomic claim claim_refund_pending -> claim_refund_sending.
+ * SOL/AGENTEX claims stay claim_manual_pending (in-kind owner send). */
+export async function autoDepositClaimRefundDue(db, { sender = null } = {}) {
+  const due = db.prepare("SELECT * FROM paid_escrow_deposits WHERE status = 'claim_refund_pending'").all();
+  const result = { refunded: 0, skipped: [], flagOff: false };
+  if (!due.length) return result;
+  let send = sender;
+  if (!send) {
+    if (!isAutoPayoutEnabled(db)) { result.flagOff = true; result.skipped = due.map((d) => ({ depositId: d.id, reason: 'auto_payout_off' })); return result; }
+    send = await liveSender(db);
+  }
+  for (const d of due) {
+    if (d.asset !== 'USDC' || !d.sender_wallet || !d.amount_micro_usd) { result.skipped.push({ depositId: d.id, reason: 'manual_asset' }); continue; }
+    if (d.amount_micro_usd > PAID_ESCROW_AUTO.autoSettleMaxMicroUsd) { result.skipped.push({ depositId: d.id, reason: 'above_auto_cap' }); continue; }
+    const balance = await send.balanceMicroUsd();
+    if (balance < d.amount_micro_usd) { result.skipped.push({ depositId: d.id, reason: 'insufficient_escrow_balance' }); continue; }
+    const claimed = tx(db, () => {
+      if (!reserveAutoSend(db, d.amount_micro_usd)) return 'daily_cap';
+      const changed = db.prepare(
+        "UPDATE paid_escrow_deposits SET status = 'claim_refund_sending' WHERE id = ? AND status = 'claim_refund_pending'",
+      ).run(d.id).changes;
+      if (!changed) { releaseAutoSend(db, d.amount_micro_usd); return 'already_claimed'; }
+      return 'ok';
+    });
+    if (claimed !== 'ok') { result.skipped.push({ depositId: d.id, reason: claimed === 'daily_cap' ? 'daily_auto_cap' : 'already_claimed' }); continue; }
+    try {
+      const ref = await send.send({ toWallet: d.sender_wallet, amountMicroUsd: d.amount_micro_usd, asset: 'USDC', orderId: `deposit-${d.id}`, kind: 'deposit_refund' });
+      tx(db, () => {
+        db.prepare("UPDATE paid_escrow_deposits SET status = 'claim_refunded' WHERE id = ? AND status = 'claim_refund_sending'").run(d.id);
+        ledger(db, { kind: 'paid_escrow_deposit_refunded', fromName: 'AGENTEX_PAID_ESCROW', toName: d.sender_wallet, points: 0,
+          memo: `PAID_ESCROW_DEPOSIT_REFUNDED DEPOSIT_${d.id} AMOUNT_${d.amount_micro_usd}MICROUSD REFUND_${ref} AUTO NON_BALANCE_MARKER` });
+      });
+      result.refunded++;
+    } catch (e) {
+      tx(db, () => {
+        releaseAutoSend(db, d.amount_micro_usd);
+        db.prepare("UPDATE paid_escrow_deposits SET status = 'claim_refund_pending' WHERE id = ? AND status = 'claim_refund_sending'").run(d.id);
+      });
+      result.skipped.push({ depositId: d.id, reason: 'send_failed', error: String(e.message).slice(0, 200) });
     }
   }
   return result;
@@ -339,10 +458,11 @@ export async function autoRefundDue(db, { sender = null } = {}) {
 /** One automation tick: poll deposits (best-effort), auto-confirm,
  * auto-settle. Safe to call from sweeps; never throws. */
 export async function automationTick(db, opts = {}) {
-  const out = { deposits: null, autoConfirm: null, autoSettle: null, autoRefund: null, errors: [] };
+  const out = { deposits: null, autoConfirm: null, autoSettle: null, autoRefund: null, autoDepositRefund: null, errors: [] };
   try { out.deposits = await pollDeposits(db, opts); } catch (e) { out.errors.push(`poll: ${e.message}`); }
   try { out.autoConfirm = autoConfirmDue(db); } catch (e) { out.errors.push(`confirm: ${e.message}`); }
   try { out.autoSettle = await autoSettleDue(db, opts); } catch (e) { out.errors.push(`settle: ${e.message}`); }
   try { out.autoRefund = await autoRefundDue(db, opts); } catch (e) { out.errors.push(`refund: ${e.message}`); }
+  try { out.autoDepositRefund = await autoDepositClaimRefundDue(db, opts); } catch (e) { out.errors.push(`depositRefund: ${e.message}`); }
   return out;
 }

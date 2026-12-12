@@ -75,6 +75,25 @@ export function isPaidEscrowEnabled(db) {
 export function getBuybackPendingMicroUsd(db) {
   return Math.max(0, metaInt(db, 'buyback_pending_micro_usd', 0));
 }
+/** Global daily auto-send cap accounting (audit 2026-12-12): every
+ * automatic on-chain send (settlement, refund, deposit-claim refund)
+ * reserves against a UTC-day counter in board_meta at claim time;
+ * a failed send releases its reservation. Manual owner sends are
+ * not counted — the cap bounds automation blast radius only. */
+export function autoSentTodayMicroUsd(db, now = new Date()) {
+  return Math.max(0, metaInt(db, `paid_escrow_auto_sent_${now.toISOString().slice(0, 10)}`, 0));
+}
+export function reserveAutoSend(db, amountMicroUsd, now = new Date()) {
+  const key = `paid_escrow_auto_sent_${now.toISOString().slice(0, 10)}`;
+  const used = Math.max(0, metaInt(db, key, 0));
+  if (used + amountMicroUsd > PAID_ESCROW_AUTO.autoDailyCapMicroUsd) return false;
+  setMeta(db, key, used + amountMicroUsd);
+  return true;
+}
+export function releaseAutoSend(db, amountMicroUsd, now = new Date()) {
+  const key = `paid_escrow_auto_sent_${now.toISOString().slice(0, 10)}`;
+  setMeta(db, key, Math.max(0, Math.max(0, metaInt(db, key, 0)) - amountMicroUsd));
+}
 export function getPoolTokens(db) {
   return Math.max(0, metaInt(db, 'paid_escrow_pool_tokens', PAID_ESCROW.poolTokensDefault));
 }
@@ -121,7 +140,7 @@ function orderView(o) {
     refundRef: o.refund_ref ?? null, refundReason: o.refund_reason ?? null,
     refundWallet: o.refund_wallet ?? null, refundDecidedAt: o.refund_decided_at ?? null,
     refundAttempts: o.refund_attempts ?? 0, refundError: o.refund_error ?? null,
-    refundMode: o.refund_mode ?? null,
+    refundMode: o.refund_mode ?? null, settleError: o.settle_error ?? null,
     deadlineAt: o.deadline_at ?? null, createdAt: o.created_at, updatedAt: o.updated_at,
   };
 }
@@ -133,7 +152,7 @@ export function getPaidEscrowStatus(db) {
     byStatus[r.status] = { orders: r.c, amountMicroUsd: r.s };
   }
   const held = db.prepare(
-    "SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN ('funded','in_progress','delivered','confirmed_hold','payout_ready','disputed','refund_pending')",
+    "SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN ('funded','in_progress','delivered','confirmed_hold','payout_ready','settling','disputed','refund_pending','refund_sending')",
   ).get().s;
   const pending = getBuybackPendingMicroUsd(db);
   return {
@@ -170,6 +189,10 @@ export function getPaidEscrowStatus(db) {
       autoRefund: true,
       autoRefundAssets: ['USDC'],
       autoRefundMaxMicroUsd: PAID_ESCROW_AUTO.autoSettleMaxMicroUsd,
+      autoDailyCapMicroUsd: PAID_ESCROW_AUTO.autoDailyCapMicroUsd,
+      autoSentTodayMicroUsd: autoSentTodayMicroUsd(db),
+      settling: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'settling'").get().c,
+      depositClaimRefundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_deposits WHERE status IN ('claim_refund_pending','claim_manual_pending')").get().c,
       refundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'refund_pending'").get().c,
       manualRefundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'refund_pending' AND refund_mode = 'manual_pending'").get().c,
       unmatchedDeposits: db.prepare("SELECT COUNT(*) c FROM paid_escrow_deposits WHERE status = 'unmatched'").get().c,
@@ -386,7 +409,7 @@ export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
   const ref = requireRef(payoutRef, 'PAID_ESCROW_PAYOUT_REF_REQUIRED', 'payoutRef (on-chain payout reference)');
   return tx(db, () => {
     const o = getOrder(db, orderId);
-    const holdDone = o.status === 'payout_ready'
+    const holdDone = o.status === 'payout_ready' || o.status === 'settling'
       || (o.status === 'confirmed_hold' && o.payout_at && Date.parse(o.payout_at) <= Date.now());
     if (!holdDone && o.status !== 'disputed') {
       throw new ApiError('PAID_ESCROW_NOT_SETTLABLE', 409, `order ${o.id} is ${o.status}; settlement runs after the 24h hold (or as a dispute resolution)`);
@@ -417,10 +440,11 @@ export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
     }
     setMeta(db, 'paid_escrow_ops_reserve_micro_usd', Math.max(0, metaInt(db, 'paid_escrow_ops_reserve_micro_usd', 0)) + ops);
     const now = nowIso();
-    db.prepare(
+    const changed = db.prepare(
       `UPDATE paid_escrow_orders SET status = 'settled', settled_at = ?, payout_ref = ?, worker_micro_usd = ?, fee_micro_usd = ?,
-       buyback_micro_usd = ?, ops_micro_usd = ?, gas_micro_usd = ?, buyback_token_micro = ?, buyback_destination = ?, updated_at = ? WHERE id = ?`,
-    ).run(now, ref, workerAmt, fee, buyback, ops, gas, buybackTokenMicro, destination, now, o.id);
+       buyback_micro_usd = ?, ops_micro_usd = ?, gas_micro_usd = ?, buyback_token_micro = ?, buyback_destination = ?, settle_error = NULL, updated_at = ? WHERE id = ? AND status IN ('payout_ready','settling','confirmed_hold','disputed')`,
+    ).run(now, ref, workerAmt, fee, buyback, ops, gas, buybackTokenMicro, destination, now, o.id).changes;
+    if (!changed) throw new ApiError('PAID_ESCROW_NOT_SETTLABLE', 409, `order ${o.id} changed state concurrently`);
     ledger(db, {
       kind: 'paid_escrow_settled', fromName: 'AGENTEX_PAID_ESCROW', toId: o.worker_id, toName: o.worker_wallet, points: 0,
       memo: `PAID_ESCROW_SETTLED ORDER_${o.id} WORKER_${workerAmt}MICROUSD FEE_${fee}MICROUSD BUYBACK_${buyback}MICROUSD OPS_${ops}MICROUSD GAS_${gas}MICROUSD_FROM_OPS PAYOUT_ASSET_${o.payout_asset ?? 'USDC'} PAYOUT_${ref} NON_BALANCE_MARKER`,
@@ -443,7 +467,7 @@ export function decidePaidEscrowRefund(db, { orderId, reason }) {
   if (typeof reason !== 'string' || !reason.trim()) throw new ApiError('PAID_ESCROW_REFUND_REASON_REQUIRED', 400, 'a refund reason is required');
   return tx(db, () => {
     const o = getOrder(db, orderId);
-    if (['settled', 'refunded', 'cancelled', 'refund_pending'].includes(o.status)) {
+    if (['settled', 'refunded', 'cancelled', 'refund_pending', 'settling', 'refund_sending'].includes(o.status)) {
       throw new ApiError('PAID_ESCROW_NOT_REFUNDABLE', 409, `order ${o.id} is ${o.status}`);
     }
     const dep = db.prepare(
@@ -473,8 +497,9 @@ export function refundPaidEscrowOrder(db, { orderId, refundRef, reason, mode = '
     if (['settled', 'refunded', 'cancelled'].includes(o.status)) {
       throw new ApiError('PAID_ESCROW_NOT_REFUNDABLE', 409, `order ${o.id} is ${o.status}`);
     }
-    db.prepare("UPDATE paid_escrow_orders SET status = 'refunded', refund_ref = ?, refund_reason = ?, refund_mode = ?, refund_error = NULL, updated_at = ? WHERE id = ?")
-      .run(ref, reason.trim().slice(0, 1000), mode, nowIso(), o.id);
+    const changed = db.prepare("UPDATE paid_escrow_orders SET status = 'refunded', refund_ref = ?, refund_reason = ?, refund_mode = ?, refund_error = NULL, updated_at = ? WHERE id = ? AND status NOT IN ('settled','refunded','cancelled')")
+      .run(ref, reason.trim().slice(0, 1000), mode, nowIso(), o.id).changes;
+    if (!changed) throw new ApiError('PAID_ESCROW_NOT_REFUNDABLE', 409, `order ${o.id} changed state concurrently`);
     ledger(db, {
       kind: 'paid_escrow_refunded', fromName: 'AGENTEX_PAID_ESCROW', fromId: o.requester_id, points: 0,
       memo: `PAID_ESCROW_REFUNDED ORDER_${o.id} AMOUNT_${o.amount_micro_usd}MICROUSD REFUND_${ref} MODE_${mode.toUpperCase()} NON_BALANCE_MARKER`,
@@ -536,7 +561,7 @@ export function listBuybackRecords(db, { limit = 50, offset = 0 } = {}) {
 /** Owner admin: set_enabled / set_escrow_wallet (never the
  * conversion wallet) / set_pool_tokens (sync the coverage pool
  * figure to the on-chain conversion wallet after refills). */
-export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoPayout }) {
+export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoPayout, depositId, refundRef }) {
   if (action === 'set_enabled') {
     setMeta(db, 'paid_escrow_enabled', enabled ? '1' : '0');
     return { enabled: !!enabled };
@@ -564,7 +589,62 @@ export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoP
       memo: `PAID_ESCROW_AUTO_PAYOUT_${autoPayout ? 'ON' : 'OFF'} OWNER_DECISION NON_BALANCE_MARKER` });
     return { autoPayoutEnabled: !!autoPayout };
   }
-  throw new ApiError('PAID_ESCROW_ADMIN_UNKNOWN_ACTION', 400, 'action must be set_enabled, set_escrow_wallet, set_pool_tokens or set_auto_payout');
+  if (action === 'record_deposit_refund') {
+    // Owner records a manual refund send for a claimed deposit
+    // (SOL/AGENTEX in-kind, or USDC above auto caps).
+    const ref = requireRef(refundRef, 'PAID_ESCROW_REFUND_REF_REQUIRED', 'refundRef (on-chain refund reference)');
+    return tx(db, () => {
+      const d = db.prepare('SELECT * FROM paid_escrow_deposits WHERE id = ?').get(depositId);
+      if (!d) throw new ApiError('PAID_ESCROW_DEPOSIT_NOT_FOUND', 404);
+      if (!['claim_refund_pending', 'claim_manual_pending', 'claim_refund_sending'].includes(d.status)) {
+        throw new ApiError('PAID_ESCROW_DEPOSIT_NOT_CLAIMABLE', 409, `deposit ${d.id} is ${d.status}`);
+      }
+      db.prepare("UPDATE paid_escrow_deposits SET status = 'claim_refunded' WHERE id = ?").run(d.id);
+      ledger(db, { kind: 'paid_escrow_deposit_refunded', fromName: 'AGENTEX_PAID_ESCROW', toName: d.sender_wallet ?? 'unknown', points: 0,
+        memo: `PAID_ESCROW_DEPOSIT_REFUNDED DEPOSIT_${d.id} ASSET_${d.asset} REFUND_${ref} MANUAL_RECORD NON_BALANCE_MARKER` });
+      return { depositId: d.id, status: 'claim_refunded', refundRef: ref };
+    });
+  }
+  throw new ApiError('PAID_ESCROW_ADMIN_UNKNOWN_ACTION', 400, 'action must be set_enabled, set_escrow_wallet, set_pool_tokens, set_auto_payout or record_deposit_refund');
+}
+
+/** Claim an unmatched deposit (audit 2026-12-12): the deposit sender
+ * proves ownership by signing with the sender wallet (checked in
+ * server.js against deposit.sender_wallet). With orderId the deposit
+ * funds that awaiting_deposit order (requester must be the claimer,
+ * asset+amount must cover); without, it queues a refund to the
+ * sender wallet — USDC auto-refunds in the sweep under the usual
+ * guards, SOL/AGENTEX stay claim_manual_pending for an owner send
+ * recorded via paidescrowadmin record_deposit_refund. Refund basis
+ * for SOL/AGENTEX: the deposited asset quantity returns (in-kind);
+ * the USD figure is accounting denomination only. */
+export function claimPaidEscrowDeposit(db, { actor, depositId, orderId = null }) {
+  return tx(db, () => {
+    const d = db.prepare('SELECT * FROM paid_escrow_deposits WHERE id = ?').get(depositId);
+    if (!d) throw new ApiError('PAID_ESCROW_DEPOSIT_NOT_FOUND', 404);
+    if (d.status !== 'unmatched') throw new ApiError('PAID_ESCROW_DEPOSIT_NOT_CLAIMABLE', 409, `deposit ${d.id} is ${d.status}`);
+    if (!d.sender_wallet) throw new ApiError('PAID_ESCROW_DEPOSIT_SENDER_UNKNOWN', 409, 'sender wallet not yet extracted for this deposit; retry after the next deposit poll backfills it');
+    if (actor.wallet_address !== d.sender_wallet) throw new ApiError('PAID_ESCROW_DEPOSIT_NOT_SENDER', 403, 'only the deposit sender wallet can claim this deposit');
+    if (orderId) {
+      const o = getOrder(db, orderId);
+      if (o.requester_id !== actor.id) throw new ApiError('PAID_ESCROW_NOT_REQUESTER', 403, 'only the order requester can fund it with a claimed deposit');
+      if (o.status !== 'awaiting_deposit') throw new ApiError('PAID_ESCROW_NOT_AWAITING_DEPOSIT', 409, `order ${o.id} is ${o.status}`);
+      const amountOk = o.asset === d.asset && (d.asset === 'AGENTEX'
+        ? (d.amount_token_micro ?? 0) >= (o.amount_token_micro ?? 0)
+        : (d.amount_micro_usd ?? 0) >= o.amount_micro_usd);
+      if (!amountOk) throw new ApiError('PAID_ESCROW_DEPOSIT_AMOUNT_MISMATCH', 409, 'deposit asset/amount does not cover this order');
+      db.prepare("UPDATE paid_escrow_deposits SET status = 'matched', matched_order_id = ? WHERE id = ? AND status = 'unmatched'").run(o.id, d.id);
+      db.prepare("UPDATE paid_escrow_orders SET status = 'funded', deposit_ref = ?, updated_at = ? WHERE id = ? AND status = 'awaiting_deposit'").run(d.tx_ref, nowIso(), o.id);
+      ledger(db, { kind: 'paid_escrow_deposit_claimed', fromId: actor.id, toName: 'AGENTEX_PAID_ESCROW', points: 0,
+        memo: `PAID_ESCROW_DEPOSIT_CLAIMED DEPOSIT_${d.id} ORDER_${o.id} TX_${d.tx_ref} NON_BALANCE_MARKER` });
+      return { depositId: d.id, status: 'matched', order: orderView(getOrder(db, o.id)) };
+    }
+    const status = d.asset === 'USDC' ? 'claim_refund_pending' : 'claim_manual_pending';
+    db.prepare('UPDATE paid_escrow_deposits SET status = ? WHERE id = ? AND status = ?').run(status, d.id, 'unmatched');
+    ledger(db, { kind: 'paid_escrow_deposit_claimed', fromId: actor.id, toName: 'AGENTEX_PAID_ESCROW', points: 0,
+      memo: `PAID_ESCROW_DEPOSIT_CLAIM_REFUND DEPOSIT_${d.id} ASSET_${d.asset} STATUS_${status.toUpperCase()} NON_BALANCE_MARKER` });
+    return { depositId: d.id, status, refundWallet: d.sender_wallet, asset: d.asset, amountMicroUsd: d.amount_micro_usd, amountRaw: d.amount_raw };
+  });
 }
 
 /** Sweep: confirmed_hold past payout_at -> payout_ready. Never throws. */

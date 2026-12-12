@@ -136,6 +136,7 @@ export const PAID_ESCROW_AUTO = {
   rebuttalWindowHours: 2, // delivery -> auto-confirm if undisputed
   gasMicroUsdEstimate: 4_500, // ~$0.0045 Solana fee, charged to ops tranche
   autoSettleMaxMicroUsd: 100_000_000, // $100/order auto-payout safety cap
+  autoDailyCapMicroUsd: 500_000_000, // $500/day global auto-send cap (settlements+refunds, UTC day; audit 2026-12-12 conservative default, owner may retune)
   depositPollLimit: 20, // signatures scanned per poll
   usdcMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', // Solana mainnet USDC (6dp)
   agentexMint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',

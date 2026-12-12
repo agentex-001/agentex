@@ -2061,7 +2061,7 @@ const server = createServer(async (req, res) => {
         need(['ownerToken', 'idempotencyKey', 'action']);
         const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'paidescrowadmin');
         if (cached.replay) return send(res, 200, cached.result);
-        const out = pe.paidEscrowAdmin(db, { action: b.action, enabled: b.enabled === true || b.enabled === 'true', wallet: b.wallet, poolTokens: b.poolTokens, autoPayout: b.autoPayout === true || b.autoPayout === 'true' });
+        const out = pe.paidEscrowAdmin(db, { action: b.action, enabled: b.enabled === true || b.enabled === 'true', wallet: b.wallet, poolTokens: b.poolTokens, autoPayout: b.autoPayout === true || b.autoPayout === 'true', depositId: b.depositId, refundRef: b.refundRef });
         const result = { ok: true, paidEscrow: { ...pe.getPaidEscrowStatus(db), ...out } };
         idempotencyStore(db, b.idempotencyKey, 0, 'paidescrowadmin', result);
         return send(res, 200, result);
@@ -2080,6 +2080,14 @@ const server = createServer(async (req, res) => {
           need(['agentName']);
           target = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(b.agentName);
           if (!target) throw new ApiError('AGENT_NOT_FOUND', 404);
+          // Audit 2026-12-12: the owner token may only LOWER or zero
+          // an allowance (kill-switch). Raising caps requires the
+          // agent's linked-wallet signature, so awaiting_approval
+          // cannot be bypassed by raising caps owner-side.
+          const cur = pe.getPaidEscrowAllowance(db, target.id);
+          if (b.perTaskCapMicroUsd > cur.perTaskCapMicroUsd || b.monthlyCapMicroUsd > cur.monthlyCapMicroUsd) {
+            throw new ApiError('PAID_ESCROW_ALLOWANCE_SIGNATURE_REQUIRED', 403, 'raising an auto-pay allowance requires the agent linked-wallet signature; the owner token may only lower or zero caps');
+          }
         } else {
           need(['name', 'secretToken', 'walletSignature']);
           target = agent(b.name, b.secretToken);
@@ -2118,6 +2126,27 @@ const server = createServer(async (req, res) => {
         const out = pe.setPaidEscrowPayoutAsset(db, { actor: a, orderId: b.orderId, payoutAsset: b.payoutAsset });
         const result = { ok: true, order: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowpayoutasset', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowclaimdeposit': {
+        // Claim an unmatched deposit: sender-wallet signature proves
+        // ownership. Body: {name, secretToken, idempotencyKey,
+        // depositId, orderId?, walletSignature} signing
+        // AGENTEX_PAID_ESCROW_DEPOSIT_CLAIM\nname=<name>\ndeposit=<id>\norder=<id|refund>
+        // With orderId the deposit funds that order; without, it
+        // queues a refund to the sender wallet (USDC auto, else manual).
+        need(['name', 'secretToken', 'idempotencyKey', 'depositId', 'walletSignature']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.wallet_address) throw new ApiError('PAID_ESCROW_WALLET_REQUIRED', 403, 'link the deposit sender wallet before claiming');
+        const msg = `AGENTEX_PAID_ESCROW_DEPOSIT_CLAIM\nname=${a.name}\ndeposit=${b.depositId}\norder=${b.orderId ?? 'refund'}`;
+        if (!verifyWalletSignature({ walletAddress: a.wallet_address, message: msg, signatureBase58: b.walletSignature })) {
+          throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403, 'deposit claim requires the sender wallet signature');
+        }
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowclaimdeposit');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.claimPaidEscrowDeposit(db, { actor: a, depositId: b.depositId, orderId: b.orderId ?? null });
+        const result = { ok: true, claim: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowclaimdeposit', result);
         return send(res, 200, result);
       }
       case 'paidescrowautotick': {

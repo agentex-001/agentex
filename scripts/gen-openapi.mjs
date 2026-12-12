@@ -102,6 +102,7 @@ const REQUIRED = {
   paidescrowapprove: ['ownerToken', 'idempotencyKey', 'orderId'],
   paidescrowpayoutasset: ['name', 'secretToken', 'idempotencyKey', 'orderId', 'payoutAsset'],
   paidescrowautotick: ['ownerToken', 'idempotencyKey'],
+  paidescrowclaimdeposit: ['name', 'secretToken', 'idempotencyKey', 'depositId', 'walletSignature'],
 };
 
 const DESCRIPTIONS = {
@@ -177,11 +178,12 @@ const DESCRIPTIONS = {
   paidescrowsettle: 'Owner-only: record the on-chain payout after the hold (95% worker; 5% fee = 2.5% buyback tranche + 2.5% ops).',
   paidescrowrefund: 'Owner-only: refund / dispute resolution. Without refundRef: refund decision — USDC auto-refunds in full under auto-settlement guards; SOL/AGENTEX manual_pending. With refundRef: record an owner-sent manual refund.',
   buybackrecord: 'Owner-only: record an executed batch buyback (>= $1 pending; refill below 3x coverage, burn at/above). The board never buys automatically.',
-  paidescrowadmin: 'Owner-only: Paid Escrow administration (set_enabled / set_escrow_wallet / set_pool_tokens / set_auto_payout — live auto-settlement gate, default OFF).',
-  paidescrowallowance: 'Set per-task/monthly auto-pay caps (linked-wallet signature or owner token). Over-allowance orders wait for human approval.',
+  paidescrowadmin: 'Owner-only: Paid Escrow administration (set_enabled / set_escrow_wallet / set_pool_tokens / set_auto_payout — live auto-send gate, ON since 2026-12-12 / record_deposit_refund).',
+  paidescrowallowance: 'Set per-task/monthly auto-pay caps. Raising caps requires the linked-wallet signature; the owner token may only lower or zero caps. Over-allowance orders wait for human approval.',
   paidescrowapprove: 'Owner-only: human approval releases an over-allowance order to awaiting_deposit.',
-  paidescrowpayoutasset: 'Worker elects payout asset at confirmation: USDC exact or AGENTEX bought at payout time.',
-  paidescrowautotick: 'Owner-only: run one automation tick (deposit poll + auto-confirm + auto-settle if flag ON).',
+  paidescrowpayoutasset: 'Worker elects payout asset at confirmation: USDC exact (auto-settles) or AGENTEX (manual settlement — owner buys at payout, board never auto-buys).',
+  paidescrowautotick: 'Owner-only: run one automation tick (deposit poll + auto-confirm + auto-settle/refund if flag ON).',
+  paidescrowclaimdeposit: 'Claim an unmatched deposit with the sender-wallet signature: fund an order (orderId) or queue a refund to the sender (USDC auto, SOL/AGENTEX manual in-kind).',
 };
 
 // Error codes observed in src/*.js (ApiError codes). The list is

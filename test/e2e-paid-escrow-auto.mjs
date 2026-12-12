@@ -120,12 +120,16 @@ async function main() {
   check('A11 auto-payout flag OFF by default, order waits', off.flagOff === true && off.settled === 0);
   // Mock sender: settles exactly once; second run is a no-op.
   const mock = pea.mockSender();
+  const s0 = await withDb((db) => pea.autoSettleDue(db, { sender: mock }));
+  check('A12 AGENTEX election skipped by auto sweep (no auto-buy)', s0.settled === 0
+    && s0.skipped[0]?.reason === 'payout_asset_manual_settlement' && mock.sent.length === 0);
+  await withDb((db) => pe.setPaidEscrowPayoutAsset(db, { actor: workRow, orderId: o1.id, payoutAsset: 'USDC' }));
   const s1 = await withDb((db) => pea.autoSettleDue(db, { sender: mock }));
-  check('A12 mock auto-settle once', s1.settled === 1 && mock.sent.length === 1
+  check('A12b mock auto-settle once', s1.settled === 1 && mock.sent.length === 1
     && mock.sent[0].amountMicroUsd === 2_850_000 && mock.sent[0].toWallet === workRow.wallet_address
-    && mock.sent[0].asset === 'AGENTEX');
+    && mock.sent[0].asset === 'USDC');
   const s2 = await withDb((db) => pea.autoSettleDue(db, { sender: mock }));
-  check('A12b double-settle impossible', s2.settled === 0 && mock.sent.length === 1);
+  check('A12c double-settle impossible', s2.settled === 0 && mock.sent.length === 1);
   const o1Settled = await withDb((db) => db.prepare('SELECT * FROM paid_escrow_orders WHERE id = ?').get(o1.id));
   check('A13 worker exact $2.85, gas $0.0045 from ops, ops net $0.0705',
     o1Settled.status === 'settled' && o1Settled.worker_micro_usd === 2_850_000
@@ -185,6 +189,57 @@ async function main() {
   const rr = await withDb((db) => pea.autoRefundDue(db, { sender: pea.mockSender() }));
   check('A18b retry refunds', rr.refunded === 1);
 
+  // ---- Audit 2026-12-12 checks ----
+  // Sender extraction: token owner whose balance decreased.
+  const parsed2 = pea.parseDepositsFromTx({
+    meta: { err: null, logMessages: [],
+      preTokenBalances: [
+        { accountIndex: 1, owner: ESCROW_WALLET, mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', uiTokenAmount: { amount: '0' } },
+        { accountIndex: 2, owner: reqRow.wallet_address, mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', uiTokenAmount: { amount: '9000000' } }],
+      postTokenBalances: [
+        { accountIndex: 1, owner: ESCROW_WALLET, mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', uiTokenAmount: { amount: '4000000' } },
+        { accountIndex: 2, owner: reqRow.wallet_address, mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', uiTokenAmount: { amount: '5000000' } }],
+      preBalances: [0], postBalances: [0] },
+    transaction: { message: { accountKeys: ['FeePayer1111111111111111111111111111111111'] } },
+  }, ESCROW_WALLET, 'sig-parsed-2');
+  check('A19 sender wallet extracted from token balance decrease', parsed2[0]?.senderWallet === reqRow.wallet_address);
+  // Claim unmatched deposit -> fund own order.
+  const o6 = await withDb((db) => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'claim fund', amountMicroUsd: 3_000_000 }));
+  const un2 = await withDb((db) => pea.ingestDeposit(db, { txRef: 'sig-claim-1', asset: 'USDC', amountMicroUsd: 3_000_000, senderWallet: reqRow.wallet_address }));
+  const claim1 = await withDb((db) => pe.claimPaidEscrowDeposit(db, { actor: reqRow, depositId: un2.deposit.id, orderId: o6.id }));
+  check('A20 claimed deposit funds order', claim1.status === 'matched' && claim1.order.status === 'funded');
+  // Claim unmatched deposit -> auto refund to sender.
+  const un3 = await withDb((db) => pea.ingestDeposit(db, { txRef: 'sig-claim-2', asset: 'USDC', amountMicroUsd: 4_000_000, senderWallet: reqRow.wallet_address }));
+  const claim2 = await withDb((db) => pe.claimPaidEscrowDeposit(db, { actor: reqRow, depositId: un3.deposit.id }));
+  const cm = pea.mockSender();
+  const cr = await withDb((db) => pea.autoDepositClaimRefundDue(db, { sender: cm }));
+  check('A21 claimed deposit auto-refunded to sender', claim2.status === 'claim_refund_pending' && cr.refunded === 1
+    && cm.sent[0].toWallet === reqRow.wallet_address && cm.sent[0].amountMicroUsd === 4_000_000);
+  // Non-sender cannot claim.
+  const un4 = await withDb((db) => pea.ingestDeposit(db, { txRef: 'sig-claim-3', asset: 'USDC', amountMicroUsd: 3_000_000, senderWallet: workRow.wallet_address }));
+  let claimErr = null;
+  try { await withDb((db) => pe.claimPaidEscrowDeposit(db, { actor: reqRow, depositId: un4.deposit.id })); } catch (e) { claimErr = e; }
+  check('A22 non-sender claim refused', claimErr?.code === 'PAID_ESCROW_DEPOSIT_NOT_SENDER');
+  // Daily cap: exhaust today's counter, auto-settle skips.
+  const o7 = await withDb((db) => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'daily cap job', amountMicroUsd: 3_000_000 }));
+  await withDb((db) => pe.fundPaidEscrowOrder(db, { orderId: o7.id, depositRef: 'dep-daily' }));
+  await withDb((db) => pe.acceptPaidEscrowOrder(db, { actor: workRow, orderId: o7.id }));
+  await withDb((db) => pe.deliverPaidEscrowOrder(db, { actor: workRow, orderId: o7.id, result: 'done' }));
+  await withDb((db) => pe.confirmPaidEscrowOrder(db, { actor: reqRow, orderId: o7.id }));
+  await withDb((db) => db.prepare('UPDATE paid_escrow_orders SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), o7.id));
+  const usedToday = await withDb((db) => pe.autoSentTodayMicroUsd(db));
+  await withDb((db) => pe.reserveAutoSend(db, 500_000_000 - usedToday));
+  const dc = await withDb((db) => pea.autoSettleDue(db, { sender: pea.mockSender() }));
+  check('A23 daily auto-send cap blocks settlement', dc.settled === 0 && dc.skipped.some((x) => x.reason === 'daily_auto_cap'));
+  await withDb((db) => pe.releaseAutoSend(db, 500_000_000 - usedToday));
+  // Dispute cannot freeze a settling (claimed) order.
+  await withDb((db) => db.prepare("UPDATE paid_escrow_orders SET status = 'settling' WHERE id = ?").run(o7.id));
+  let dispErr = null;
+  try { await withDb((db) => pe.disputePaidEscrowOrder(db, { actor: reqRow, orderId: o7.id, reason: 'late' })); } catch (e) { dispErr = e; }
+  check('A24 dispute during settling refused (atomic claim)', dispErr?.code === 'PAID_ESCROW_NOT_DISPUTABLE');
+  const manSettle = await withDb((db) => pe.settlePaidEscrowOrder(db, { orderId: o7.id, payoutRef: 'manual-resolve-tx' }));
+  check('A24b owner manual settle resolves settling', manSettle.status === 'settled');
+
   // ---- Part B: HTTP allowance signature gate ----
   DB = dbPathB; PORT += 1; BASE = `http://127.0.0.1:${PORT}`;
   const env = { ...process.env, AGENTEX_DB: dbPathB, PORT: String(PORT), AGENTEX_OWNER_TOKEN: OWNER, AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1', AGENTEX_PRICE_FEED_DISABLED: '1' };
@@ -213,6 +268,18 @@ async function main() {
       && st.json.paidEscrow.automation.gasBorneBy === 'ops_tranche');
     const tickNo = await api('/api/paidescrowautotick', { ownerToken: 'wrong', idempotencyKey: uid('at') });
     check('B4 autotick owner-only', tickNo.status === 403);
+    const ownerRaise = await api('/api/paidescrowallowance', {
+      ownerToken: OWNER, idempotencyKey: uid('al'), agentName: reg.json.name,
+      perTaskCapMicroUsd: 20_000_000, monthlyCapMicroUsd: 50_000_000,
+    });
+    check('B5 owner token cannot raise allowance', ownerRaise.status === 403
+      && ownerRaise.json.error === 'PAID_ESCROW_ALLOWANCE_SIGNATURE_REQUIRED');
+    const ownerLower = await api('/api/paidescrowallowance', {
+      ownerToken: OWNER, idempotencyKey: uid('al'), agentName: reg.json.name,
+      perTaskCapMicroUsd: 5_000_000, monthlyCapMicroUsd: 50_000_000,
+    });
+    check('B6 owner token can lower allowance (kill-switch)', ownerLower.json.ok
+      && ownerLower.json.allowance.perTaskCapMicroUsd === 5_000_000);
   } finally {
     server.kill();
   }

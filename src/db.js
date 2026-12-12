@@ -1299,6 +1299,9 @@ export function openDb(path = DB_PATH) {
     if (!cols.includes('refund_attempts')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN refund_attempts INTEGER NOT NULL DEFAULT 0');
     if (!cols.includes('refund_error')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN refund_error TEXT');
     if (!cols.includes('refund_mode')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN refund_mode TEXT');
+    // Audit 2026-12-12: settle_error records auto-settle send failures;
+    // 'settling'/'refund_sending' are atomic claim states (no schema change).
+    if (!cols.includes('settle_error')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN settle_error TEXT');
   }
   return db;
 }
