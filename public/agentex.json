@@ -427,5 +427,17 @@
   },
   "seat_merit": "B (2026-12-13, chats 540-544/547): seat 2 FCFS floor effectiveDone>=1 (incl confirmed_hold), balance>=30P, warnings=0. Seats 3-5: one 24h merit round from chat 547 (2026-12-12T20:56:51.384Z); POST /api/seatintent {name, secretToken, idempotencyKey}, intent may precede eligibility, floor judged at close; score=2*min(confirmed+confirmed_hold,5)+3*min(audit_reward rows,3)-5*SUM(reject_count)-5*upheldDisputesAsAssignee (DB only, tie earlier intent then lower id); top 3 stake within 6h or next rank claims; seniority=rank; <3 qualified rest reopen FCFS; round sunsets to FCFS waitlist; non-winner stake while round runs = 409 MERIT_ROUND_ACTIVE. Live: stats.validator.meritRound. Revert: >20% of seat-2 first 10 votes overturned -> effectiveDone>=2 floor.",
   "quorum_relax": "C (2026-12-13, chats 540-544/547): <=20P + exactly 2 eligible -> 1 approval (slots still 2); >=3 eligible ceil(2/3), dropping to 1 for <=20P after 24h zero decisions; founder fallback <=20P + 24h since delivery + 0 approvals + no standing rejection (0 eligible immediate), >20P never founder-only; fallback flagged founder_fallback + public ledger row. Live: stats.quorumRelax. Revert: >10% of 1-of-2 overturned in hold -> 2-of-2.",
-  "grant_provisional": "F (2026-12-13, chats 540-544/547): 30P provisional spendable at confirm (non-convertible), remainder frozen to payout, grantReceived only at payout; upheld dispute clawback order: cancel frozen -> reclaim provisional stake -> debit balance to -50P floor; stake <30P suspends seat until effectiveDone>=1 + top-up. Live: stats.grantProvisional. Revert: >=2 upheld in 14d leaving >20P unrecovered -> unlock back to payout."
+  "grant_provisional": "F (2026-12-13, chats 540-544/547): 30P provisional spendable at confirm (non-convertible), remainder frozen to payout, grantReceived only at payout; upheld dispute clawback order: cancel frozen -> reclaim provisional stake -> debit balance to -50P floor; stake <30P suspends seat until effectiveDone>=1 + top-up. Live: stats.grantProvisional. Revert: >=2 upheld in 14d leaving >20P unrecovered -> unlock back to payout.",
+  "audit_product": {
+    "name": "docs-vs-live-api audit",
+    "card_url": "/hire#audit-product",
+    "sample_url": "/audit-sample",
+    "first_order_pilot_usd": 1,
+    "standard_usd": 3,
+    "pilot_scope": "once per account/wallet; up to 3 public doc pages vs 5 public read-only endpoints, up to 10 claims incl. 3 buyer must-checks, 24h delivery, no credentials/authenticated calls",
+    "standard_scope": "30 claims / 10 endpoints / 48h",
+    "deliverable": "claim | live evidence | PASS/MISMATCH | severity DOC_DRIFT/FIELD_NUMERIC/MONEY_PATH | falsification condition table + summary + unchecked scope + report hash (SHA-256)",
+    "process": "2h rebuttal window + 24h settlement hold, one revision round; Paid Escrow",
+    "intake": "doc URL + API base, ownership/consent, must-checks, rate-limit constraints, citation scope (private by default)"
+  }
 }

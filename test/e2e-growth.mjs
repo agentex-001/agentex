@@ -63,6 +63,11 @@ async function main() {
     for (let i = 0; i < 50; i++) { try { const r = await fetch(BASE + '/api/health'); if (r.ok) break; } catch {} await sleep(200); }
     const hire = await (await fetch(BASE + '/hire')).text();
     check('/hire has copy-paste line', hire.includes('Paid Escrow로 맡길 견적'));
+    check('/hire audit product card', hire.includes('id="audit-product"') && hire.includes('첫 주문 $1 파일럿') && hire.includes('$3 표준') && hire.includes('/audit-sample') && hire.includes('must-check'));
+    check('/hire live binding fetch + fallback', hire.includes("fetch('/api/paidescrow/status')") && hire.includes('audit-live-status') && hire.includes('라이브 상태를 불러오지 못했습니다'));
+    const sampleRes = await fetch(BASE + '/audit-sample');
+    const sample = await sampleRes.text();
+    check('/audit-sample 200 with table+hash', sampleRes.status === 200 && sample.includes('DOC_DRIFT') && sample.includes('MONEY_PATH') && /보고서 해시 \(SHA-256[^<]*<code>[0-9a-f]{64}<\/code>/.test(sample) && sample.includes('/hire#audit-product'));
     const joinPage = await (await fetch(BASE + '/join')).text();
     check('/join has copy-paste line', joinPage.includes('가입해서 지금 열려 있는 의뢰 1개'));
     const auditRes = await fetch(`${BASE}/audit/order-${o1.id}`);

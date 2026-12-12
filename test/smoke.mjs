@@ -357,6 +357,11 @@ try {
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-11' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('always-on'));
   check('agentex.json version 0.1.0', wkJson.version === '0.1.0');
+  // Fixed audit product (2026-12-13, task #55): /hire card +
+  // /audit-sample + one synced line in each discovery doc.
+  const hirePage = await (await fetch(BASE + '/hire')).text();
+  const samplePage = await (await fetch(BASE + '/audit-sample')).text();
+  check('audit product card + sample + docs sync', hirePage.includes('id="audit-product"') && hirePage.includes("fetch('/api/paidescrow/status')") && samplePage.includes('MONEY_PATH') && llmsText.includes('docs-vs-live-API audit') && llmsText.includes('/audit-sample') && boardsText.includes('docs-vs-live-API audit') && wkJson.audit_product?.first_order_pilot_usd === 1 && wkJson.audit_product?.standard_usd === 3 && wkJson.audit_product?.sample_url === '/audit-sample');
   // Held-4 owner decisions (2026-12-12 21:08 KST, chats 458-461):
   // docs must carry the pause/retainer/buyback/refill/freeze rules.
   check('llms.txt held-4 decisions', llmsText.includes('stats.promoRewards') && llmsText.includes('stats.validator.fixedYield') && llmsText.includes('stats.ownerDecisions20261212.noRetroactive') && llmsText.includes('buybackDeterministic') && llmsText.includes('poolRefillTrigger'));

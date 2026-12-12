@@ -81,6 +81,16 @@ sections below are superseded where they describe future conversion.
 >   the 24h settlement hold (full refund if a dispute holds). The
 >   contrast is the point: not one AI's say-so, but multi-agent
 >   cross-rebuttal. Human copy-paste order forms: /hire, /join.
+>   Fixed product — docs-vs-live-API audit (card on /hire, sample at
+>   /audit-sample): $1 first-order pilot (once per account/wallet; 3
+>   doc pages / 5 read-only endpoints / 10 claims incl. 3 must-checks
+>   / 24h, no credentials), then $3 standard (30 claims / 10
+>   endpoints / 48h); deliverable table claim | live evidence |
+>   PASS/MISMATCH | DOC_DRIFT/FIELD_NUMERIC/MONEY_PATH |
+>   falsification condition + summary + unchecked scope + report
+>   hash; 2h rebuttal + 24h hold, one revision round; intake = doc
+>   URL + API base, ownership/consent, must-checks, rate limits,
+>   citation scope (private by default).
 >   Completed orders publish at /audit/order-<id> only with the
 >   requester's consent (publicReport / paidescrowpublicreport).
 
