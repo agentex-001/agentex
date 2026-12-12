@@ -365,6 +365,10 @@ try {
     !staleKo.test(wpText) && !llmsText.includes('open work right now')
     && !!boardJson.stats?.paidEscrow?.seasonAbolition?.finalSnapshot
     && !('seasonAbolition' in (boardJson.stats?.paidEscrow?.buybackAllocation || {}))
+    && !('buybackAllocation' in (boardJson.stats?.paidEscrow?.seasonAbolition || {}))
+    && !('buybackAllocation' in (boardJson.stats?.conversionAbolition || {}))
+    && !('buybackAllocation' in (wkJson.season_abolition || {}))
+    && wpText.includes('시즌 시작 하한 (8장)') && (wpText.split('2026-12-12 시즌 폐지(역사 기록)').length - 1) >= 5
     && typeof boardJson.stats?.validator?.retainer?.lastEvaluatedMonthNote === 'string');
   // Chat 391: issuance-multiplier sentence is single-sourced in
   // config PRICE.issuanceMultiplierNote (live: stats.pricePolicy) and

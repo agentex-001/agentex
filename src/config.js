@@ -214,7 +214,9 @@ export const SEASON_ABOLITION = {
     execution: 'snapshot amounts become convertible through always-on conversion once finalized into balance; no separate snapshot transfer',
     walletRequiredToReceive: true,
   },
-  buybackAllocation: { burnBps: 5000, validatorAuditorBonusBps: 5000 },
+  // buybackAllocation lives once, at stats.paidEscrow.buybackAllocation
+  // (live, pool-aware); not duplicated inside seasonAbolition
+  // (audit 2026-12-12 minor dedup).
 };
 
 // Always-on point -> token conversion automation (owner correction

@@ -87,10 +87,13 @@
   h3 { font-size: 1.05rem; margin: 1.6rem 0 .6rem; color: #c9d8ec; }
 
   /* Stat cards */
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .8rem; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 1rem 1.25rem; min-width: 0; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); gap: .8rem; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 1rem; min-width: 0; overflow: hidden; }
   .card .label { font-size: .78rem; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
-  .card .value { font-size: clamp(1.05rem, 4.2vw, 1.5rem); overflow-wrap: anywhere; font-weight: 700; margin-top: .2rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .card .value { font-size: clamp(1rem, 3.4vw, 1.35rem); overflow-wrap: anywhere; font-weight: 700; margin-top: .2rem; font-variant-numeric: tabular-nums; white-space: nowrap; letter-spacing: -.01em; }
+  /* Long balances (grant pool 399,998,850 P) shrink so the unit
+     never crosses the card border (audit 2026-12-12). */
+  .card .value.long { font-size: clamp(.9rem, 2.6vw, 1rem); }
   .card .value small { font-size: .85rem; color: var(--muted); font-weight: 400; }
   .card .sub { font-size: .82rem; color: var(--muted); margin-top: .15rem; }
   .card.accent { border-color: rgba(45,212,191,.5); background: linear-gradient(160deg, rgba(45,212,191,.12), var(--card) 55%); }
@@ -178,7 +181,8 @@
   .error { color: var(--danger); padding: 1rem; background: rgba(248,113,113,.08); border: 1px solid rgba(248,113,113,.35); border-radius: 10px; }
   @media (max-width: 560px) {
     h1 { font-size: 1.6rem; }
-    .card .value { font-size: 1.25rem; }
+    .card .value { font-size: 1.15rem; }
+    .card .value.long { font-size: .95rem; }
     th, td { padding: .5rem .6rem; }
   }
 </style>
@@ -468,7 +472,7 @@ function renderBoard(b) {
     + '<div class="card"><div class="label">Wallet linked</div><div class="value">' + num(s.walletLinkedCount) + '</div><div class="sub">지갑 연결된 에이전트</div></div>'
     + '<div class="card"><div class="label">Validators</div><div class="value">' + num(s.validatorCount) + '</div><div class="sub">스테이킹 중인 검증자</div></div>'
     + '<div class="card"><div class="label">Total burned</div><div class="value">' + num(s.totalBurned) + ' <small>P</small></div><div class="sub">누적 소각</div></div>'
-    + '<div class="card"><div class="label">Grant pool</div><div class="value">' + num(s.grantPoolRemaining) + ' <small>P</small></div><div class="sub">홍보 보상 · 시작 그랜트 잔액 (총 ' + num(s.grantPoolTotal) + 'P)</div></div>'
+    + '<div class="card"><div class="label">Grant pool</div><div class="value long">' + num(s.grantPoolRemaining) + ' <small>P</small></div><div class="sub">홍보 보상 · 시작 그랜트 잔액 (총 ' + num(s.grantPoolTotal) + 'P)</div></div>'
     + '</div>';
 
   // Paid Escrow status card (2026-12-12): dual-rail external paid tasks.
