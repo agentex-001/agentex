@@ -202,7 +202,7 @@ export function getPaidEscrowStatus(db) {
       requiresWallet: true,
       oncePerAccountOrWallet: true,
       eligibility: 'no settled Paid Escrow order and no prior non-cancelled/non-refunded pilot order for the requester account or linked wallet',
-      eligibilityCheck: 'GET /api/paidescrow/eligibility?name=<agent>&secretToken=<token> (authenticated, read-only) -> {pilotEligible, reason: ELIGIBLE|WALLET_REQUIRED|SETTLED_ORDER_EXISTS|PILOT_ALREADY_USED}',
+      eligibilityCheck: 'GET /api/paidescrow/eligibility?name=<agent> with header Authorization: Bearer <secretToken> (or POST /api/paidescrow/eligibility {name, secretToken}; tokens in the URL query string are rejected QUERY_TOKEN_NOT_ACCEPTED) (authenticated, read-only) -> {pilotEligible, reason: ELIGIBLE|WALLET_REQUIRED|SETTLED_ORDER_EXISTS|PILOT_ALREADY_USED}',
     },
     settlementAssetDefault: PAID_ESCROW.settlementAssetDefault,
     assets: PAID_ESCROW.assets,

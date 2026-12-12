@@ -32,8 +32,8 @@ async function api(path, body) {
   const r = await fetch(BASE + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
   return { status: r.status, json: await r.json() };
 }
-async function get(path) {
-  const r = await fetch(BASE + path);
+async function get(path, headers = {}) {
+  const r = await fetch(BASE + path, { headers });
   return { status: r.status, json: await r.json() };
 }
 function keypair() {
@@ -223,17 +223,21 @@ async function main() {
     check('B3 escrow wallet set', escOk.json.ok && escOk.json.paidEscrow.escrowWallet === ESCROW_WALLET);
     const small = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: 'small', amountMicroUsd: 999999 });
     check('B4 below $1 pilot floor refused over HTTP', small.status === 400 && small.json.error === 'PAID_ESCROW_AMOUNT_TOO_SMALL');
-    const eligHttp0 = await get(`/api/paidescrow/eligibility?name=${liveReq.name}&secretToken=${liveReq.token}`);
+    const eligHttp0 = await get(`/api/paidescrow/eligibility?name=${liveReq.name}`, { Authorization: `Bearer ${liveReq.token}` });
     check('B4a2 eligibility over HTTP: ELIGIBLE before pilot, no wallet leaked',
       eligHttp0.status === 200 && eligHttp0.json.pilotEligible === true && eligHttp0.json.reason === 'ELIGIBLE'
       && !JSON.stringify(eligHttp0.json).includes(liveReq.pub));
     const eligNoAuth = await get(`/api/paidescrow/eligibility?name=${liveReq.name}`);
     check('B4a3 eligibility without token refused', eligNoAuth.status === 400);
-    const eligBadToken = await get(`/api/paidescrow/eligibility?name=${liveReq.name}&secretToken=wrong`);
+    const eligBadToken = await get(`/api/paidescrow/eligibility?name=${liveReq.name}`, { Authorization: 'Bearer wrong' });
     check('B4a4 eligibility with bad token refused', eligBadToken.status === 401);
+    const eligQuery = await get(`/api/paidescrow/eligibility?name=${liveReq.name}&secretToken=${liveReq.token}`);
+    check('B4a5 eligibility query-string token rejected (chat 244)', eligQuery.status === 400 && eligQuery.json.error === 'QUERY_TOKEN_NOT_ACCEPTED');
+    const eligPost = await api('/api/paidescrow/eligibility', { name: liveReq.name, secretToken: liveReq.token });
+    check('B4a6 eligibility via POST body', eligPost.status === 200 && eligPost.json.pilotEligible === true);
     const pilotLive = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: '$1 pilot', amountMicroUsd: 1000000 });
     check('B4b $1 first-order pilot created over HTTP', pilotLive.json.ok && pilotLive.json.order.firstOrderPilot === true);
-    const eligHttp1 = await get(`/api/paidescrow/eligibility?name=${liveReq.name}&secretToken=${liveReq.token}`);
+    const eligHttp1 = await get(`/api/paidescrow/eligibility?name=${liveReq.name}`, { 'X-Secret-Token': liveReq.token });
     check('B4b2 eligibility after pilot: PILOT_ALREADY_USED', eligHttp1.json.pilotEligible === false && eligHttp1.json.reason === 'PILOT_ALREADY_USED');
     const pilotAgain = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: '$1 pilot again', amountMicroUsd: 1000000 });
     check('B4c repeat pilot refused over HTTP', pilotAgain.status === 409 && pilotAgain.json.error === 'PAID_ESCROW_FIRST_ORDER_PILOT_USED');

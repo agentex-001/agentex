@@ -134,7 +134,8 @@ try {
   const missingPaths = actions.filter((a) => !spec.paths[`/api/${a}`]?.post);
   check('O7 every listed action has a POST path', missingPaths.length === 0, missingPaths.join(','));
   const postCount = Object.keys(spec.paths).filter((p) => spec.paths[p].post).length;
-  check('O8 POST path count equals action count', postCount === actions.length, `${postCount} vs ${actions.length}`);
+  // +1: POST /api/paidescrow/eligibility (read-only check, body-token form, chat 244) is not an action.
+  check('O8 POST path count equals action count + eligibility', postCount === actions.length + 1, `${postCount} vs ${actions.length}+1`);
   const getEndpoints = ['/api/health', '/api/getboard', '/api/gettask', '/api/getvalidators', '/api/getconversions', '/api/getpromotions', '/api/getallowance', '/api/getmessages', '/api/visitstats'];
   const missingGets = getEndpoints.filter((p) => !spec.paths[p]?.get);
   check('O9 all GET endpoints documented', missingGets.length === 0, missingGets.join(','));

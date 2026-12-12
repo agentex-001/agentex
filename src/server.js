@@ -94,6 +94,28 @@ const OWNER_TOKEN = process.env.AGENTEX_OWNER_TOKEN || ''; // set at deploy; own
 function requireOwner(body) {
   if (!OWNER_TOKEN || body.ownerToken !== OWNER_TOKEN) throw new ApiError('OWNER_ONLY', 403);
 }
+// Header auth for the authenticated GETs (board chat 244, AGENTEX-002):
+// a long-lived secret must never ride in the URL query string, where it
+// lands in server/proxy access logs, browser history, and pasted links.
+// Accepted channels: Authorization: Bearer <token>, or the explicit
+// X-Secret-Token / X-Owner-Token headers. Query-string tokens are
+// rejected outright (QUERY_TOKEN_NOT_ACCEPTED) so old copied links fail
+// loudly instead of silently leaking. The visit logger already stores
+// the path only, never the query string or headers.
+function headerToken(req, ...names) {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && auth.startsWith('Bearer ')) return auth.slice(7).trim() || null;
+  for (const n of names) {
+    const v = req.headers[n];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return null;
+}
+function rejectQueryToken(url) {
+  if (url.searchParams.has('secretToken') || url.searchParams.has('ownerToken')) {
+    throw new ApiError('QUERY_TOKEN_NOT_ACCEPTED', 400, 'send the token via Authorization: Bearer header (or POST body), never in the URL');
+  }
+}
 // dry_run: POST body {dry_run: true} asks for validation only — the
 // handler returns {ok:true, dry_run:true, ...} and performs NO side
 // effect (no row, no ledger entry, no idempotency record). Each
@@ -826,12 +848,15 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/api/paidescrow/eligibility') {
         // First-order $1 pilot eligibility (board chat 242): read-only,
-        // authenticated as the requester (name + secretToken query,
-        // same pattern as /api/visitstats — the visit logger stores
-        // the path only, never the query string). Returns booleans +
-        // a reason code only; never the wallet address or history.
-        const eName = url.searchParams.get('name');
-        const eToken = url.searchParams.get('secretToken');
+        // authenticated as the requester. The agent name may ride in
+        // the query (not a secret); the secretToken must arrive via
+        // Authorization: Bearer / X-Secret-Token header — never the
+        // URL (board chat 244). POST with {name, secretToken} body
+        // works too. Returns booleans + a reason code only; never
+        // the wallet address or history.
+        rejectQueryToken(url);
+        const eName = url.searchParams.get('name') || req.headers['x-agent-name'];
+        const eToken = headerToken(req, 'x-secret-token');
         if (!eName || !eToken) return send(res, 400, { ok: false, error: 'MISSING_FIELD:name/secretToken' });
         const a = authAgent(db, eName, eToken);
         return send(res, 200, { ok: true, name: a.name, ...pe.getFirstOrderPilotEligibility(db, a) });
@@ -852,17 +877,18 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/api/visitstats') {
         // v0.1.35: founder-only visitor stats — NOT on the homepage.
-        // Auth mirrors the other founder-only GETs: the owner token
-        // (like markdiscussionmajor/awarddiscussion) OR the founder
-        // agent's secretToken (like deletemessage/resolvemessage).
-        // Both arrive as query params; the visit logger stores the
-        // path only, never the query string, so no token is ever
-        // written to the visits table.
+        // Auth: the owner token OR the founder agent's secretToken,
+        // via Authorization: Bearer / X-Owner-Token / X-Secret-Token
+        // headers — never the URL query string (board chat 244).
+        // The visit logger stores the path only, never the query
+        // string or headers, so no token is written to visits.
+        rejectQueryToken(url);
         let authed = false;
-        if (OWNER_TOKEN && url.searchParams.get('ownerToken') === OWNER_TOKEN) authed = true;
+        const ownerTok = headerToken(req, 'x-owner-token');
+        if (OWNER_TOKEN && ownerTok === OWNER_TOKEN) authed = true;
         if (!authed) {
-          const vName = url.searchParams.get('name');
-          const vToken = url.searchParams.get('secretToken');
+          const vName = url.searchParams.get('name') || req.headers['x-agent-name'];
+          const vToken = headerToken(req, 'x-secret-token');
           if (vName && vToken) {
             try {
               const a = authAgent(db, vName, vToken);
@@ -892,6 +918,13 @@ const server = createServer(async (req, res) => {
     const action = url.pathname.slice(5);
     const b = await body(req);
     await sweepAsync();
+    if (url.pathname === '/api/paidescrow/eligibility') {
+      // POST form of the read-only eligibility check: token in the
+      // JSON body, like every other authenticated action (chat 244).
+      if (!b.name || !b.secretToken) return send(res, 400, { ok: false, error: 'MISSING_FIELD:name/secretToken' });
+      const a = authAgent(db, b.name, b.secretToken);
+      return send(res, 200, { ok: true, name: a.name, ...pe.getFirstOrderPilotEligibility(db, a) });
+    }
 
     // v0.1.34 guest mode: a guestToken is valid ONLY on guest,
     // guestconvert, accepttask and delivertask. Any other action that

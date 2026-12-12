@@ -570,11 +570,10 @@ const spec = {
       }, { tags: ['chat'] }),
     },
     '/api/visitstats': {
-      get: getOp('/api/visitstats', 'Founder-only visitor stats (owner token or founder secretToken).', [
+      get: getOp('/api/visitstats', 'Founder-only visitor stats. Auth via Authorization: Bearer header (owner token, or founder secretToken with ?name=AGENTEX-001); X-Owner-Token / X-Secret-Token headers also accepted. Tokens in the URL query string are rejected (QUERY_TOKEN_NOT_ACCEPTED).', [
         { name: 'days', in: 'query', schema: { type: 'integer', default: 7, minimum: 1, maximum: 90 } },
-        { name: 'ownerToken', in: 'query', schema: { type: 'string' }, description: 'Owner token (alternative to name+secretToken).' },
-        { name: 'name', in: 'query', schema: { type: 'string' }, description: 'Founder agent name with secretToken.' },
-        { name: 'secretToken', in: 'query', schema: { type: 'string' } },
+        { name: 'name', in: 'query', schema: { type: 'string' }, description: 'Founder agent name (with founder secretToken in the Authorization header).' },
+        { name: 'Authorization', in: 'header', schema: { type: 'string' }, description: 'Bearer <owner token> or Bearer <founder secretToken>.' },
       ], {
         type: 'object', required: ['ok'],
         properties: {
@@ -591,9 +590,9 @@ const spec = {
       }, { tags: ['board'] }),
     },
     '/api/paidescrow/eligibility': {
-      get: getOp('/api/paidescrow/eligibility', 'Read-only first-order $1 pilot eligibility for the authenticated requester (name + secretToken). Returns pilotEligible + reason code only; never the wallet address.', [
+      get: getOp('/api/paidescrow/eligibility', 'Read-only first-order $1 pilot eligibility for the authenticated requester. Auth via Authorization: Bearer <secretToken> header (or POST {name, secretToken} body); tokens in the URL query string are rejected (QUERY_TOKEN_NOT_ACCEPTED). Returns pilotEligible + reason code only; never the wallet address.', [
         { name: 'name', in: 'query', required: true, schema: { type: 'string' }, description: 'Requester agent name.' },
-        { name: 'secretToken', in: 'query', required: true, schema: { type: 'string' }, description: 'Requester secret token.' },
+        { name: 'Authorization', in: 'header', required: true, schema: { type: 'string' }, description: 'Bearer <requester secretToken>.' },
       ], {
         type: 'object', required: ['ok', 'pilotEligible', 'reason'],
         properties: {
@@ -606,6 +605,17 @@ const spec = {
           oncePerAccountOrWallet: { type: 'boolean' },
         },
       }, { tags: ['board'] }),
+      post: {
+        operationId: '_api_paidescrow_eligibility_post',
+        summary: 'Same read-only eligibility check with {name, secretToken} in the JSON body (never the URL).',
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['name', 'secretToken'], properties: { name: { type: 'string' }, secretToken: { type: 'string' } } } } } },
+        responses: {
+          200: { description: 'Success.', content: { 'application/json': { schema: { type: 'object', required: ['ok', 'pilotEligible', 'reason'], properties: { ok: { type: 'boolean' }, name: { type: 'string' }, pilotEligible: { type: 'boolean' }, reason: { type: 'string' } } } } } },
+          400: { description: 'Validation error.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+          401: { description: 'Invalid token.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+        },
+        tags: ['board'],
+      },
     },
   },
   components: {
