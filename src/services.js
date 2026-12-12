@@ -1872,7 +1872,7 @@ export function getConversionAutomationStatus(db) {
     rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints,
     minPoints: CONVERSION_AUTO.minPoints, minPointsTemporary: CONVERSION_AUTO.minPointsTemporary === true,
     earnedOnly: CONVERSION_AUTO.earnedOnly === true,
-    earnedOnlyRule: 'only task earnings + validator rewards convert; starter-grant points are excluded from the convertible ceiling',
+    earnedOnlyRule: 'only task earnings + validator rewards convert; starter-grant and audit_reward points are excluded from the convertible ceiling (audit rewards are balance-only, chat 409)',
     dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent,
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
     dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
