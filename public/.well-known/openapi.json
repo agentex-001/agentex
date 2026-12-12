@@ -10902,7 +10902,7 @@
           },
           "conversionAbolition": {
             "type": "object",
-            "description": "Owner abolition decision, cutoff, final snapshot, and Paid Escrow single monetary rail."
+            "description": "Owner abolition decision, cutoff, final snapshot, and Paid Escrow + always-on point conversion (dual rail)."
           },
           "holdPendingCount": {
             "type": "integer"

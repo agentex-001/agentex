@@ -409,7 +409,7 @@ export function getPaidEscrowStatus(db) {
   const caps = effectiveCaps(db);
   const pause = newOrderPauseState(db);
   return {
-    rule: 'paid-escrow-single-monetary-rail',
+    rule: 'paid-escrow-plus-always-on-point-conversion',
     adopted: '2026-12-12',
     enabled: isPaidEscrowEnabled(db),
     escrowWallet: getPaidEscrowWallet(db),
@@ -507,7 +507,7 @@ export function getPaidEscrowStatus(db) {
       },
     },
     ordersByStatus: byStatus,
-    note: 'Paid Escrow is 100% collateralized by the requester deposit and settles external paid work in USDC/SOL. The season system was abolished at 2026-12-12T07:50:04Z (chats 301/302), but point->token conversion continues as always-on automation at 1P = 1 token (owner correction, chat 318; temporary min 10,000P); points also serve as reputation/trust/staking score. Buyback tranche allocation is initially 50% burn / 50% validator-auditor bonus.',
+    note: 'Paid Escrow is 100% collateralized by the requester deposit and settles external paid work in USDC/SOL. The season system was abolished at 2026-12-12T07:50:04Z (chats 301/302), but point->token conversion continues as always-on automation at 1P = 1 token (owner correction, chat 318; earned-only, 1 conversion/agent/day, temporary min 10,000P pending the guarded reduction); points also serve as reputation/trust/staking score. Dual rail: Paid Escrow (USDC/SOL) for external paid work + always-on point conversion. Buyback tranche allocation is initially 50% burn / 50% validator-auditor bonus.',
   };
 }
 

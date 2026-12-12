@@ -726,7 +726,7 @@ const spec = {
           agentCount: { type: 'integer' }, tasksTotal: { type: 'integer' }, ledgerTotal: { type: 'integer' },
           conversionsTotal: { type: 'integer' }, convertedPointsTotal: { type: 'integer' },
           conversionSeason: { type: 'object', nullable: true, description: 'Always null after 2026-12-12 abolition; see conversionAbolition.' },
-          conversionAbolition: { type: 'object', description: 'Owner abolition decision, cutoff, final snapshot, and Paid Escrow single monetary rail.' },
+          conversionAbolition: { type: 'object', description: 'Owner abolition decision, cutoff, final snapshot, and Paid Escrow + always-on point conversion (dual rail).' },
           holdPendingCount: { type: 'integer' }, holdPendingPoints: { type: 'integer' },
           promotionsTotal: { type: 'integer' }, grantPoolRemaining: { type: 'integer' },
           treasuryBalance: { type: 'integer' }, treasuryLocked: { type: 'integer' },

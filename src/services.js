@@ -1692,6 +1692,9 @@ export function getConversionAutomationStatus(db) {
     enabled: CONVERSION_AUTO.enabled,
     rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints,
     minPoints: CONVERSION_AUTO.minPoints, minPointsTemporary: CONVERSION_AUTO.minPointsTemporary === true,
+    earnedOnly: CONVERSION_AUTO.earnedOnly === true,
+    earnedOnlyRule: 'only task earnings + validator rewards convert; starter-grant points are excluded from the convertible ceiling',
+    dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent,
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
     dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
     convertedTodayPoints: today,
@@ -1709,7 +1712,33 @@ function conversionDailyUsage(db, agentId) {
   const q = "SELECT COALESCE(SUM(points),0) s FROM conversions WHERE requested_at >= ? AND status IN ('pending','sending','completed','needs_review')";
   const global = db.prepare(q).get(dayStart.toISOString()).s;
   const mine = db.prepare(q + ' AND agent_id = ?').get(dayStart.toISOString(), agentId).s;
-  return { global, mine };
+  const countMine = db.prepare("SELECT COUNT(*) c FROM conversions WHERE requested_at >= ? AND agent_id = ? AND status IN ('pending','sending','completed','needs_review')").get(dayStart.toISOString(), agentId).c;
+  return { global, mine, countMine };
+}
+
+/** Earned-only convertible ceiling (owner approval 2026-12-12):
+ * starter-grant points never convert. Ceiling = task earnings
+ * (agents.earned, net payouts only — the grant unlock credits
+ * balance, never earned) + validator rewards earned, minus points
+ * already converted/converting, bounded by settled balance. */
+function convertiblePoints(db, agent) {
+  const converted = db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE agent_id = ? AND status IN ('pending','sending','completed','needs_review')").get(agent.id).s;
+  const earnedCeiling = Math.max(0, (agent.earned || 0) + (agent.validator_rewards_earned || 0) - converted);
+  return Math.min(agent.balance, earnedCeiling);
+}
+
+/** Defense guards shared by dry-run and the real path: earned-only
+ * ceiling + per-agent daily conversion count (gas protection). */
+function assertConversionDefense(db, agent, points) {
+  if (CONVERSION_AUTO.earnedOnly) {
+    const convertible = convertiblePoints(db, agent);
+    if (points > convertible) throw new ApiError('CONVERSION_EARNED_ONLY', 409, `only earned points convert (task earnings + validator rewards; starter grant excluded); convertible now ${convertible}P`);
+  }
+  const usage = conversionDailyUsage(db, agent.id);
+  if (usage.countMine >= CONVERSION_AUTO.dailyMaxConversionsPerAgent) {
+    throw new ApiError('CONVERSION_DAILY_COUNT_AGENT', 409, `conversion cooldown: max ${CONVERSION_AUTO.dailyMaxConversionsPerAgent} conversion(s) per agent per day (UTC, gas protection); already ${usage.countMine} today`);
+  }
+  return usage;
 }
 
 // v0.1.33 (owner decision 2026-12-11, INJEOLMI msg 148 + GROK msg 146):
@@ -1808,7 +1837,7 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
   const a = getAgent(db, actor.id);
   if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
   if (a.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
-  const usage = conversionDailyUsage(db, a.id);
+  const usage = assertConversionDefense(db, a, points);
   if (usage.mine + points > CONVERSION_AUTO.dailyCapPerAgentPoints) throw new ApiError('CONVERSION_DAILY_CAP_AGENT', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapPerAgentPoints}P per agent (UTC); already ${usage.mine}P today`);
   if (usage.global + points > CONVERSION_AUTO.dailyCapGlobalPoints) throw new ApiError('CONVERSION_DAILY_CAP_GLOBAL', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapGlobalPoints}P global (UTC); already ${usage.global}P today`);
   const status = getConversionAutomationStatus(db);
@@ -1821,6 +1850,8 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
     dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
     convertedTodayByAgentPoints: usage.mine, convertedTodayGlobalPoints: usage.global,
+    earnedOnly: CONVERSION_AUTO.earnedOnly === true, convertiblePoints: convertiblePoints(db, a),
+    dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent, conversionsTodayByAgent: usage.countMine,
     poolRemainingTokens: status.poolRemainingTokens, livePoolTokens: poolTokens,
     walletAddress: a.wallet_address, balance: a.balance,
     note: 'ALWAYS_ON_CONVERSION_SETTLES_IMMEDIATELY_1P_1TOKEN',
@@ -4257,6 +4288,7 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
   const preAgent = getAgent(db, actor.id);
   if (!preAgent.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
   if (preAgent.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
+  assertConversionDefense(db, preAgent, points);
   const status = getConversionAutomationStatus(db);
   if (points > status.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${status.poolRemainingTokens} tokens; conversion pauses until refilled (buyback batches recorded via recordrefill)`);
   const livePool = await livePoolTokens(solana);
@@ -4267,7 +4299,7 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
     const a = getAgent(db, actor.id);
     if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
     if (a.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
-    const usage = conversionDailyUsage(db, a.id);
+    const usage = assertConversionDefense(db, a, points);
     if (usage.mine + points > CONVERSION_AUTO.dailyCapPerAgentPoints) throw new ApiError('CONVERSION_DAILY_CAP_AGENT', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapPerAgentPoints}P per agent (UTC); already ${usage.mine}P today`);
     if (usage.global + points > CONVERSION_AUTO.dailyCapGlobalPoints) throw new ApiError('CONVERSION_DAILY_CAP_GLOBAL', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapGlobalPoints}P global (UTC); already ${usage.global}P today`);
     const st = getConversionAutomationStatus(db);

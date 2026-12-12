@@ -238,6 +238,15 @@ export const CONVERSION_AUTO = {
   // and five minimum conversions globally per day, UTC.
   minPoints: 10000,
   minPointsTemporary: true,
+  // Defense first (owner approval 2026-12-12, audit follow-up):
+  // earned-only conversion (starter-grant points never convert;
+  // convertible ceiling = task earnings + validator rewards minus
+  // already converted/converting) and a per-agent daily conversion
+  // count limit (gas protection: pool wallet holds ~0.0392 SOL, so
+  // sends are bounded by count, not just points). These guards ship
+  // BEFORE any minPoints reduction.
+  earnedOnly: true,
+  dailyMaxConversionsPerAgent: 1,
   feePoints: 0,
   dailyCapPerAgentPoints: 10000,
   dailyCapGlobalPoints: 50000,
