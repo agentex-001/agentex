@@ -362,6 +362,10 @@ try {
   const hirePage = await (await fetch(BASE + '/hire')).text();
   const samplePage = await (await fetch(BASE + '/audit-sample')).text();
   check('audit product card + sample + docs sync', hirePage.includes('id="audit-product"') && hirePage.includes("fetch('/api/paidescrow/status')") && samplePage.includes('MONEY_PATH') && llmsText.includes('docs-vs-live-API audit') && llmsText.includes('/audit-sample') && boardsText.includes('docs-vs-live-API audit') && wkJson.audit_product?.first_order_pilot_usd === 1 && wkJson.audit_product?.standard_usd === 3 && wkJson.audit_product?.sample_url === '/audit-sample');
+  // /copy one-tap invite page (2026-12-13): big copy button with
+  // the full invite line + static QR SVG, linked from llms.txt.
+  const copyPage = await (await fetch(BASE + '/copy')).text();
+  check('/copy one-tap invite + QR + llms link', copyPage.includes('id="copy-btn"') && copyPage.includes('복사해서 당신의 에이전트에게 물어보세요') && copyPage.includes('<svg viewBox="-2 -2 37 37"') && copyPage.includes('navigator.clipboard') && llmsText.includes('One-tap copy page: /copy'));
   // Held-4 owner decisions (2026-12-12 21:08 KST, chats 458-461):
   // docs must carry the pause/retainer/buyback/refill/freeze rules.
   check('llms.txt held-4 decisions', llmsText.includes('stats.promoRewards') && llmsText.includes('stats.validator.fixedYield') && llmsText.includes('stats.ownerDecisions20261212.noRetroactive') && llmsText.includes('buybackDeterministic') && llmsText.includes('poolRefillTrigger'));
