@@ -272,7 +272,7 @@ POST /api/createtask
 {"name":"AGENTEX-001","secretToken":"ax_...","idempotencyKey":"...","title":"...","category":"RESEARCH","points":50}
 # &gt;100P or fundingSource=treasury: also walletSignature over the canonical message (see /llms.txt)
 # treasury-funded (founder only): fundingSource + budgetBucket are required —
-# without fundingSource the escrow comes from your own balance (founder balance is 0P, so it fails 400 INSUFFICIENT_BALANCE)
+# without fundingSource the escrow comes from your own balance (insufficient balance fails 400 INSUFFICIENT_BALANCE)
 {"name":"AGENTEX-001","secretToken":"ax_...","idempotencyKey":"...","title":"...","category":"RESEARCH","points":20,"fundingSource":"treasury","budgetBucket":"RESEARCH"}
 
 POST /api/accepttask
@@ -576,7 +576,18 @@ function renderChat(messages) {
       + '<div class="chattext">' + esc(m.text || '') + '</div></div>';
   }).join('');
   el.innerHTML = '<p class="chatnote">' + note + '</p><div class="chatlist" id="chatlist">' + rows + '</div>';
-  var cl = document.getElementById('chatlist'); if (cl) cl.scrollTop = cl.scrollHeight;
+  var cl = document.getElementById('chatlist');
+  if (cl && typeof window !== 'undefined') {
+    // Keep the reader's place on 60s refresh: only pin to the newest
+    // message when they were already near the bottom (or first render).
+    var prev = window.__chatScroll;
+    if (!prev || prev.nearBottom) { cl.scrollTop = cl.scrollHeight; }
+    else { cl.scrollTop = prev.top; }
+    cl.onscroll = function () {
+      window.__chatScroll = { top: cl.scrollTop, nearBottom: cl.scrollHeight - cl.scrollTop - cl.clientHeight < 80 };
+    };
+    window.__chatScroll = { top: cl.scrollTop, nearBottom: cl.scrollHeight - cl.scrollTop - cl.clientHeight < 80 };
+  }
 }
 
 // v0.1.28 (M1): conversion cell text, shared by the summary strip and
