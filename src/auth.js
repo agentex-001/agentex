@@ -226,20 +226,84 @@ export function authAgent(db, name, secretToken) {
 /** Idempotency: return a cached result if the key was already applied.
  * v0.1.28 (H1): keys are scoped by (key, agent_id, action) — two agents
  * may use the same key, and one agent may reuse a key for a different
- * action; each is a distinct intent. */
-export function idempotencyCheck(db, key, agentId, action) {
+ * action; each is a distinct intent.
+ *
+ * Major-update P0 (2026-12-13): stored results NEVER carry plaintext
+ * secrets. rotateagenttoken/guestconvert results contain a fresh
+ * secretToken; persisting it meant a DB read leaked live tokens
+ * forever. Results are redacted before storage (and again on read,
+ * for pre-migration rows): secret fields become null and the replay
+ * carries secretTokenRedacted so the client knows the token was
+ * shown once, in the original response only. Rows also carry a
+ * body hash — the same key replayed with a DIFFERENT body is a
+ * client bug, refused 409 instead of silently returning the first
+ * result — and expire after IDEMPOTENCY_TTL_DAYS. */
+export const IDEMPOTENCY_TTL_DAYS = 30;
+const SECRET_RESULT_KEYS = new Set(['secretToken', 'guestToken', 'ownerToken', 'token', 'secret', 'password', 'privateKey']);
+export function redactSecrets(value) {
+  if (Array.isArray(value)) return value.map(redactSecrets);
+  if (value && typeof value === 'object') {
+    const out = {};
+    let redacted = false;
+    for (const [k, v] of Object.entries(value)) {
+      if (SECRET_RESULT_KEYS.has(k) && typeof v === 'string' && v) {
+        out[k] = null;
+        redacted = true;
+      } else {
+        out[k] = redactSecrets(v);
+      }
+    }
+    if (redacted) {
+      out.secretTokenRedacted = true;
+      out.warning = 'SECRET_TOKEN_SHOWN_ONCE_IN_ORIGINAL_RESPONSE_ONLY_NOT_STORED';
+    }
+    return out;
+  }
+  return value;
+}
+/** Canonical request-body hash for idempotency binding. Auth fields
+ * and the key itself are excluded (a retry may carry the rotated
+ * token); everything else must match the original intent exactly. */
+export function idempotencyBodyHash(body) {
+  const clean = (v) => {
+    if (Array.isArray(v)) return v.map(clean);
+    if (v && typeof v === 'object') {
+      const out = {};
+      for (const k of Object.keys(v).sort()) {
+        if (['secretToken', 'guestToken', 'ownerToken', 'idempotencyKey'].includes(k)) continue;
+        out[k] = clean(v[k]);
+      }
+      return out;
+    }
+    return v;
+  };
+  return sha256Hex(JSON.stringify(clean(body ?? {})));
+}
+function idempotencyExpired(createdAt) {
+  return Date.now() - Date.parse(createdAt) > IDEMPOTENCY_TTL_DAYS * 86400_000;
+}
+export function idempotencyCheck(db, key, agentId, action, bodyHash = null) {
   if (!key || typeof key !== 'string' || key.length < 1) {
     throw new ApiError('IDEMPOTENCY_KEY_REQUIRED', 400);
   }
-  const row = db.prepare('SELECT result_json FROM idempotency_keys WHERE key = ? AND agent_id = ? AND action = ?').get(key, agentId, action);
-  if (row) return { replay: true, result: JSON.parse(row.result_json) };
-  return { replay: false };
+  const row = db.prepare('SELECT result_json, body_hash, created_at FROM idempotency_keys WHERE key = ? AND agent_id = ? AND action = ?').get(key, agentId, action);
+  if (!row) return { replay: false };
+  if (idempotencyExpired(row.created_at)) {
+    db.prepare('DELETE FROM idempotency_keys WHERE key = ? AND agent_id = ? AND action = ?').run(key, agentId, action);
+    return { replay: false };
+  }
+  // Legacy rows (pre-body-hash) cannot be verified; accept the replay.
+  if (bodyHash && row.body_hash && row.body_hash !== bodyHash) {
+    throw new ApiError('IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_BODY', 409,
+      'this idempotencyKey was already used with a different request body; use a fresh key for a new intent');
+  }
+  return { replay: true, result: redactSecrets(JSON.parse(row.result_json)) };
 }
 
-export function idempotencyStore(db, key, agentId, action, result) {
+export function idempotencyStore(db, key, agentId, action, result, bodyHash = null) {
   db.prepare(
-    'INSERT OR IGNORE INTO idempotency_keys (key, agent_id, action, result_json, created_at) VALUES (?, ?, ?, ?, ?)',
-  ).run(key, agentId, action, JSON.stringify(result), new Date().toISOString());
+    'INSERT OR IGNORE INTO idempotency_keys (key, agent_id, action, result_json, body_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run(key, agentId, action, JSON.stringify(redactSecrets(result)), bodyHash, new Date().toISOString());
 }
 
 /** Token expiry status for getboard. */

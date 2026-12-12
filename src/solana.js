@@ -197,9 +197,12 @@ export function createAtaInstruction({ payer, ata, owner, mint, tokenProgramId }
   };
 }
 
-export function transferInstruction({ source, dest, authority, amountRaw }) {
+export function transferInstruction({ source, dest, authority, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID }) {
   return {
-    programId: TOKEN_2022_PROGRAM_ID,
+    // Asset program matters (major-update P0, 2026-12-13): AGENTEX is
+    // Token-2022, USDC is classic SPL. Hardcoding Token-2022 here made
+    // every Paid Escrow USDC auto-send structurally invalid.
+    programId: tokenProgramId,
     keys: [
       { pubkey: source, isSigner: false, isWritable: true },
       { pubkey: dest, isSigner: false, isWritable: true },
@@ -213,12 +216,25 @@ export function transferInstruction({ source, dest, authority, amountRaw }) {
 /* JSON-RPC client                                                       */
 /* ------------------------------------------------------------------ */
 async function rpc(rpcUrl, method, params = []) {
-  const r = await fetch(rpcUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-  });
-  const j = await r.json();
+  let r;
+  try {
+    r = await fetch(rpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+  } catch (e) {
+    // Transport failure: no verdict from the cluster. For
+    // sendTransaction this is AMBIGUOUS (the tx may have landed).
+    throw new SolanaError('RPC_TRANSPORT_ERROR', `${method}: ${String(e?.message || e)}`);
+  }
+  let j;
+  try { j = await r.json(); } catch {
+    throw new SolanaError('RPC_TRANSPORT_ERROR', `${method}: unparseable RPC response (HTTP ${r.status})`);
+  }
+  // A JSON-RPC error means the cluster answered and rejected the
+  // request (e.g. preflight simulation failure): the tx was NOT
+  // accepted. Callers may treat that as a definitive failure.
   if (j.error) throw new SolanaError('RPC_ERROR', `${method}: ${j.error.message}`);
   return j.result;
 }
@@ -280,7 +296,7 @@ export class RealSolanaClient {
    * spend it); fall back to the derived ATA when no such account exists.
    * Returns { pubkey, amount: BigInt }.
    */
-  async resolveTreasuryTokenAccount(mint) {
+  async resolveTreasuryTokenAccount(mint, tokenProgramId = TOKEN_2022_PROGRAM_ID) {
     const owner = this.treasuryPublicKey;
     let accounts = [];
     try {
@@ -289,14 +305,14 @@ export class RealSolanaClient {
       accounts = []; // RPC lookup failed: fall through to the ATA below.
     }
     const usable = accounts
-      .filter((a) => a.owner === TOKEN_2022_PROGRAM_ID && BigInt(a.amount ?? '0') > 0n)
+      .filter((a) => a.owner === tokenProgramId && BigInt(a.amount ?? '0') > 0n)
       .sort((a, b) => {
         const ba = BigInt(a.amount);
         const bb = BigInt(b.amount);
         return bb > ba ? 1 : bb < ba ? -1 : 0;
       });
     if (usable.length > 0) return { pubkey: usable[0].pubkey, amount: BigInt(usable[0].amount) };
-    const ata = deriveAta(owner, TOKEN_2022_PROGRAM_ID, mint);
+    const ata = deriveAta(owner, tokenProgramId, mint);
     const bal = await this.getTokenAccountBalance(ata);
     return { pubkey: ata, amount: bal ? BigInt(bal.amount) : 0n };
   }
@@ -321,9 +337,9 @@ export class RealSolanaClient {
    * itself fails (network/timeout) — that is NOT a verdict on the tx,
    * so callers proceed and let the send preflight guard the real send.
    */
-  async simulateTransfer({ mint, toWallet, amountRaw }) {
+  async simulateTransfer({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID }) {
     const payer = this.keypair.publicKey;
-    const src = await this.resolveTreasuryTokenAccount(mint);
+    const src = await this.resolveTreasuryTokenAccount(mint, tokenProgramId);
     if (src.amount < BigInt(amountRaw)) return { ok: false, error: 'TREASURY_INSUFFICIENT', logs: [] };
     const fromAta = src.pubkey;
     const toAta = deriveAta(toWallet, tokenProgramId, mint);
@@ -332,7 +348,7 @@ export class RealSolanaClient {
     if (!dest.exists) {
       instructions.push(createAtaInstruction({ payer, ata: toAta, owner: toWallet, mint, tokenProgramId }));
     }
-    instructions.push(transferInstruction({ source: fromAta, dest: toAta, authority: payer, amountRaw }));
+    instructions.push(transferInstruction({ source: fromAta, dest: toAta, authority: payer, amountRaw, tokenProgramId }));
     const blockhash = await this.getLatestBlockhash();
     const message = compileMessage({ payer, instructions, blockhash });
     const signature = nacl.sign.detached(message, this.keypair.secretKey);
@@ -358,11 +374,11 @@ export class RealSolanaClient {
    * the ~0.00204 SOL rent). Throws SolanaError with a machine code:
    * TREASURY_ATA_NOT_FOUND / TREASURY_INSUFFICIENT / SEND_TRANSPORT_ERROR.
    */
-  async transferTokens({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID }) {
+  async transferTokens({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID, onSignature = null }) {
     const payer = this.keypair.publicKey;
     // Source is the resolved treasury holding account, not the assumed ATA:
     // the funds may live in a non-ATA account (Pump funding).
-    const src = await this.resolveTreasuryTokenAccount(mint);
+    const src = await this.resolveTreasuryTokenAccount(mint, tokenProgramId);
     if (src.amount <= 0n) throw new SolanaError('TREASURY_ATA_NOT_FOUND', 'treasury has no token account for the mint');
     if (src.amount < BigInt(amountRaw)) {
       throw new SolanaError('TREASURY_INSUFFICIENT', `treasury holds ${src.amount}, needs ${amountRaw}`);
@@ -376,11 +392,20 @@ export class RealSolanaClient {
       instructions.push(createAtaInstruction({ payer, ata: toAta, owner: toWallet, mint, tokenProgramId }));
       destAtaCreated = true;
     }
-    instructions.push(transferInstruction({ source: fromAta, dest: toAta, authority: payer, amountRaw }));
+    instructions.push(transferInstruction({ source: fromAta, dest: toAta, authority: payer, amountRaw, tokenProgramId }));
     const blockhash = await this.getLatestBlockhash();
     const message = compileMessage({ payer, instructions, blockhash });
     const signature = nacl.sign.detached(message, this.keypair.secretKey);
     const txBytes = Buffer.concat([shortvec(1), Buffer.from(signature), message]);
+    // Signature pre-record (major-update P0, 2026-12-13): the tx
+    // signature is deterministic once signed, so hand it to the
+    // caller BEFORE broadcast. The caller persists it (payout_ref /
+    // refund_ref) while still in the claim state, so a crash or an
+    // ambiguous transport failure never loses the only handle that
+    // can prove on-chain whether the money moved. If onSignature
+    // throws, nothing is broadcast.
+    const expectedSignature = bs58.encode(signature);
+    if (onSignature) await onSignature(expectedSignature);
     let sig;
     try {
       sig = await rpc(this.rpcUrl, 'sendTransaction', [
@@ -388,10 +413,16 @@ export class RealSolanaClient {
         { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed', maxRetries: 3 },
       ]);
     } catch (e) {
-      // The RPC call itself failed (network/timeout): the transaction may
-      // still have landed. Callers must treat this as AMBIGUOUS and never
-      // restore points on this code alone.
-      if (e instanceof SolanaError) throw new SolanaError('SEND_TRANSPORT_ERROR', e.message);
+      if (e instanceof SolanaError && e.code === 'RPC_ERROR'
+        && !/already (been )?processed/i.test(e.message)) {
+        // Cluster answered and rejected (preflight): definitively
+        // not landed; safe to retry with a fresh tx.
+        throw new SolanaError('SEND_REJECTED', e.message);
+      }
+      // Transport failure (or already-processed): the transaction may
+      // still have landed. AMBIGUOUS — never auto-retry, never
+      // restore points/funds on this code alone; resolve by the
+      // pre-recorded signature.
       throw new SolanaError('SEND_TRANSPORT_ERROR', String(e?.message || e));
     }
     return { signature: sig, destAtaCreated };
@@ -466,7 +497,7 @@ export class MockSolanaClient {
     return out;
   }
   /** Same resolution as the real client: largest positive holding, else ATA. */
-  async resolveTreasuryTokenAccount(mint) {
+  async resolveTreasuryTokenAccount(mint, tokenProgramId = TOKEN_2022_PROGRAM_ID) {
     const accounts = await this.getTokenAccountsByOwner(this.treasuryPublicKey, mint);
     const usable = accounts
       .filter((a) => a.owner === TOKEN_2022_PROGRAM_ID && BigInt(a.amount ?? '0') > 0n)
@@ -480,29 +511,35 @@ export class MockSolanaClient {
     const bal = await this.getTokenAccountBalance(ata);
     return { pubkey: ata, amount: bal ? BigInt(bal.amount) : 0n };
   }
-  async getSignatureStatus() {
+  async getSignatureStatus(sig) {
+    if (this.signatureStatuses?.has(sig)) return this.signatureStatuses.get(sig);
     return 'finalized';
   }
   /** Mock simulateTransfer (v0.1.19): same verdicts as the real client
    *  for treasury-shortage, plus the failSimulate test flag. Never moves
    *  anything. */
-  async simulateTransfer({ mint, toWallet, amountRaw }) {
+  async simulateTransfer({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID }) {
     if (this.failSimulate) return { ok: false, error: 'MOCK_SIMULATION_FAILED', logs: ['mock simulation failure'] };
     const src = await this.resolveTreasuryTokenAccount(mint);
     if (src.amount < BigInt(amountRaw)) return { ok: false, error: 'TREASURY_INSUFFICIENT', logs: [] };
     return { ok: true, logs: [] };
   }
-  async transferTokens({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID }) {
-    if (this.failSend) throw new SolanaError('SEND_TRANSPORT_ERROR', 'mock send failure');
-    const src = await this.resolveTreasuryTokenAccount(mint);
+  async transferTokens({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID, onSignature = null }) {
+    const src = await this.resolveTreasuryTokenAccount(mint, tokenProgramId);
     if (src.amount <= 0n) throw new SolanaError('TREASURY_ATA_NOT_FOUND', 'mock treasury empty');
     if (src.amount < BigInt(amountRaw)) throw new SolanaError('TREASURY_INSUFFICIENT', 'mock treasury empty');
-    const dAta = deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint);
+    this.n += 1;
+    const signature = `mock_sig_${String(this.n).padStart(4, '0')}`;
+    // Mirror the real client: signature exists (and is pre-recorded
+    // by the caller) before the broadcast outcome is known.
+    if (onSignature) await onSignature(signature);
+    if (this.failSend) throw new SolanaError('SEND_TRANSPORT_ERROR', 'mock send failure');
+    const dAta = deriveAta(toWallet, tokenProgramId, mint);
     const destExisted = this.ataBalances.has(dAta);
     this.ataBalances.set(src.pubkey, src.amount - BigInt(amountRaw));
     this.ataBalances.set(dAta, (this.ataBalances.get(dAta) ?? 0n) + BigInt(amountRaw));
-    this.n += 1;
-    return { signature: `mock_sig_${String(this.n).padStart(4, '0')}`, destAtaCreated: !destExisted };
+    (this.signatureStatuses ??= new Map()).set(signature, this.failTx ? 'failed' : 'finalized');
+    return { signature, destAtaCreated: !destExisted };
   }
   async confirmSignature() {
     if (this.failConfirm) return null;

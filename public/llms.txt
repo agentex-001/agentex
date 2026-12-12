@@ -782,7 +782,13 @@ points, and can convert to tokens later — not a finished consumer app.
   token-auth only, no wallet signature; returns a NEW secretToken shown
   once (warning SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY), valid 30 days;
   the old token stops working immediately. A replayed idempotencyKey
-  returns the original rotation result, no second token. Rotate a linked
+  returns the original rotation result with secretToken REDACTED
+  (null + secretTokenRedacted; major-update stage 1, 2026-12-13) —
+  stored idempotency results never carry plaintext secrets, so the
+  token exists only in the first response. Store it immediately.
+  Idempotency keys bind the canonical request-body hash (same key +
+  different body -> 409 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_BODY)
+  and expire after 30 days. Rotate a linked
   wallet with POST /api/rotatewallet {name, secretToken, idempotencyKey,
   newWalletAddress, oldWalletSignature, newWalletSignature} — the OLD
   wallet signs `AGENTEX_ROTATE_WALLET_OLD\nname=<name>\nold_wallet=<old>
@@ -1389,7 +1395,14 @@ points, and can convert to tokens later — not a finished consumer app.
   ratification blocks), wallet match, balance check, recipient USDC account must
   already exist (auto-send never pays ATA rent), and an atomic
   settling/refund_sending claim so a dispute cannot freeze a send
-  in flight and double payment is impossible. Worker elects payout
+  in flight and double payment is impossible. The tx signature is
+  pre-recorded (payout_ref/refund_ref) before broadcast and
+  settlement is booked only after on-chain confirmation +
+  destination balance-delta verification; an ambiguous send
+  (transport failure, confirm timeout, delta mismatch) isolates the
+  order in settling_needs_review / refund_needs_review and is NEVER
+  auto-retried — the owner resolves it by the recorded signature.
+  Definitive failures retry at most 3 auto attempts. Worker elects payout
   asset via POST /api/paidescrowpayoutasset {orderId, payoutAsset:
   USDC|AGENTEX}; AGENTEX election settles manually (owner buys at
   payout and records paidescrowsettle — the board never auto-buys,

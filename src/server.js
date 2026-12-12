@@ -41,7 +41,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
-import { ApiError, authAgent, authGuest, authGuestForConvert, guestConvertDeadline, findGuestByToken, requireFields, idempotencyCheck, idempotencyStore, tokenStatus, requireWalletApproval, getLatestAllowance, allowanceView } from './auth.js';
+import { ApiError, authAgent, authGuest, authGuestForConvert, guestConvertDeadline, findGuestByToken, requireFields, idempotencyCheck as idempotencyCheckRaw, idempotencyStore as idempotencyStoreRaw, idempotencyBodyHash, tokenStatus, requireWalletApproval, getLatestAllowance, allowanceView } from './auth.js';
 import { newSecretToken, newGuestToken, hashToken, sha256Hex, verifyToken, verifyWalletSignature, signMessages } from './crypto.js';
 import * as svc from './services.js';
 import * as gw from './gateway.js';
@@ -1052,6 +1052,14 @@ const server = createServer(async (req, res) => {
     }
     const action = url.pathname.slice(5);
     const b = await body(req);
+    // Major-update P0 (2026-12-13): every idempotency check/store in
+    // this handler binds the canonical body hash, so a key replayed
+    // with a different body is refused instead of returning the
+    // first result. Secrets are redacted inside auth.js before
+    // storage; the hash excludes auth fields (see idempotencyBodyHash).
+    const idemBodyHash = idempotencyBodyHash(b);
+    const idempotencyCheck = (db2, key, agentId, act) => idempotencyCheckRaw(db2, key, agentId, act, idemBodyHash);
+    const idempotencyStore = (db2, key, agentId, act, result) => idempotencyStoreRaw(db2, key, agentId, act, result, idemBodyHash);
     await sweepAsync();
     if (url.pathname === '/api/paidescrow/eligibility') {
       // POST form of the read-only eligibility check: token in the

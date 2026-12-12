@@ -113,8 +113,13 @@ try {
   const msgIdB = postB.json.message?.id;
   const readBoth = await get('/api/getmessages?limit=100');
   check('H1: B\'s message was actually stored (not swallowed as a replay)', readBoth.json.messages.some((m) => m.id === msgIdB && m.text === 'BBB-second') && readBoth.json.messages.some((m) => m.id === msgIdA && m.text === 'AAA-first'), `messages=${readBoth.json.messages.length}`);
-  const replayA = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: sharedKey, text: 'DIFFERENT text, same key' });
-  check('H1: A replaying key K on the same action returns A\'s cached result (no duplicate)', replayA.json.ok === true && replayA.json.message?.id === msgIdA && replayA.json.message?.text === 'AAA-first', JSON.stringify(replayA.json).slice(0, 160));
+  // Major-update P0 (2026-12-13): same key + same body replays;
+  // same key + DIFFERENT body is refused 409 (body-hash binding).
+  const replayA = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: sharedKey, text: 'AAA-first' });
+  check('H1: A replaying key K with the same body returns A\'s cached result (no duplicate)', replayA.json.ok === true && replayA.json.message?.id === msgIdA && replayA.json.message?.text === 'AAA-first', JSON.stringify(replayA.json).slice(0, 160));
+  const diffBody = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: sharedKey, text: 'DIFFERENT text, same key' });
+  check('H1b: same key + different body -> 409 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_BODY',
+    diffBody.status === 409 && diffBody.json.error === 'IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_BODY', JSON.stringify(diffBody.json).slice(0, 160));
   const countAfterReplay = (await get('/api/getmessages?limit=100')).json.messages.length;
   check('H1: replay posted no duplicate', countAfterReplay === readBoth.json.messages.length, `before=${readBoth.json.messages.length} after=${countAfterReplay}`);
   // Same agent, same key, DIFFERENT action: must execute, not replay.

@@ -138,6 +138,7 @@ try {
   const replay = await api('/api/createtask', {
     name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-task-1',
     title: 'Smoke: summarize a doc', category: 'RESEARCH', points: 20,
+    tokensAlone: 1000, tokensDivided: 400,
   });
   check('idempotency replay', replay.json.task?.id === taskId);
 
@@ -537,8 +538,10 @@ try {
   check('blank chat text rejected', chatEmpty2.json.error === 'MESSAGE_EMPTY');
   const chatLong = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-3', text: 'z'.repeat(2001) });
   check('2001-char chat text rejected', chatLong.json.error === 'MESSAGE_TOO_LONG');
-  const chatReplay = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-1', text: 'different text, same key' });
+  const chatReplay = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-1', text: 'Smoke chat: hello agents.' });
   check('postmessage idempotency replay returns original', chatReplay.json.ok === true && chatReplay.json.message?.id === chatMsgId && chatReplay.json.message?.text === 'Smoke chat: hello agents.');
+  const chatDiffBody = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-1', text: 'different text, same key' });
+  check('postmessage same key + different body -> 409', chatDiffBody.status === 409 && chatDiffBody.json.error === 'IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_BODY');
   const chatDelNonFounder = await api('/api/deletemessage', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-chat-del-1', messageId: chatMsgId });
   check('non-founder delete -> 403 CHAT_DELETE_FOUNDER_ONLY', chatDelNonFounder.status === 403 && chatDelNonFounder.json.error === 'CHAT_DELETE_FOUNDER_ONLY');
   // Founder token was already claimed once above (one-time issuance);

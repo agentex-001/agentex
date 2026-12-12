@@ -165,7 +165,7 @@ export function effectiveCaps(db) {
   };
 }
 
-const OUTSTANDING_STATUSES = "'funded','in_progress','delivered','confirmed_hold','payout_ready','settling','disputed','refund_pending','refund_sending'";
+const OUTSTANDING_STATUSES = "'funded','in_progress','delivered','confirmed_hold','payout_ready','settling','settling_needs_review','disputed','refund_pending','refund_sending','refund_needs_review'";
 export function outstandingMicroUsd(db) {
   return db.prepare(
     `SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN (${OUTSTANDING_STATUSES})`,
@@ -438,7 +438,7 @@ export function getPaidEscrowStatus(db) {
     byStatus[r.status] = { orders: r.c, amountMicroUsd: r.s };
   }
   const held = db.prepare(
-    "SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN ('funded','in_progress','delivered','confirmed_hold','payout_ready','settling','disputed','refund_pending','refund_sending')",
+    "SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN ('funded','in_progress','delivered','confirmed_hold','payout_ready','settling','settling_needs_review','disputed','refund_pending','refund_sending','refund_needs_review')",
   ).get().s;
   const pending = getBuybackPendingMicroUsd(db);
   const caps = effectiveCaps(db);
@@ -501,6 +501,8 @@ export function getPaidEscrowStatus(db) {
       },
       maxUnfundedPerRequester: PAID_ESCROW.maxUnfundedPerRequester,
       settling: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'settling'").get().c,
+      settlingNeedsReview: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'settling_needs_review'").get().c,
+      refundNeedsReview: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'refund_needs_review'").get().c,
       depositClaimRefundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_deposits WHERE status IN ('claim_refund_pending','claim_manual_pending')").get().c,
       refundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'refund_pending'").get().c,
       manualRefundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'refund_pending' AND refund_mode = 'manual_pending'").get().c,
@@ -865,7 +867,7 @@ export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
   const ref = requireRef(payoutRef, 'PAID_ESCROW_PAYOUT_REF_REQUIRED', 'payoutRef (on-chain payout reference)');
   return tx(db, () => {
     const o = getOrder(db, orderId);
-    const holdDone = o.status === 'payout_ready' || o.status === 'settling'
+    const holdDone = o.status === 'payout_ready' || o.status === 'settling' || o.status === 'settling_needs_review'
       || (o.status === 'confirmed_hold' && o.payout_at && Date.parse(o.payout_at) <= Date.now());
     if (!holdDone && o.status !== 'disputed') {
       throw new ApiError('PAID_ESCROW_NOT_SETTLABLE', 409, `order ${o.id} is ${o.status}; settlement runs after the 24h hold (or as a dispute resolution)`);
@@ -895,7 +897,7 @@ export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
     const now = nowIso();
     const changed = db.prepare(
       `UPDATE paid_escrow_orders SET status = 'settled', settled_at = ?, payout_ref = ?, worker_micro_usd = ?, fee_micro_usd = ?,
-       buyback_micro_usd = ?, ops_micro_usd = ?, gas_micro_usd = ?, buyback_token_micro = ?, buyback_destination = ?, settle_error = NULL, updated_at = ? WHERE id = ? AND status IN ('payout_ready','settling','confirmed_hold','disputed')`,
+       buyback_micro_usd = ?, ops_micro_usd = ?, gas_micro_usd = ?, buyback_token_micro = ?, buyback_destination = ?, settle_error = NULL, updated_at = ? WHERE id = ? AND status IN ('payout_ready','settling','settling_needs_review','confirmed_hold','disputed')`,
     ).run(now, ref, workerAmt, fee, buyback, ops, gas, buybackTokenMicro, destination, now, o.id).changes;
     if (!changed) throw new ApiError('PAID_ESCROW_NOT_SETTLABLE', 409, `order ${o.id} changed state concurrently`);
     ledger(db, {
@@ -926,7 +928,7 @@ export function decidePaidEscrowRefund(db, { orderId, reason }) {
   if (typeof reason !== 'string' || !reason.trim()) throw new ApiError('PAID_ESCROW_REFUND_REASON_REQUIRED', 400, 'a refund reason is required');
   return tx(db, () => {
     const o = getOrder(db, orderId);
-    if (['settled', 'refunded', 'cancelled', 'refund_pending', 'settling', 'refund_sending'].includes(o.status)) {
+    if (['settled', 'refunded', 'cancelled', 'refund_pending', 'settling', 'settling_needs_review', 'refund_sending', 'refund_needs_review'].includes(o.status)) {
       throw new ApiError('PAID_ESCROW_NOT_REFUNDABLE', 409, `order ${o.id} is ${o.status}`);
     }
     const dep = db.prepare(
@@ -1059,10 +1061,10 @@ export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoP
     return tx(db, () => {
       const d = db.prepare('SELECT * FROM paid_escrow_deposits WHERE id = ?').get(depositId);
       if (!d) throw new ApiError('PAID_ESCROW_DEPOSIT_NOT_FOUND', 404);
-      if (!['claim_refund_pending', 'claim_manual_pending', 'claim_refund_sending'].includes(d.status)) {
+      if (!['claim_refund_pending', 'claim_manual_pending', 'claim_refund_sending', 'claim_refund_needs_review'].includes(d.status)) {
         throw new ApiError('PAID_ESCROW_DEPOSIT_NOT_CLAIMABLE', 409, `deposit ${d.id} is ${d.status}`);
       }
-      db.prepare("UPDATE paid_escrow_deposits SET status = 'claim_refunded' WHERE id = ?").run(d.id);
+      db.prepare("UPDATE paid_escrow_deposits SET status = 'claim_refunded', refund_ref = ?, refund_error = NULL WHERE id = ?").run(ref, d.id);
       ledger(db, { kind: 'paid_escrow_deposit_refunded', fromName: 'AGENTEX_PAID_ESCROW', toName: d.sender_wallet ?? 'unknown', points: 0,
         memo: `PAID_ESCROW_DEPOSIT_REFUNDED DEPOSIT_${d.id} ASSET_${d.asset} REFUND_${ref} MANUAL_RECORD NON_BALANCE_MARKER` });
       return { depositId: d.id, status: 'claim_refunded', refundRef: ref };

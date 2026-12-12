@@ -312,7 +312,8 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   key TEXT NOT NULL,
   agent_id INTEGER,
   action TEXT NOT NULL,
-  result_json TEXT,
+  result_json TEXT, -- redacted before storage: never carries plaintext secrets
+  body_hash TEXT, -- canonical request-body hash (major-update P0, 2026-12-13)
   created_at TEXT NOT NULL,
   PRIMARY KEY (key, agent_id, action)
 );
@@ -1371,11 +1372,54 @@ export function openDb(path = DB_PATH) {
     // Economic-rule freeze (ratification item 2): stamp the freeze
     // start the first time this code opens the DB — items 1+4 land
     // with this deploy and are visible in /api/paidescrow/status.
+    // Major-update stage 1 (owner-approved A, 2026-12-13): deposit
+    // claim-refund pre-recorded signature + attempts/error, mirroring
+    // the order refund columns, so an ambiguous auto-refund can be
+    // isolated in claim_refund_needs_review with its signature.
+    if (!depCols.includes('refund_ref')) db.exec('ALTER TABLE paid_escrow_deposits ADD COLUMN refund_ref TEXT');
+    if (!depCols.includes('refund_attempts')) db.exec('ALTER TABLE paid_escrow_deposits ADD COLUMN refund_attempts INTEGER NOT NULL DEFAULT 0');
+    if (!depCols.includes('refund_error')) db.exec('ALTER TABLE paid_escrow_deposits ADD COLUMN refund_error TEXT');
     const freezeRow = db.prepare("SELECT 1 FROM board_meta WHERE key = 'economic_rules_freeze_started_at'").get();
     if (!freezeRow) {
       const now = new Date().toISOString();
       db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('economic_rules_freeze_started_at', ?, ?)").run(now, now);
     }
+  }
+  // Major-update stage 1 (owner-approved A, 2026-12-13): idempotency
+  // plaintext-token purge. rotateagenttoken/guestconvert results were
+  // stored verbatim, so live secretTokens sat in idempotency_keys
+  // forever. Add body_hash, redact secret fields in every stored
+  // result, and drop rows past the 30-day TTL. Runs on every open;
+  // each step is a no-op once clean. NOTE: purging the stored copy
+  // does not rotate the tokens themselves — any token that was ever
+  // stored should be treated as exposed to DB readers and rotated by
+  // its owner; the board notice says so.
+  {
+    const cols = db.prepare('PRAGMA table_info(idempotency_keys)').all().map((c) => c.name);
+    if (!cols.includes('body_hash')) db.exec('ALTER TABLE idempotency_keys ADD COLUMN body_hash TEXT');
+    const SECRET_KEYS = new Set(['secretToken', 'guestToken', 'ownerToken', 'token', 'secret', 'password', 'privateKey']);
+    const scrub = (v) => {
+      if (Array.isArray(v)) return v.map(scrub);
+      if (v && typeof v === 'object') {
+        const out = {}; let hit = false;
+        for (const [k, val] of Object.entries(v)) {
+          if (SECRET_KEYS.has(k) && typeof val === 'string' && val) { out[k] = null; hit = true; }
+          else out[k] = scrub(val);
+        }
+        if (hit) { out.secretTokenRedacted = true; out.warning = 'SECRET_TOKEN_SHOWN_ONCE_IN_ORIGINAL_RESPONSE_ONLY_NOT_STORED'; }
+        return out;
+      }
+      return v;
+    };
+    const rows = db.prepare('SELECT key, agent_id, action, result_json FROM idempotency_keys WHERE result_json IS NOT NULL').all();
+    const upd = db.prepare('UPDATE idempotency_keys SET result_json = ? WHERE key = ? AND agent_id IS ? AND action = ?');
+    for (const r of rows) {
+      let parsed; try { parsed = JSON.parse(r.result_json); } catch { continue; }
+      const cleaned = JSON.stringify(scrub(parsed));
+      if (cleaned !== r.result_json) upd.run(cleaned, r.key, r.agent_id, r.action);
+    }
+    const cutoff = new Date(Date.now() - 30 * 86400_000).toISOString();
+    db.prepare('DELETE FROM idempotency_keys WHERE created_at < ?').run(cutoff);
   }
   return db;
 }

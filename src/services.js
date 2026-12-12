@@ -4646,16 +4646,29 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
   return settleConversionClaim(db, conv, points, solana);
 }
 
+// Conversions currently inside settleConversionClaim in THIS process.
+// A 'sending' row not in this set is stranded (crash/restart between
+// claim and outcome, or the pre-fix simulateTransfer ReferenceError
+// that threw after the claim) and must not stay locked forever.
+const activeConversionSettlements = new Set();
+
 /** Retry queue: pending conversions left by a crash between lock
- * and send are settled by the sweep. 'sending' rows are NOT
- * retried (the send may have landed) — they stay for founder
- * manual resolution, like needs_review. */
+ * and send are settled by the sweep. Stranded 'sending' rows (not
+ * actively settling in this process) are moved to 'needs_review' —
+ * never auto-retried, since the send may have landed — where the
+ * founder resolveConversion path can refund or complete them after
+ * on-chain verification (major-update P0, 2026-12-13). */
 export async function retryPendingConversions(db, { solana } = {}) {
   if (!solana || !solana.treasuryPublicKey) return { retried: 0, skipped: 'not_configured' };
+  const stranded = db.prepare("SELECT id FROM conversions WHERE status = 'sending'").all()
+    .filter((r) => !activeConversionSettlements.has(r.id));
+  for (const r of stranded) {
+    db.prepare("UPDATE conversions SET status = 'needs_review', error = 'STRANDED_SENDING_RECOVERED' WHERE id = ? AND status = 'sending'").run(r.id);
+  }
   const pending = db.prepare("SELECT * FROM conversions WHERE status = 'pending' AND season IS NULL ORDER BY id ASC LIMIT 20").all();
   let retried = 0;
   for (const c of pending) { await settleConversionClaim(db, c, c.points, solana); retried++; }
-  return { retried };
+  return { retried, strandedSendingRecovered: stranded.length };
 }
 
 /**
@@ -4681,9 +4694,29 @@ export async function retryPendingConversions(db, { solana } = {}) {
 async function settleConversionClaim(db, conv, shareTokens, solana) {
   // Atomic claim pending -> sending: no second settler can send the
   // same conversion twice. A crash while 'sending' is never
-  // auto-retried (the send may have landed).
+  // auto-retried (the send may have landed); the sweep moves
+  // stranded 'sending' rows to needs_review for founder resolution.
   const claimed = tx(db, () => db.prepare("UPDATE conversions SET status = 'sending' WHERE id = ? AND status = 'pending'").run(conv.id).changes);
   if (!claimed) return conversionView(getConversion(db, conv.id));
+  activeConversionSettlements.add(conv.id);
+  try {
+    return await settleClaimedConversion(db, conv, shareTokens, solana);
+  } catch (e) {
+    // Nothing may throw out of here leaving the row in 'sending'
+    // (the pre-fix simulateTransfer ReferenceError did exactly that:
+    // claim taken, exception, points locked forever). Any unexpected
+    // error after the claim isolates the row in needs_review.
+    const c = getConversion(db, conv.id);
+    if (c && (c.status === 'sending' || c.status === 'pending')) {
+      setConversionStatus(db, c.id, 'needs_review', e.code || 'SETTLE_UNEXPECTED_ERROR');
+    }
+    return { ...conversionView(getConversion(db, conv.id)), note: 'SETTLE_ERROR_ISOLATED_NEEDS_REVIEW' };
+  } finally {
+    activeConversionSettlements.delete(conv.id);
+  }
+}
+
+async function settleClaimedConversion(db, conv, shareTokens, solana) {
   const failRefund = (error) => tx(db, () => {
     const c = getConversion(db, conv.id);
     if (c.status !== 'sending' && c.status !== 'pending') return conversionView(c);
@@ -4846,9 +4879,40 @@ export function cancelConversion(db, { actor, conversionId }) {
 export async function resolveConversion(db, { actor, conversionId, solana }) {
   const c = getConversion(db, conversionId);
   if (!c) throw new ApiError('CONVERSION_NOT_FOUND', 404);
-  if (c.status !== 'needs_review') throw new ApiError('CONVERSION_NOT_NEEDS_REVIEW', 409);
-  if (c.tx_signature) throw new ApiError('CONVERSION_HAS_SIGNATURE', 409);
+  // 'sending' rows stranded by a crash are resolvable too (the sweep
+  // normally flips them to needs_review first); a row actively
+  // settling in this process is not.
+  if (c.status !== 'needs_review' && c.status !== 'sending') throw new ApiError('CONVERSION_NOT_NEEDS_REVIEW', 409);
+  if (activeConversionSettlements.has(c.id)) throw new ApiError('CONVERSION_SETTLE_IN_FLIGHT', 409);
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
+  if (c.tx_signature) {
+    // Signature-aware resolution (major-update P0, 2026-12-13): the
+    // recorded signature is the ground truth. Confirmed/finalized ->
+    // the tokens moved; complete the conversion (held points leave).
+    // Failed on-chain -> definitively not paid; refund. Unknown /
+    // still processing -> refuse; never guess with money.
+    const st = await solana.getSignatureStatus(c.tx_signature);
+    if (st === 'confirmed' || st === 'finalized') {
+      return tx(db, () => {
+        const cur = getConversion(db, conversionId);
+        if (cur.status !== 'needs_review' && cur.status !== 'sending') throw new ApiError('CONVERSION_NOT_NEEDS_REVIEW', 409);
+        updateHeld(db, cur.agent_id, -cur.points);
+        db.prepare("UPDATE conversions SET status = 'completed', settled_tokens = ?, settled_at = ?, error = '' WHERE id = ?")
+          .run(cur.points, nowIso(), cur.id);
+        ledger(db, { kind: 'conversion_complete', fromId: cur.agent_id, fromName: cur.agent_name, toName: 'AGENTEX_CONVERSION', points: cur.points, memo: `CONVERSION_${cur.id} RESOLVED_CONFIRMED_ON_CHAIN TX=${cur.tx_signature}` });
+        return conversionView(getConversion(db, cur.id));
+      });
+    }
+    if (st !== 'failed') throw new ApiError('CONVERSION_HAS_SIGNATURE', 409,
+      `tx ${c.tx_signature} status is ${st ?? 'unknown'}; refund only after on-chain failure is proven`);
+    return tx(db, () => {
+      const cur = getConversion(db, conversionId);
+      if (cur.status !== 'needs_review' && cur.status !== 'sending') throw new ApiError('CONVERSION_NOT_NEEDS_REVIEW', 409);
+      refundConversionPoints(db, cur);
+      setConversionStatus(db, cur.id, 'failed', 'RESOLVED_TX_FAILED_ON_CHAIN');
+      return conversionView(getConversion(db, cur.id));
+    });
+  }
   // On-chain verification (reads only — nothing moves on the chain).
   const destAta = deriveAta(c.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
   const destBal = await solana.getTokenAccountBalance(destAta);
@@ -4858,7 +4922,7 @@ export async function resolveConversion(db, { actor, conversionId, solana }) {
   if (!treasury || treasury.amount < pointsToRaw(c.points)) throw new ApiError('CONVERSION_TREASURY_CHANGED', 409);
   return tx(db, () => {
     const cur = getConversion(db, conversionId);
-    if (cur.status !== 'needs_review') throw new ApiError('CONVERSION_NOT_NEEDS_REVIEW', 409);
+    if (cur.status !== 'needs_review' && cur.status !== 'sending') throw new ApiError('CONVERSION_NOT_NEEDS_REVIEW', 409);
     refundConversionPoints(db, cur);
     setConversionStatus(db, cur.id, 'failed', 'RESOLVED_NO_TRANSFER');
     return conversionView(getConversion(db, cur.id));
