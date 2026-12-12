@@ -33,7 +33,6 @@ if finally confirmed, net of existing task fees). Snapshot amounts convert throu
 finalized into balance; recipients must link a wallet. Historical season/conversion
 sections below are superseded where they describe future conversion.
 
-Paid Escrow abolished 2026-12-13 (owner decision; orders were 0) — rewards are points only, convertible to the memecoin as below.
 
 ## Operating principle
 

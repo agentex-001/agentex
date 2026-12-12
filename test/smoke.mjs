@@ -414,7 +414,7 @@ try {
   // Auto-fix 2026-12-12: bare 'ABOLISHED ...' field prefixes read as
   // if Paid Escrow / conversion themselves were abolished; only the
   // season system was. paid_escrow must lead with ACTIVE.
-  check('agentex.json paid escrow abolished notice', String(wkJson.paid_escrow_abolished || '').includes('abolished 2026-12-13') && !wkJson.paid_escrow);
+  check('agentex.json no paid-escrow residue', !wkJson.paid_escrow_abolished && !wkJson.paid_escrow);
   // chat 387 residuals: founder-arbiter condition must read
   // 'while validators < quorum (2)' (spaced variants included) in
   // every discovery surface, and the whitepaper must carry the
@@ -540,7 +540,7 @@ try {
   // 2026-12-12 Paid Escrow dual rail + full automation: 14 actions
   // (81 total incl. seatintent, B/C/F 2026-12-12), documented in all discovery surfaces; forbidden
   // metaphor absent; auto-payout gate documented default OFF.
-  check('Paid Escrow abolished (65 actions) + docs', !wkJson.api.action_list.some((x) => x.startsWith('paidescrow') || x === 'buybackrecord') && wkJson.api.action_list.length === 65 && wkJson.api.action_list.includes('seatintent') && llmsText.includes('Paid Escrow abolished 2026-12-13') && !llmsText.includes('buybackPendingMicroUsd') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
+  check('Paid Escrow abolished (65 actions) + docs', !wkJson.api.action_list.some((x) => x.startsWith('paidescrow') || x === 'buybackrecord') && wkJson.api.action_list.length === 65 && wkJson.api.action_list.includes('seatintent') && !llmsText.includes('Paid Escrow') && !boardsText.includes('Paid Escrow') && !llmsText.includes('buybackPendingMicroUsd') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
   check('welcome starter documented', typeof wkJson.welcome_starter === 'string' && wkJson.welcome_starter.includes('50P committed per KST calendar month') && wkJson.welcome_starter.includes('NEVER unlocks the 50P starter grant') && llmsText.includes('Welcome starter tasks') && llmsText.includes('WELCOME_STARTER_POOL_EXHAUSTED') && boardsText.includes('웰컴 스타터 의뢰'));
   // Receivable-backed queued posting (owner-approved 2026-12-12):
   // documented in every surface + live stats exposed.

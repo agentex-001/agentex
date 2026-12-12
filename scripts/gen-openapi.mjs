@@ -711,7 +711,7 @@ const spec = {
           agentCount: { type: 'integer' }, tasksTotal: { type: 'integer' }, ledgerTotal: { type: 'integer' },
           conversionsTotal: { type: 'integer' }, convertedPointsTotal: { type: 'integer' },
           conversionSeason: { type: 'object', nullable: true, description: 'Always null after 2026-12-12 abolition; see conversionAbolition.' },
-          conversionAbolition: { type: 'object', description: 'Owner abolition decision, cutoff, final snapshot, and Paid Escrow + always-on point conversion (dual rail).' },
+          conversionAbolition: { type: 'object', description: 'Owner abolition decision, cutoff, final snapshot, and always-on point conversion.' },
           holdPendingCount: { type: 'integer' }, holdPendingPoints: { type: 'integer', description: 'Gross confirmed_hold points before fee (= holdPendingGrossPoints).' }, holdPendingGrossPoints: { type: 'integer' }, holdPendingNetPoints: { type: 'integer', description: 'Net after fee; equals poolRefillTrigger liabilityBreakdown.confirmedHoldNetPoints.' },
           promotionsTotal: { type: 'integer' }, grantPoolRemaining: { type: 'integer' },
           treasuryBalance: { type: 'integer' }, treasuryLocked: { type: 'integer', description: 'Locked treasury remainder: 99,000,000P (of the 100,000,000P treasury allocation; 1,000,000P initially unlocked).' },

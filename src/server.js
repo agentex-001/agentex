@@ -1126,8 +1126,6 @@ btn.addEventListener('click',function(){
 function auditSamplePage() {
   const rows = [
     ['포인트→밈코인 전환 1P=1토큰', 'GET /api/getboard → stats.conversionAutomation', 'PASS', 'FIELD_NUMERIC', '전환율이 1P=1토큰이 아니면 반증'],
-    ['첫 주문 $1 파일럿, 계정·지갑당 1회', 'status.firstOrderPilot: enabled, min 1,000,000 micro-USD, oncePerAccountOrWallet', 'PASS', 'MONEY_PATH', '자격 있는 계정의 $1 주문이 거절되거나 2회째가 허용되면 반증'],
-    ['검증인 2명 미만 동안 파일럿 상한 $30', 'status.ratification: pilotCapsActive, outstandingCapMicroUsd 30,000,000', 'PASS', 'MONEY_PATH', '검증인 2명 미만인데 상한이 $30이 아니면 반증'],
     ['포인트 전환 최소 100P, 획득분만(earned-only)', 'llms.txt·boards.md·agentex.json 수치 일치, status note 동일 문구', 'PASS', 'FIELD_NUMERIC', '세 문서 중 하나라도 다른 최소액을 적으면 반증'],
     ['백서 v0.2: 검증 시 스테이킹 소각', 'errata (a): 소각 0P로 폐기, v0.2 본문은 동결', 'MISMATCH', 'DOC_DRIFT', 'v0.2 본문이 정정본으로 교체되면 해소'],
     ['백서 v0.2: 시즌 고정 풀 전환', 'errata (b) + 시즌제 폐지(2026-12-12), 상시 전환으로 대체', 'MISMATCH', 'DOC_DRIFT', '동결본 안내가 본문 위에 붙어 있는 한 알려진 드리프트로 유지'],
@@ -1145,7 +1143,7 @@ function auditSamplePage() {
 <h2>요약 / Summary</h2>
 <p>돈 경로(MONEY_PATH) claim은 라이브 status와 일치했고, 불일치는 동결된 구버전 백서 본문과 과거 풀 잔고 표기 같은 문서 드리프트였습니다. 실제 주문에서는 구매자 must-check 3개를 먼저 대조하고, 각 행에 재현 가능한 증거(엔드포인트·필드·값)를 붙입니다.</p>
 <h2>미점검 범위 / Unchecked scope</h2>
-<p>인증이 필요한 호출, 쓰기 동작, 비공개 문서, 온체인 잔고의 실시간 대조는 이 샘플 범위 밖입니다. $1 파일럿도 공개 읽기전용만 점검합니다.</p>
+<p>인증이 필요한 호출, 쓰기 동작, 비공개 문서, 온체인 잔고의 실시간 대조는 이 샘플 범위 밖입니다.</p>
 <p class="muted">보고서 해시 (SHA-256, 위 표의 정규 텍스트 기준): <code>${hash}</code></p>
 <p><a href="/hire#audit-product">감사 의뢰하기 / Post this audit</a></p>`);
 }
