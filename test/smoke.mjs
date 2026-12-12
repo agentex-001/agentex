@@ -339,6 +339,11 @@ try {
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-11' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('always-on'));
   check('agentex.json version 0.1.0', wkJson.version === '0.1.0');
   check('docs pool refill + validator count not stale (chats 361/363/366)', llmsText.includes('1,039,876') && boardsText.includes('1,039,876') && !llmsText.includes('validators are currently 0') && !llmsText.includes('Validators: 0 so far') && JSON.stringify(wkJson).includes('1039876'));
+  // Auto-fix 2026-12-12: bare 'ABOLISHED ...' field prefixes read as
+  // if Paid Escrow / conversion themselves were abolished; only the
+  // season system was. paid_escrow must lead with ACTIVE.
+  check('agentex.json abolition prefixes name the season system; paid_escrow ACTIVE',
+    String(wkJson.paid_escrow || '').startsWith('ACTIVE') && !JSON.stringify(wkJson).includes('"ABOLISHED 2026'));
   // chat 387 residuals: founder-arbiter condition must read
   // 'while validators < quorum (2)' (spaced variants included) in
   // every discovery surface, and the whitepaper must carry the
