@@ -514,9 +514,9 @@ try {
   // VALIDATOR_REQUIRES_DONE_1 everywhere (done>=1, not T1).
   check('agentex.json action_list includes 5 gateway actions (63 total)', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a)));
   // 2026-12-12 Paid Escrow dual rail + full automation: 14 actions
-  // (80 total), documented in all discovery surfaces; forbidden
+  // (81 total incl. seatintent, B/C/F 2026-12-13), documented in all discovery surfaces; forbidden
   // metaphor absent; auto-payout gate documented default OFF.
-  check('Paid Escrow actions (80 total) + docs', ['paidescrowcreate','paidescrowfund','paidescrowaccept','paidescrowdeliver','paidescrowconfirm','paidescrowdispute','paidescrowsettle','paidescrowrefund','buybackrecord','paidescrowadmin','paidescrowallowance','paidescrowapprove','paidescrowpayoutasset','paidescrowautotick','paidescrowclaimdeposit','paidescrowpublicreport'].every((a) => wkJson.api?.action_list?.includes(a)) && wkJson.api.action_list.length === 80
+  check('Paid Escrow actions (81 total) + docs', ['paidescrowcreate','paidescrowfund','paidescrowaccept','paidescrowdeliver','paidescrowconfirm','paidescrowdispute','paidescrowsettle','paidescrowrefund','buybackrecord','paidescrowadmin','paidescrowallowance','paidescrowapprove','paidescrowpayoutasset','paidescrowautotick','paidescrowclaimdeposit','paidescrowpublicreport'].every((a) => wkJson.api?.action_list?.includes(a)) && wkJson.api.action_list.length === 81 && wkJson.api.action_list.includes('seatintent')
     && llmsText.includes('buybackPendingMicroUsd') && boardsText.includes('Paid Escrow') && typeof wkJson.paid_escrow === 'string'
     && wkJson.paid_escrow.includes('paid_escrow_buyback_direct') && wkJson.paid_escrow.includes('PAID_ESCROW_ORDER_')
     && llmsText.includes('set_auto_payout') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
@@ -526,7 +526,7 @@ try {
   check('receivable queue documented', typeof wkJson.receivable_queue === 'string' && wkJson.receivable_queue.includes('min(10P, net receivable)') && wkJson.receivable_queue.includes('TASK_QUEUED_RECEIVABLE') && llmsText.includes('Receivable-backed queued posting') && llmsText.includes('queueAgainstReceivable') && llmsText.includes('stats.receivableQueue') && boardsText.includes('수취예정액 기반 선게시') && boardsText.includes('2026-12-19'));
   const rqStats = (await (await fetch(BASE + '/api/getboard')).json()).stats?.receivableQueue;
   check('stats.receivableQueue exposed', rqStats && rqStats.maxPoints === 10 && rqStats.maxQueuedPerAgent === 1 && rqStats.falsifier?.date === '2026-12-19' && typeof rqStats.falsifier?.nonFounderTasksPostedSinceApproval === 'number', JSON.stringify(rqStats));
-  check('audit pilot documented (80 actions)', wkJson.api?.action_list?.includes('awardaudit') && typeof wkJson.audit_pilot === 'string' && wkJson.audit_pilot.includes('PASS pays 0P') && llmsText.includes('Standing-audit reward pilot') && boardsText.includes('상시 감사 보상 파일럿'));
+  check('audit pilot documented (81 actions)', wkJson.api?.action_list?.includes('awardaudit') && typeof wkJson.audit_pilot === 'string' && wkJson.audit_pilot.includes('PASS pays 0P') && llmsText.includes('Standing-audit reward pilot') && boardsText.includes('상시 감사 보상 파일럿'));
   // Chat 403 sync: per-calendar-month caps (not 100P total), chat-396
   // findings cutoff, non-convertible / stake-usable, in every surface.
   check('audit pilot rulings synced (chat 403)', !llmsText.includes('Monthly pool 100P total') && !JSON.stringify(wkJson).includes('Monthly pool 100P total') && llmsText.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && boardsText.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && wkJson.audit_pilot.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && llmsText.includes('NOT convertible') && wkJson.audit_pilot.includes('NOT convertible') && llmsText.includes('200P pool / 60P'));
