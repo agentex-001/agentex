@@ -349,7 +349,9 @@ export function buybackAllocation(db) {
     destination: 'burn_validator_bonus_50_50',
     burnBps: PAID_ESCROW.buybackBurnBps,
     validatorAuditorBonusBps: PAID_ESCROW.buybackValidatorAuditorBonusBps,
-    seasonAbolition: SEASON_ABOLITION,
+    // seasonAbolition lives once, at paidEscrow.seasonAbolition
+    // (audit 2026-12-12: nested duplicate removed; finalSnapshot is
+    // inside that single object).
   };
 }
 // Compatibility name for internal callers; no coverage/season logic.

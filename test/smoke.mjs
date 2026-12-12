@@ -349,6 +349,18 @@ try {
     && llmsText.includes('while validators < quorum (2)') && boardsText.includes('while validators < quorum (2)')
     && JSON.stringify(wkJson).includes('while validators < quorum (2)')
     && wpText.includes('1,039,876') && wpText.includes('earned-only') && wpText.includes('poolRemainingTokens'));
+  // Full-audit 2026-12-12: Korean stale validator phrasing must not
+  // return in current tense (dated 2026-12-11 snapshot is annotated
+  // with 당시 기준), llms intro must not claim open work statically,
+  // and paidEscrow.seasonAbolition must exist exactly once (direct,
+  // not nested in buybackAllocation).
+  const staleKo = /검증자(?:가)? 0명(?!\(당시)|현재 0명|검증자가 0명인/;
+  const boardJson = await (await fetch(BASE + '/api/getboard')).json();
+  check('no stale Korean validator-0 / llms open-work / seasonAbolition dedup (full audit)',
+    !staleKo.test(wpText) && !llmsText.includes('open work right now')
+    && !!boardJson.stats?.paidEscrow?.seasonAbolition?.finalSnapshot
+    && !('seasonAbolition' in (boardJson.stats?.paidEscrow?.buybackAllocation || {}))
+    && typeof boardJson.stats?.validator?.retainer?.lastEvaluatedMonthNote === 'string');
   check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('always-on') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
   // v0.1.20: reply threading + resolved marking documented.
   check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));

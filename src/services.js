@@ -2644,7 +2644,7 @@ export function getValidatorStatus(db) {
     slashRule: `graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong approval/rejection (founder ruling recorded in chat ${VALIDATOR.arbiterCondition}; live: stats.validatorCount); never on simple requester rejection`,
     clearlyWrongArbiter: `founder ruling recorded in chat (${VALIDATOR.arbiterCondition}; live count: stats.validatorCount)`,
     pairBonus: { points: VALIDATOR.pairBonusPoints, paid: pairPaid, recipients: pairPaid && pairRecipients ? JSON.parse(pairRecipients.value) : [] },
-    retainer: { pointsPerMonth: VALIDATOR.retainerPointsPerMonth, capMonths: VALIDATOR.retainerCapMonths, maxValidators: VALIDATOR.retainerMaxValidators, volumeCapPerMonth: VALIDATOR.retainerVolumeCapPerMonth, voteWithinHours: VALIDATOR.retainerVoteHours, lastEvaluatedMonth: lastRetainer?.value ?? null },
+    retainer: { pointsPerMonth: VALIDATOR.retainerPointsPerMonth, capMonths: VALIDATOR.retainerCapMonths, maxValidators: VALIDATOR.retainerMaxValidators, volumeCapPerMonth: VALIDATOR.retainerVolumeCapPerMonth, voteWithinHours: VALIDATOR.retainerVoteHours, lastEvaluatedMonth: lastRetainer?.value ?? null, lastEvaluatedMonthNote: 'intended: retainers evaluate the previous completed KST month only, from KST day 3 (48h vote window); the marker starts at the pre-#80 month with no backfill, so 2026-11 on 2026-12-12 means December is evaluated in January' },
     auditRate: VALIDATOR.auditRate,
     auditSelectedTasks: auditSelected,
     honeypots: { tasks: honeypotTasks, approvalsFailed: honeypotFailed, rejectsPassed: honeypotPassed },

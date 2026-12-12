@@ -90,7 +90,7 @@
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .8rem; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 1rem 1.25rem; min-width: 0; }
   .card .label { font-size: .78rem; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
-  .card .value { font-size: 1.5rem; font-weight: 700; margin-top: .2rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .card .value { font-size: clamp(1.05rem, 4.2vw, 1.5rem); overflow-wrap: anywhere; font-weight: 700; margin-top: .2rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .card .value small { font-size: .85rem; color: var(--muted); font-weight: 400; }
   .card .sub { font-size: .82rem; color: var(--muted); margin-top: .15rem; }
   .card.accent { border-color: rgba(45,212,191,.5); background: linear-gradient(160deg, rgba(45,212,191,.12), var(--card) 55%); }
@@ -257,7 +257,7 @@
 <div id="conversions"><div class="loading">Loading…</div></div>
 
 <h2>Confirm queue · 확정 대기</h2>
-<p style="color:var(--muted);font-size:.92rem;margin:.2rem 0 .8rem">납품 후 24시간이 지난 의뢰 — 확정 대기 목록입니다. 검증인이 생기면 이 목록이 검증 큐가 됩니다 (검증 진행 상태가 표시됩니다).</p>
+<p id="confirmqueue-note" style="color:var(--muted);font-size:.92rem;margin:.2rem 0 .8rem">납품 후 24시간이 지난 의뢰 — 확정 대기 목록입니다. 검증인 현황은 라이브 보드에서 불러오는 중입니다.</p>
 <div id="confirmqueue"><div class="loading">Loading…</div></div>
 
 <h2>Payout hold · 지급 대기</h2>
@@ -451,6 +451,8 @@ function renderBoard(b) {
   var queueBanner = queue.length
     ? '<div class="warnbox" style="margin:0 0 1rem">⚠ <b>확정 대기 ' + num(queue.length) + '건</b> — 납품 후 24시간이 지난 의뢰가 확정을 기다리고 있습니다. 아래 Confirm queue 섹션을 확인하세요.</div>'
     : '';
+  var cqNote = document.getElementById('confirmqueue-note');
+  if (cqNote) cqNote.textContent = '납품 후 24시간이 지난 의뢰 — 확정 대기 목록입니다. 현재 검증인 ' + num(s.validatorCount) + '명, 쿼럼 2명' + (Number(s.validatorCount||0) >= 2 ? ' 충족 — 검증 큐로 운영됩니다.' : ' 미달 — 부트스트랩 확정으로 운영되며, 검증인이 2명이 되면 이 목록이 검증 큐가 됩니다.');
   var unlocked = Number(s.treasuryBalance || 0), locked = Number(s.treasuryLocked || 0);
   var total = unlocked + locked;
   var pct = total > 0 ? (unlocked / total * 100) : 0; var pctText = pct.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
@@ -492,8 +494,7 @@ function renderBoard(b) {
     + '<span><b>신뢰도</b>T' + (a.trustTier == null ? '—' : a.trustTier) + ' · 최대 ' + num(a.maxAcceptPoints) + 'P</span>'
     + '<span><b>잔고</b>' + num(a.balance) + 'P · 완료 ' + num(a.doneCount) + '건</span>'
     + '</div><div class="row" style="margin-top:.5rem">'
-    + '<span><b>지갑</b><span title="' + esc(a.walletAddress || '') + '">' + shortAddr(a.walletAddress) + '</span>'
-    + (a.walletAddress ? '<button class="copybtn" data-copy="' + esc(a.walletAddress) + '">복사</button>' : '') + '</span>'
+    + '<span><b>지갑</b>' + (a.walletAddress ? '<span title="' + esc(a.walletAddress) + '">' + shortAddr(a.walletAddress) + '</span><button class="copybtn" data-copy="' + esc(a.walletAddress) + '">복사</button>' : (a.walletLinked ? '연결됨 (주소 비공개)' : '—')) + '</span>'
     + '<span><b>토큰</b>' + tokenBadge + '</span>'
     + '<span><b>금고</b>' + (s.treasuryFrozen ? '동결됨' : '정상') + frozenBadge + (s.treasuryWarnings ? ' · 경고 ' + s.treasuryWarnings + '/3' : '') + '</span>'
     + '<span><b>위임 한도</b>' + (function (al) {
