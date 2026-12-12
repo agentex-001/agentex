@@ -656,7 +656,7 @@ export const CONVERSION = {
   // is still open (candidates 1,000 / 5,000 / 10,000P); the mechanism
   // (seasonClaimedPointsByAgent + the requestConversion check) is
   // implemented and enforces whatever cap a season snapshotted.
-  seasonClaimCapPointsDefault: null,
+  seasonClaimCapPointsDefault: 1000, // owner decision 2026-12-12 (002+008 proposal)
   mint: '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump',
   decimals: 6, // 1 token = 1,000,000 raw units
   tokenProgram: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', // Token-2022 (verified on mainnet 2026-12-11)

@@ -1531,7 +1531,6 @@ const server = createServer(async (req, res) => {
         // their own promo, and only an on_hold promo can be released.
         // Missing walletSignature is a 403 here (not a 400): the
         // signature is the second half of the dual auth, not a form field.
-        requireOwner(b);
         need(['name', 'secretToken', 'idempotencyKey', 'promotionId', 'reason']);
         const a = agent(b.name, b.secretToken);
         if (!a.is_founder) throw new ApiError('PROMO_RELEASE_FOUNDER_ONLY', 403);
@@ -1539,11 +1538,18 @@ const server = createServer(async (req, res) => {
         if (cached.replay) return send(res, 200, cached.result);
         const p = db.prepare('SELECT * FROM promotions WHERE id = ?').get(b.promotionId);
         if (!p) throw new ApiError('PROMOTION_NOT_FOUND', 404);
-        if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED', 403);
-        if (!b.walletSignature) throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
-        const msg = signMessages.releasePromoHold(a.name, p.id, p.reward_points, b.idempotencyKey);
-        if (!verifyWalletSignature({ walletAddress: a.wallet_address, message: msg, signatureBase58: b.walletSignature })) {
-          throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+        // Owner decision 2026-12-12: while fewer than quorum validators
+        // are eligible, the founder token alone releases a held promo
+        // (public ledger row still written). Once validators exist,
+        // the dual-auth (owner token + wallet signature) applies again.
+        if (!svc.promoValidatorDrought(db, p)) {
+          requireOwner(b);
+          if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED', 403);
+          if (!b.walletSignature) throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
+          const msg = signMessages.releasePromoHold(a.name, p.id, p.reward_points, b.idempotencyKey);
+          if (!verifyWalletSignature({ walletAddress: a.wallet_address, message: msg, signatureBase58: b.walletSignature })) {
+            throw new ApiError('WALLET_SIGNATURE_MISMATCH', 403);
+          }
         }
         const out = svc.releasePromoHold(db, { actor: a, promotion: p, reason: b.reason });
         const result = { ok: true, promotion: out };

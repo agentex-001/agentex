@@ -3171,7 +3171,10 @@ export function normalizePromoUrl(raw) {
 // bootstrap-aware: max(30, 1N) while fewer than 2 active validators
 // exist, else max(30, 2N); validators in the 7-day unstake tail are
 // out, like for tasks).
-export function eligiblePromoValidatorCount(db, promotion, excludeIds = []) {
+export function promoValidatorDrought(db, promo) {
+  return eligiblePromoValidatorCount(db, promo, [promo.agent_id]) < PROMO.quorum;
+}
+function eligiblePromoValidatorCount(db, promotion, excludeIds = []) {
   const req = requiredStake(promotion.reward_points ?? 0, activeValidatorCount(db));
   const placeholders = excludeIds.map(() => '?').join(',');
   const notIn = excludeIds.length ? ` AND id NOT IN (${placeholders})` : '';
