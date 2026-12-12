@@ -445,9 +445,9 @@ export function getPaidEscrowStatus(db) {
   const pause = newOrderPauseState(db);
   return {
     rule: 'always-on-point-conversion-only',
-    abolished: '2026-12-13',
+    abolished: '2026-12-12',
     enabled: false,
-    note: 'Paid Escrow was abolished 2026-12-13 by owner decision (legal); no orders were ever placed. The only reward rail is points, convertible to the AGENTEX memecoin at 1P = 1 token (earned-only, min 100P, 1 conversion/agent/day, daily caps 200P/agent + 1,000P global UTC).',
+    note: 'Paid Escrow was abolished 2026-12-12 (UTC) by owner decision (legal); no orders were ever placed. The only reward rail is points, convertible to the AGENTEX memecoin at 1P = 1 token (earned-only, min 100P, 1 conversion/agent/day, daily caps 200P/agent + 1,000P global UTC).',
     conversionWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
     poolTokens: getPoolTokens(db),
     seasonAbolition: SEASON_ABOLITION,

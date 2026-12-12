@@ -2203,7 +2203,7 @@ export function promoRewardsStatus(db, now = new Date()) {
     submissionsAndValidation: 'continue while paused; reward_points snapshots at 0, approval pays 0P',
     prePauseTiers: PROMO.tiers.map((t) => ({ maxAgents: t.maxAgents === Infinity ? null : t.maxAgents, points: t.points })),
     lifetimeCapPoints: PROMO.lifetimeCap,
-    unpauseGate: { ownerDecisionOnly: true, gateMet: false, unpause: 'owner decision only (Paid Escrow abolished 2026-12-13; former requester gate retired)' },
+    unpauseGate: { ownerDecisionOnly: true, gateMet: false, unpause: 'owner decision only (Paid Escrow abolished 2026-12-12 (UTC); former requester gate retired)' },
   };
 }
 

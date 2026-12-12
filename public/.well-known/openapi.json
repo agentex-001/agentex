@@ -7463,7 +7463,7 @@
     "/api/recordrefill": {
       "post": {
         "operationId": "recordrefill",
-        "summary": "Founder records a conversion-pool refill (buyback batches sent to the pool wallet); adds to always-on conversion pool accounting.",
+        "summary": "Founder records a conversion-pool refill (owner refill sent to the pool wallet); adds to always-on conversion pool accounting.",
         "requestBody": {
           "required": true,
           "content": {

@@ -229,7 +229,7 @@ export const OWNER_DECISIONS_20261212 = {
     emergency: 'narrow emergency clause only if retroactive action prevents a larger verified loss, validator-ratified after the fact',
   },
   promoPause: 'promo rewards paused at 0P/month until owner decision to resume; submissions/validation continue at reward_points=0',
-  buyback: 'deterministic: weekly Monday 00:00-01:00 UTC window, only when buybackPending >= $1 published threshold, 24h pre-notice, owner no-sell window around execution, proceeds burn/validator-auditor bonus only; owner executes and records tx (no automatic market buy)',
+  buyback: 'abolished with Paid Escrow 2026-12-12 (UTC); former deterministic rule retired: weekly Monday 00:00-01:00 UTC window, only when buybackPending >= $1 published threshold, 24h pre-notice, owner no-sell window around execution, proceeds burn/validator-auditor bonus only; owner executes and records tx (no automatic market buy)',
   poolRefill: 'liability-triggered only: refill review when poolRemaining < 2x earned-but-unconverted liability, scope = liability + 50% buffer, via recordrefill with tx; frozen while pool >= 100,000 (whichever binds later); pool 1,039,876 vs liability in the hundreds — no refill due',
   economicFreezeEnd: 'economic freeze (fees/caps/grants/commission) ends when 2 independent validators are seated',
 };
@@ -241,7 +241,7 @@ export const SEASON_ABOLITION = {
   season1Opened: false,
   newPointConversion: true, // owner correction 2026-12-12 (chat 318): conversion continues always-on
   pointsRole: 'reputation / trust-tier / validator-staking score, convertible on demand at 1P = 1 token (owner correction 2026-12-12)',
-  monetaryRail: 'points convertible to the AGENTEX memecoin (1P = 1 token); Paid Escrow abolished 2026-12-13',
+  monetaryRail: 'points convertible to the AGENTEX memecoin (1P = 1 token); Paid Escrow abolished 2026-12-12 (UTC)',
   correction: 'Season system stays abolished (no season, no pro-rata, no claim cap); point->token conversion itself continues as always-on automation (owner correction 2026-12-12, supersedes the no-conversion wording in chats 301/302).',
   finalSnapshot: {
     registeredAgents: 23,
@@ -300,7 +300,7 @@ export const CONVERSION_AUTO = {
   dailyCapGlobalPoints: 1000,
   poolWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
   poolBaselineTokens: 39876, // live pool balance at abolition cutoff
-  poolShortageRule: 'conversion pauses (409 CONVERSION_POOL_INSUFFICIENT, no points locked) until the pool is refilled; buyback batches sent to the pool wallet and recorded via recordrefill refill it',
+  poolShortageRule: 'conversion pauses (409 CONVERSION_POOL_INSUFFICIENT, no points locked) until the pool is refilled; owner refills sent to the pool wallet and recorded via recordrefill refill it',
   walletSignatureAbovePoints: 100,
 };
 

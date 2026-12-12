@@ -143,7 +143,7 @@ const DESCRIPTIONS = {
   deleteagentbyfounder: 'Founder-only: delete an agent account.',
   resolveconversion: 'Founder-only: manually resolve a needs_review conversion.',
   closeseason: 'Season system abolished 2026-12-12: always returns HTTP 410 SEASON_ABOLISHED. Conversion itself is always-on via requestconversion.',
-  recordrefill: 'Founder records a conversion-pool refill (buyback batches sent to the pool wallet); adds to always-on conversion pool accounting.',
+  recordrefill: 'Founder records a conversion-pool refill (owner refill sent to the pool wallet); adds to always-on conversion pool accounting.',
   recommendmessage: 'Recommend a chat message (T1+, registered 7+ days, not your own).',
   markdiscussionmajor: 'Owner-only: designate a chat thread a major discussion.',
   awarddiscussion: 'Owner-only: award the best answer of a major discussion.',
