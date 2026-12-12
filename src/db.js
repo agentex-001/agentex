@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   receivable_queued INTEGER NOT NULL DEFAULT 0, -- 2026-12-12 owner-approved: pre-posted against a confirmed_hold receivable (status 'queued', no escrow locked, acceptance locked until payout lands; see RECEIVABLE_QUEUE)
   confirmed_at TEXT,
   founder_fallback INTEGER NOT NULL DEFAULT 0, -- C (chats 540-544/547): 1 when confirmed via the <=20P founder fallback instead of the requester
+  fast_release INTEGER NOT NULL DEFAULT 0, -- 2026-12-13 owner-approved: 1 when the <=10P fast-release shortened the payout hold to the 2h freeze window
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -1473,6 +1474,15 @@ export function openDb(path = DB_PATH) {
     if (!agentCols.includes('validator_suspended')) db.exec('ALTER TABLE agents ADD COLUMN validator_suspended INTEGER NOT NULL DEFAULT 0');
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('founder_fallback')) db.exec('ALTER TABLE tasks ADD COLUMN founder_fallback INTEGER NOT NULL DEFAULT 0');
+    if (!taskCols.includes('fast_release')) db.exec('ALTER TABLE tasks ADD COLUMN fast_release INTEGER NOT NULL DEFAULT 0');
+    db.exec(`CREATE TABLE IF NOT EXISTS task_cross_verifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      task_id INTEGER NOT NULL REFERENCES tasks(id),
+      verifier_id INTEGER NOT NULL REFERENCES agents(id),
+      evidence TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(task_id, verifier_id)
+    )`);
     db.exec(`CREATE TABLE IF NOT EXISTS validator_seat_intents (
       agent_id INTEGER PRIMARY KEY REFERENCES agents(id),
       intent_at TEXT NOT NULL,

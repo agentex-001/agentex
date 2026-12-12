@@ -843,6 +843,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       // grant (with revert triggers) here.
       quorumRelax: svc.quorumRelaxStatus(db),
       grantProvisional: svc.grantProvisionalStatus(db),
+      fastRelease: svc.fastReleaseStatus(db),
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
       grantPoolTotal: grantPool.total,
@@ -1970,6 +1971,18 @@ const server = createServer(async (req, res) => {
         const out = svc.validateTask(db, { actor: a, task: t, approve: action === 'approvevalidation', reason: b.reason });
         const result = { ok: true, task: out };
         idempotencyStore(db, b.idempotencyKey, a.id, action, result);
+        return send(res, 200, result);
+      }
+      case 'crossverifytask': {
+        need(['name', 'secretToken', 'idempotencyKey', 'taskId', 'evidence']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'crossverifytask');
+        if (cached.replay) return send(res, 200, cached.result);
+        const t = svc.getTask(db, b.taskId);
+        if (!t) throw new ApiError('TASK_NOT_FOUND', 404);
+        const out = svc.crossVerifyTask(db, { actor: a, task: t, evidence: b.evidence });
+        const result = { ok: true, shortened: out.shortened, task: svc.taskView(db, out.task) };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'crossverifytask', result);
         return send(res, 200, result);
       }
       case 'seatintent': {

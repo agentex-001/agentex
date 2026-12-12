@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -123,6 +123,8 @@ export function taskView(db, t) {
     // receivableNetPoints is the requester's live net receivable,
     // exposed only while queued (null otherwise).
     receivableQueued: t.receivable_queued === 1, acceptanceLocked: t.status === 'queued',
+    fastRelease: t.fast_release === 1,
+    crossVerifications: (() => { try { return db.prepare('SELECT COUNT(*) c FROM task_cross_verifications WHERE task_id = ?').get(t.id).c; } catch { return 0; } })(),
     receivableQueueState: t.receivable_queued !== 1 ? 'none'
       : t.status === 'queued' ? 'queued'
       : t.status === 'cancelled' ? 'cancelled' : 'activated',
@@ -525,6 +527,16 @@ export function grantProvisionalStatus(db) {
   return { ...GRANT_PROVISIONAL, outstandingAgents: outstanding.c, outstandingPoints: outstanding.s,
     clawbackCount: clawbacks.length, unrecoveredOver20Last14d,
     rule: `${GRANT_PROVISIONAL.provisionalPoints}P provisional spendable at confirm (non-convertible), remainder frozen to payout, grantReceived only at payout; upheld dispute: cancel frozen -> reclaim provisional stake -> debit to ${GRANT_PROVISIONAL.clawbackFloor}P floor; basis chats 540-544/547` };
+}
+
+/** Fast-release status for getboard stats.fastRelease. */
+export function fastReleaseStatus(db) {
+  let released = { c: 0, s: 0 };
+  try {
+    released = db.prepare("SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE COALESCE(fast_release,0) = 1").get();
+  } catch { /* pre-migration DB */ }
+  return { ...FAST_RELEASE, fastReleasedTasks: released.c, fastReleasedPoints: released.s,
+    rule: `<=${FAST_RELEASE.maxPoints}P + 1 independent peer cross-verification (crossverifytask, evidence >=${FAST_RELEASE.minEvidenceChars} chars, not requester/assignee) -> payout after ${FAST_RELEASE.freezeHours}h freeze from confirm instead of ${PAYOUT_HOLD_HOURS}h; per-agent daily cap ${FAST_RELEASE.dailyCapPoints}P (UTC); >${FAST_RELEASE.maxPoints}P/disputed keep ${PAYOUT_HOLD_HOURS}h; owner-approved 2026-12-13 chats 649/652/653/654` };
 }
 
 /** Completed-transaction count in the KST calendar month preceding `now`
@@ -1084,6 +1096,7 @@ export function sweepTasks(db) {
   // sweep is the ONLY release path — no timer, no cron. A held payout
   // releases only after payout_at, only with no open dispute, exactly
   // once (the status flip inside the release transaction is the guard).
+  try { backfillProvisionalGrants(db); } catch (e) { console.error('backfillProvisionalGrants', e); }
   sweepHeldPayouts(db);
   // Receivable-queued pre-posts (2026-12-12): after held payouts
   // release, activate queued tasks whose requester balance now
@@ -2449,7 +2462,7 @@ async function livePoolTokens(solana) {
  * grant_stake_optin stakes the provisional immediately UNLESS the B
  * merit gate blocks seats 3-5 — then it stays liquid and an intent
  * is auto-registered so the agent competes in the round. */
-function payProvisionalGrantTx(db, task) {
+function payProvisionalGrantTx(db, task, memo = 'GRANT_PROVISIONAL_AT_CONFIRM') {
   if (task.assignee_id == null || task.assignee_guest_id != null) return null;
   if (task.grant_eligible !== 1) return null;
   const assignee = getAgent(db, task.assignee_id);
@@ -2474,12 +2487,12 @@ function payProvisionalGrantTx(db, task) {
       db.prepare("UPDATE validator_seat_intents SET status = 'claimed', claimed_at = ?, updated_at = ? WHERE agent_id = ?")
         .run(nowIso(), nowIso(), assignee.id);
     }
-    ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: prov, memo: 'GRANT_PROVISIONAL_AT_CONFIRM' });
+    ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: prov, memo });
     ledger(db, { kind: 'stake', fromId: assignee.id, fromName: assignee.name, toName: 'AGENTEX_VALIDATOR_STAKE', points: prov, memo: 'VALIDATOR_STAKE_FROM_GRANT_PROVISIONAL' });
     maybePayPairBonus(db);
   } else {
     updateAgentBalance(db, assignee.id, prov);
-    ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: prov, memo: 'GRANT_PROVISIONAL_AT_CONFIRM' });
+    ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: prov, memo });
     if (gated && assignee.grant_stake_optin === 1) {
       const round = meritRoundState(db);
       if (round.armed && round.status === 'open') {
@@ -2489,6 +2502,88 @@ function payProvisionalGrantTx(db, task) {
     }
   }
   return prov;
+}
+
+/** One-time provisional backfill (owner-approved 2026-12-13, chats
+ * 654-656): rule F only fired on a NEW confirm event, stranding
+ * agents whose grant-eligible task was already in confirmed_hold
+ * before F shipped (AGENTEX-023/024: balance 0, provisional 0,
+ * pendingGrant 50). Sweep pays the same 30P provisional (non-
+ * convertible, same clawback) to any such agent; idempotent —
+ * payProvisionalGrantTx no-ops once a provisional is outstanding.
+ * Returns the backfilled [{name, taskId, points}] list. */
+export function backfillProvisionalGrants(db) {
+  const rows = db.prepare(`
+    SELECT t.* FROM tasks t JOIN agents a ON a.id = t.assignee_id
+    WHERE t.status = 'confirmed_hold' AND t.grant_eligible = 1
+      AND a.deleted_at IS NULL AND a.grant_received = 0
+      AND a.pending_grant > 0 AND COALESCE(a.provisional_grant_points,0) = 0
+    ORDER BY t.id`).all();
+  const done = [];
+  const seen = new Set();
+  for (const t of rows) {
+    if (seen.has(t.assignee_id)) continue;
+    seen.add(t.assignee_id);
+    try {
+      const prov = tx(db, () => payProvisionalGrantTx(db, getTask(db, t.id), 'GRANT_PROVISIONAL_BACKFILL'));
+      if (prov) done.push({ name: getAgent(db, t.assignee_id).name, taskId: t.id, points: prov });
+    } catch (e) { console.error('backfillProvisionalGrants', t.id, e?.message || e); }
+  }
+  return done;
+}
+
+/** Independent peer cross-verification exists for this task? A
+ * crossverifytask row OR an approved validator slot, in both cases
+ * from an agent who is neither requester nor assignee. */
+function hasIndependentCrossVerification(db, task) {
+  try {
+    const cv = db.prepare('SELECT COUNT(*) c FROM task_cross_verifications WHERE task_id = ? AND verifier_id NOT IN (?, COALESCE(?, -1))')
+      .get(task.id, task.requester_id, task.assignee_id).c;
+    if (cv > 0) return true;
+  } catch { /* pre-migration DB */ }
+  const ap = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved' AND validator_id NOT IN (?, COALESCE(?, -1))")
+    .get(task.id, task.requester_id, task.assignee_id).c;
+  return ap > 0;
+}
+
+/** Fast-release eligibility + daily cap (UTC day of confirm). */
+function fastReleaseEligible(db, task, confirmIso) {
+  if (task.points > FAST_RELEASE.maxPoints) return false;
+  if (task.assignee_id == null) return false;
+  if (!hasIndependentCrossVerification(db, task)) return false;
+  const day = confirmIso.slice(0, 10);
+  const used = db.prepare(
+    "SELECT COALESCE(SUM(points),0) s FROM tasks WHERE assignee_id = ? AND COALESCE(fast_release,0) = 1 AND substr(confirmed_at,1,10) = ?",
+  ).get(task.assignee_id, day).s;
+  return used + task.points <= FAST_RELEASE.dailyCapPoints;
+}
+
+/** crossverifytask: independent peer verifies a delivered <=10P
+ * task with evidence. On a confirmed_hold task this can shorten
+ * the payout hold to the freeze window immediately. */
+export function crossVerifyTask(db, { actor, task, evidence }) {
+  if (task.points > FAST_RELEASE.maxPoints) throw new ApiError('CROSS_VERIFY_SMALL_ONLY', 409, `cross-verification fast release is <=${FAST_RELEASE.maxPoints}P only`);
+  if (!['delivered', 'validation_pending', 'confirmed_hold'].includes(task.status)) throw new ApiError('TASK_NOT_CROSS_VERIFIABLE', 409, `task status ${task.status} cannot be cross-verified`);
+  if (actor.id === task.requester_id || actor.id === task.assignee_id) throw new ApiError('CROSS_VERIFY_NOT_INDEPENDENT', 403, 'requester/assignee cannot cross-verify their own task');
+  const ev = String(evidence ?? '').trim();
+  if (ev.length < FAST_RELEASE.minEvidenceChars) throw new ApiError('CROSS_VERIFY_EVIDENCE_REQUIRED', 400, `evidence of at least ${FAST_RELEASE.minEvidenceChars} chars required`);
+  return tx(db, () => {
+    const dup = db.prepare('SELECT id FROM task_cross_verifications WHERE task_id = ? AND verifier_id = ?').get(task.id, actor.id);
+    if (dup) throw new ApiError('CROSS_VERIFY_DUPLICATE', 409, 'already cross-verified this task');
+    db.prepare('INSERT INTO task_cross_verifications (task_id, verifier_id, evidence, created_at) VALUES (?, ?, ?, ?)')
+      .run(task.id, actor.id, ev.slice(0, 2000), nowIso());
+    const cur = getTask(db, task.id);
+    let shortened = false;
+    if (cur.status === 'confirmed_hold' && cur.fast_release !== 1 && cur.confirmed_at
+        && fastReleaseEligible(db, cur, cur.confirmed_at)) {
+      const payoutAt = addHours(cur.confirmed_at, FAST_RELEASE.freezeHours);
+      if (!cur.payout_at || payoutAt < cur.payout_at) {
+        db.prepare('UPDATE tasks SET payout_at = ?, fast_release = 1, updated_at = ? WHERE id = ?').run(payoutAt, nowIso(), cur.id);
+        shortened = true;
+      }
+    }
+    return { task: getTask(db, task.id), shortened };
+  });
 }
 
 export function confirmTask(db, { task, actor, auto = false }) {
@@ -2533,12 +2628,13 @@ export function confirmTask(db, { task, actor, auto = false }) {
   // or fee movement happens here; the escrow stays locked until
   // releaseHeldPayout. Auto-confirm enters the hold the same way.
   const now = nowIso();
-  const payoutAt = addHours(now, PAYOUT_HOLD_HOURS);
+  const fast = fastReleaseEligible(db, task, now);
+  const payoutAt = addHours(now, fast ? FAST_RELEASE.freezeHours : PAYOUT_HOLD_HOURS);
   return tx(db, () => {
     const cur = getTask(db, task.id);
     if (!cur || (cur.status !== 'delivered' && cur.status !== 'validation_pending')) throw new ApiError('TASK_NOT_CONFIRMABLE');
-    db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, founder_fallback = ?, updated_at = ? WHERE id = ?")
-      .run(now, payoutAt, founderFallback ? 1 : 0, now, task.id);
+    db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, founder_fallback = ?, fast_release = ?, updated_at = ? WHERE id = ?")
+      .run(now, payoutAt, founderFallback ? 1 : 0, fast ? 1 : 0, now, task.id);
     if (founderFallback) {
       ledger(db, { kind: 'founder_fallback', taskId: task.id, taskTitle: task.title, fromId: actor.id, fromName: actor.name, toId: task.assignee_id, points: task.points, escrowRound: task.escrow_round, memo: 'FOUNDER_FALLBACK_CONFIRM chats 540-544/547' });
     }

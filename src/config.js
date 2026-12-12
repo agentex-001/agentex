@@ -793,6 +793,21 @@ export const TASK_RESERVATION_HOURS = 48;
 // auto-confirm delay (quorum + 48h, standard 96h): that stacking was
 // accepted as decided.
 export const PAYOUT_HOLD_HOURS = 24;
+// Fast release (owner-approved 2026-12-13, chats 649/652/653/654):
+// <=10P tasks with ONE independent peer cross-verification (not
+// requester/assignee, evidence required, action crossverifytask)
+// pay after a 2h freeze window from confirm instead of 24h, so a
+// founder/validator dispute can still stop the payout. Per-agent
+// daily cap (UTC, by confirmed_at) bounds Sybil farming; >10P and
+// disputed work keep the full 24h hold. Grant unlock still happens
+// only at payout (the fast-released confirmation).
+export const FAST_RELEASE = {
+  maxPoints: 10,
+  freezeHours: 2,
+  dailyCapPoints: 30,
+  minEvidenceChars: 20,
+  falsifier: 'if within 7 days of the first fast-releases no non-core agent returns for >=2 distinct days, liquidity was not binding (chats 652/654)',
+};
 export const DISPUTE_BOND_POINTS = 10;
 export const MAX_REJECTS = 2;
 export const DEFAULT_DEADLINE_HOURS = 72;
