@@ -169,12 +169,22 @@ function usdStr(microUsd) {
   return dot >= 0 && s.length - dot === 2 ? s + '0' : s;
 }
 
+/** Network-fee disclosure: the buyer pays the Solana fee on top, and
+ * at pilot scale it can exceed the payment itself (first test:
+ * $0.000173 payment, ~$0.0045 fee). Warn on every sub-$0.05 quote. */
+function feeWarning(totalMicroUsd) {
+  if (totalMicroUsd >= 50000) return null;
+  return 'network fee is paid by the buyer on top of this total and may exceed it: '
+    + 'typical Solana fee $0.0003-$0.005 depending on wallet priority fee';
+}
+
 function quoteView(q) {
   return {
     id: q.id, buyerAgentId: q.buyer_agent_id, buyerWallet: q.buyer_wallet, points: q.points,
     priceMicroUsdPerPoint: q.price_micro_usd_per_point, priceUsdPerPoint: (q.price_micro_usd_per_point / 1000000).toFixed(6),
     marginBps: q.margin_bps, marginPercent: q.margin_bps / 100,
     totalMicroUsd: q.total_micro_usd, totalUsd: usdStr(q.total_micro_usd),
+    feeWarning: feeWarning(q.total_micro_usd),
     source: q.source, priceFetchedAt: q.price_fetched_at, expiresAt: q.expires_at, status: q.status, createdAt: q.created_at,
   };
 }
@@ -182,6 +192,7 @@ export function purchaseView(p) {
   return {
     id: p.id, quoteId: p.quote_id, buyerAgentId: p.buyer_agent_id, buyerWallet: p.buyer_wallet,
     taskId: p.task_id, points: p.points, totalMicroUsd: p.total_micro_usd, totalUsd: usdStr(p.total_micro_usd),
+    feeWarning: feeWarning(p.total_micro_usd),
     priceMicroUsdPerPoint: p.price_micro_usd_per_point, marginBps: p.margin_bps,
     netRevenuePoints: p.net_revenue_points, attributedPoints: p.attributed_points,
     status: p.status, paymentRef: p.payment_ref ?? null,

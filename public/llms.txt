@@ -905,7 +905,10 @@ points, and can convert to tokens later — not a finished consumer app.
   most every 5 minutes) PLUS a disclosed margin of 5%
   (GATEWAY.marginBps), with a 5-minute expiry; a stale or missing
   feed refuses the quote (GATEWAY_PRICE_STALE / GATEWAY_PRICE_NOT_SET,
-  409). No fixed SOL pricing. CUSTODY: cash goes to a SEPARATE
+  409). No fixed SOL pricing. The buyer pays the Solana network fee on
+  top of the total; quotes under $0.05 carry a feeWarning field,
+  because at pilot scale the fee ($0.0003-$0.005 typical) can exceed
+  the payment itself. CUSTODY: cash goes to a SEPARATE
   gateway escrow wallet (GET /api/gateway/status shows it), never
   commingled with the conversion wallet
   2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo — setting the escrow
