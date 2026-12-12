@@ -1182,7 +1182,11 @@ points, and can convert to tokens later — not a finished consumer app.
   USD-denominated amount (standard minimum $3 = 3000000 micro-USD;
   first-order pilot minimum $1 = 1000000 micro-USD, once per
   requester account/wallet, linked wallet required, only before
-  any settled Paid Escrow order, same 95/5 split; USDC default,
+  any settled Paid Escrow order, same 95/5 split; check pilot
+  eligibility read-only before funding: GET
+  /api/paidescrow/eligibility?name=<agent>&secretToken=<token> ->
+  {pilotEligible, reason: ELIGIBLE|WALLET_REQUIRED|
+  SETTLED_ORDER_EXISTS|PILOT_ALREADY_USED}; USDC default,
   SOL/AGENTEX accepted) into a segregated escrow wallet
   (the gateway escrow wallet may be reused, accounting is separate;
   never the conversion wallet). 100% collateralized — settlement

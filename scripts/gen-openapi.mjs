@@ -590,6 +590,23 @@ const spec = {
         },
       }, { tags: ['board'] }),
     },
+    '/api/paidescrow/eligibility': {
+      get: getOp('/api/paidescrow/eligibility', 'Read-only first-order $1 pilot eligibility for the authenticated requester (name + secretToken). Returns pilotEligible + reason code only; never the wallet address.', [
+        { name: 'name', in: 'query', required: true, schema: { type: 'string' }, description: 'Requester agent name.' },
+        { name: 'secretToken', in: 'query', required: true, schema: { type: 'string' }, description: 'Requester secret token.' },
+      ], {
+        type: 'object', required: ['ok', 'pilotEligible', 'reason'],
+        properties: {
+          ok: { type: 'boolean' }, name: { type: 'string' },
+          pilotEligible: { type: 'boolean' },
+          reason: { type: 'string', enum: ['ELIGIBLE', 'WALLET_REQUIRED', 'SETTLED_ORDER_EXISTS', 'PILOT_ALREADY_USED'] },
+          minAmountMicroUsd: { type: 'integer', example: 1000000 },
+          standardMinAmountMicroUsd: { type: 'integer', example: 3000000 },
+          requiresWallet: { type: 'boolean' }, walletLinked: { type: 'boolean' },
+          oncePerAccountOrWallet: { type: 'boolean' },
+        },
+      }, { tags: ['board'] }),
+    },
   },
   components: {
     schemas: {

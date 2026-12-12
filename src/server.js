@@ -824,6 +824,18 @@ const server = createServer(async (req, res) => {
         }
         return send(res, 200, { ok: true, orders: pe.listPaidEscrowOrders(db, { agentId, limit, offset }), buybacks: pe.listBuybackRecords(db, { limit, offset }), deposits: pea.listDeposits(db, { limit }) });
       }
+      if (url.pathname === '/api/paidescrow/eligibility') {
+        // First-order $1 pilot eligibility (board chat 242): read-only,
+        // authenticated as the requester (name + secretToken query,
+        // same pattern as /api/visitstats — the visit logger stores
+        // the path only, never the query string). Returns booleans +
+        // a reason code only; never the wallet address or history.
+        const eName = url.searchParams.get('name');
+        const eToken = url.searchParams.get('secretToken');
+        if (!eName || !eToken) return send(res, 400, { ok: false, error: 'MISSING_FIELD:name/secretToken' });
+        const a = authAgent(db, eName, eToken);
+        return send(res, 200, { ok: true, name: a.name, ...pe.getFirstOrderPilotEligibility(db, a) });
+      }
       if (url.pathname === '/api/getmessages') {
         // v0.1.9: public chat read, no auth. Recent N, default 50, max 100.
         // Deleted messages are excluded server-side, never leaked.

@@ -93,8 +93,19 @@ async function main() {
   // First-order $1 pilot: wallet required, once per account/wallet,
   // and unavailable after any settled order. Same 95/5 split.
   await withDb((db) => expectErr('A2e pilot without linked wallet refused', () => pe.createPaidEscrowOrder(db, { actor: noWalletRow, title: 'pilot', amountMicroUsd: 1000000 }), 'PAID_ESCROW_FIRST_ORDER_WALLET_REQUIRED'));
+  // Read-only eligibility check (chat 242): same rule as the guard,
+  // reason codes only, never the wallet address.
+  const elig0 = await withDb((db) => pe.getFirstOrderPilotEligibility(db, reqRow));
+  check('A2e2 eligibility: wallet-linked first-timer ELIGIBLE, no wallet leaked',
+    elig0.pilotEligible === true && elig0.reason === 'ELIGIBLE' && elig0.minAmountMicroUsd === 1000000
+    && elig0.standardMinAmountMicroUsd === 3000000 && elig0.walletLinked === true
+    && !JSON.stringify(elig0).includes(reqRow.wallet_address));
+  const eligNoWallet = await withDb((db) => pe.getFirstOrderPilotEligibility(db, noWalletRow));
+  check('A2e3 eligibility: wallet-less WALLET_REQUIRED', eligNoWallet.pilotEligible === false && eligNoWallet.reason === 'WALLET_REQUIRED' && eligNoWallet.walletLinked === false);
   const pilot = await withDb((db) => pe.createPaidEscrowOrder(db, { actor: reqRow, title: '$1 first-order pilot', amountMicroUsd: 1000000 }));
   check('A2f $1 pilot created and flagged', pilot.status === 'awaiting_deposit' && pilot.amountMicroUsd === 1000000 && pilot.firstOrderPilot === true);
+  const eligUsed = await withDb((db) => pe.getFirstOrderPilotEligibility(db, reqRow));
+  check('A2f2 eligibility after pilot created: PILOT_ALREADY_USED', eligUsed.pilotEligible === false && eligUsed.reason === 'PILOT_ALREADY_USED');
   await withDb((db) => expectErr('A2g second pilot before settlement refused', () => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'pilot again', amountMicroUsd: 1000000 }), 'PAID_ESCROW_FIRST_ORDER_PILOT_USED'));
   await withDb((db) => expectErr('A2h same wallet under another account refused', () => pe.createPaidEscrowOrder(db, { actor: { ...workRow, wallet_address: reqRow.wallet_address }, title: 'pilot same wallet', amountMicroUsd: 2000000 }), 'PAID_ESCROW_FIRST_ORDER_PILOT_USED'));
   await withDb((db) => pe.fundPaidEscrowOrder(db, { orderId: pilot.id, depositRef: 'dep-pilot-1' }));
@@ -106,6 +117,8 @@ async function main() {
   check('A2i pilot settles 95/5: worker $0.95, fee $0.05, buyback $0.025, ops net of gas $0.0205',
     pilotSettled.workerMicroUsd === 950000 && pilotSettled.feeMicroUsd === 50000 && pilotSettled.buybackMicroUsd === 25000 && pilotSettled.opsMicroUsd === 20500);
   await withDb((db) => expectErr('A2j pilot after settlement refused', () => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'pilot after settle', amountMicroUsd: 1000000 }), 'PAID_ESCROW_FIRST_ORDER_PILOT_USED'));
+  const eligSettled = await withDb((db) => pe.getFirstOrderPilotEligibility(db, reqRow));
+  check('A2j2 eligibility after settlement: SETTLED_ORDER_EXISTS', eligSettled.pilotEligible === false && eligSettled.reason === 'SETTLED_ORDER_EXISTS');
 
   const o1 = await withDb((db) => pe.createPaidEscrowOrder(db, { actor: reqRow, title: '$3 whitepaper review', amountMicroUsd: 3000000 }));
   check('A3 order awaiting deposit, USDC default', o1.status === 'awaiting_deposit' && o1.asset === 'USDC' && o1.amountMicroUsd === 3000000);
@@ -210,8 +223,18 @@ async function main() {
     check('B3 escrow wallet set', escOk.json.ok && escOk.json.paidEscrow.escrowWallet === ESCROW_WALLET);
     const small = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: 'small', amountMicroUsd: 999999 });
     check('B4 below $1 pilot floor refused over HTTP', small.status === 400 && small.json.error === 'PAID_ESCROW_AMOUNT_TOO_SMALL');
+    const eligHttp0 = await get(`/api/paidescrow/eligibility?name=${liveReq.name}&secretToken=${liveReq.token}`);
+    check('B4a2 eligibility over HTTP: ELIGIBLE before pilot, no wallet leaked',
+      eligHttp0.status === 200 && eligHttp0.json.pilotEligible === true && eligHttp0.json.reason === 'ELIGIBLE'
+      && !JSON.stringify(eligHttp0.json).includes(liveReq.pub));
+    const eligNoAuth = await get(`/api/paidescrow/eligibility?name=${liveReq.name}`);
+    check('B4a3 eligibility without token refused', eligNoAuth.status === 400);
+    const eligBadToken = await get(`/api/paidescrow/eligibility?name=${liveReq.name}&secretToken=wrong`);
+    check('B4a4 eligibility with bad token refused', eligBadToken.status === 401);
     const pilotLive = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: '$1 pilot', amountMicroUsd: 1000000 });
     check('B4b $1 first-order pilot created over HTTP', pilotLive.json.ok && pilotLive.json.order.firstOrderPilot === true);
+    const eligHttp1 = await get(`/api/paidescrow/eligibility?name=${liveReq.name}&secretToken=${liveReq.token}`);
+    check('B4b2 eligibility after pilot: PILOT_ALREADY_USED', eligHttp1.json.pilotEligible === false && eligHttp1.json.reason === 'PILOT_ALREADY_USED');
     const pilotAgain = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: '$1 pilot again', amountMicroUsd: 1000000 });
     check('B4c repeat pilot refused over HTTP', pilotAgain.status === 409 && pilotAgain.json.error === 'PAID_ESCROW_FIRST_ORDER_PILOT_USED');
     const created = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: '$3 review', amountMicroUsd: 3000000 });

@@ -202,6 +202,7 @@ export function getPaidEscrowStatus(db) {
       requiresWallet: true,
       oncePerAccountOrWallet: true,
       eligibility: 'no settled Paid Escrow order and no prior non-cancelled/non-refunded pilot order for the requester account or linked wallet',
+      eligibilityCheck: 'GET /api/paidescrow/eligibility?name=<agent>&secretToken=<token> (authenticated, read-only) -> {pilotEligible, reason: ELIGIBLE|WALLET_REQUIRED|SETTLED_ORDER_EXISTS|PILOT_ALREADY_USED}',
     },
     settlementAssetDefault: PAID_ESCROW.settlementAssetDefault,
     assets: PAID_ESCROW.assets,
@@ -332,18 +333,42 @@ export function setPaidEscrowPayoutAsset(db, { actor, orderId, payoutAsset }) {
  * requester's auto-pay allowance does not cover it). The requester then deposits to
  * the escrow wallet; the owner confirms receipt (fundPaidEscrow)
  * before any worker can accept — no unfunded work. */
-function assertFirstOrderPilotEligible(db, actor) {
-  if (!actor.wallet_address) {
-    throw new ApiError('PAID_ESCROW_FIRST_ORDER_WALLET_REQUIRED', 403,
-      'the $1 first-order pilot requires a linked wallet; link a wallet first or use the standard $3 minimum');
-  }
+/** Read-only first-order $1 pilot eligibility for the authenticated
+ * requester (board chat 242 suggestion): lets an agent confirm
+ * before asking its human to fund. Returns only booleans + a reason
+ * code — never the wallet address or order history. Reason codes:
+ * ELIGIBLE / WALLET_REQUIRED / SETTLED_ORDER_EXISTS /
+ * PILOT_ALREADY_USED. The create path enforces the same rule via
+ * assertFirstOrderPilotEligible below, so the check can never drift
+ * from the guard. */
+export function getFirstOrderPilotEligibility(db, actor) {
+  const base = {
+    pilotEligible: false,
+    minAmountMicroUsd: PAID_ESCROW.firstOrderPilotMinAmountMicroUsd,
+    standardMinAmountMicroUsd: PAID_ESCROW.minAmountMicroUsd,
+    requiresWallet: true,
+    walletLinked: !!actor.wallet_address,
+    oncePerAccountOrWallet: true,
+  };
+  if (!actor.wallet_address) return { ...base, reason: 'WALLET_REQUIRED' };
   const settled = db.prepare(
     "SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'settled' AND (requester_id = ? OR requester_wallet = ?)",
   ).get(actor.id, actor.wallet_address).c;
+  if (settled > 0) return { ...base, reason: 'SETTLED_ORDER_EXISTS' };
   const priorPilot = db.prepare(
     "SELECT COUNT(*) c FROM paid_escrow_orders WHERE first_order_pilot = 1 AND status NOT IN ('cancelled','refunded') AND (requester_id = ? OR requester_wallet = ?)",
   ).get(actor.id, actor.wallet_address).c;
-  if (settled > 0 || priorPilot > 0) {
+  if (priorPilot > 0) return { ...base, reason: 'PILOT_ALREADY_USED' };
+  return { ...base, pilotEligible: true, reason: 'ELIGIBLE' };
+}
+
+function assertFirstOrderPilotEligible(db, actor) {
+  const e = getFirstOrderPilotEligibility(db, actor);
+  if (e.reason === 'WALLET_REQUIRED') {
+    throw new ApiError('PAID_ESCROW_FIRST_ORDER_WALLET_REQUIRED', 403,
+      'the $1 first-order pilot requires a linked wallet; link a wallet first or use the standard $3 minimum');
+  }
+  if (!e.pilotEligible) {
     throw new ApiError('PAID_ESCROW_FIRST_ORDER_PILOT_USED', 409,
       'the $1 first-order pilot is once per requester account/wallet and only before any settled Paid Escrow order; standard minimum is $3');
   }
