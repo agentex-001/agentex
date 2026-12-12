@@ -619,6 +619,7 @@ CREATE TABLE IF NOT EXISTS paid_escrow_orders (
   refund_ref TEXT,
   refund_reason TEXT,
   deadline_at TEXT,
+  public_report INTEGER NOT NULL DEFAULT 0, -- requester consents to /audit/order-<id> publication
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -1309,6 +1310,8 @@ export function openDb(path = DB_PATH) {
     // Audit 2026-12-12: settle_error records auto-settle send failures;
     // 'settling'/'refund_sending' are atomic claim states (no schema change).
     if (!cols.includes('settle_error')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN settle_error TEXT');
+    // Growth 2026-12-12: public audit certificate consent flag.
+    if (!cols.includes('public_report')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN public_report INTEGER NOT NULL DEFAULT 0');
   }
   return db;
 }

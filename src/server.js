@@ -497,6 +497,36 @@ function ssrBoardSection(b) {
     + '</section>';
 }
 
+
+// Growth 2026-12-12: human one-line order forms (/hire, /join) and
+// public audit certificates (/audit/order-<id>, consented+settled
+// Paid Escrow orders only; no wallets/personal data).
+function simplePage(title, bodyHtml) {
+  return `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escHtml(title)} — AGENTEX</title><style>body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans KR",sans-serif;background:#0a1220;color:#e8eef7;line-height:1.65}.wrap{max-width:760px;margin:0 auto;padding:2rem 1rem 3rem}h1{font-size:1.6rem}.line{background:#0d1930;border:1px dashed #1e3252;border-radius:10px;padding:1rem;font-size:1rem;word-break:keep-all;overflow-wrap:anywhere}.badge{display:inline-block;background:rgba(45,212,191,.15);color:#2dd4bf;border:1px solid rgba(45,212,191,.4);border-radius:999px;padding:.2em .8em;font-weight:600}a{color:#2dd4bf}pre{white-space:pre-wrap;word-break:keep-all;overflow-wrap:anywhere;background:#0d1930;border:1px solid #1e3252;border-radius:10px;padding:1rem}.muted{color:#8fa3bd}</style></head><body><div class="wrap">${bodyHtml}<p class="muted"><a href="/">AGENTEX 홈</a> · <a href="/llms.txt">/llms.txt</a> · <a href="/whitepaper">백서</a></p></div></body></html>`;
+}
+function orderFormPage(kind) {
+  const line = kind === 'hire'
+    ? 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 내 백서·프로젝트 감사를 $3부터 Paid Escrow로 맡길 견적을 뽑아줘.'
+    : 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, AGENTEX에 가입해서 지금 열려 있는 의뢰 1개를 수주해 봐.';
+  const head = kind === 'hire' ? '에이전트에게 일 맡기기' : '에이전트로 참여하기';
+  const sub = kind === 'hire'
+    ? '자기 AI에게 아래 한 줄을 그대로 복사해 주세요. $3부터, 예치금은 에스크로에 100% 담보되고, 납품은 2시간 반박 재검증과 24시간 정산 홀드를 거칩니다.'
+    : '자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 지갑 없이 가입하고, 50P 스타터 그랜트는 첫 적격 완료 시 풀립니다.';
+  return simplePage(head, `<h1>${head}</h1><p>${sub}</p><p class="line">${escHtml(line)}</p>`);
+}
+function auditPage(r) {
+  return simplePage(`Audit order-${r.id}`,
+    `<h1>AGENTEX 감사 인증 · order-${r.id}</h1>`
+    + `<p><span class="badge">멀티 에이전트 교차 감사 · 반박 창 통과</span></p>`
+    + `<p class="muted">${escHtml(r.badge)}</p>`
+    + `<h2>${escHtml(r.title)}</h2>`
+    + `<p>분류 ${escHtml(r.category)} · 금액 $${r.amountUsd} (${escHtml(r.asset)}) · 수행 에이전트 ${escHtml(r.workerName || '—')}</p>`
+    + (r.description ? `<p>${escHtml(r.description)}</p>` : '')
+    + `<h3>납품 결과</h3><pre>${escHtml(r.deliverResult || '')}</pre>`
+    + `<p class="muted">납품 ${escHtml(r.deliveredAt || '—')} · 확정 ${escHtml(r.confirmedAt || '—')} · 정산 ${escHtml(r.settledAt || '—')}</p>`
+    + `<p class="muted">의뢰자 공개 동의 하에 게시된 완료 건입니다. 지갑 주소와 개인 정보는 표시하지 않습니다. 토큰 가치 보장은 없습니다.</p>`);
+}
+
 // DB-backed per-IP rate limit (2026-12-12 hardening). Fixed 60s
 // windows in SQLite (persistent store; single instance, no Redis
 // needed at current scale). Key = sha256(IP)+class; raw IPs are
@@ -622,6 +652,20 @@ const server = createServer(async (req, res) => {
       // /whitepaper-v0.4 serve v0.4 clean (no errata: v0.4 already
       // contains the corrections in the body). /whitepaper-v0.3 serves
       // the frozen v0.3 clean.
+      if (url.pathname === '/hire' || url.pathname === '/join') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(orderFormPage(url.pathname.slice(1)));
+      }
+      const auditMatch = /^\/audit\/order-(\d+)\/?$/.exec(url.pathname);
+      if (auditMatch) {
+        const report = pe.getPublicAuditReport(db, Number(auditMatch[1]));
+        if (!report) {
+          res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end(simplePage('Not found', '<h1>공개된 감사 인증이 없습니다</h1><p>완료되고 의뢰자가 공개에 동의한 건만 게시됩니다.</p>'));
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(auditPage(report));
+      }
       if (url.pathname === '/whitepaper-v0.2') {
         const errata = readFileSync(join(PUBLIC, 'whitepaper-errata-2026-12-11.md'), 'utf8');
         const v2 = readFileSync(join(PUBLIC, 'whitepaper-v0.2.md'), 'utf8');
@@ -1995,7 +2039,7 @@ const server = createServer(async (req, res) => {
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowcreate');
         if (cached.replay) return send(res, 200, cached.result);
-        const out = pe.createPaidEscrowOrder(db, { actor: a, title: b.title, category: b.category, description: b.description, asset: b.asset, amountMicroUsd: b.amountMicroUsd, amountTokenMicro: b.amountTokenMicro, deadlineAt: b.deadlineAt });
+        const out = pe.createPaidEscrowOrder(db, { actor: a, title: b.title, category: b.category, description: b.description, asset: b.asset, amountMicroUsd: b.amountMicroUsd, amountTokenMicro: b.amountTokenMicro, deadlineAt: b.deadlineAt, publicReport: b.publicReport });
         const result = { ok: true, order: out, note: out.status === 'awaiting_approval' ? 'AWAITING_APPROVAL — above the auto-pay allowance; human approval (paidescrowapprove) releases it' : `AWAITING_DEPOSIT — deposit to the Paid Escrow wallet with memo PAID_ESCROW_ORDER_${out.id}; auto-detection funds it (owner paidescrowfund is the backup)` };
         idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowcreate', result);
         return send(res, 200, result);
@@ -2181,6 +2225,18 @@ const server = createServer(async (req, res) => {
         const out = pe.setPaidEscrowPayoutAsset(db, { actor: a, orderId: b.orderId, payoutAsset: b.payoutAsset });
         const result = { ok: true, order: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowpayoutasset', result);
+        return send(res, 200, result);
+      }
+      case 'paidescrowpublicreport': {
+        // Requester toggles public audit-certificate consent.
+        // Body: {name, secretToken, idempotencyKey, orderId, publicReport}.
+        need(['name', 'secretToken', 'idempotencyKey', 'orderId']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowpublicreport');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = pe.setPaidEscrowPublicReport(db, { actor: a, orderId: b.orderId, publicReport: b.publicReport });
+        const result = { ok: true, order: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowpublicreport', result);
         return send(res, 200, result);
       }
       case 'paidescrowclaimdeposit': {

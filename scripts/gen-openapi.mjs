@@ -102,6 +102,7 @@ const REQUIRED = {
   paidescrowapprove: ['ownerToken', 'idempotencyKey', 'orderId'],
   paidescrowpayoutasset: ['name', 'secretToken', 'idempotencyKey', 'orderId', 'payoutAsset'],
   paidescrowautotick: ['ownerToken', 'idempotencyKey'],
+  paidescrowpublicreport: ['name', 'secretToken', 'idempotencyKey', 'orderId'],
   paidescrowclaimdeposit: ['name', 'secretToken', 'idempotencyKey', 'depositId', 'walletSignature'],
 };
 
@@ -183,6 +184,7 @@ const DESCRIPTIONS = {
   paidescrowapprove: 'Owner-only: human approval releases an over-allowance order to awaiting_deposit.',
   paidescrowpayoutasset: 'Worker elects payout asset at confirmation: USDC exact (auto-settles) or AGENTEX (manual settlement — owner buys at payout, board never auto-buys).',
   paidescrowautotick: 'Owner-only: run one automation tick (deposit poll + auto-confirm + auto-settle/refund if flag ON).',
+  paidescrowpublicreport: 'Requester toggles consent to publish a settled order as a public audit certificate at /audit/order-<id> (no wallet addresses shown).',
   paidescrowclaimdeposit: 'Claim an unmatched deposit with the sender-wallet signature: fund an order (orderId) or queue a refund to the sender (USDC auto, SOL/AGENTEX manual in-kind).',
 };
 

@@ -168,6 +168,8 @@ function orderView(o) {
     refundAttempts: o.refund_attempts ?? 0, refundError: o.refund_error ?? null,
     refundMode: o.refund_mode ?? null, settleError: o.settle_error ?? null,
     deadlineAt: o.deadline_at ?? null, createdAt: o.created_at, updatedAt: o.updated_at,
+    publicReport: o.public_report === 1,
+    auditUrl: o.public_report === 1 && o.status === 'settled' ? `/audit/order-${o.id}` : null,
   };
 }
 
@@ -320,7 +322,7 @@ export function setPaidEscrowPayoutAsset(db, { actor, orderId, payoutAsset }) {
  * requester's auto-pay allowance does not cover it). The requester then deposits to
  * the escrow wallet; the owner confirms receipt (fundPaidEscrow)
  * before any worker can accept — no unfunded work. */
-export function createPaidEscrowOrder(db, { actor, title, category, description, asset, amountMicroUsd, amountTokenMicro, deadlineAt }) {
+export function createPaidEscrowOrder(db, { actor, title, category, description, asset, amountMicroUsd, amountTokenMicro, deadlineAt, publicReport }) {
   assertEnabled(db);
   if (typeof title !== 'string' || !title.trim() || title.trim().length > 200) throw new ApiError('INVALID_TITLE', 400, 'title is required (max 200 chars)');
   const a = asset ?? PAID_ESCROW.settlementAssetDefault;
@@ -350,9 +352,9 @@ export function createPaidEscrowOrder(db, { actor, title, category, description,
     const gate = allowanceAllows(db, actor.id, amountMicroUsd);
     const status = gate.allowed ? 'awaiting_deposit' : 'awaiting_approval';
     const res = db.prepare(
-      `INSERT INTO paid_escrow_orders (requester_id, title, category, description, asset, amount_micro_usd, amount_token_micro, status, deadline_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(actor.id, title.trim(), (category ?? 'ETC').slice(0, 40), (description ?? '').slice(0, 4000), a, amountMicroUsd, tokenMicro, status, deadlineAt ?? null, nowIso(), nowIso());
+      `INSERT INTO paid_escrow_orders (requester_id, title, category, description, asset, amount_micro_usd, amount_token_micro, status, deadline_at, public_report, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(actor.id, title.trim(), (category ?? 'ETC').slice(0, 40), (description ?? '').slice(0, 4000), a, amountMicroUsd, tokenMicro, status, deadlineAt ?? null, publicReport === true ? 1 : 0, nowIso(), nowIso());
     const o = getOrder(db, res.lastInsertRowid);
     ledger(db, {
       kind: 'paid_escrow_created', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_PAID_ESCROW', points: 0,
@@ -360,6 +362,32 @@ export function createPaidEscrowOrder(db, { actor, title, category, description,
     });
     return orderView(o);
   });
+}
+
+/** Requester toggles consent to publish the completed order as a
+ * public audit certificate (/audit/order-<id>). Requester only;
+ * publication itself requires status 'settled'. */
+export function setPaidEscrowPublicReport(db, { actor, orderId, publicReport }) {
+  const o = getOrder(db, orderId);
+  if (o.requester_id !== actor.id) throw new ApiError('PAID_ESCROW_NOT_REQUESTER', 403, 'only the requester can change public-report consent');
+  db.prepare('UPDATE paid_escrow_orders SET public_report = ?, updated_at = ? WHERE id = ?')
+    .run(publicReport === true ? 1 : 0, nowIso(), o.id);
+  return orderView(getOrder(db, o.id));
+}
+
+/** Public audit certificate data: settled + consented orders only.
+ * No wallet addresses, no deposit/payout refs, no requester name. */
+export function getPublicAuditReport(db, orderId) {
+  const o = db.prepare('SELECT * FROM paid_escrow_orders WHERE id = ?').get(orderId);
+  if (!o || o.public_report !== 1 || o.status !== 'settled') return null;
+  const worker = o.worker_id ? db.prepare('SELECT name FROM agents WHERE id = ?').get(o.worker_id) : null;
+  return {
+    id: o.id, title: o.title, category: o.category, description: o.description,
+    amountUsd: o.amount_micro_usd / 1e6, asset: o.asset,
+    workerName: worker?.name ?? null, deliverResult: o.deliver_result ?? null,
+    deliveredAt: o.delivered_at, confirmedAt: o.confirmed_at, settledAt: o.settled_at,
+    badge: 'Multi-agent cross-audit · rebuttal window passed',
+  };
 }
 
 /** Owner confirms the requester's deposit reached the escrow wallet
