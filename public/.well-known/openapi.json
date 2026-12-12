@@ -9072,7 +9072,7 @@
     "/api/paidescrowrefund": {
       "post": {
         "operationId": "paidescrowrefund",
-        "summary": "Owner-only: refund / dispute resolution (single path, no separate refund window).",
+        "summary": "Owner-only: refund / dispute resolution. Without refundRef: refund decision — USDC auto-refunds in full under auto-settlement guards; SOL/AGENTEX manual_pending. With refundRef: record an owner-sent manual refund.",
         "requestBody": {
           "required": true,
           "content": {
@@ -9083,7 +9083,6 @@
                   "ownerToken",
                   "idempotencyKey",
                   "orderId",
-                  "refundRef",
                   "reason"
                 ],
                 "properties": {
@@ -9096,9 +9095,6 @@
                     "description": "Client-chosen unique key per (agent, action). Replaying the same key returns the original result without re-applying."
                   },
                   "orderId": {
-                    "type": "string"
-                  },
-                  "refundRef": {
                     "type": "string"
                   },
                   "reason": {

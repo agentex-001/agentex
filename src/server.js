@@ -2016,11 +2016,28 @@ const server = createServer(async (req, res) => {
         // Owner refund / dispute resolution (single path, no separate
         // refund window). Body: {ownerToken, idempotencyKey, orderId, refundRef, reason}.
         requireOwner(b);
-        need(['ownerToken', 'idempotencyKey', 'orderId', 'refundRef', 'reason']);
+        need(['ownerToken', 'idempotencyKey', 'orderId', 'reason']);
         const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'paidescrowrefund');
         if (cached.replay) return send(res, 200, cached.result);
-        const out = pe.refundPaidEscrowOrder(db, { orderId: b.orderId, refundRef: b.refundRef, reason: b.reason });
-        const result = { ok: true, order: out, note: 'REFUNDED — escrow returned to requester; no fee or buyback accrued' };
+        // With refundRef: owner already sent manually, record it.
+        // Without: refund decision — USDC orders auto-refund from
+        // escrow (same guards as auto-settlement); SOL/AGENTEX stay
+        // manual_pending for an owner send + record.
+        let out; let note;
+        if (b.refundRef) {
+          out = pe.refundPaidEscrowOrder(db, { orderId: b.orderId, refundRef: b.refundRef, reason: b.reason });
+          note = 'REFUNDED — escrow returned to requester; no fee or buyback accrued';
+        } else {
+          out = pe.decidePaidEscrowRefund(db, { orderId: b.orderId, reason: b.reason });
+          const r = await pea.autoRefundDue(db).catch((e) => ({ error: e.message }));
+          out = pe.listPaidEscrowOrders(db, { limit: 200 }).find((x) => x.id === out.id) ?? out;
+          note = out.status === 'refunded'
+            ? 'REFUNDED_AUTO — full amount returned from escrow automatically; no fee or buyback accrued'
+            : out.refundMode === 'manual_pending'
+              ? 'REFUND_MANUAL_PENDING — SOL/AGENTEX refunds are owner-sent; record with refundRef'
+              : `REFUND_PENDING — auto-refund queued (guards/flag); sweep retries. ${JSON.stringify(r)}`;
+        }
+        const result = { ok: true, order: out, note };
         idempotencyStore(db, b.idempotencyKey, 0, 'paidescrowrefund', result);
         return send(res, 200, result);
       }

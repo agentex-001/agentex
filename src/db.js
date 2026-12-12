@@ -1292,6 +1292,13 @@ export function openDb(path = DB_PATH) {
     if (!cols.includes('gas_micro_usd')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN gas_micro_usd INTEGER');
     if (!cols.includes('auto_confirmed_at')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN auto_confirmed_at TEXT');
     if (!cols.includes('settle_attempts')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN settle_attempts INTEGER NOT NULL DEFAULT 0');
+    // Refund automation (2026-12-12): refund decision snapshot +
+    // attempts/error for the auto-refund sweep (retryable).
+    if (!cols.includes('refund_wallet')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN refund_wallet TEXT');
+    if (!cols.includes('refund_decided_at')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN refund_decided_at TEXT');
+    if (!cols.includes('refund_attempts')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN refund_attempts INTEGER NOT NULL DEFAULT 0');
+    if (!cols.includes('refund_error')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN refund_error TEXT');
+    if (!cols.includes('refund_mode')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN refund_mode TEXT');
   }
   return db;
 }

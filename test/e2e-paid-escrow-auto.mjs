@@ -144,6 +144,47 @@ async function main() {
   const guard = await withDb((db) => pea.autoSettleDue(db, { sender: pea.mockSender() }));
   check('A14 wallet mismatch blocks auto-settle', guard.settled === 0 && guard.skipped[0]?.reason === 'worker_wallet_mismatch');
 
+
+  // ---- Auto-refund: decision -> sweep sends full amount once ----
+  await withDb((db) => pe.setPaidEscrowAllowance(db, { agentId: reqRow.id, perTaskCapMicroUsd: 10_000_000, monthlyCapMicroUsd: 1_000_000_000 }));
+  const o3 = await withDb((db) => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'refund job', amountMicroUsd: 3_000_000 }));
+  await withDb((db) => pe.fundPaidEscrowOrder(db, { orderId: o3.id, depositRef: 'dep-refund' }));
+  const dec = await withDb((db) => pe.decidePaidEscrowRefund(db, { orderId: o3.id, reason: 'dispute upheld' }));
+  check('A15 refund decision pending auto, wallet snapshot', dec.status === 'refund_pending' && dec.refundMode === 'auto' && !!dec.refundWallet);
+  const pendingBefore = await withDb((db) => pe.getBuybackPendingMicroUsd(db));
+  const rm = pea.mockSender();
+  const r1 = await withDb((db) => pea.autoRefundDue(db, { sender: rm }));
+  const o3row = await withDb((db) => db.prepare('SELECT * FROM paid_escrow_orders WHERE id = ?').get(o3.id));
+  check('A16 auto-refund full $3 once, no fee/buyback', r1.refunded === 1 && rm.sent.length === 1
+    && rm.sent[0].amountMicroUsd === 3_000_000 && rm.sent[0].kind === 'refund'
+    && o3row.status === 'refunded' && o3row.refund_mode === 'auto');
+  const r2 = await withDb((db) => pea.autoRefundDue(db, { sender: rm }));
+  check('A16b double-refund impossible', r2.refunded === 0 && rm.sent.length === 1);
+  check('A16c buyback pending untouched by refund',
+    (await withDb((db) => pe.getBuybackPendingMicroUsd(db))) === pendingBefore);
+
+  // SOL order: manual_pending, sweep never sends.
+  const o4 = await withDb((db) => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'sol refund', asset: 'SOL', amountMicroUsd: 3_000_000 }));
+  await withDb((db) => pe.fundPaidEscrowOrder(db, { orderId: o4.id, depositRef: 'dep-sol' }));
+  const dec4 = await withDb((db) => pe.decidePaidEscrowRefund(db, { orderId: o4.id, reason: 'cancelled' }));
+  const r4 = await withDb((db) => pea.autoRefundDue(db, { sender: pea.mockSender() }));
+  check('A17 SOL refund manual_pending, not auto-sent', dec4.refundMode === 'manual_pending' && r4.refunded === 0);
+  const man4 = await withDb((db) => pe.refundPaidEscrowOrder(db, { orderId: o4.id, refundRef: 'sol-refund-tx', reason: 'cancelled' }));
+  check('A17b manual record completes SOL refund', man4.status === 'refunded' && man4.refundMode === 'manual_recorded');
+
+  // Send failure: error recorded, stays pending, retry succeeds.
+  const o5 = await withDb((db) => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'flaky refund', amountMicroUsd: 3_000_000 }));
+  await withDb((db) => pe.fundPaidEscrowOrder(db, { orderId: o5.id, depositRef: 'dep-flaky' }));
+  await withDb((db) => pe.decidePaidEscrowRefund(db, { orderId: o5.id, reason: 'dispute upheld' }));
+  const flaky = { async balanceMicroUsd() { return Number.MAX_SAFE_INTEGER; },
+    async send() { throw new Error('rpc down'); } };
+  const rf = await withDb((db) => pea.autoRefundDue(db, { sender: flaky }));
+  const o5row = await withDb((db) => db.prepare('SELECT * FROM paid_escrow_orders WHERE id = ?').get(o5.id));
+  check('A18 send failure recorded, retryable', rf.refunded === 0 && o5row.status === 'refund_pending'
+    && o5row.refund_error === 'rpc down' && o5row.refund_attempts === 1);
+  const rr = await withDb((db) => pea.autoRefundDue(db, { sender: pea.mockSender() }));
+  check('A18b retry refunds', rr.refunded === 1);
+
   // ---- Part B: HTTP allowance signature gate ----
   DB = dbPathB; PORT += 1; BASE = `http://127.0.0.1:${PORT}`;
   const env = { ...process.env, AGENTEX_DB: dbPathB, PORT: String(PORT), AGENTEX_OWNER_TOKEN: OWNER, AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1', AGENTEX_PRICE_FEED_DISABLED: '1' };

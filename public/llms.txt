@@ -1025,8 +1025,15 @@ points, and can convert to tokens later — not a finished consumer app.
   refund window): POST /api/paidescrowdispute {reason} by requester
   or worker during delivered/confirmed_hold freezes settlement;
   POST /api/paidescrowrefund {ownerToken, idempotencyKey, orderId,
-  refundRef, reason} is the resolution path (full refund before
-  acceptance; after delivery it is a dispute resolution). Fee and
+  reason, refundRef?} is the resolution path (full refund before
+  acceptance; after delivery it is a dispute resolution). Without
+  refundRef it is a refund DECISION: USDC orders auto-refund in
+  full from escrow to the requester wallet (original deposit
+  sender or linked wallet) under the same guards as
+  auto-settlement (auto-payout flag, $100/order cap, wallet match,
+  balance check, idempotent claim, failure recorded + retryable);
+  SOL/AGENTEX orders stay manual_pending until the owner sends
+  and records with refundRef. Fee and
   buyback accrue only at settlement, so refunds never touch the
   buyback pending balance. BUYBACK: USD-denominated margin
   accumulates in buybackPendingMicroUsd (real time in GET

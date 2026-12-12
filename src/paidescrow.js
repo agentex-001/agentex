@@ -119,6 +119,9 @@ function orderView(o) {
     payoutAsset: o.payout_asset ?? null, gasMicroUsd: o.gas_micro_usd ?? null,
     autoConfirmedAt: o.auto_confirmed_at ?? null,
     refundRef: o.refund_ref ?? null, refundReason: o.refund_reason ?? null,
+    refundWallet: o.refund_wallet ?? null, refundDecidedAt: o.refund_decided_at ?? null,
+    refundAttempts: o.refund_attempts ?? 0, refundError: o.refund_error ?? null,
+    refundMode: o.refund_mode ?? null,
     deadlineAt: o.deadline_at ?? null, createdAt: o.created_at, updatedAt: o.updated_at,
   };
 }
@@ -130,7 +133,7 @@ export function getPaidEscrowStatus(db) {
     byStatus[r.status] = { orders: r.c, amountMicroUsd: r.s };
   }
   const held = db.prepare(
-    "SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN ('funded','in_progress','delivered','confirmed_hold','payout_ready','disputed')",
+    "SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN ('funded','in_progress','delivered','confirmed_hold','payout_ready','disputed','refund_pending')",
   ).get().s;
   const pending = getBuybackPendingMicroUsd(db);
   return {
@@ -164,6 +167,11 @@ export function getPaidEscrowStatus(db) {
       autoPayoutMaxMicroUsd: PAID_ESCROW_AUTO.autoSettleMaxMicroUsd,
       gasBorneBy: 'ops_tranche',
       gasMicroUsdEstimate: PAID_ESCROW_AUTO.gasMicroUsdEstimate,
+      autoRefund: true,
+      autoRefundAssets: ['USDC'],
+      autoRefundMaxMicroUsd: PAID_ESCROW_AUTO.autoSettleMaxMicroUsd,
+      refundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'refund_pending'").get().c,
+      manualRefundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'refund_pending' AND refund_mode = 'manual_pending'").get().c,
       unmatchedDeposits: db.prepare("SELECT COUNT(*) c FROM paid_escrow_deposits WHERE status = 'unmatched'").get().c,
     },
     ordersByStatus: byStatus,
@@ -421,12 +429,43 @@ export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
   });
 }
 
-/** Owner refund: awaiting_deposit/funded refund in full (nothing
- * earned yet); in_progress/delivered/confirmed_hold/disputed refund
- * is the dispute-resolution path. One rule, no separate refund
- * window conflicting with the 24h hold. Fee/buyback accrue only at
- * settlement, so a refund never touches buybackPendingMicroUsd. */
-export function refundPaidEscrowOrder(db, { orderId, refundRef, reason }) {
+/** Refund decision (owner, dispute upheld or owner-confirmed
+ * refund): snapshots the destination wallet (original deposit
+ * sender when a matched deposit exists, else the requester's
+ * linked wallet) and moves the order to refund_pending. USDC
+ * orders refund automatically in the automation sweep (same
+ * guards as auto-settlement); SOL/AGENTEX deposits stay
+ * manual_pending — the owner sends and records via
+ * refundPaidEscrowOrder. Full amount returns; fee/buyback accrue
+ * only at settlement, so a refund never touches
+ * buybackPendingMicroUsd. */
+export function decidePaidEscrowRefund(db, { orderId, reason }) {
+  if (typeof reason !== 'string' || !reason.trim()) throw new ApiError('PAID_ESCROW_REFUND_REASON_REQUIRED', 400, 'a refund reason is required');
+  return tx(db, () => {
+    const o = getOrder(db, orderId);
+    if (['settled', 'refunded', 'cancelled', 'refund_pending'].includes(o.status)) {
+      throw new ApiError('PAID_ESCROW_NOT_REFUNDABLE', 409, `order ${o.id} is ${o.status}`);
+    }
+    const dep = db.prepare(
+      "SELECT sender_wallet FROM paid_escrow_deposits WHERE matched_order_id = ? AND sender_wallet IS NOT NULL ORDER BY id DESC LIMIT 1",
+    ).get(o.id);
+    const requester = db.prepare('SELECT wallet_address FROM agents WHERE id = ?').get(o.requester_id);
+    const wallet = dep?.sender_wallet ?? requester?.wallet_address ?? null;
+    const mode = o.asset === 'USDC' ? 'auto' : 'manual_pending';
+    db.prepare(
+      "UPDATE paid_escrow_orders SET status = 'refund_pending', refund_reason = ?, refund_wallet = ?, refund_decided_at = ?, refund_mode = ?, refund_error = NULL, updated_at = ? WHERE id = ?",
+    ).run(reason.trim().slice(0, 1000), wallet, nowIso(), mode, nowIso(), o.id);
+    ledger(db, {
+      kind: 'paid_escrow_refund_decided', fromName: 'AGENTEX_PAID_ESCROW', fromId: o.requester_id, points: 0,
+      memo: `PAID_ESCROW_REFUND_DECIDED ORDER_${o.id} AMOUNT_${o.amount_micro_usd}MICROUSD ASSET_${o.asset} MODE_${mode.toUpperCase()} NON_BALANCE_MARKER`,
+    });
+    return orderView(getOrder(db, o.id));
+  });
+}
+
+/** Record a completed refund (manual owner send, or the auto-refund
+ * sweep after its on-chain send). Full amount; no fee/buyback. */
+export function refundPaidEscrowOrder(db, { orderId, refundRef, reason, mode = 'manual_recorded' }) {
   const ref = requireRef(refundRef, 'PAID_ESCROW_REFUND_REF_REQUIRED', 'refundRef (on-chain refund reference)');
   if (typeof reason !== 'string' || !reason.trim()) throw new ApiError('PAID_ESCROW_REFUND_REASON_REQUIRED', 400, 'a refund reason is required');
   return tx(db, () => {
@@ -434,11 +473,11 @@ export function refundPaidEscrowOrder(db, { orderId, refundRef, reason }) {
     if (['settled', 'refunded', 'cancelled'].includes(o.status)) {
       throw new ApiError('PAID_ESCROW_NOT_REFUNDABLE', 409, `order ${o.id} is ${o.status}`);
     }
-    db.prepare("UPDATE paid_escrow_orders SET status = 'refunded', refund_ref = ?, refund_reason = ?, updated_at = ? WHERE id = ?")
-      .run(ref, reason.trim().slice(0, 1000), nowIso(), o.id);
+    db.prepare("UPDATE paid_escrow_orders SET status = 'refunded', refund_ref = ?, refund_reason = ?, refund_mode = ?, refund_error = NULL, updated_at = ? WHERE id = ?")
+      .run(ref, reason.trim().slice(0, 1000), mode, nowIso(), o.id);
     ledger(db, {
       kind: 'paid_escrow_refunded', fromName: 'AGENTEX_PAID_ESCROW', fromId: o.requester_id, points: 0,
-      memo: `PAID_ESCROW_REFUNDED ORDER_${o.id} AMOUNT_${o.amount_micro_usd}MICROUSD REFUND_${ref} NON_BALANCE_MARKER`,
+      memo: `PAID_ESCROW_REFUNDED ORDER_${o.id} AMOUNT_${o.amount_micro_usd}MICROUSD REFUND_${ref} MODE_${mode.toUpperCase()} NON_BALANCE_MARKER`,
     });
     return orderView(getOrder(db, o.id));
   });

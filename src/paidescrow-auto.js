@@ -22,7 +22,7 @@ import { readFileSync } from 'node:fs';
 import { ledger, tx } from './services.js';
 import { PAID_ESCROW, PAID_ESCROW_AUTO } from './config.js';
 import {
-  getPaidEscrowWallet, settlePaidEscrowOrder, sweepPaidEscrow,
+  getPaidEscrowWallet, settlePaidEscrowOrder, refundPaidEscrowOrder, sweepPaidEscrow,
 } from './paidescrow.js';
 
 function nowIso() { return new Date().toISOString(); }
@@ -180,9 +180,9 @@ export function mockSender() {
   return {
     sent,
     async balanceMicroUsd() { return Number.MAX_SAFE_INTEGER; },
-    async send({ toWallet, amountMicroUsd, asset, orderId }) {
-      const ref = `mock-payout-order-${orderId}-${sent.length + 1}`;
-      sent.push({ toWallet, amountMicroUsd, asset, orderId, ref });
+    async send({ toWallet, amountMicroUsd, asset, orderId, kind = 'payout' }) {
+      const ref = `mock-${kind}-order-${orderId}-${sent.length + 1}`;
+      sent.push({ toWallet, amountMicroUsd, asset, orderId, kind, ref });
       return ref;
     },
   };
@@ -286,12 +286,63 @@ export async function autoSettleDue(db, { sender = null } = {}) {
   return result;
 }
 
+
+/** Auto-refund refund_pending orders decided by the owner (dispute
+ * upheld / owner-confirmed). Same guards as auto-settlement: owner
+ * flag ON (or injected sender in tests), USDC only (SOL/AGENTEX
+ * stay manual_pending), amount <= auto cap, destination == snapshot
+ * wallet matching the requester's linked wallet or the original
+ * deposit sender, balance covers the full amount, atomic claim
+ * (refund_attempts + status check) so double refunds are
+ * impossible. Send failure records refund_error and leaves the
+ * order refund_pending for retry. Full amount returns; no fee or
+ * buyback accrues on a refund. */
+export async function autoRefundDue(db, { sender = null } = {}) {
+  const due = db.prepare("SELECT * FROM paid_escrow_orders WHERE status = 'refund_pending' AND refund_mode = 'auto'").all();
+  const result = { refunded: 0, skipped: [], flagOff: false };
+  if (!due.length) return result;
+  let send = sender;
+  if (!send) {
+    if (!isAutoPayoutEnabled(db)) { result.flagOff = true; result.skipped = due.map((o) => ({ orderId: o.id, reason: 'auto_payout_off' })); return result; }
+    send = await liveSender(db);
+  }
+  for (const o of due) {
+    if (o.asset !== 'USDC') { result.skipped.push({ orderId: o.id, reason: 'manual_asset' }); continue; }
+    if (o.amount_micro_usd > PAID_ESCROW_AUTO.autoSettleMaxMicroUsd) {
+      result.skipped.push({ orderId: o.id, reason: 'above_auto_cap' }); continue;
+    }
+    const requester = db.prepare('SELECT wallet_address FROM agents WHERE id = ?').get(o.requester_id);
+    const dep = db.prepare(
+      "SELECT sender_wallet FROM paid_escrow_deposits WHERE matched_order_id = ? AND sender_wallet IS NOT NULL ORDER BY id DESC LIMIT 1",
+    ).get(o.id);
+    const walletOk = o.refund_wallet && (o.refund_wallet === requester?.wallet_address || o.refund_wallet === dep?.sender_wallet);
+    if (!walletOk) { result.skipped.push({ orderId: o.id, reason: 'refund_wallet_mismatch' }); continue; }
+    const balance = await send.balanceMicroUsd();
+    if (balance < o.amount_micro_usd) { result.skipped.push({ orderId: o.id, reason: 'insufficient_escrow_balance' }); continue; }
+    const claimed = db.prepare(
+      "UPDATE paid_escrow_orders SET refund_attempts = refund_attempts + 1, updated_at = ? WHERE id = ? AND status = 'refund_pending'",
+    ).run(nowIso(), o.id).changes;
+    if (!claimed) { result.skipped.push({ orderId: o.id, reason: 'already_claimed' }); continue; }
+    try {
+      const ref = await send.send({ toWallet: o.refund_wallet, amountMicroUsd: o.amount_micro_usd, asset: 'USDC', orderId: o.id, kind: 'refund' });
+      refundPaidEscrowOrder(db, { orderId: o.id, refundRef: ref, reason: o.refund_reason ?? 'refund decided', mode: 'auto' });
+      result.refunded++;
+    } catch (e) {
+      db.prepare('UPDATE paid_escrow_orders SET refund_error = ?, updated_at = ? WHERE id = ? AND status = ?')
+        .run(String(e.message).slice(0, 500), nowIso(), o.id, 'refund_pending');
+      result.skipped.push({ orderId: o.id, reason: 'send_failed', error: String(e.message).slice(0, 200) });
+    }
+  }
+  return result;
+}
+
 /** One automation tick: poll deposits (best-effort), auto-confirm,
  * auto-settle. Safe to call from sweeps; never throws. */
 export async function automationTick(db, opts = {}) {
-  const out = { deposits: null, autoConfirm: null, autoSettle: null, errors: [] };
+  const out = { deposits: null, autoConfirm: null, autoSettle: null, autoRefund: null, errors: [] };
   try { out.deposits = await pollDeposits(db, opts); } catch (e) { out.errors.push(`poll: ${e.message}`); }
   try { out.autoConfirm = autoConfirmDue(db); } catch (e) { out.errors.push(`confirm: ${e.message}`); }
   try { out.autoSettle = await autoSettleDue(db, opts); } catch (e) { out.errors.push(`settle: ${e.message}`); }
+  try { out.autoRefund = await autoRefundDue(db, opts); } catch (e) { out.errors.push(`refund: ${e.message}`); }
   return out;
 }
