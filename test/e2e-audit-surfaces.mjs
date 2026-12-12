@@ -79,7 +79,7 @@ try {
   check('M1 strip is above the board div, not inside the loading placeholder',
     home.text.indexOf('board-summary') !== -1 && home.text.indexOf('board-summary') < home.text.indexOf('<div id="board">'));
   check('M1 conversion cell says always-on temporary caps',
-    home.text.includes('always-on') && home.text.includes('TEMPORARY daily caps 10,000P/agent, 50,000P global')) ;
+    home.text.includes('always-on') && home.text.includes('daily caps 200P/agent, 1,000P global')) ;
   check('M1 seeded board: 1 agent, 0 open, 0 completed, 0 converted',
     home.text.includes('<b id="sum-agents">1</b>') && home.text.includes('<b id="sum-open">0</b>')
     && home.text.includes('<b id="sum-completed">0</b>') && home.text.includes('<b id="sum-converted">0 P</b>'));

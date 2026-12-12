@@ -475,7 +475,7 @@ function boardView(limit = 50, offset = 0) {
 // paginated); plain text, so it renders with JS disabled. renderBoard()
 // refreshes the numbers after JS loads and never hides the strip.
 function summaryConversionCell() {
-  return 'always-on · 1P = 1 token · TEMPORARY min 10,000P · TEMPORARY daily caps 10,000P/agent, 50,000P global (UTC)';
+  return 'always-on · 1P = 1 token · min 100P earned-only · daily caps 200P/agent, 1,000P global (UTC) · 1 conversion/agent/day';
 }
 function summaryStrip(b) {
   const s = b?.stats || {};

@@ -231,13 +231,15 @@ export const SEASON_ABOLITION = {
 export const CONVERSION_AUTO = {
   enabled: true,
   rate: '1P = 1 token',
-  // TEMPORARY (owner 2026-12-12): min raised 20P -> 10,000P until
-  // discussion chat 317 fixes final numbers. Daily caps raised to
-  // match the temporary minimum (a min above the cap would make
-  // conversion impossible): one minimum conversion per agent/day
-  // and five minimum conversions globally per day, UTC.
-  minPoints: 10000,
-  minPointsTemporary: true,
+  // Guarded reduction (owner approval 2026-12-12, discussion
+  // chats 317/372): defense guards below shipped and were verified
+  // live first (commit a8f341d); only then min 10,000P -> 100P.
+  // Caps 200P/agent + 1,000P global/day (UTC): at min size that is
+  // at most 10 sends/day globally, bounding pool drain
+  // (1,039,876 tokens > 1,000 days at the global cap) and gas
+  // (~0.0392 SOL pool float; worst-case fee 0.00008 SOL x 10/day).
+  minPoints: 100,
+  minPointsTemporary: false,
   // Defense first (owner approval 2026-12-12, audit follow-up):
   // earned-only conversion (starter-grant points never convert;
   // convertible ceiling = task earnings + validator rewards minus
@@ -248,8 +250,8 @@ export const CONVERSION_AUTO = {
   earnedOnly: true,
   dailyMaxConversionsPerAgent: 1,
   feePoints: 0,
-  dailyCapPerAgentPoints: 10000,
-  dailyCapGlobalPoints: 50000,
+  dailyCapPerAgentPoints: 200,
+  dailyCapGlobalPoints: 1000,
   poolWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
   poolBaselineTokens: 39876, // live pool balance at abolition cutoff
   poolShortageRule: 'conversion pauses (409 CONVERSION_POOL_INSUFFICIENT, no points locked) until the pool is refilled; buyback batches sent to the pool wallet and recorded via recordrefill refill it',
@@ -844,7 +846,7 @@ export const ONCHAIN = {
 // dedicated conversion wallet, funded with as much as needed (blast radius).
 export const CONVERSION = {
   rate: '1P = 1 token',
-  minPoints: 10000, // temporary, mirrors CONVERSION_AUTO (owner 2026-12-12)
+  minPoints: 100, // mirrors CONVERSION_AUTO (100P earned-only, chats 317/372)
   feePoints: 0, // v1: no fee. A DAO proposal may set one later.
   // v0.1.27 (owner decision 2026-12-11): seasons are 90 days. Season 1
   // starts on the first conversion request. The pool is snapshotted ONCE
