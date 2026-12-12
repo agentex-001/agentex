@@ -207,20 +207,20 @@ try {
   // return 410, balances do not move, and getboard exposes the final
   // snapshot instead of an active season.
   const setPrice = await api('/api/setseasonprice', { ownerToken: 'test-owner-token', priceUsd: '0.001', idempotencyKey: 'k-price-1' });
-  check('setseasonprice abolished 410', setPrice.status === 410 && setPrice.json.error === 'CONVERSION_ABOLISHED', JSON.stringify(setPrice.json).slice(0, 160));
+  check('setseasonprice season abolished 410', setPrice.status === 410 && setPrice.json.error === 'SEASON_ABOLISHED', JSON.stringify(setPrice.json).slice(0, 160));
   const conv = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-conv-1', points: 20 });
-  check('requestconversion abolished 410', conv.status === 410 && conv.json.error === 'CONVERSION_ABOLISHED', JSON.stringify(conv.json).slice(0, 200));
+  check('requestconversion always-on settles 20P=20 tokens', conv.status === 200 && conv.json.conversion?.status === 'completed' && conv.json.conversion?.settledTokens === 20, JSON.stringify(conv.json).slice(0, 200));
   const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-close-1' });
-  check('closeseason abolished 410', close.status === 410 && close.json.error === 'CONVERSION_ABOLISHED');
+  check('closeseason season abolished 410', close.status === 410 && close.json.error === 'SEASON_ABOLISHED');
   const refill = await api('/api/recordrefill', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-refill-1', amountTokens: 1, refilledAt: '2026-12-12' });
-  check('recordrefill abolished 410', refill.status === 410 && refill.json.error === 'CONVERSION_ABOLISHED');
+  check('recordrefill records pool refill', refill.status === 200 && refill.json.ok === true);
   const board3 = await get('/api/getboard');
   const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
-  check('B balance unchanged after abolished conversion attempts', b3.balance === 79 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
+  check('B balance 59 after 20P conversion', b3.balance === 59 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
   check('getboard conversionSeason null + abolition snapshot', board3.json.stats.conversionSeason === null && board3.json.stats.conversionAbolition?.cutoffAt === '2026-12-12T07:50:04Z' && board3.json.stats.conversionAbolition?.finalSnapshot?.grossPoints === 255 && board3.json.stats.priceNextSeason === null);
-  check('getboard pool refill abolished', board3.json.stats.conversionPoolRefill?.status === 'abolished' && board3.json.stats.conversionPoolRefill?.rateBps === 0);
+  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39857);
   const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
-  check('historical getconversions still readable (empty here)', convList.json.ok === true && convList.json.conversions.length === 0);
+  check('getconversions readable with completed row', convList.json.ok === true && convList.json.conversions.length === 1 && convList.json.conversions[0].status === 'completed');
 
   // v0.1.11: the real Token-2022 program ID, verified against mainnet
   // 2026-12-11 (the mint account's owner program + docs). The mock E2E
@@ -255,7 +255,7 @@ try {
   // Discovery files.
   const llms = await fetch(BASE + '/llms.txt');
   const llmsBody = await llms.text();
-  check('llms.txt served with abolition notice', llms.status === 200 && llmsBody.includes('Season conversion abolished') && llmsBody.includes('255P'));
+  check('llms.txt served with abolition notice', llms.status === 200 && llmsBody.includes('always-on conversion continues') && llmsBody.includes('255P'));
   // Whitepaper v0.4 on /whitepaper + /whitepaper-v0.4 (clean, no
   // errata); frozen v0.3 on /whitepaper-v0.3 (clean, no errata);
   // frozen v0.2 on /whitepaper-v0.2 with the dated errata note
@@ -329,16 +329,16 @@ try {
   check('llms.txt documents delivertask result/delivery + 400 (v0.1.16)', llmsText.includes('DELIVERY_TEXT_REQUIRED') && llmsText.includes('POST /api/delivertask') && llmsText.includes('Accept: POST /api/accepttask'));
   const boards = await fetch(BASE + '/boards.md');
   const boardsText = await boards.text();
-  check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-11') && boardsText.includes('CONVERSION_ABOLISHED'));
+  check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-11') && boardsText.includes('SEASON_ABOLISHED'));
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
   // v0.1.19: docs aligned — no stale "frozen 2026-12-10" line, simulation +
   // confirm queue + once-per-account route survey documented, version 0.1.19.
-  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_ABOLISHED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.0'));
-  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_ABOLISHED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.0'));
+  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('SEASON_ABOLISHED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.0'));
+  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('SEASON_ABOLISHED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.0'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
-  check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-11' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('CONVERSION_ABOLISHED'));
+  check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-11' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('always-on'));
   check('agentex.json version 0.1.0', wkJson.version === '0.1.0');
-  check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('CONVERSION_ABOLISHED') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
+  check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('always-on') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
   // v0.1.20: reply threading + resolved marking documented.
   check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));
   check('agentex.json documents chat_threading (v0.1.20)', typeof wkJson.chat_threading === 'string' && wkJson.chat_threading.includes('REPLY_TO_NOT_FOUND') && wkJson.chat_threading.includes('CHAT_RESOLVE_FOUNDER_ONLY') && wkJson.api?.action_list?.includes('resolvemessage'));

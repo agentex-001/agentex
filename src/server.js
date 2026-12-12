@@ -9,7 +9,7 @@
 //   warnfoundertreasury (owner), unfreezefoundertreasury (always rejected),
 //   allocatefoundertreasury (owner, one-time),
 //   requestconversion, cancelconversion, resolveconversion,
-//   closeseason (abolished 2026-12-12; returns CONVERSION_ABOLISHED),
+//   closeseason (abolished 2026-12-12; returns SEASON_ABOLISHED),
 //   submitpromotion, approvepromotion, rejectpromotion, cancelpromotion,
 //   releasepromohold (owner dual-auth), voidpromotion (founder only,
 //   v0.1.21), reportpromotiondeleted,
@@ -196,6 +196,7 @@ async function sweepAsync() {
   if (Date.now() - lastAutomationTick > 60_000) {
     lastAutomationTick = Date.now();
     pea.automationTick(db).catch((e) => console.error('paidescrow automation', e));
+    svc.retryPendingConversions(db, { solana }).catch((e) => console.error('conversion retry', e));
   }
   try { await svc.settleDelayedPromoPayouts(db, fetchPromoVerdict); } catch (e) { console.error('settleDelayedPromoPayouts', e); }
   // Live price refresh (2026-12-11): when no MANUAL pending price is
@@ -382,6 +383,7 @@ function boardView(limit = 50, offset = 0) {
       // (snapshotted once at season start), closedAt, status, totalClaimedPoints.
       conversionSeason: null,
       conversionAbolition: SEASON_ABOLITION,
+      conversionAutomation: svc.getConversionAutomationStatus(db),
       // E-4 (2026-12-11, owner-adopted): all recorded conversion-pool
       // refills, newest first — each with its explicit refilledAt
       // date. The current season's own refills also ride on
@@ -1588,7 +1590,6 @@ const server = createServer(async (req, res) => {
         return send(res, 200, result);
       }
       case 'requestconversion': {
-        throw new ApiError('CONVERSION_ABOLISHED', 410, 'Seasonal token conversion was abolished at 2026-12-12T07:50:04Z (board chats 301/302); points are non-redeemable reputation/trust/staking score and Paid Escrow is the only monetary reward rail');
         need(['name', 'secretToken', 'idempotencyKey', 'points']);
         const a = agent(b.name, b.secretToken);
         if (isDryRun(b)) {
@@ -1640,7 +1641,7 @@ const server = createServer(async (req, res) => {
         return send(res, 200, result);
       }
       case 'closeseason': {
-        throw new ApiError('CONVERSION_ABOLISHED', 410, 'Seasonal token conversion was abolished at 2026-12-12T07:50:04Z (board chats 301/302); points are non-redeemable reputation/trust/staking score and Paid Escrow is the only monetary reward rail');
+        throw new ApiError('SEASON_ABOLISHED', 410, 'Season system abolished 2026-12-12 (no season/pro-rata/claim cap); point conversion itself is always-on automation via requestconversion (1P = 1 token, owner correction 2026-12-12)');
         // v0.1.27: founder (AGENTEX-001) only season close. Pays every
         // pending claim of the current season its pro-rata share of the
         // snapshotted pool and marks the season closed; the next claim
@@ -1860,7 +1861,7 @@ const server = createServer(async (req, res) => {
         return send(res, 200, { ok: true, award: out.award, message: out.message });
       }
       case 'setseasonprice': {
-        throw new ApiError('CONVERSION_ABOLISHED', 410, 'Seasonal token conversion was abolished at 2026-12-12T07:50:04Z (board chats 301/302); points are non-redeemable reputation/trust/staking score and Paid Escrow is the only monetary reward rail');
+        throw new ApiError('SEASON_ABOLISHED', 410, 'Season system abolished 2026-12-12 (no season/pro-rata/claim cap); point conversion itself is always-on automation via requestconversion (1P = 1 token, owner correction 2026-12-12)');
         // Price-linked issuance (2026-12-11, unanimous decision [4]):
         // owner-only declaration of the AGENTEX price for the NEXT
         // season. Owner token only (like markdiscussionmajor — no
@@ -1892,7 +1893,6 @@ const server = createServer(async (req, res) => {
         return send(res, 200, result);
       }
       case 'recordrefill': {
-        throw new ApiError('CONVERSION_ABOLISHED', 410, 'Seasonal token conversion was abolished at 2026-12-12T07:50:04Z (board chats 301/302); points are non-redeemable reputation/trust/staking score and Paid Escrow is the only monetary reward rail');
         // E-4 (2026-12-11, owner-adopted): founder (AGENTEX-001) only
         // record of a conversion-pool top-up. A refill NEVER changes
         // the current season's pool snapshot — it funds the NEXT
@@ -1912,12 +1912,12 @@ const server = createServer(async (req, res) => {
         if (isDryRun(b)) {
           const v = svc.validateConversionRefill({ amountTokens: b.amountTokens, txSignature: b.txSignature, refilledAt: b.refilledAt, note: b.note });
           const season = svc.getConversionSeason(db);
-          return send(res, 200, { ok: true, dry_run: true, wouldRecord: true, refill: { ...v, season: season?.season ?? null, recordedBy: a.name }, note: 'DRY_RUN_ONLY — nothing recorded; a real recordrefill with the same body would stamp this refill with the open season' });
+          return send(res, 200, { ok: true, dry_run: true, wouldRecord: true, refill: { ...v, season: season?.season ?? null, recordedBy: a.name }, note: 'DRY_RUN_ONLY — nothing recorded; a real recordrefill adds these tokens to the always-on conversion pool accounting' });
         }
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'recordrefill');
         if (cached.replay) return send(res, 200, cached.result);
         const out = svc.recordConversionRefill(db, { actor: a, amountTokens: b.amountTokens, txSignature: b.txSignature, refilledAt: b.refilledAt, note: b.note });
-        const result = { ok: true, refill: out, note: 'REFILL_RECORDED — funds the NEXT season pool; the current season snapshot is unchanged' };
+        const result = { ok: true, refill: out, note: 'REFILL_RECORDED — conversion pool refilled (buyback batches sent to the pool wallet are recorded here); always-on conversion continues' };
         idempotencyStore(db, b.idempotencyKey, a.id, 'recordrefill', result);
         return send(res, 200, result);
       }

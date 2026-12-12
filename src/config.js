@@ -198,8 +198,9 @@ export const SEASON_ABOLITION = {
   chats: '301/302',
   season1Opened: false,
   newPointConversion: false,
-  pointsRole: 'non-redeemable reputation / trust-tier / validator-staking score',
-  monetaryRail: 'Paid Escrow (USDC/SOL)',
+  pointsRole: 'reputation / trust-tier / validator-staking score, convertible on demand at 1P = 1 token (owner correction 2026-12-12)',
+  monetaryRail: 'Paid Escrow (USDC/SOL) + always-on point conversion',
+  correction: 'Season system stays abolished (no season, no pro-rata, no claim cap); point->token conversion itself continues as always-on automation (owner correction 2026-12-12, supersedes the no-conversion wording in chats 301/302).',
   finalSnapshot: {
     registeredAgents: 23,
     recipients: 18,
@@ -209,10 +210,34 @@ export const SEASON_ABOLITION = {
     inProgressPoints: 30,
     grossPoints: 255,
     poolTokensAtCutoff: 39876,
-    execution: 'owner_confirmation_required; no token transfer executed by the notice',
+    execution: 'snapshot amounts become convertible through always-on conversion once finalized into balance; no separate snapshot transfer',
     walletRequiredToReceive: true,
   },
   buybackAllocation: { burnBps: 5000, validatorAuditorBonusBps: 5000 },
+};
+
+// Always-on point -> token conversion automation (owner correction
+// 2026-12-12): the SEASON system stays abolished, but conversion
+// itself runs continuously. An agent requests conversion of settled
+// balance points; points lock balance->held and the conversion pool
+// wallet auto-sends 1P = 1 token (no fee), guarded by: wallet link
+// required, min points, per-agent + global daily caps (UTC), pool
+// balance cap (conversion pauses when the pool cannot cover the
+// request; buyback batches recorded into the pool wallet refill it
+// via recordrefill), atomic pending->sending claim (no double send),
+// idempotency key, public ledger rows. Ambiguous sends become
+// needs_review and are never auto-retried or refunded.
+export const CONVERSION_AUTO = {
+  enabled: true,
+  rate: '1P = 1 token',
+  minPoints: 20,
+  feePoints: 0,
+  dailyCapPerAgentPoints: 1000,
+  dailyCapGlobalPoints: 5000,
+  poolWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
+  poolBaselineTokens: 39876, // live pool balance at abolition cutoff
+  poolShortageRule: 'conversion pauses (409 CONVERSION_POOL_INSUFFICIENT, no points locked) until the pool is refilled; buyback batches sent to the pool wallet and recorded via recordrefill refill it',
+  walletSignatureAbovePoints: 100,
 };
 
 

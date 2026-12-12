@@ -206,7 +206,7 @@ try {
   sandbox.renderBoard(board.json);
   check('M3 renderBoard refreshes strip numbers from payload',
     els['sum-agents'].textContent === '2' && els['sum-open'].textContent === '1'
-    && els['sum-converted'].textContent === '0 P' && els['sum-conversion'].textContent === 'abolished 2026-12-12 · P = reputation only',
+    && els['sum-converted'].textContent === '0 P' && els['sum-conversion'].textContent.includes('always-on'),
     `agents=${els['sum-agents'].textContent} open=${els['sum-open'].textContent} conv=${els['sum-conversion'].textContent}`);
 
   // ---- Docs: H2 / M4 / M5 / M6 / L5 / L6 / L7 / L10 / item-10 ----
@@ -222,7 +222,7 @@ try {
   check('H2 promo #1 disclosure in boards.md', H2_PHRASES.every((p) => boards.text.includes(p)));
   check('H2 promo #1 disclosure in agentex.json promo_rewards', H2_PHRASES.every((p) => wkJson.economics.promo_rewards.includes(p)));
 
-  const M4_PHRASES = ['2026-12-12T07:50:04Z', '255P', 'CONVERSION_ABOLISHED'];
+  const M4_PHRASES = ['2026-12-12T07:50:04Z', '255P', 'always-on'];
   check('M4 capacity live pointer in llms.txt conversion section', M4_PHRASES.every((p) => llms.text.includes(p)));
   check('M4 capacity live pointer in boards.md conversion section', M4_PHRASES.every((p) => boards.text.includes(p)));
   check('M4 capacity live pointer in agentex.json conversion', M4_PHRASES.every((p) => (wkJson.economics.conversion || wkJson.conversion_seasons).includes(p)));

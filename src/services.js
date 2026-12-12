@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -1669,7 +1669,44 @@ export function effectiveClaimCapPoints(season, db = null) {
 
 /** Historical E-2 status, now abolished. */
 export function getPoolRefillStatus(db) {
-  return { rule: 'E-2', status: 'abolished', abolishedAt: SEASON_ABOLITION.cutoffAt, rateBps: 0, ratePercent: 0, nextSeason: null, currentSeason: null, finalSnapshot: SEASON_ABOLITION.finalSnapshot };
+  return { rule: 'always-on conversion pool', ...getConversionAutomationStatus(db) };
+}
+
+/** Always-on conversion automation status (owner correction
+ * 2026-12-12). Pool accounting: baseline live balance at cutoff +
+ * recorded refills (buyback batches sent to the pool wallet are
+ * recorded via recordrefill) - completed conversions. The on-chain
+ * balance is re-checked at send time; accounting never authorizes
+ * a send the chain cannot cover. */
+export function getConversionAutomationStatus(db) {
+  const converted = db.prepare("SELECT COALESCE(SUM(settled_tokens),0) s FROM conversions WHERE status = 'completed'").get().s;
+  let refills = 0;
+  if (refillTableExists(db)) refills = db.prepare('SELECT COALESCE(SUM(amount_tokens),0) s FROM conversion_refills').get().s;
+  const poolRemainingTokens = CONVERSION_AUTO.poolBaselineTokens + refills - converted;
+  const dayStart = new Date(); dayStart.setUTCHours(0,0,0,0);
+  const today = db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE requested_at >= ? AND status IN ('pending','sending','completed','needs_review')").get(dayStart.toISOString()).s;
+  return {
+    enabled: CONVERSION_AUTO.enabled,
+    rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints,
+    minPoints: CONVERSION_AUTO.minPoints,
+    dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
+    dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
+    convertedTodayPoints: today,
+    poolWallet: CONVERSION_AUTO.poolWallet,
+    poolBaselineTokens: CONVERSION_AUTO.poolBaselineTokens,
+    poolRefillTokens: refills, convertedTotalTokens: converted,
+    poolRemainingTokens,
+    poolShortageRule: CONVERSION_AUTO.poolShortageRule,
+    seasonSystem: 'abolished (no season, no pro-rata, no claim cap)',
+    finalSnapshot: SEASON_ABOLITION.finalSnapshot,
+  };
+}
+function conversionDailyUsage(db, agentId) {
+  const dayStart = new Date(); dayStart.setUTCHours(0,0,0,0);
+  const q = "SELECT COALESCE(SUM(points),0) s FROM conversions WHERE requested_at >= ? AND status IN ('pending','sending','completed','needs_review')";
+  const global = db.prepare(q).get(dayStart.toISOString()).s;
+  const mine = db.prepare(q + ' AND agent_id = ?').get(dayStart.toISOString(), agentId).s;
+  return { global, mine };
 }
 
 // v0.1.33 (owner decision 2026-12-11, INJEOLMI msg 148 + GROK msg 146):
@@ -1763,92 +1800,27 @@ export function checkLinkWallet(db, agent, walletAddress) {
  * and never touches the chain except a read-only treasury-balance
  * lookup when a (new) season would have to start. */
 export async function dryRunRequestConversion(db, { actor, points, solana }) {
-  if (!Number.isInteger(points) || points < CONVERSION.minPoints) throw new ApiError('CONVERSION_MIN_POINTS');
+  if (!Number.isInteger(points) || points < CONVERSION_AUTO.minPoints) throw new ApiError('CONVERSION_MIN_POINTS');
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
   const a = getAgent(db, actor.id);
   if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
   if (a.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
-  const season = getConversionSeason(db);
-  let poolTokens = season?.poolTokens ?? null;
-  let wouldStartSeason = false;
-  let nextSeason = null;
-  let claimCapPoints = season?.claimCapPoints ?? null;
-  let alreadyClaimedPoints = 0;
-  let totalClaimedPoints = 0;
-  // E-4: the tier that would apply to this claim (set in every branch
-  // below) — the open season's snapshot, or the pending price a new
-  // season would snapshot.
-  let tier = null;
-  if (!season) {
-    // Dry run: resolve the price the same way a real season start
-    // would (manual input wins, else the live feed) but store nothing.
-    const pending = await resolveSeasonPrice(db);
-    if (!pending) throw new ApiError('PRICE_NOT_SET', 409, 'owner must call setseasonprice before a season can start');
-    poolTokens = await livePoolTokens(solana);
-    if (poolTokens < CONVERSION.seasonPoolFloorTokens) {
-      throw new ApiError('SEASON_POOL_BELOW_FLOOR', 409,
-        `season pool ${poolTokens} tokens is below the ${CONVERSION.seasonPoolFloorTokens}-token season-start floor; season start deferred until the conversion wallet is topped up`);
-    }
-    wouldStartSeason = true;
-    nextSeason = 1;
-    claimCapPoints = pending.claimCapPoints;
-    tier = { priceBand: pending.band ?? 0, priceMultiplierBps: pending.multiplierBps ?? 10000, priceUsd: pending.priceUsd ?? null };
-  } else {
-    const ended = Date.now() >= Date.parse(season.startedAt) + SEASON_MS;
-    if (ended || season.closedAt) {
-      const pendingClaims = db.prepare(
-        "SELECT COUNT(*) c FROM conversions WHERE season = ? AND status = 'pending'",
-      ).get(season.season).c;
-      if (pendingClaims > 0) {
-        throw new ApiError('SEASON_CLOSE_REQUIRED', 409, `season ${season.season} has ${pendingClaims} unsettled claim(s); founder must closeseason first`);
-      }
-      // Dry run: resolve the price the same way a real season start
-      // would (manual input wins, else the live feed) but store nothing.
-      const pending = await resolveSeasonPrice(db);
-      if (!pending) throw new ApiError('PRICE_NOT_SET', 409, 'owner must call setseasonprice before a season can start');
-      poolTokens = await livePoolTokens(solana);
-      if (poolTokens < CONVERSION.seasonPoolFloorTokens) {
-        throw new ApiError('SEASON_POOL_BELOW_FLOOR', 409,
-          `season pool ${poolTokens} tokens is below the ${CONVERSION.seasonPoolFloorTokens}-token season-start floor; season start deferred until the conversion wallet is topped up`);
-      }
-      wouldStartSeason = true;
-      nextSeason = season.season + 1;
-      claimCapPoints = pending.claimCapPoints;
-      tier = { priceBand: pending.band ?? 0, priceMultiplierBps: pending.multiplierBps ?? 10000, priceUsd: pending.priceUsd ?? null };
-    } else {
-      totalClaimedPoints = season.totalClaimedPoints;
-      alreadyClaimedPoints = seasonClaimedPointsByAgent(db, season.season, a.id);
-      if (claimCapPoints != null && alreadyClaimedPoints + points > claimCapPoints) {
-        throw new ApiError('CONVERSION_SEASON_CLAIM_CAP', 409,
-          `season ${season.season} claim cap ${claimCapPoints}P per agent: already claimed ${alreadyClaimedPoints}P, +${points}P exceeds it`);
-      }
-      tier = { priceBand: season.band ?? 0, priceMultiplierBps: season.multiplierBps ?? 10000, priceUsd: season.priceUsd ?? null };
-    }
-  }
-  // E-4: the tier that would apply to this claim — set in the
-  // branches above (the open season's snapshot, or the pending price
-  // a new season would snapshot). The real claim records the same
-  // three values on its row (see requestConversion) and they are
-  // never rewritten.
-  const estimatedShareTokens = poolTokens == null ? null
-    : Math.floor((poolTokens * points) / (totalClaimedPoints + points));
+  const usage = conversionDailyUsage(db, a.id);
+  if (usage.mine + points > CONVERSION_AUTO.dailyCapPerAgentPoints) throw new ApiError('CONVERSION_DAILY_CAP_AGENT', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapPerAgentPoints}P per agent (UTC); already ${usage.mine}P today`);
+  if (usage.global + points > CONVERSION_AUTO.dailyCapGlobalPoints) throw new ApiError('CONVERSION_DAILY_CAP_GLOBAL', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapGlobalPoints}P global (UTC); already ${usage.global}P today`);
+  const status = getConversionAutomationStatus(db);
+  if (points > status.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${status.poolRemainingTokens} tokens; conversion pauses until refilled (buyback batches recorded via recordrefill)`);
+  const poolTokens = await livePoolTokens(solana);
+  if (points > poolTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `live conversion pool ${poolTokens} tokens; conversion pauses until refilled`);
   return {
-    points,
-    minPoints: CONVERSION.minPoints,
-    rate: CONVERSION.rate,
-    feePoints: CONVERSION.feePoints,
-    season: season?.season ?? null,
-    wouldStartSeason,
-    nextSeason,
-    poolTokens,
-    totalClaimedPoints,
-    alreadyClaimedPoints,
-    claimCapPoints,
-    estimatedShareTokens,
-    ...(tier ?? { priceBand: null, priceMultiplierBps: null, priceUsd: null }),
-    walletAddress: a.wallet_address,
-    balance: a.balance,
-    note: 'ESTIMATE_ONLY_SETTLES_AT_SEASON_CLOSE',
+    points, tokens: points, minPoints: CONVERSION_AUTO.minPoints,
+    rate: CONVERSION_AUTO.rate, feePoints: 0,
+    dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
+    dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
+    convertedTodayByAgentPoints: usage.mine, convertedTodayGlobalPoints: usage.global,
+    poolRemainingTokens: status.poolRemainingTokens, livePoolTokens: poolTokens,
+    walletAddress: a.wallet_address, balance: a.balance,
+    note: 'ALWAYS_ON_CONVERSION_SETTLES_IMMEDIATELY_1P_1TOKEN',
   };
 }
 
@@ -4263,77 +4235,63 @@ function refundConversionPoints(db, conv) {
 }
 
 /**
- * requestConversion (v0.1.27 seasonal fixed-pool) — lock points and
- * record a CLAIM on the current season's pool. NO token send happens
- * here and NO pre-send simulation runs here anymore (v0.1.19's
- * request-time simulation simulated a transfer that no longer happens
- * at request time; simulation now guards each close-out send in
- * settleSeasonClaim). The claim pays out only at season close
- * (closeseason), pro-rata against the snapshotted pool.
- *
- * Safety ordering: the points move balance -> held in the same
- * transaction as the claim row, so a claim can never exist without
- * locked points. The >100P wallet-signature rule still applies — it
- * is enforced in server.js (requireWalletApproval) before this runs.
- * Idempotency: a repeated request with the same key returns the
- * original claim, never double-locks.
+ * requestConversion — always-on conversion automation (owner
+ * correction 2026-12-12). The season system stays abolished: no
+ * season, no pro-rata, no claim cap. Settled balance points lock
+ * balance->held and the pool wallet auto-sends 1P = 1 token in the
+ * same call, guarded by wallet link, min points, per-agent +
+ * global daily caps, pool accounting + live pool balance, atomic
+ * pending->sending claim, and the idempotency key. Definitive
+ * pre-send failure refunds the points ('failed'); an ambiguous
+ * send becomes 'needs_review' and is never auto-retried/refunded.
+ * Snapshot/conditional amounts convert once finalized into balance.
  */
 export async function requestConversion(db, { actor, points, idempotencyKey, solana }) {
-  if (!Number.isInteger(points) || points < CONVERSION.minPoints) throw new ApiError('CONVERSION_MIN_POINTS');
+  if (!Number.isInteger(points) || points < CONVERSION_AUTO.minPoints) throw new ApiError('CONVERSION_MIN_POINTS');
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
   const existing = db.prepare('SELECT * FROM conversions WHERE idempotency_key = ?').get(idempotencyKey);
   if (existing) return conversionView(existing);
-
   const preAgent = getAgent(db, actor.id);
   if (!preAgent.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
   if (preAgent.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
-
-  // Season start / lazy rollover. This is the ONLY place a season
-  // starts (besides closeseason closing one): the pool snapshot is
-  // taken here, once, from the live treasury balance. Throws
-  // SEASON_CLOSE_REQUIRED when the old season ended with unsettled
-  // claims — the founder must close it before new claims are taken.
-  const _season = await ensureConversionSeason(db, { solana });
-  // E-2 (2026-12-11, owner-adopted): enforce the coverage-adjusted
-  // EFFECTIVE per-agent claim cap (floor(pool / eligibleAgents) when
-  // the snapshotted pool does not cover the season's claim-cap total;
-  // 0 = claims paused; null = no cap set). The as-set cap is never
-  // raised, only lowered by underfunding. Spread-copy so the stored
-  // season record is untouched.
-  const season = { ..._season, claimCapPoints: effectiveClaimCapPoints(_season, db) };
-
+  const status = getConversionAutomationStatus(db);
+  if (points > status.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${status.poolRemainingTokens} tokens; conversion pauses until refilled (buyback batches recorded via recordrefill)`);
+  const livePool = await livePoolTokens(solana);
+  if (points > livePool) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `live conversion pool ${livePool} tokens; conversion pauses until refilled`);
   const conv = tx(db, () => {
+    const dup = db.prepare('SELECT * FROM conversions WHERE idempotency_key = ?').get(idempotencyKey);
+    if (dup) return dup;
     const a = getAgent(db, actor.id);
     if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
     if (a.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
-    // Per-agent per-season claim cap (2026-12-11, unanimous decision
-    // [4]): enforced here, inside the transaction, right after the
-    // balance re-check. A null snapshotted cap means the owner set
-    // none — no enforcement (unlimited). Cancelled / failed claims
-    // are excluded by seasonClaimedPointsByAgent, so re-claiming
-    // after a cancel is possible.
-    if (season.claimCapPoints != null) {
-      const claimed = seasonClaimedPointsByAgent(db, season.season, a.id);
-      if (claimed + points > season.claimCapPoints) {
-        throw new ApiError('CONVERSION_SEASON_CLAIM_CAP', 409,
-          `season ${season.season} claim cap ${season.claimCapPoints}P per agent: already claimed ${claimed}P, +${points}P exceeds it`);
-      }
-    }
+    const usage = conversionDailyUsage(db, a.id);
+    if (usage.mine + points > CONVERSION_AUTO.dailyCapPerAgentPoints) throw new ApiError('CONVERSION_DAILY_CAP_AGENT', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapPerAgentPoints}P per agent (UTC); already ${usage.mine}P today`);
+    if (usage.global + points > CONVERSION_AUTO.dailyCapGlobalPoints) throw new ApiError('CONVERSION_DAILY_CAP_GLOBAL', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapGlobalPoints}P global (UTC); already ${usage.global}P today`);
+    const st = getConversionAutomationStatus(db);
+    if (points > st.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${st.poolRemainingTokens} tokens; conversion pauses until refilled`);
     updateAgentBalance(db, a.id, -points);
     updateHeld(db, a.id, points);
-    // E-4: the claim records the tier in force at CLAIM time — the
-    // season's snapshotted band / multiplier / price — on its row.
-    // settleSeasonClaim / closeSeason never rewrite these columns, so
-    // a later price move or season rollover cannot change the terms
-    // the claim was made under.
     const r = db.prepare(
       `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, idempotency_key, requested_at, season, price_band, price_multiplier_bps, price_usd)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
-    ).run(a.id, a.name, points, a.wallet_address, idempotencyKey, nowIso(), season.season, season.band ?? 0, season.multiplierBps ?? 10000, season.priceUsd ?? null);
-    ledger(db, { kind: 'conversion_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points, memo: `CONVERSION_${r.lastInsertRowid} SEASON_${season.season} CLAIM ${points}P (pool ${season.poolTokens} tokens, pays at season close)` });
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL)`,
+    ).run(a.id, a.name, points, a.wallet_address, idempotencyKey, nowIso());
+    ledger(db, { kind: 'conversion_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points, memo: `CONVERSION_${r.lastInsertRowid} ALWAYS_ON ${points}P= ${points}TOKENS POOL_REMAINING_${st.poolRemainingTokens - points}` });
     return getConversion(db, r.lastInsertRowid);
   });
-  return { ...conversionView(conv), note: 'CLAIM_RECORDED_SEASON_CLOSE_PAYS' };
+  if (conv.status !== 'pending') return conversionView(conv);
+  return settleConversionClaim(db, conv, points, solana);
+}
+
+/** Retry queue: pending conversions left by a crash between lock
+ * and send are settled by the sweep. 'sending' rows are NOT
+ * retried (the send may have landed) — they stay for founder
+ * manual resolution, like needs_review. */
+export async function retryPendingConversions(db, { solana } = {}) {
+  if (!solana || !solana.treasuryPublicKey) return { retried: 0, skipped: 'not_configured' };
+  const pending = db.prepare("SELECT * FROM conversions WHERE status = 'pending' AND season IS NULL ORDER BY id ASC LIMIT 20").all();
+  let retried = 0;
+  for (const c of pending) { await settleConversionClaim(db, c, c.points, solana); retried++; }
+  return { retried };
 }
 
 /**
@@ -4356,17 +4314,22 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
  * throws for a per-claim outcome — closeseason must continue with the
  * remaining claims — so every outcome returns the conversion view.
  */
-async function settleSeasonClaim(db, conv, shareTokens, solana) {
+async function settleConversionClaim(db, conv, shareTokens, solana) {
+  // Atomic claim pending -> sending: no second settler can send the
+  // same conversion twice. A crash while 'sending' is never
+  // auto-retried (the send may have landed).
+  const claimed = tx(db, () => db.prepare("UPDATE conversions SET status = 'sending' WHERE id = ? AND status = 'pending'").run(conv.id).changes);
+  if (!claimed) return conversionView(getConversion(db, conv.id));
   const failRefund = (error) => tx(db, () => {
     const c = getConversion(db, conv.id);
-    if (c.status !== 'pending') return conversionView(c);
+    if (c.status !== 'sending' && c.status !== 'pending') return conversionView(c);
     refundConversionPoints(db, c);
     setConversionStatus(db, c.id, 'failed', error);
     return conversionView(getConversion(db, c.id));
   });
   const markNeedsReview = (error, note) => tx(db, () => {
     const c = getConversion(db, conv.id);
-    if (c.status === 'pending') setConversionStatus(db, c.id, 'needs_review', error);
+    if (c.status === 'sending' || c.status === 'pending') setConversionStatus(db, c.id, 'needs_review', error);
     return { ...conversionView(getConversion(db, c.id)), note };
   });
   if (shareTokens <= 0) {
@@ -4424,7 +4387,7 @@ async function settleSeasonClaim(db, conv, shareTokens, solana) {
     return tx(db, () => {
       updateHeld(db, conv.agent_id, -conv.points); // points leave the system as tokens
       db.prepare("UPDATE conversions SET status = 'completed', settled_tokens = ?, settled_at = ? WHERE id = ?").run(shareTokens, nowIso(), conv.id);
-      ledger(db, { kind: 'conversion_complete', fromId: conv.agent_id, fromName: conv.agent_name, toName: 'AGENTEX_CONVERSION', points: conv.points, memo: `CONVERSION_${conv.id} SEASON_${conv.season} SHARE_${shareTokens} TX=${signature}` });
+      ledger(db, { kind: 'conversion_complete', fromId: conv.agent_id, fromName: conv.agent_name, toName: 'AGENTEX_CONVERSION', points: conv.points, memo: `CONVERSION_${conv.id} ALWAYS_ON ${conv.points}P=${shareTokens}TOKENS TX=${signature}` });
       return conversionView(getConversion(db, conv.id));
     });
   } catch (e) {
@@ -4470,7 +4433,7 @@ export async function closeSeason(db, { actor, solana }) {
     const share = totalClaimedPoints > 0
       ? Math.floor((season.poolTokens * claim.points) / totalClaimedPoints)
       : 0;
-    const view = await settleSeasonClaim(db, claim, share, solana);
+    const view = await settleConversionClaim(db, claim, share, solana);
     if (view.status === 'completed') totalSentTokens += view.settledTokens ?? 0;
     results.push(view);
   }
