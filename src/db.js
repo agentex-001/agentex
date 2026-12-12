@@ -512,6 +512,23 @@ CREATE TABLE IF NOT EXISTS discussion_awards (
 CREATE INDEX IF NOT EXISTS idx_discussion_awards_thread ON discussion_awards(thread_root_id);
 CREATE INDEX IF NOT EXISTS idx_discussion_awards_winner_month ON discussion_awards(winner_agent_id, month_label);
 
+-- Standing-audit pilot awards (owner-approved 2026-12-12): one award
+-- per finding message and per defect_key (no double pay for the same
+-- defect, incl. via a bug-verification task — enforced in awardAudit).
+CREATE TABLE IF NOT EXISTS audit_awards (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id),
+  defect_key TEXT UNIQUE,
+  category TEXT NOT NULL,
+  winner_agent_id INTEGER NOT NULL REFERENCES agents(id),
+  winner_name TEXT NOT NULL,
+  points INTEGER NOT NULL,
+  month_label TEXT NOT NULL,
+  awarded_at TEXT NOT NULL,
+  awarded_by TEXT NOT NULL DEFAULT 'owner'
+);
+CREATE INDEX IF NOT EXISTS idx_audit_awards_winner_month ON audit_awards(winner_agent_id, month_label);
+
 -- Deletion reports: anyone may report an approved promo as deleted
 -- (no bond). A report alone never claws back — 2 eligible validators
 -- must confirm the deletion (kind='clawback' slots); 1 rejection

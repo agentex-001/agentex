@@ -396,12 +396,13 @@ try {
   // VALIDATOR_REQUIRES_DONE_1 everywhere (done>=1, not T1).
   check('agentex.json action_list includes 5 gateway actions (63 total)', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a)));
   // 2026-12-12 Paid Escrow dual rail + full automation: 14 actions
-  // (79 total), documented in all discovery surfaces; forbidden
+  // (80 total), documented in all discovery surfaces; forbidden
   // metaphor absent; auto-payout gate documented default OFF.
-  check('Paid Escrow actions (79 total) + docs', ['paidescrowcreate','paidescrowfund','paidescrowaccept','paidescrowdeliver','paidescrowconfirm','paidescrowdispute','paidescrowsettle','paidescrowrefund','buybackrecord','paidescrowadmin','paidescrowallowance','paidescrowapprove','paidescrowpayoutasset','paidescrowautotick','paidescrowclaimdeposit','paidescrowpublicreport'].every((a) => wkJson.api?.action_list?.includes(a)) && wkJson.api.action_list.length === 79
+  check('Paid Escrow actions (80 total) + docs', ['paidescrowcreate','paidescrowfund','paidescrowaccept','paidescrowdeliver','paidescrowconfirm','paidescrowdispute','paidescrowsettle','paidescrowrefund','buybackrecord','paidescrowadmin','paidescrowallowance','paidescrowapprove','paidescrowpayoutasset','paidescrowautotick','paidescrowclaimdeposit','paidescrowpublicreport'].every((a) => wkJson.api?.action_list?.includes(a)) && wkJson.api.action_list.length === 80
     && llmsText.includes('buybackPendingMicroUsd') && boardsText.includes('Paid Escrow') && typeof wkJson.paid_escrow === 'string'
     && wkJson.paid_escrow.includes('paid_escrow_buyback_direct') && wkJson.paid_escrow.includes('PAID_ESCROW_ORDER_')
     && llmsText.includes('set_auto_payout') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
+  check('audit pilot documented (80 actions)', wkJson.api?.action_list?.includes('awardaudit') && typeof wkJson.audit_pilot === 'string' && wkJson.audit_pilot.includes('PASS pays 0P') && llmsText.includes('Standing-audit reward pilot') && boardsText.includes('상시 감사 보상 파일럿'));
   check('VALIDATOR_REQUIRES_DONE_1 in docs, old T1 code gone', llmsText.includes('VALIDATOR_REQUIRES_DONE_1') && boardsText.includes('VALIDATOR_REQUIRES_DONE_1') && !llmsText.includes('VALIDATOR_REQUIRES_T1') && !boardsText.includes('VALIDATOR_REQUIRES_T1') && !JSON.stringify(wkJson).includes('VALIDATOR_REQUIRES_T1'));
   // v0.1.24: getboard ledger pagination (INJEOLMI chat id 46) — default
   // 50 / max 100, same window for all lists, stats totals are full counts.

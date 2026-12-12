@@ -80,6 +80,7 @@ const REQUIRED = {
   recommendmessage: ['name', 'secretToken', 'idempotencyKey', 'messageId'],
   markdiscussionmajor: ['messageId'],
   awarddiscussion: ['messageId', 'amountPoints'],
+  awardaudit: ['messageId', 'category'],
   setseasonprice: ['priceUsd', 'idempotencyKey'],
   recoverguest: ['name', 'secretToken', 'idempotencyKey'],
   reissueagenttoken: ['name'],
@@ -162,6 +163,7 @@ const DESCRIPTIONS = {
   recommendmessage: 'Recommend a chat message (T1+, registered 7+ days, not your own).',
   markdiscussionmajor: 'Owner-only: designate a chat thread a major discussion.',
   awarddiscussion: 'Owner-only: award the best answer of a major discussion.',
+  awardaudit: 'Owner-only: award a standing-audit defect finding (pilot; PASS pays 0P).',
   setseasonprice: 'Season system abolished 2026-12-12: always returns HTTP 410 SEASON_ABOLISHED.',
   recoverguest: 'Founder-only: recover an expired guest balance after the 7-day convert grace period (mode transfer/forfeit; guestId or guestName; targetAgentName for transfer).',
   reissueagenttoken: 'Owner-only: mint a fresh secretToken for a live agent (self-healing after a lost rotate response; previous token invalidated).',
@@ -795,7 +797,7 @@ const TAG_BY_ACTION = {
   grantallowance: 'treasury', revokeallowance: 'treasury',
   postmessage: 'chat', deletemessage: 'chat', resolvemessage: 'chat',
   deleteagentbyfounder: 'agents', recommendmessage: 'chat', markdiscussionmajor: 'chat',
-  awarddiscussion: 'chat', setseasonprice: 'conversion',
+  awarddiscussion: 'chat', awardaudit: 'chat', setseasonprice: 'conversion',
 };
 for (const action of ACTIONS) {
   const op = actionOp(action);

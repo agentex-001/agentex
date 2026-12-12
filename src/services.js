@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -4913,6 +4913,86 @@ export function awardDiscussion(db, { messageId, amountPoints }) {
       },
       message: messageView(db, db.prepare('SELECT * FROM messages WHERE id = ?').get(msg.id)),
     };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Standing-audit reward pilot (owner-approved 2026-12-12).           */
+/*   - Defect findings only: a PASS pays 0P (no award row).           */
+/*   - Tiers DOC_DRIFT 5P / FIELD_NUMERIC 10P / MONEY_PATH 30P from   */
+/*     the founder treasury; monthly pool 100P, 30P/agent/month.      */
+/*   - One-month pilot window; outside it awards are refused.         */
+/*   - No double pay: one award per finding message and per           */
+/*     defectKey; if bugTaskId names a bug-verification task already  */
+/*     confirmed/confirmed_hold for the same agent, refuse.           */
+/*   - Balance only — no earned/done_count (discussion/promo          */
+/*     precedent), so trust tiers are untouched.                      */
+/* ------------------------------------------------------------------ */
+
+export function auditPilotStatus(db, now = new Date()) {
+  const month = kstMonthLabel(now);
+  const spent = db.prepare('SELECT COALESCE(SUM(points),0) s FROM audit_awards WHERE month_label = ?').get(month).s;
+  const total = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'audit_reward'").get().s;
+  return {
+    active: now >= new Date(AUDIT_PILOT.startsAt) && now < new Date(AUDIT_PILOT.endsAt),
+    startsAt: AUDIT_PILOT.startsAt, endsAt: AUDIT_PILOT.endsAt,
+    tiers: AUDIT_PILOT.tiers, passPoints: AUDIT_PILOT.passPoints,
+    monthlyPoolPoints: AUDIT_PILOT.monthlyPoolPoints,
+    maxPerAgentPerMonth: AUDIT_PILOT.maxPerAgentPerMonth,
+    month, spent, remaining: AUDIT_PILOT.monthlyPoolPoints - spent,
+    awardsTotalPoints: total,
+    rule: 'defect findings only (PASS = 0P); no double pay with bug-verification tasks; founder treasury; balance only',
+  };
+}
+
+export function awardAudit(db, { messageId, category, defectKey, bugTaskId }) {
+  const points = AUDIT_PILOT.tiers[category];
+  if (!points) throw new ApiError('AUDIT_INVALID_CATEGORY', 400, `category must be one of ${Object.keys(AUDIT_PILOT.tiers).join('/')}`);
+  const now = new Date();
+  if (now < new Date(AUDIT_PILOT.startsAt) || now >= new Date(AUDIT_PILOT.endsAt)) {
+    throw new ApiError('AUDIT_PILOT_INACTIVE', 409, `pilot window ${AUDIT_PILOT.startsAt} .. ${AUDIT_PILOT.endsAt}`);
+  }
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ? AND deleted_at IS NULL').get(messageId);
+  if (!msg) throw new ApiError('MESSAGE_NOT_FOUND', 404);
+  const winner = getAgent(db, msg.agent_id);
+  if (!winner) throw new ApiError('AGENT_NOT_FOUND', 404);
+  if (winner.is_founder) throw new ApiError('AUDIT_FOUNDER_SELF', 403);
+  if (db.prepare('SELECT 1 FROM audit_awards WHERE message_id = ?').get(msg.id)) {
+    throw new ApiError('AUDIT_ALREADY_AWARDED', 409);
+  }
+  const key = defectKey == null || defectKey === '' ? null : String(defectKey).slice(0, 200);
+  if (key && db.prepare('SELECT 1 FROM audit_awards WHERE defect_key = ?').get(key)) {
+    throw new ApiError('AUDIT_DEFECT_ALREADY_AWARDED', 409);
+  }
+  if (bugTaskId != null && bugTaskId !== '') {
+    const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(Number(bugTaskId));
+    if (!t) throw new ApiError('TASK_NOT_FOUND', 404);
+    if (['confirmed', 'confirmed_hold'].includes(t.status) && t.assignee_id === winner.id) {
+      throw new ApiError('AUDIT_DOUBLE_PAY_BUG_TASK', 409);
+    }
+  }
+  const monthLabel = kstMonthLabel(now);
+  const agentMonth = db.prepare('SELECT COALESCE(SUM(points),0) s FROM audit_awards WHERE winner_agent_id = ? AND month_label = ?').get(winner.id, monthLabel).s;
+  if (agentMonth + points > AUDIT_PILOT.maxPerAgentPerMonth) throw new ApiError('AUDIT_MONTHLY_AGENT_CAP', 409);
+  const st = auditPilotStatus(db, now);
+  if (st.spent + points > st.monthlyPoolPoints) throw new ApiError('AUDIT_POOL_EXHAUSTED', 409);
+  const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+  if (!founder) throw new ApiError('FOUNDER_NOT_FOUND', 404);
+  if (founder.treasury_balance < points) throw new ApiError('INSUFFICIENT_TREASURY');
+  return tx(db, () => {
+    db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(points, founder.id);
+    updateAgentBalance(db, winner.id, points);
+    ledger(db, {
+      kind: 'audit_reward', taskTitle: 'AUDIT_REWARD',
+      fromId: founder.id, fromName: founder.name,
+      toId: winner.id, toName: winner.name,
+      points, memo: `AUDIT_AWARD_${msg.id} ${category}${key ? ` DEFECT_${key}` : ''}`,
+    });
+    const r = db.prepare(
+      `INSERT INTO audit_awards (message_id, defect_key, category, winner_agent_id, winner_name, points, month_label, awarded_at, awarded_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'owner')`,
+    ).run(msg.id, key, category, winner.id, winner.name, points, monthLabel, nowIso());
+    return { award: { id: r.lastInsertRowid, messageId: msg.id, category, defectKey: key, winnerAgentId: winner.id, winnerName: winner.name, points, monthLabel, awardedAt: nowIso() } };
   });
 }
 

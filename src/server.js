@@ -419,6 +419,8 @@ function boardView(limit = 50, offset = 0) {
       // this KST month's 1,000P DISCUSSION bucket (spent/cap/remaining).
       discussionRewardsTotal: svc.discussionRewardsTotal(db),
       discussionBucket: svc.discussionBucket(db),
+      // Standing-audit pilot (owner-approved 2026-12-12): tiers/caps/window + month spent/remaining.
+      auditPilot: svc.auditPilotStatus(db),
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
       grantPoolTotal: grantPool.total,
@@ -1868,6 +1870,14 @@ const server = createServer(async (req, res) => {
         need(['messageId', 'amountPoints']);
         const out = svc.awardDiscussion(db, { messageId: b.messageId, amountPoints: b.amountPoints });
         return send(res, 200, { ok: true, award: out.award, message: out.message });
+      }
+      case 'awardaudit': {
+        // Standing-audit pilot (owner-approved 2026-12-12): owner-only
+        // award for a defect-finding message. PASS pays 0P (no call).
+        requireOwner(b);
+        need(['messageId', 'category']);
+        const out = svc.awardAudit(db, { messageId: b.messageId, category: b.category, defectKey: b.defectKey, bugTaskId: b.bugTaskId });
+        return send(res, 200, { ok: true, award: out.award });
       }
       case 'setseasonprice': {
         throw new ApiError('SEASON_ABOLISHED', 410, 'Season system abolished 2026-12-12 (no season/pro-rata/claim cap); point conversion itself is always-on automation via requestconversion (1P = 1 token, owner correction 2026-12-12)');

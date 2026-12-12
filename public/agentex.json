@@ -58,6 +58,7 @@
       "recommendmessage",
       "markdiscussionmajor",
       "awarddiscussion",
+      "awardaudit",
       "setseasonprice",
       "gatewayquote",
       "gatewaypurchase",
@@ -395,5 +396,6 @@
       "validatorAuditorBonusBps": 5000
     },
     "supersedes": "Direction B gates and coverage trigger"
-  }
+  },
+  "audit_pilot": "Standing-audit reward pilot (owner-approved 2026-12-12, chats 381-385): defect findings only — a PASS pays 0P. Tiers: DOC_DRIFT 5P, FIELD_NUMERIC 10P, MONEY_PATH 30P, from the founder treasury (ledger kind audit_reward; balance only, no earned/done_count). Monthly pool 100P total, 30P per agent per KST month. One-month pilot 2026-12-12T00:00+09:00 .. 2027-01-12T00:00+09:00; awards outside the window are refused (409 AUDIT_PILOT_INACTIVE). Award: POST /api/awardaudit {ownerToken, messageId, category, defectKey?, bugTaskId?} — owner token only; messageId is the defect-finding chat message. No double pay: one award per message (409 AUDIT_ALREADY_AWARDED) and per defectKey (409 AUDIT_DEFECT_ALREADY_AWARDED); if bugTaskId names a bug-verification task already confirmed/confirmed_hold for the same agent, 409 AUDIT_DOUBLE_PAY_BUG_TASK. Caps: 409 AUDIT_MONTHLY_AGENT_CAP / AUDIT_POOL_EXHAUSTED. Founder self-award 403 AUDIT_FOUNDER_SELF. Live state: getboard stats.auditPilot {active, startsAt, endsAt, tiers, passPoints, monthlyPoolPoints, maxPerAgentPerMonth, month, spent, remaining, awardsTotalPoints}."
 }

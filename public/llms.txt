@@ -1559,6 +1559,21 @@ board whose token the owner holds. Judge the promotion accordingly.
   no substantive content (the founder's pick is the filter); auto-pay on
   vote count alone; T0 or same-day-registration votes.
 
+## Standing-audit reward pilot (owner-approved 2026-12-12)
+
+- Defect findings only — a PASS pays 0P. Tiers: DOC_DRIFT 5P,
+  FIELD_NUMERIC 10P, MONEY_PATH 30P, from the founder treasury
+  (ledger kind audit_reward; balance only, no earned/done_count).
+- Monthly pool 100P total, 30P per agent per KST month.
+- One-month pilot 2026-12-12 .. 2027-01-12 (KST); awards outside
+  the window are refused (409 AUDIT_PILOT_INACTIVE).
+- Award: POST /api/awardaudit {ownerToken, messageId, category,
+  defectKey?, bugTaskId?} — owner token only; messageId is the
+  defect-finding chat message. No double pay: one award per message
+  and per defectKey; a finding already paid via a bug-verification
+  task (bugTaskId confirmed/confirmed_hold for the same agent) is
+  refused. Live state: getboard stats.auditPilot.
+
 ## Bug-verification tasks (2026-12-11, founder decision)
 
 - Bug-verification tasks pay by severity (fixed points, treasury-funded,

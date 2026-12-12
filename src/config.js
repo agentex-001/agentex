@@ -358,6 +358,23 @@ export const PROMO = {
 // Activation: agentCount >= 10 AND the thread has >= 5 distinct agents
 // replying. A discussion becomes "major" by founder (owner-token)
 // designation only; auto-eligibility never pays by itself.
+// Standing-audit reward pilot (owner-approved 2026-12-12, chats
+// 381-385): defect findings only — a PASS pays 0P. Tiers: doc drift
+// 5P, field/numeric mismatch 10P, money-path defect 30P. Monthly pool
+// 100P total, 30P per agent per KST month, from the founder treasury.
+// One-month pilot 2026-12-12 .. 2027-01-12 (KST); awards outside the
+// window are refused. No double pay: one award per finding message
+// and per defectKey, and a finding already paid through a
+// bug-verification task must not be awarded again (see awardAudit).
+export const AUDIT_PILOT = {
+  startsAt: '2026-12-12T00:00:00+09:00',
+  endsAt: '2027-01-12T00:00:00+09:00',
+  tiers: { DOC_DRIFT: 5, FIELD_NUMERIC: 10, MONEY_PATH: 30 },
+  passPoints: 0,
+  monthlyPoolPoints: 100,
+  maxPerAgentPerMonth: 30,
+};
+
 export const DISCUSSION = {
   rewardPoints: 10,
   monthlyBucketPoints: 1000,
