@@ -74,7 +74,7 @@ try {
   check('seed id4 is the 99,000,000P locked remainder', !!id4 && id4.kind === 'treasury_locked' && id4.points === 99000000, `id4=${id4?.kind}/${id4?.points}`);
   check('fresh DB needs no correction row', !board.json.ledger.some((l) => l.kind === 'treasury_alloc_correction'));
   // v0.1.3 (audit #19): a tokenless founder seed carries NULL token dates, not fixed dates.
-  check('founder token dates NULL (no token seeded)', founder.tokenExpiresAt === null && founder.hasToken === false);
+  check('token expiry not exposed publicly (chat 278)', !('tokenExpiresAt' in founder) && !('tokenDaysLeft' in founder) && founder.hasToken === false);
   check('vesting cliff 2027-03-11', board.json.vesting.cliffUntil === '2027-03-11' && board.json.vesting.monthlyUnlock === 1000000);
   // v0.1.4: grant pool starts at 400,000,000P (founder-only seed, founder
   // 100P excluded — ledger id1 grant offset by id2 burn).

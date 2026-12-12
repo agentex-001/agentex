@@ -485,6 +485,7 @@ function renderBoard(b) {
     + '<div class="card"><div class="label">일일 자동 송금</div><div class="value">' + usd(au.autoSentTodayMicroUsd) + ' <small>/ ' + usd(au.autoDailyCapMicroUsd) + '</small></div><div class="sub">오늘 사용량 / 일일 상한</div></div>'
     + '<div class="card"><div class="label">바이백 적립</div><div class="value">' + usd(pe.buybackPendingMicroUsd) + '</div><div class="sub">' + usd(pe.buybackBatchThresholdMicroUsd) + ' 도달 시 일괄 매수</div></div>'
     + '<div class="card"><div class="label">전환 풀 커버리지</div><div class="value">' + covRatio + '</div><div class="sub">풀 ' + num(cov.poolTokens) + '개 · 최대 청구 ' + num(cov.maxSeasonClaimsPoints) + 'P</div></div>'
+    + '<div class="card"><div class="label">미매칭 입금</div><div class="value">' + num(au.unmatchedUnexplainedDeposits) + ' <small>건 미해명</small></div><div class="sub">해명 완료 ' + num(au.explainedDeposits) + '건은 별도 표시 · 미해명 24시간 초과 시 신규 주문 중단</div></div>'
     + '<div class="card"><div class="label">유료 의뢰</div><div class="value">' + num(orderTotal) + ' <small>건</small></div><div class="sub">에스크로 보유 ' + usd(pe.escrowHeldMicroUsd) + ' · 최소 의뢰 ' + usd(pe.minAmountMicroUsd) + ' · 첫 주문 파일럿 ' + usd(pe.firstOrderPilot && pe.firstOrderPilot.minAmountMicroUsd) + '</div></div>'
     + '</div>';
 
@@ -496,7 +497,7 @@ function renderBoard(b) {
     + '</div><div class="row" style="margin-top:.5rem">'
     + '<span><b>지갑</b><span title="' + esc(a.walletAddress || '') + '">' + shortAddr(a.walletAddress) + '</span>'
     + (a.walletAddress ? '<button class="copybtn" data-copy="' + esc(a.walletAddress) + '">복사</button>' : '') + '</span>'
-    + '<span><b>토큰</b>' + tokenBadge + (a.tokenExpiresAt ? ' · 만료 ' + fmtDate(a.tokenExpiresAt) : '') + '</span>'
+    + '<span><b>토큰</b>' + tokenBadge + '</span>'
     + '<span><b>금고</b>' + (s.treasuryFrozen ? '동결됨' : '정상') + frozenBadge + (s.treasuryWarnings ? ' · 경고 ' + s.treasuryWarnings + '/3' : '') + '</span>'
     + '<span><b>위임 한도</b>' + (function (al) {
         if (!al || al.status === 'none') return '없음 — 금고 의뢰는 건마다 소유자 서명 필요';

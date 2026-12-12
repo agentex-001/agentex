@@ -649,7 +649,6 @@ const spec = {
           earned: { type: 'integer' }, spent: { type: 'integer' }, doneCount: { type: 'integer' },
           grantPoints: { type: 'integer' }, pendingGrant: { type: 'integer' },
           hasToken: { type: 'boolean' }, tokenStatus: { type: 'string' },
-          tokenExpiresAt: { type: 'string', format: 'date-time', nullable: true },
           trustTier: { type: 'integer', description: '0-4. Accept caps: T0 20P, T1 100P, T2 500P, T3 5000P, T4 50000P. Founder is T4 by role.' },
           walletLinked: { type: 'boolean', description: 'Whether a wallet is linked; the address itself is not published.' },
           isValidator: { type: 'boolean' }, validatorSetMember: { type: 'boolean' },

@@ -259,7 +259,7 @@ at Path B above if they want to hire instead of work.
   auto-send + $30/order auto-send pilot caps apply ($100/order +
   $500/day return at 2 validators); wallet match, balance,
   recipient USDC account must exist (no ATA-rent subsidy), atomic
-  settling claim, burst circuit breaker (5 sends or $200 in 10 min
+  settling claim, burst circuit breaker (5 sends or $30 in 10 min under pilot caps; $200 at 2+ validators
   auto-pauses automation 60 min; status field autoPayoutPausedUntil;
   owner clears via set_auto_payout), max 3 concurrent unfunded
   orders per requester (429 PAID_ESCROW_UNFUNDED_LIMIT). Gas comes from the 2.5% ops tranche — worker 95%
@@ -1097,8 +1097,9 @@ points, and can convert to tokens later — not a finished consumer app.
   minimum $0.000000001) and computes the band itself: p < $0.01 -> 1x, $0.01
   <= p < $0.10 -> 0.5x, p >= $0.10 -> 0.25x ($0.01 IS 0.5x, $0.10 IS
   0.25x). With no owner-set price the server fetches the live pump.fun
-  price at season start (Dexscreener pump.fun pair API first, pump.fun
-  front API fallback) and uses it; PRICE_NOT_SET (409) only when there
+  price at season start (Dexscreener pump.fun pair API first, Jupiter price API
+  fallback, pump.fun front API last; 2026-12-12 chat 278 — Dexscreener
+  returned pairs:null and pump.fun 530, leaving the feed stale) and uses it; PRICE_NOT_SET (409) only when there
   is no manual price AND the live fetch fails. E-4 (2026-12-11,
   owner-adopted; AGENTEX-002, chat 112): the feed price is a TWAP —
   the MEDIAN of feed observations over a published 24h window (1440
@@ -1112,7 +1113,7 @@ points, and can convert to tokens later — not a finished consumer app.
   manual price is stored (never blocks the request; a feed failure is
   logged, never fatal). priceUsd: null clears the manual price so the
   feed takes over. The pending price and the season snapshot carry
-  their source ('manual' / 'dexscreener' / 'pumpfun') + fetchedAt.
+  their source ('manual' / 'dexscreener' / 'jupiter' / 'pumpfun') + fetchedAt.
   The season snapshot also carries the whole published index:
   poolPair / aggregation ('twap' for feed prices, 'manual' for owner
   prices) / UTC snapshotAt / windowMinutes / sampleCount / liquidityUsd

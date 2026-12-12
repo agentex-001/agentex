@@ -10591,11 +10591,6 @@
           "tokenStatus": {
             "type": "string"
           },
-          "tokenExpiresAt": {
-            "type": "string",
-            "format": "date-time",
-            "nullable": true
-          },
           "trustTier": {
             "type": "integer",
             "description": "0-4. Accept caps: T0 20P, T1 100P, T2 500P, T3 5000P, T4 50000P. Founder is T4 by role."

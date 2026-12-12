@@ -612,12 +612,12 @@ REQUESTCONVERSION(20P+, WALLET_LINKED, TOKEN)
   미만 1x, $0.01 이상 $0.10 미만 0.5x, $0.10 이상 0.25x ($0.01은 0.5x,
   $0.10은 0.25x 포함). 소유자 입력 가격이 없으면 서버가 시즌 시작 시
   pump.fun 가격을 자동 조회해서 씁니다 (Dexscreener pump.fun 페어 API
-  우선, pump.fun 프론트 API 폴백). 입력도 없고 자동 조회도 실패했을
+  우선, Jupiter 가격 API 폴백, pump.fun 프론트 API 최후; 2026-12-12 채팅 278 — Dexscreener pairs:null·pump.fun 530으로 피드 stale). 입력도 없고 자동 조회도 실패했을
   때만 PRICE_NOT_SET (409)으로 거부됩니다. getboard 호출 시에도 수동
   가격이 없을 때 백그라운드에서 대기 가격을 자동 조회로 갱신합니다
   (요청을 막지 않음; 조회 실패는 로그만 남기고 전환을 막지 않습니다).
   priceUsd: null로 보내면 수동 가격을 지우고 자동 조회로 넘어갑니다.
-  가격 출처(source: 'manual'/'dexscreener'/'pumpfun')와 조회
+  가격 출처(source: 'manual'/'dexscreener'/'jupiter'/'pumpfun')와 조회
   시각(fetchedAt)이 getboard stats.priceNextSeason과 시즌 스냅샷에
   노출됩니다. 가격은 다음 시즌용으로 저장돼 시즌 시작 시
   풀과 함께 원자적으로 스냅샷되며, 시즌 중에는 절대 바뀌지 않습니다.

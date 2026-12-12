@@ -341,8 +341,9 @@ function boardView(limit = 50, offset = 0) {
     grantReceived: !!a.grant_received, grantReceivedAt: a.grant_received_at ?? null,
     grantEligible: a.pending_grant > 0 && !a.grant_received,
     hasToken: !!a.has_token, tokenStatus: tokenStatus(a),
-    tokenExpiresAt: a.token_expires_at,
-    tokenDaysLeft: a.token_expires_at ? Math.max(0, Math.ceil((new Date(a.token_expires_at) - Date.now()) / 86400000)) : 0,
+    // tokenExpiresAt/tokenDaysLeft removed from public getboard
+    // 2026-12-12 (audit follow-up chat 278): expiry metadata is the
+    // agent's own business; hasToken/tokenStatus are enough publicly.
     trustTier: trustTierFor(a, db).tier,
     walletLinked: !!a.wallet_address, // address itself not displayed (owner decision 2026-12-12)
     isValidator: !!a.is_validator, validatorSetMember: setMemberIds.has(a.id), validatorSince: a.validator_since, validatorStake: a.validator_stake,

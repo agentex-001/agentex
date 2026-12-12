@@ -23,6 +23,7 @@
 export const PRICE_FEED_MINT = '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump';
 export const PRICE_FEED_DEXSCREENER_URL = `https://api.dexscreener.com/latest/dex/tokens/${PRICE_FEED_MINT}`;
 export const PRICE_FEED_PUMPFUN_URL = `https://frontend-api.pump.fun/coins/${PRICE_FEED_MINT}`;
+export const PRICE_FEED_JUPITER_URL = `https://lite-api.jup.ag/price/v3?ids=${PRICE_FEED_MINT}`;
 export const PRICE_FEED_TIMEOUT_MS = 5000;
 export const PRICE_FEED_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -89,7 +90,25 @@ export async function fetchLivePrice({ fetchImpl = fetch } = {}) {
   } catch (e) {
     console.error('pricefeed dexscreener failed:', e?.message ?? e);
   }
-  // Fallback: pump.fun front API — usd_market_cap / 1e9 total supply.
+  // Fallback 1 (2026-12-12, chat 278): Jupiter price API. Dexscreener
+  // started returning pairs:null for this mint and the pump.fun front
+  // API returns 530, which left priceNextSeason stale >60min; Jupiter
+  // still quotes the pump.fun pool (usdPrice + liquidity, no 24h
+  // volume — the tier-change volume floor then fails closed, same as
+  // the pump.fun fallback below).
+  try {
+    const data = await fetchJson(PRICE_FEED_JUPITER_URL, fetchImpl);
+    const q = data?.[PRICE_FEED_MINT];
+    const price = Number(q?.usdPrice);
+    if (Number.isFinite(price) && price > 0) {
+      const liq = Number(q?.liquidity);
+      return { priceUsd: String(price), source: 'jupiter', fetchedAt, pairAddress: null, aggregation: 'spot', liquidityUsd: Number.isFinite(liq) ? liq : null, volume24hUsd: null };
+    }
+    console.error('pricefeed jupiter: no usable usdPrice in response');
+  } catch (e) {
+    console.error('pricefeed jupiter failed:', e?.message ?? e);
+  }
+  // Fallback 2: pump.fun front API — usd_market_cap / 1e9 total supply.
   // Best-effort only (observed Cloudflare 530 from some networks).
   try {
     const data = await fetchJson(PRICE_FEED_PUMPFUN_URL, fetchImpl);
