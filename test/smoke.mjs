@@ -386,10 +386,11 @@ try {
   // mirrored exactly 3x in llms.txt and in the 3 agentex.json fields
   // (grant/promo/discussion). While seasons are abolished and
   // stats.priceNextSeason is null, no surface may promise a pending
-  // next-season price.
+  // next-season price or describe nested fields of that null object
+  // (chat 437: llms.txt tierChangeBlocked drift).
   const multNote = 'Issuance multiplier is fixed at 1x after abolition; stats.priceNextSeason is null';
   const countOf = (hay, needle) => hay.split(needle).length - 1;
-  const staleMult = /priceNextSeason is PENDING|next season starts/;
+  const staleMult = /priceNextSeason is PENDING|next season starts|priceNextSeason\./;
   check('issuance multiplier single-source, no pending-season promise (chat 391)',
     boardJson.stats?.priceNextSeason === null
     && boardJson.stats?.pricePolicy?.issuanceMultiplierNote === multNote + '.'
