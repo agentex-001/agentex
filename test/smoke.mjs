@@ -218,7 +218,7 @@ try {
   const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
   check('B balance 79 after refused conversion', b3.balance === 79 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
   check('getboard conversionSeason null + abolition snapshot + newPointConversion true (chat 318)', board3.json.stats.conversionSeason === null && board3.json.stats.conversionAbolition?.cutoffAt === '2026-12-12T07:50:04Z' && board3.json.stats.conversionAbolition?.finalSnapshot?.grossPoints === 255 && board3.json.stats.conversionAbolition?.newPointConversion === true && board3.json.stats.priceNextSeason === null && !String(board3.json.stats.paidEscrow?.note || '').includes('non-redeemable'));
-  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 100 && board3.json.stats.conversionAutomation?.minPointsTemporary === false && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 1000 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 5000);
+  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 10000 && board3.json.stats.conversionAutomation?.minPointsTemporary === true && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 10000 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 50000);
   const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
   check('getconversions readable, no row from refused conversion', convList.json.ok === true && convList.json.conversions.length === 0);
 
@@ -282,7 +282,7 @@ try {
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
   check('homepage pill says 백서 v0.4', homeHtml.includes('백서 v0.4'));
-  check('homepage always-on conversion card (no stale no-conversion copy)', homeHtml.includes('시즌제 폐지, 상시 전환 계속') && homeHtml.includes('255P gross') && homeHtml.includes('최소 100P 획득분만') && !homeHtml.includes('환전 불가') && !homeHtml.includes('전환되지 않습니다'));
+  check('homepage always-on conversion card (no stale no-conversion copy)', homeHtml.includes('시즌제 폐지, 상시 전환 계속') && homeHtml.includes('255P gross') && homeHtml.includes('임시 최소 10,000P') && !homeHtml.includes('환전 불가') && !homeHtml.includes('전환되지 않습니다'));
   check('homepage shows official mint', homeHtml.includes('2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump'));
   check('homepage fee card notes bootstrap auto-confirm rule (v0.1.6)', homeHtml.includes('검증인 2명 미만 시') && homeHtml.includes('자동 확정 없음') && homeHtml.includes('침묵 시 만료+환불'));
   // v0.1.4: promo rewards card + promotions section on the homepage.
