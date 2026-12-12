@@ -10780,7 +10780,22 @@
           },
           "receivableQueued": {
             "type": "boolean",
-            "description": "True when the task was pre-posted against a confirmed_hold receivable (queueAgainstReceivable)."
+            "description": "Origin/history flag: true when the task was pre-posted against a confirmed_hold receivable (queueAgainstReceivable); stays true after activation — read receivableQueueState for current status."
+          },
+          "receivableQueueState": {
+            "type": "string",
+            "enum": [
+              "none",
+              "queued",
+              "activated",
+              "cancelled"
+            ],
+            "description": "Current receivable-queue state: queued = waiting for payout (acceptance locked), activated = payout landed and escrow locked, cancelled, none = ordinary task."
+          },
+          "receivableNetPoints": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Requester live net receivable (gross minus payout fee) while queued; null otherwise."
           },
           "acceptanceLocked": {
             "type": "boolean",
@@ -11064,7 +11079,16 @@
             "type": "integer"
           },
           "treasuryLocked": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Locked treasury remainder: 99,000,000P (of the 100,000,000P treasury allocation; 1,000,000P initially unlocked)."
+          },
+          "grantPoolSpentNote": {
+            "type": "string",
+            "description": "grantPoolSpent is a cumulative issuance counter (incl. deleted-agent grants, excl. pre-reset grants), not live pending+received."
+          },
+          "treasuryReconciliation": {
+            "type": "object",
+            "description": "Treasury balance decrease reconciliation: gateway reserve funded + allowance escrow spent + audit rewards - fee treasury share = explained decrease; unexplainedPoints should be 0."
           },
           "treasuryFrozen": {
             "type": "boolean"

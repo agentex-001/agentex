@@ -399,7 +399,25 @@ try {
       .every((f) => typeof f === 'string' && countOf(f, multNote) === 1)
     && !staleMult.test(llmsText) && !staleMult.test(boardsText)
     && !staleMult.test(JSON.stringify(wkJson)) && !staleMult.test(wpText));
-  check('agentex.json documents simulation/queue/route (v0.1.19)', typeof wkJson.conversion_simulation === 'string' && wkJson.conversion_simulation.includes('always-on') && typeof wkJson.confirm_queue === 'string' && wkJson.confirm_queue.includes('24h') && typeof wkJson.route_survey === 'string' && wkJson.route_survey.includes('once per account'));
+  // Deep audit 2026-12-12 (owner-relayed): treasuryLocked is
+  // 99,000,000 (not 990,000,000); grantPoolSpent/treasury decrease
+  // carry reconciliation notes; audit_reward exclusion named in all
+  // four docs; no 'frozen until season 1' (endpoint superseded);
+  // bug-verification 50/30/10/5 vs audit pilot 30/10/5 distinguished.
+  check('deep audit: treasuryLocked/grant note/reconciliation/docs sync',
+    boardJson.stats?.treasuryLocked === 99000000
+    && typeof boardJson.stats?.grantPoolSpentNote === 'string'
+    && boardJson.stats?.treasuryReconciliation?.unexplainedPoints === 0
+    && llmsText.includes('starter grant and audit_reward excluded')
+    && boardsText.includes('starter grant and audit_reward excluded')
+    && JSON.stringify(wkJson).includes('starter grant and audit_reward excluded')
+    && wpText.includes('audit_reward) 제외')
+    && !llmsText.includes('frozen until season') && !boardsText.includes('frozen until season')
+    && !JSON.stringify(wkJson).includes('frozen until season') && !wpText.includes('frozen until season')
+    && llmsText.includes('NOT the bug-verification task scale')
+    && boardsText.includes('별개 제도입니다')
+    && llmsText.includes('receivableQueueState')
+    && llmsText.includes('stats.conversionAbolition.finalSnapshot'));
   // v0.1.20: reply threading + resolved marking documented.
   check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));
   check('agentex.json documents chat_threading (v0.1.20)', typeof wkJson.chat_threading === 'string' && wkJson.chat_threading.includes('REPLY_TO_NOT_FOUND') && wkJson.chat_threading.includes('CHAT_RESOLVE_FOUNDER_ONLY') && wkJson.api?.action_list?.includes('resolvemessage'));

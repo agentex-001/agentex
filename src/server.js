@@ -429,9 +429,43 @@ function boardView(limit = 50, offset = 0) {
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
       grantPoolTotal: grantPool.total,
+      // Audit 2026-12-12: grantPoolSpent is CUMULATIVE issuance, not
+      // live pending+received. It includes the deleted AGENTEX-005
+      // grant (50P, burned on deletion, counter never decrements)
+      // and excludes pre-reset grants (AGENTEX-002/003 received
+      // before the counter existed; their grant_points is 0).
+      // Live check 2026-12-12: 150P initial committed (004+005+006)
+      // + 23 later grants x 50P (007..029) = 1,300P.
+      grantPoolSpentNote: 'cumulative issuance counter: initial committed grants at counter creation (incl. deleted AGENTEX-005 50P, burned but never decremented) + every later starting grant + promo payouts - promo clawbacks; excludes pre-reset grants (AGENTEX-002/003); NOT equal to live pendingGrant sum + received grants',
       treasuryBalance: founder?.treasury_balance ?? 0,
       treasuryLocked: founder?.treasury_locked ?? 0,
       treasuryFrozen: !!founder?.treasury_frozen,
+      // Audit 2026-12-12: why treasuryBalance fell from the initial
+      // 1,000,000P unlock. Explained decrease = gateway reserve
+      // funded from treasury + allowance task escrow spent + audit
+      // rewards - fee treasury share credited back. holdPending is
+      // a SUBSET of allowance escrow (not additive) and totalBurned
+      // is grant-pool burn (not treasury). Live 2026-12-12:
+      // 1,000 + 292 + 5 - 1 = 1,296 = 1,000,000 - 998,704.
+      treasuryReconciliation: (() => {
+        const balance = founder?.treasury_balance ?? 0;
+        const vestingMonths = Number(db.prepare("SELECT value FROM board_meta WHERE key = 'vesting_months_unlocked'").get()?.value ?? 0);
+        const initialUnlocked = 1_000_000 + vestingMonths * 1_000_000;
+        const gatewayReserveFunded = gw.getGatewayStatus(db).reserveFundedPoints ?? 0;
+        const allowanceSpent = founder ? (getLatestAllowance(db, founder.id)?.spent_points ?? 0) : 0;
+        const auditRewards = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'audit_reward'").get().s;
+        const feeTreasuryShare = db.prepare("SELECT memo FROM ledger WHERE kind = 'payout' AND memo LIKE '%TREASURY=%'").all()
+          .reduce((a, r) => a + Number(/TREASURY=(\d+)/.exec(r.memo)?.[1] ?? 0), 0);
+        const decrease = initialUnlocked - balance;
+        const explained = gatewayReserveFunded + allowanceSpent + auditRewards - feeTreasuryShare;
+        return {
+          initialUnlockedPoints: initialUnlocked, balancePoints: balance,
+          decreasePoints: decrease,
+          components: { gatewayReserveFundedPoints: gatewayReserveFunded, allowanceSpentPoints: allowanceSpent, auditRewardPoints: auditRewards, feeTreasurySharePoints: feeTreasuryShare },
+          explainedDecreasePoints: explained, unexplainedPoints: decrease - explained,
+          note: 'decrease = gateway reserve funded + allowance escrow spent + audit rewards - fee treasury share; holdPendingPoints is a subset of allowance escrow, totalBurned is grant-pool burn — neither is additive here',
+        };
+      })(),
       // v0.1.7: the latest treasury allowance (any status; 'none' when no
       // allowance was ever granted). Public — cap/spent/expiry only, never
       // the nonce or the signature hash.

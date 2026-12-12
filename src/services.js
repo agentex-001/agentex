@@ -116,10 +116,18 @@ export function taskView(db, t) {
   const { is_honeypot: _honeypot, ...rest } = t;
   const task = { ...rest, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1,
     // Receivable-backed queued posting (2026-12-12): receivableQueued
-    // marks the origin; acceptanceLocked is true only while the task
-    // still sits in 'queued' (no escrow locked yet — acceptance opens
-    // when the sweep activates it after the payout lands).
-    receivableQueued: t.receivable_queued === 1, acceptanceLocked: t.status === 'queued' };
+    // marks the ORIGIN (history — stays true after activation, kept
+    // for compatibility). Current state is receivableQueueState:
+    // 'queued' (waiting, acceptance locked) / 'activated' (payout
+    // landed, escrow locked) / 'cancelled' / 'none' (ordinary task).
+    // receivableNetPoints is the requester's live net receivable,
+    // exposed only while queued (null otherwise).
+    receivableQueued: t.receivable_queued === 1, acceptanceLocked: t.status === 'queued',
+    receivableQueueState: t.receivable_queued !== 1 ? 'none'
+      : t.status === 'queued' ? 'queued'
+      : t.status === 'cancelled' ? 'cancelled' : 'activated',
+    receivableNetPoints: (t.receivable_queued === 1 && t.status === 'queued')
+      ? receivableNetPoints(db, t.requester_id) : null };
   // Auto-confirm possibility (2026-12-11, security-report verification
   // item 2b): deliverTask sets auto_confirm_at = delivered+72h
   // unconditionally, but the sweep never auto-confirms a bootstrap task
