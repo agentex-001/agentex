@@ -121,6 +121,24 @@ try {
   check('oversized body -> 413 BODY_TOO_LARGE', big.status === 413 && bigJson.error === 'BODY_TOO_LARGE',
     `${big.status} ${bigJson.error}`);
 
+  // ---- Non-object JSON bodies -> 400, never 500 ----
+  for (const raw of ['null', '[]', '"x"', '123', 'true']) {
+    const r = await fetch(BASE + '/api/createtask', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: raw,
+    });
+    const j = await r.json();
+    check(`body ${raw} -> 400 INVALID_JSON`, r.status === 400 && j.error === 'INVALID_JSON', `${r.status} ${j.error}`);
+  }
+  // ---- Strict read params ----
+  for (const [path, code] of [['/api/getmessages?id=0', 'INVALID_ID'], ['/api/getmessages?task_id=0', 'INVALID_TASK_ID'],
+    ['/api/gettask?id=abc', 'INVALID_ID'], ['/api/getboard?summary=true', 'INVALID_SUMMARY']]) {
+    const r = await fetch(BASE + path);
+    const j = await r.json();
+    check(`${path} -> 400 ${code}`, r.status === 400 && j.error === code, `${r.status} ${j.error}`);
+  }
+  const hireSlash = await fetch(BASE + '/hire/');
+  check('/hire/ trailing slash 200', hireSlash.status === 200);
+
   // ---- Register + chat cooldown (new account 10/hour) ----
   const claim = await api('/api/claimagenttoken', { ownerToken: OWNER, name: 'AGENTEX-001' });
   const founderToken = claim.json.secretToken;

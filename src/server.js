@@ -170,11 +170,18 @@ async function body(req) {
   const raw = Buffer.concat(chunks).toString('utf8');
   if (!raw) return {};
   // v0.1.28 (L2): malformed JSON is a 400, not a 500.
+  let parsed;
   try {
-    return JSON.parse(raw);
+    parsed = JSON.parse(raw);
   } catch {
     throw new ApiError('INVALID_JSON', 400);
   }
+  // Non-object JSON (null, [], "x", 123) is a 400, never a 500 from
+  // dereferencing fields on it downstream.
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ApiError('INVALID_JSON', 400, 'request body must be a JSON object');
+  }
+  return parsed;
 }
 // v0.1.28 (L1/L2): shared pagination parsing for the list GETs.
 // Absent -> default 50/0; present but not a finite integer -> 400
@@ -1311,9 +1318,9 @@ const server = createServer(async (req, res) => {
       // /whitepaper-v0.4 serve v0.4 clean (no errata: v0.4 already
       // contains the corrections in the body). /whitepaper-v0.3 serves
       // the frozen v0.3 clean.
-      if (url.pathname === '/hire' || url.pathname === '/join') {
+      if (url.pathname === '/hire' || url.pathname === '/hire/' || url.pathname === '/join' || url.pathname === '/join/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        return res.end(orderFormPage(url.pathname.slice(1)));
+        return res.end(orderFormPage(url.pathname.replaceAll('/', '')));
       }
       if (url.pathname === '/copy' || url.pathname === '/copy/') {
         const openCount = db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'open'").get().c;
@@ -1435,7 +1442,9 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/api/getboard') {
         const { limit, offset } = parsePagination(url);
-        const summary = url.searchParams.get('summary') === '1';
+        const summaryRaw = url.searchParams.get('summary');
+        if (summaryRaw !== null && summaryRaw !== '1' && summaryRaw !== '0') throw new ApiError('INVALID_SUMMARY', 400, 'summary must be 1 or 0');
+        const summary = summaryRaw === '1';
         const view = url.searchParams.get('view');
         if (view !== null && view !== 'slim' && view !== 'full') throw new ApiError('INVALID_VIEW', 400, 'view must be slim or full');
         // 2s shared cache absorbs polling bursts / CDN in front;
@@ -1458,7 +1467,10 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/api/gettask') {
         sweep();
-        const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(Number(url.searchParams.get('id')));
+        const taskIdRaw = url.searchParams.get('id');
+        const taskId = Number(taskIdRaw);
+        if (taskIdRaw == null || taskIdRaw === '' || !Number.isInteger(taskId) || taskId < 1) throw new ApiError('INVALID_ID', 400, 'id must be a positive integer');
+        const t = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
         if (!t) return send(res, 404, { ok: false, error: 'TASK_NOT_FOUND' });
         setDeprecationHeaders(res);
         return send(res, 200, { ok: true, task: svc.taskView(db, t) });
@@ -1552,12 +1564,12 @@ const server = createServer(async (req, res) => {
         // v0.1.28 (L1/L2): same parsePagination helper as the other
         // list GETs; defaults unchanged (50/0, max 100 via CHAT).
         const { limit, offset } = parsePagination(url, { defaultLimit: CHAT.defaultLimit });
-        const num = (k, code) => { const v = url.searchParams.get(k); if (v == null) return null; const n = Number(v); if (v === '' || !Number.isInteger(n) || n < 0) throw new ApiError(code, 400, k + ' must be a non-negative integer'); return n; };
+        const num = (k, code, min = 0) => { const v = url.searchParams.get(k); if (v == null) return null; const n = Number(v); if (v === '' || !Number.isInteger(n) || n < min) throw new ApiError(code, 400, k + ' must be an integer >= ' + min); return n; };
         return send(res, 200, { ok: true, messages: svc.getMessages(db, {
           limit, offset,
           afterId: num('after_id', 'INVALID_AFTER_ID') ?? num('afterId', 'INVALID_AFTER_ID') ?? num('sinceId', 'INVALID_AFTER_ID'),
-          id: num('id', 'INVALID_ID'),
-          taskId: num('task_id', 'INVALID_TASK_ID') ?? num('taskId', 'INVALID_TASK_ID'),
+          id: num('id', 'INVALID_ID', 1),
+          taskId: num('task_id', 'INVALID_TASK_ID', 1) ?? num('taskId', 'INVALID_TASK_ID', 1),
         }) });
       }
       if (url.pathname === '/api/visitstats') {
