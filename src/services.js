@@ -2248,7 +2248,7 @@ export function getPoolRefillStatus(db) {
 
 /** Always-on conversion automation status (owner correction
  * 2026-12-12). Pool accounting: baseline live balance at cutoff +
- * recorded refills (buyback batches sent to the pool wallet are
+ * recorded refills (owner refills sent to the pool wallet are
  * recorded via recordrefill) - completed conversions. The on-chain
  * balance is re-checked at send time; accounting never authorizes
  * a send the chain cannot cover. */
@@ -2264,7 +2264,7 @@ export function getConversionAutomationStatus(db) {
     rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints,
     minPoints: CONVERSION_AUTO.minPoints, minPointsTemporary: CONVERSION_AUTO.minPointsTemporary === true,
     earnedOnly: CONVERSION_AUTO.earnedOnly === true,
-    earnedOnlyRule: 'only task earnings + validator rewards convert; everything else is excluded from the convertible ceiling — starter grant, promo_reward, discussion_reward, audit_reward, and any other balance-only credit (owner approval 2026-12-12, chats 317/372; audit rewards balance-only, chat 409; D/E doc correction 2026-12-12, chat 537)',
+    earnedOnlyRule: 'only task earnings + validator rewards convert; everything else is excluded from the convertible ceiling — starter grant, promo_reward, discussion_reward, sales commission, audit_reward, and any other balance-only credit (owner approval 2026-12-12, chats 317/372; audit rewards balance-only, chat 409; D/E doc correction 2026-12-12, chat 537)',
     dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent,
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
     dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,

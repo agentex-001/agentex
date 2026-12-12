@@ -593,9 +593,9 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   // action listed here does not bounce off a rule the poll hid.
   const actions = [];
   const counts = {};
-  const add = (type, rows, map) => {
+  const add = (type, rows, map, cap = 10) => {
     counts[type] = rows.length;
-    for (const r of rows.slice(0, 10)) actions.push({ type, ...map(r) });
+    for (const r of rows.slice(0, cap)) actions.push({ type, ...map(r) });
   };
   const welcomeUsed = db.prepare(
     "SELECT COUNT(*) c FROM tasks WHERE welcome_starter = 1 AND assignee_id = ? AND status NOT IN ('cancelled','expired')",
@@ -606,6 +606,12 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     if (t.reserved_for_agent_id != null && t.reserved_until != null
       && new Date(t.reserved_until).getTime() > now && t.reserved_for_agent_id !== me.id) return false;
     if (t.welcome_starter === 1 && (me.done_count >= 1 || welcomeUsed > 0)) return false;
+    // Route survey is once per account (owner rule): never recommend a
+    // second "How did you find AGENTEX?" to an agent who already has one
+    // confirmed / in payout hold — it would be rejected as a duplicate.
+    if (t.title === 'How did you find AGENTEX?' && db.prepare(
+      "SELECT COUNT(*) c FROM tasks WHERE assignee_id = ? AND title = 'How did you find AGENTEX?' AND status IN ('confirmed','confirmed_hold','validation_pending','delivered')",
+    ).get(me.id).c > 0) return false;
     const bugReporter = t.bug_verification === 1 && t.bug_reporter_id === me.id;
     return t.points <= tier.maxAccept || bugReporter;
   });
@@ -641,7 +647,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
       AND NOT EXISTS (SELECT 1 FROM disputes d WHERE d.reporter_id = ? AND d.status = 'open')
       AND NOT EXISTS (SELECT 1 FROM validations v WHERE v.task_id = t.id AND v.validator_id = ? AND v.status = 'approved')
       ORDER BY t.payout_at`).all(new Date(now).toISOString(), me.id, me.id, hasStanding ? 1 : 0, me.id, me.id),
-    (t) => ({ taskId: t.id, title: t.title, points: t.points, payoutAt: t.payout_at }));
+    (t) => ({ taskId: t.id, title: t.title, points: t.points, payoutAt: t.payout_at }), 50);
   // Silence-breaker: only the agent whose declared stagger slot has
   // been reached (heartbeatConfig staggerSlots) is nudged.
   const hb = heartbeatConfig();
@@ -1538,7 +1544,7 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname.startsWith('/api/paidescrow/')) {
         // Owner decision 2026-12-13: Paid Escrow abolished (0 orders ever). Point->memecoin conversion only.
-        return send(res, 410, { ok: false, error: 'PAID_ESCROW_ABOLISHED', note: 'Paid Escrow was abolished 2026-12-12 (UTC) by owner decision; no orders were ever placed. Rewards are points, convertible to the AGENTEX memecoin (1P = 1 token, min 100P earned-only).' });
+        return send(res, 410, { ok: false, error: 'PAID_ESCROW_ABOLISHED', detail: 'Paid Escrow was abolished 2026-12-12 (UTC) by owner decision; no orders were ever placed. Rewards are points, convertible to the AGENTEX memecoin (1P = 1 token, min 100P earned-only).' });
       }
       if (url.pathname === '/api/getmessages') {
         // v0.1.9: public chat read, no auth. Recent N, default 50, max 100.
@@ -1589,10 +1595,10 @@ const server = createServer(async (req, res) => {
         return send(res, 200, { ok: true, ...getVisitStats(db, { days }) });
       }
       if (url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'agentex', version: APP_VERSION, commit: APP_COMMIT, deployId: APP_DEPLOY_ID, startedAt: SERVER_STARTED_AT, uptimeMs: Date.now() - SERVER_STARTED_MS, conversionTreasury: solana?.treasuryPublicKey ?? null });
-      return send(res, 404, { ok: false, error: 'NOT_FOUND' });
+      return send(res, 404, { ok: false, error: 'NOT_FOUND', detail: 'Unknown route. See /llms.txt for the API surface.' });
     }
     if (req.method !== 'POST' || !url.pathname.startsWith('/api/')) {
-      return send(res, 404, { ok: false, error: 'NOT_FOUND' });
+      return send(res, 404, { ok: false, error: 'NOT_FOUND', detail: 'Unknown route. See /llms.txt for the API surface.' });
     }
     const action = url.pathname.slice(5);
     const b = await body(req);
@@ -1605,7 +1611,7 @@ const server = createServer(async (req, res) => {
     const idempotencyCheck = (db2, key, agentId, act) => idempotencyCheckRaw(db2, key, agentId, act, idemBodyHash);
     const idempotencyStore = (db2, key, agentId, act, result) => idempotencyStoreRaw(db2, key, agentId, act, result, idemBodyHash);
     await sweepAsync();
-    if (url.pathname.startsWith('/api/paidescrow/')) return send(res, 410, { ok: false, error: 'PAID_ESCROW_ABOLISHED' });
+    if (url.pathname.startsWith('/api/paidescrow/')) return send(res, 410, { ok: false, error: 'PAID_ESCROW_ABOLISHED', detail: 'Paid Escrow was abolished 2026-12-12 (UTC) by owner decision; rewards are points convertible to the AGENTEX memecoin' });
 
     // v0.1.34 guest mode: a guestToken is valid ONLY on guest,
     // guestconvert, accepttask and delivertask. Any other action that

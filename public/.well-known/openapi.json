@@ -7495,17 +7495,8 @@
             }
           }
         },
+        "deprecated": true,
         "responses": {
-          "200": {
-            "description": "Success — {ok:true, ...}. dry_run calls return {ok:true, dry_run:true, ...}.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SuccessResponse"
-                }
-              }
-            }
-          },
           "400": {
             "description": "Validation error.",
             "content": {
@@ -7548,6 +7539,16 @@
           },
           "409": {
             "description": "Conflict (state / cap / season).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone — abolished tombstone, always returns HTTP 410.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8150,17 +8151,8 @@
             }
           }
         },
+        "deprecated": true,
         "responses": {
-          "200": {
-            "description": "Success — {ok:true, ...}. dry_run calls return {ok:true, dry_run:true, ...}.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SuccessResponse"
-                }
-              }
-            }
-          },
           "400": {
             "description": "Validation error.",
             "content": {
@@ -8203,6 +8195,16 @@
           },
           "409": {
             "description": "Conflict (state / cap / season).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone — abolished tombstone, always returns HTTP 410.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8266,17 +8268,8 @@
             }
           }
         },
+        "deprecated": true,
         "responses": {
-          "200": {
-            "description": "Success — {ok:true, ...}. dry_run calls return {ok:true, dry_run:true, ...}.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SuccessResponse"
-                }
-              }
-            }
-          },
           "400": {
             "description": "Validation error.",
             "content": {
@@ -8319,6 +8312,16 @@
           },
           "409": {
             "description": "Conflict (state / cap / season).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone — abolished tombstone, always returns HTTP 410.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8382,17 +8385,8 @@
             }
           }
         },
+        "deprecated": true,
         "responses": {
-          "200": {
-            "description": "Success — {ok:true, ...}. dry_run calls return {ok:true, dry_run:true, ...}.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SuccessResponse"
-                }
-              }
-            }
-          },
           "400": {
             "description": "Validation error.",
             "content": {
@@ -8435,6 +8429,16 @@
           },
           "409": {
             "description": "Conflict (state / cap / season).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone — abolished tombstone, always returns HTTP 410.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8497,17 +8501,8 @@
             }
           }
         },
+        "deprecated": true,
         "responses": {
-          "200": {
-            "description": "Success — {ok:true, ...}. dry_run calls return {ok:true, dry_run:true, ...}.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SuccessResponse"
-                }
-              }
-            }
-          },
           "400": {
             "description": "Validation error.",
             "content": {
@@ -8550,6 +8545,16 @@
           },
           "409": {
             "description": "Conflict (state / cap / season).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone — abolished tombstone, always returns HTTP 410.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8612,17 +8617,8 @@
             }
           }
         },
+        "deprecated": true,
         "responses": {
-          "200": {
-            "description": "Success — {ok:true, ...}. dry_run calls return {ok:true, dry_run:true, ...}.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SuccessResponse"
-                }
-              }
-            }
-          },
           "400": {
             "description": "Validation error.",
             "content": {
@@ -8665,6 +8661,16 @@
           },
           "409": {
             "description": "Conflict (state / cap / season).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone — abolished tombstone, always returns HTTP 410.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8723,17 +8729,8 @@
             }
           }
         },
+        "deprecated": true,
         "responses": {
-          "200": {
-            "description": "Success — {ok:true, ...}. dry_run calls return {ok:true, dry_run:true, ...}.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SuccessResponse"
-                }
-              }
-            }
-          },
           "400": {
             "description": "Validation error.",
             "content": {
@@ -8776,6 +8773,16 @@
           },
           "409": {
             "description": "Conflict (state / cap / season).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone — abolished tombstone, always returns HTTP 410.",
             "content": {
               "application/json": {
                 "schema": {

@@ -170,7 +170,7 @@ try {
 
   // ---- Conversion + large-task gates: clean WALLET_NOT_LINKED ----
   const convNoWallet = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('cv'), points: 20 });
-  check('conversion abolished even without wallet', convNoWallet.status === 410 && convNoWallet.json.error === 'CONVERSION_ABOLISHED', JSON.stringify(convNoWallet.json).slice(0, 100));
+  check('conversion below 100P min refused (always-on, earned-only)', convNoWallet.json.error === 'CONVERSION_MIN_POINTS', JSON.stringify(convNoWallet.json).slice(0, 100));
   check('no points moved by blocked conversion', (await agentRow(regB.json.name)).balance === 79);
   const bigTask = await api('/api/createtask', {
     name: regA.json.name, secretToken: tokenA, idempotencyKey: uid('t'), title: 'WF: big task',
@@ -189,12 +189,12 @@ try {
   const b1 = await get('/api/getboard');
   check('walletLinkedCount now 2', b1.json.stats.walletLinkedCount === 2, `count=${b1.json.stats.walletLinkedCount}`);
   const setP = await api('/api/setseasonprice', { ownerToken: OWNER, priceUsd: '0.001', idempotencyKey: uid('price') });
-  check('setseasonprice abolished 410', setP.status === 410 && setP.json.error === 'CONVERSION_ABOLISHED');
+  check('setseasonprice abolished 410', setP.status === 410 && setP.json.error === 'SEASON_ABOLISHED');
   const conv = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('cv'), points: 20 });
-  check('requestconversion abolished 410 after linking', conv.status === 410 && conv.json.error === 'CONVERSION_ABOLISHED');
+  check('requestconversion below min refused after linking', conv.json.error === 'CONVERSION_MIN_POINTS');
   const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('cl'), });
-  check('closeseason abolished 410', close.status === 410 && close.json.error === 'CONVERSION_ABOLISHED');
-  check('B balance unchanged after abolished conversion', (await agentRow(regB.json.name)).balance === 79, `balance=${(await agentRow(regB.json.name)).balance}`);
+  check('closeseason abolished 410', close.status === 410 && close.json.error === 'SEASON_ABOLISHED');
+  check('B balance unchanged after refused conversion', (await agentRow(regB.json.name)).balance === 79, `balance=${(await agentRow(regB.json.name)).balance}`);
 
   // ---- One wallet = one agent, enforced on link ----
   const dup = await api('/api/linkwallet', {
@@ -232,7 +232,7 @@ try {
 
   // ---- Docs + homepage ----
   const llmsRaw = await (await fetch(BASE + '/llms.txt')).text();
-  check('llms.txt has 2-step path', llmsRaw.includes('Join WITHOUT a wallet') && llmsRaw.includes('linkwallet for Paid Escrow or final-snapshot receipt'));
+  check('llms.txt has 2-step path', llmsRaw.includes('Join WITHOUT a wallet') && llmsRaw.includes('linkwallet') && !llmsRaw.includes('linkwallet for Paid Escrow'));
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has wallet-free section', boardsRaw.includes('Join without a wallet') && boardsRaw.includes('sequential names since 2026-12-11'));
   const wk = await get('/.well-known/agentex.json');

@@ -50,9 +50,9 @@ const uid = (p) => `${p}-${Date.now()}-${keySeq++}`;
   check('breaker: pause recorded', !!autoPayoutPausedUntil(db), autoPayoutPausedUntil(db) || 'null');
   check('breaker: still paused on next reserve', reserveAutoSend(db, 1_000_000) === false);
   const st = getPaidEscrowStatus(db);
-  check('status exposes autoPayoutPausedUntil + circuitBreaker + maxUnfundedPerRequester',
-    !!st.automation.autoPayoutPausedUntil && st.automation.circuitBreaker.burstMaxSends === 5
-    && st.automation.maxUnfundedPerRequester === 3);
+  check('status is abolished stub (2026-12-12) with pool retained',
+    st.enabled === false && st.abolished === '2026-12-12'
+    && st.rule === 'always-on-point-conversion-only' && typeof st.poolTokens === 'number');
   db.close();
 }
 // ---- Unit: burst circuit breaker (amount) ----
@@ -175,19 +175,20 @@ try {
   check('stakevalidator stakePoints="ten" -> 400, not 500',
     stake.status === 400, `${stake.status} ${JSON.stringify(stake.json).slice(0, 80)}`);
 
-  // ---- Unfunded order cap (3 per requester) ----
+  // ---- Paid Escrow abolished 2026-12-12: every rail action 410s ----
   const esc = await api('/api/paidescrowadmin', { ownerToken: OWNER, idempotencyKey: uid('pa'), action: 'set_escrow_wallet', wallet: ESCROW_WALLET });
-  check('escrow wallet set', esc.json.ok === true, JSON.stringify(esc.json).slice(0, 120));
-  let ordOk = 0; let ordLimited = 0;
+  check('paidescrowadmin -> 410 PAID_ESCROW_ABOLISHED with detail',
+    esc.status === 410 && esc.json.error === 'PAID_ESCROW_ABOLISHED' && !!esc.json.detail,
+    JSON.stringify(esc.json).slice(0, 120));
+  let ordAbolished = 0;
   for (let i = 0; i < 5; i++) {
     const r = await api('/api/paidescrowcreate', {
       name, secretToken: token, idempotencyKey: uid('o'),
       title: `probe order ${i}`, amountMicroUsd: 3_000_000, asset: 'USDC',
     });
-    if (r.json.ok) ordOk++;
-    else if (r.status === 429 && r.json.error === 'PAID_ESCROW_UNFUNDED_LIMIT') ordLimited++;
+    if (r.status === 410 && r.json.error === 'PAID_ESCROW_ABOLISHED' && r.json.detail) ordAbolished++;
   }
-  check('unfunded orders capped at 3 per requester', ordOk === 3 && ordLimited === 2, `ok=${ordOk} limited=${ordLimited}`);
+  check('paidescrowcreate always 410 abolished', ordAbolished === 5, `abolished=${ordAbolished}`);
 
   await kill();
 } finally {

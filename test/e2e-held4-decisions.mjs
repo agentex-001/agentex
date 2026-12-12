@@ -67,7 +67,7 @@ try {
     // 3a. Promo pause status + gate
     const pr = s.promoRewards;
     check('promoRewards paused 0P/month', pr?.paused === true && pr?.pointsPerMonth === 0);
-    check('promo unpause gate 3/week x4, not met at seed', pr?.unpauseGate?.distinctNonFounderRequestersPerWeek === 3 && pr?.unpauseGate?.consecutiveWeeks === 4 && pr?.unpauseGate?.gateMet === false && pr?.unpauseGate?.weeks?.length === 4);
+    check('promo unpause is owner-decision only (former gate retired 2026-12-12)', pr?.unpauseGate?.ownerDecisionOnly === true && pr?.unpauseGate?.gateMet === false);
 
     // 3b. Promo submit while paused snapshots reward 0
     const kp = nacl.sign.keyPair();
@@ -88,18 +88,17 @@ try {
     check('promo reward_points snapshots 0 while paused', (sub.json.promotion?.rewardPoints ?? sub.json.promotion?.reward_points) === 0,
       JSON.stringify(sub.json.promotion || {}).slice(0, 200));
 
-    // 3c. Deterministic buyback trigger
-    const bd = s.paidEscrow?.buybackDeterministic;
-    check('buybackDeterministic present', !!bd);
-    check('buyback threshold $1 published', bd?.thresholdMicroUsd === 1_000_000);
-    check('buyback weekly window + 24h notice/no-sell', /Monday/.test(bd?.schedule || '') && bd?.preNoticeHours === 24 && bd?.ownerNoSellWindowHours === 24);
-    check('buyback not due at 0 pending', bd?.thresholdMet === false && bd?.executionDue === false);
-    check('buyback next window is a Monday 00:00 UTC', new Date(bd?.nextWindowStart).getUTCDay() === 1 && new Date(bd?.nextWindowStart).getUTCHours() === 0);
-    const pe = await import(join(APP, 'src', 'paidescrow.js'));
-    const due = pe.buybackDeterministicStatus(1_000_000, new Date('2026-12-14T00:30:00Z')); // Monday
-    check('buyback due in Monday window at threshold', due.thresholdMet === true && due.inExecutionWindow === true && due.executionDue === true);
-    const notDue = pe.buybackDeterministicStatus(1_000_000, new Date('2026-12-15T00:30:00Z')); // Tuesday
-    check('buyback not due outside window', notDue.executionDue === false && notDue.inExecutionWindow === false);
+    // 3c. Paid Escrow + buyback abolished 2026-12-12: stub only
+    check('paidEscrow abolished stub', s.paidEscrow?.enabled === false && s.paidEscrow?.abolished === '2026-12-12'
+      && s.paidEscrow?.rule === 'always-on-point-conversion-only');
+    check('no buyback surface in stats', !('buybackDeterministic' in (s.paidEscrow || {}))
+      && !JSON.stringify(s.paidEscrow || {}).includes('buyback'));
+    const pe410 = await api('/api/paidescrowcreate', { name: A.name, secretToken: A.token, idempotencyKey: uid('pe'), title: 'x', amountMicroUsd: 3_000_000, asset: 'USDC' });
+    check('paidescrowcreate -> 410 abolished with detail', pe410.status === 410
+      && pe410.json.error === 'PAID_ESCROW_ABOLISHED' && !!pe410.json.detail);
+    const gw410 = await api('/api/gatewayquote', { name: A.name, secretToken: A.token, idempotencyKey: uid('gw'), points: 10 });
+    check('gatewayquote -> 410 abolished with detail', gw410.status === 410
+      && gw410.json.error === 'GATEWAY_ABOLISHED' && !!gw410.json.detail);
 
     // 4. Pool refill trigger
     const trig = s.conversionAutomation?.poolRefillTrigger;

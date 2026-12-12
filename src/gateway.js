@@ -141,7 +141,7 @@ export function getGatewayStatus(db) {
       pilotTotalCapPoints: GATEWAY.pilotTotalCapPoints,
     },
     ...totals,
-    disputeRefund: 'Disputes and refunds: see llms.txt / boards.md / whitepaper §8 (E-3 pilot rules). Awaiting-confirmation purchases refund/cancel any time before confirmation. Confirmed purchases refund within 7 days while the points are unspent; once spent on a task, the task dispute path (24h payout hold) applies instead of a cash refund.',
+    disputeRefund: 'ABOLISHED 2026-12-12 (UTC) — historical only, no refund path is open. Disputes and refunds (pilot-era rules): see llms.txt / boards.md / whitepaper §8 (E-3 pilot rules). Awaiting-confirmation purchases refund/cancel any time before confirmation. Confirmed purchases refund within 7 days while the points are unspent; once spent on a task, the task dispute path (24h payout hold) applies instead of a cash refund.',
   };
 }
 

@@ -69,15 +69,15 @@ try {
   const aj = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   const d = aj.treasuryDisclosure;
   check('(B) treasuryDisclosure present', !!d);
-  check('(B) status is disclosure_only (no contract deployed)', d?.status === 'disclosure_only', `got ${d?.status}`);
+  check('(B) status is disclosure_only_unenforced (no contract deployed)', d?.status === 'disclosure_only_unenforced', `got ${d?.status}`);
   check('(B) lockupContract not deployed, no address',
-    d?.lockupContract?.status === 'not_deployed' && d?.lockupContract?.address === null,
+    d?.lockupContract?.status === 'not_deployed_unenforced' && d?.lockupContract?.address === null,
     JSON.stringify(d?.lockupContract));
   check('(B) contract target date 2027-02-11, before the cliff',
-    d?.lockupContract?.targetDate === '2027-02-11' && d.lockupContract.targetDate < VESTING.cliffUntil,
-    `got ${d?.lockupContract?.targetDate} cliff ${VESTING.cliffUntil}`);
-  check('(B) contract target is labelled a target, not a commitment',
-    typeof d?.lockupContract?.targetNote === 'string' && /not a commitment/i.test(d.lockupContract.targetNote));
+    d?.lockupContract?.deadline === '2027-02-11' && d.lockupContract.deadline < VESTING.cliffUntil,
+    `got ${d?.lockupContract?.deadline} cliff ${VESTING.cliffUntil}`);
+  check('(B) contract deadline is CONFIRMED (ratification 2026-12-12)',
+    typeof d?.lockupContract?.deadlineNote === 'string' && /CONFIRMED deadline/.test(d.lockupContract.deadlineNote));
 
   // ---- (C) Wallets: exact addresses, verified balances, intended locks ----
   const PHANTOM = '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr';
@@ -85,10 +85,10 @@ try {
   const byWallet = Object.fromEntries((d?.wallets ?? []).map((w) => [w.wallet, w]));
   check('(C) exactly the 2 owner wallets listed', (d?.wallets ?? []).length === 2 && !!byWallet[PHANTOM] && !!byWallet[PUMP],
     JSON.stringify((d?.wallets ?? []).map((w) => w.wallet)));
-  check('(C) Phantom balance 10,929,300.966681 (verified live 2026-12-11)',
-    approx(byWallet[PHANTOM]?.balanceTokens, 10929300.966681), `got ${byWallet[PHANTOM]?.balanceTokens}`);
-  check('(C) Pump balance 15,163.375388 (verified live 2026-12-11)',
-    approx(byWallet[PUMP]?.balanceTokens, 15163.375388), `got ${byWallet[PUMP]?.balanceTokens}`);
+  check('(C) Phantom balance 10,014,090.177126 (attested 2026-12-12)',
+    approx(byWallet[PHANTOM]?.balanceTokens, 10014090.177126), `got ${byWallet[PHANTOM]?.balanceTokens}`);
+  check('(C) Pump balance 930,374.164943 (attested 2026-12-12)',
+    approx(byWallet[PUMP]?.balanceTokens, 930374.164943), `got ${byWallet[PUMP]?.balanceTokens}`);
   check('(C) intended lock = full balance per wallet',
     approx(byWallet[PHANTOM]?.intendedLockTokens, byWallet[PHANTOM]?.balanceTokens)
     && approx(byWallet[PUMP]?.intendedLockTokens, byWallet[PUMP]?.balanceTokens));
@@ -123,8 +123,8 @@ try {
 
   // ---- (F) Conversion pool explicitly excluded; distributed 124 noted ----
   const POOL = '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo';
-  check('(F) conversion pool excluded with 39,876 tokens',
-    d?.excluded?.conversionPool?.wallet === POOL && d.excluded.conversionPool.balanceTokens === 39876
+  check('(F) conversion pool excluded with 1,039,876 tokens (39,876 + 1M refill)',
+    d?.excluded?.conversionPool?.wallet === POOL && d.excluded.conversionPool.balanceTokens === 1039876
     && /never locked/i.test(d.excluded.conversionPool.label ?? '') && /segregated from any lockup/i.test(d.excluded.conversionPool.reason ?? '') && /EXCLUDED/i.test(d.excluded.conversionPool.label ?? ''),
     JSON.stringify(d?.excluded?.conversionPool));
   check('(F) pool wallet is NOT in the lockable wallets list', !byWallet[POOL]);

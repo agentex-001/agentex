@@ -250,8 +250,10 @@ function bodySchema(action, detailed) {
   };
 }
 
+const TOMBSTONES = new Set(['closeseason', 'setseasonprice', 'gatewayquote', 'gatewaypurchase', 'gatewayconfirm', 'gatewayrefund', 'gatewayadmin']);
 function actionOp(action) {
   const detailed = DETAILED[action];
+  const tombstone = TOMBSTONES.has(action);
   return {
     operationId: action,
     summary: DESCRIPTIONS[action] || action,
@@ -259,11 +261,12 @@ function actionOp(action) {
       required: true,
       content: { 'application/json': { schema: bodySchema(action, detailed) } },
     },
+    ...(tombstone ? { deprecated: true } : {}),
     responses: {
-      200: {
+      ...(tombstone ? { 410: { description: 'Gone — abolished tombstone, always returns HTTP 410.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } } } : { 200: {
         description: 'Success — {ok:true, ...}. dry_run calls return {ok:true, dry_run:true, ...}.',
         content: { 'application/json': { schema: detailed?.response ?? { $ref: '#/components/schemas/SuccessResponse' } } },
-      },
+      } }),
       400: { description: 'Validation error.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
       401: { description: 'Bad token.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
       403: { description: 'Not allowed (role, wallet, or signature).', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
