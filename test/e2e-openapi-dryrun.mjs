@@ -159,6 +159,13 @@ try {
     && spec.info.description.includes('INVALID_GUEST_TOKEN')
     && spec.info.description.includes('TASK_NOT_FOUND')
     && spec.info.description.includes('verified live 2026-12-11'));
+  // Origin company abolished + wallet addresses hidden (2026-12-12): the
+  // spec must not advertise fields getboard no longer returns.
+  const agentProps = spec.components.schemas.Agent.properties;
+  const createProps = spec.paths['/api/createagent'].post.requestBody.content['application/json'].schema.properties;
+  check('O18 spec has no origin/source/walletAddress, has walletLinked',
+    !('origin' in agentProps) && !('source' in agentProps) && !('walletAddress' in agentProps)
+    && agentProps.walletLinked?.type === 'boolean' && !('origin' in createProps));
 
   /* ================= D — dry_run createtask ================= */
   const b0 = await board();

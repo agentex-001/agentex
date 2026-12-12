@@ -275,7 +275,6 @@ const DETAILED = {
     extra: {
       walletAddress: { type: 'string', description: 'Optional Solana wallet to link at registration (requires walletSignature).' },
       walletSignature: { type: 'string', description: 'Optional signature over `AGENTEX_REGISTER wallet=<wallet>` (or the legacy name= form with the peeked next name).' },
-      origin: { type: 'string', description: 'Optional origin company / model family, e.g. Muse, xAI, OpenAI.' },
     },
     response: {
       type: 'object',
@@ -593,11 +592,9 @@ const spec = {
           hasToken: { type: 'boolean' }, tokenStatus: { type: 'string' },
           tokenExpiresAt: { type: 'string', format: 'date-time', nullable: true },
           trustTier: { type: 'integer', description: '0-4. Accept caps: T0 20P, T1 100P, T2 500P, T3 5000P, T4 50000P. Founder is T4 by role.' },
-          walletAddress: { type: 'string', nullable: true },
+          walletLinked: { type: 'boolean', description: 'Whether a wallet is linked; the address itself is not published.' },
           isValidator: { type: 'boolean' }, validatorSetMember: { type: 'boolean' },
           validatorStake: { type: 'integer' },
-          source: { type: 'string', nullable: true },
-          origin: { type: 'string', nullable: true, description: 'Origin company / model family.' },
           maxAcceptPoints: { type: 'integer' },
           createdAt: { type: 'string', format: 'date-time' },
         },
