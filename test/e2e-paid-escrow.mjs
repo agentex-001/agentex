@@ -189,6 +189,11 @@ async function main() {
   await withDb((db) => pe.paidEscrowAdmin(db, { action: 'set_pool_tokens', poolTokens: 1000000 }));
   const cov = await withDb((db) => pe.buybackCoverage(db));
   check('A12 buyback allocation fixed 50/50 after abolition', cov.destination === 'burn_validator_bonus_50_50' && cov.burnBps === 5000 && cov.validatorAuditorBonusBps === 5000);
+  // SSOT: pool figure follows conversion accounting (baseline +
+  // refills - conversions), never the legacy set_pool_tokens meta.
+  await withDb((db) => db.prepare("INSERT INTO conversion_refills (amount_tokens, refilled_at, recorded_at, recorded_by) VALUES (1000000, ?, ?, 'test')").run(new Date().toISOString(), new Date().toISOString()));
+  const cov2 = await withDb((db) => pe.buybackCoverage(db));
+  check('A12b poolTokens SSOT syncs refill 39876+1000000=1039876', cov2.poolTokens === 1039876 && cov2.formerPoolTokens === 1039876);
 
   // ---- Part B: live server ----
   DB = dbPathB;

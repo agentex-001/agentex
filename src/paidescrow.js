@@ -37,7 +37,7 @@
 // is a dispute resolution recorded with its reason.
 import { ApiError } from './auth.js';
 import { ledger, tx, getPendingPrice } from './services.js';
-import { PAID_ESCROW, PAID_ESCROW_AUTO, VALIDATOR, ECONOMIC_FREEZE, VESTING, SEASON_ABOLITION } from './config.js';
+import { PAID_ESCROW, PAID_ESCROW_AUTO, VALIDATOR, ECONOMIC_FREEZE, VESTING, SEASON_ABOLITION, CONVERSION_AUTO } from './config.js';
 
 function nowIso() { return new Date().toISOString(); }
 function getMeta(db, key) {
@@ -114,8 +114,18 @@ export function releaseAutoSend(db, amountMicroUsd, now = new Date()) {
   const key = `paid_escrow_auto_sent_${now.toISOString().slice(0, 10)}`;
   setMeta(db, key, Math.max(0, Math.max(0, metaInt(db, key, 0)) - amountMicroUsd));
 }
+/** SSOT: same accounting as services.getConversionAutomationStatus
+ * (baseline at cutoff + recorded refills - completed conversions),
+ * so paidEscrow.buybackAllocation.poolTokens can never drift from
+ * conversionAutomation.poolRemainingTokens. The legacy
+ * paid_escrow_pool_tokens meta is ignored. */
 export function getPoolTokens(db) {
-  return Math.max(0, metaInt(db, 'paid_escrow_pool_tokens', PAID_ESCROW.poolTokensDefault));
+  const has = (t) => db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(t);
+  const converted = has('conversions')
+    ? db.prepare("SELECT COALESCE(SUM(settled_tokens),0) s FROM conversions WHERE status = 'completed'").get().s : 0;
+  const refills = has('conversion_refills')
+    ? db.prepare('SELECT COALESCE(SUM(amount_tokens),0) s FROM conversion_refills').get().s : 0;
+  return Math.max(0, CONVERSION_AUTO.poolBaselineTokens + refills - converted);
 }
 
 /* ---- Owner ratification 2026-12-12 (chats 254/258-263) ---- */
@@ -986,9 +996,9 @@ export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoP
     return { escrowWallet: wallet.trim() };
   }
   if (action === 'set_pool_tokens') {
-    if (!Number.isFinite(poolTokens) || poolTokens < 0) throw new ApiError('PAID_ESCROW_POOL_INVALID', 400, 'poolTokens must be a non-negative number');
-    setMeta(db, 'paid_escrow_pool_tokens', poolTokens);
-    return { buybackAllocation: buybackAllocation(db) };
+    // Deprecated: pool figure is SSOT-derived (baseline + refills -
+    // conversions); record refills via recordrefill instead.
+    return { deprecated: 'pool tokens are SSOT-derived; use recordrefill', buybackAllocation: buybackAllocation(db) };
   }
   if (action === 'set_auto_payout') {
     // Owner-only gate for LIVE automatic on-chain settlement sends.
