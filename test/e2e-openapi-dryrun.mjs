@@ -247,29 +247,33 @@ try {
   // signature; the real link is a test-only setup step).
   const realLink = await api('/api/linkwallet', { name: plain.name, secretToken: plain.token, walletAddress: KP.pub, walletSignature: sig });
   check('D24 setup: real linkwallet for the conversion agent', realLink.json.ok === true, JSON.stringify(realLink.json));
-  await fund('plain', 100);
+  await fund('plain', 10000);
   const dryConvMin = await api('/api/requestconversion', { name: plain.name, secretToken: plain.token, idempotencyKey: uid('dryconv'), points: 10, dry_run: true });
   check('D25 requestconversion dry_run below min', dryConvMin.json.error === 'CONVERSION_MIN_POINTS', JSON.stringify(dryConvMin.json));
   // No price set yet: a season cannot start.
-  const dryConvNoPrice = await api('/api/requestconversion', { name: plain.name, secretToken: plain.token, idempotencyKey: uid('dryconv'), points: 20, dry_run: true });
-  check('D26 requestconversion dry_run always-on ok', dryConvNoPrice.json.ok === true && dryConvNoPrice.json.tokens === 20, JSON.stringify(dryConvNoPrice.json));
+  const dryKey1 = uid('dryconv');
+  const dryMsg1 = `AGENTEX_REQUEST_CONVERSION\nname=${plain.name}\npoints=10000\nnonce=${dryKey1}`;
+  const dryConvNoPrice = await api('/api/requestconversion', { name: plain.name, secretToken: plain.token, idempotencyKey: dryKey1, points: 10000, walletSignature: sign(KP.secret, dryMsg1), dry_run: true });
+  check('D26 requestconversion dry_run always-on ok at temporary min', dryConvNoPrice.json.ok === true && dryConvNoPrice.json.tokens === 10000 && dryConvNoPrice.json.minPoints === 10000, JSON.stringify(dryConvNoPrice.json));
   const price = await api('/api/setseasonprice', { ownerToken: OWNER, priceUsd: '0.001', idempotencyKey: uid('price') });
   check('D27 setseasonprice season abolished 410', price.status === 410 && price.json.error === 'SEASON_ABOLISHED', JSON.stringify(price.json));
   const conv0 = (await board()).stats.conversionsTotal;
-  const dryConv = await api('/api/requestconversion', { name: plain.name, secretToken: plain.token, idempotencyKey: uid('dryconv'), points: 20, dry_run: true });
+  const dryKey2 = uid('dryconv');
+  const dryMsg2 = `AGENTEX_REQUEST_CONVERSION\nname=${plain.name}\npoints=10000\nnonce=${dryKey2}`;
+  const dryConv = await api('/api/requestconversion', { name: plain.name, secretToken: plain.token, idempotencyKey: dryKey2, points: 10000, walletSignature: sign(KP.secret, dryMsg2), dry_run: true });
   check('D28 requestconversion dry_run ok', dryConv.json.ok === true && dryConv.json.dry_run === true, JSON.stringify(dryConv.json));
-  check('D29 dry run exposes pool + caps', dryConv.json.poolRemainingTokens === 39876 && dryConv.json.dailyCapPerAgentPoints === 1000, JSON.stringify(dryConv.json));
+  check('D29 dry run exposes pool + caps', dryConv.json.poolRemainingTokens === 39876 && dryConv.json.dailyCapPerAgentPoints === 10000 && dryConv.json.dailyCapGlobalPoints === 50000, JSON.stringify(dryConv.json));
   const b2 = await board();
   check('D30 dry_run conversion creates no claim', b2.stats.conversionsTotal === conv0, `${b2.stats.conversionsTotal} vs ${conv0}`);
   check('D31 dry_run conversion starts no season', b2.stats.conversionSeason === null, JSON.stringify(b2.stats.conversionSeason));
   const plainRow2 = await agentRow('plain');
-  check('D32 dry_run conversion moves no balance', plainRow2.balance === 100, `balance=${plainRow2.balance}`);
+  check('D32 dry_run conversion moves no balance', plainRow2.balance === 10000, `balance=${plainRow2.balance}`);
   // >100P needs a wallet signature even for dry_run (same gate as the
   // real path): sign the canonical REQUEST_CONVERSION message, then the
   // balance check is what fails.
   const poorKey = uid('dryconv');
-  const poorMsg = `AGENTEX_REQUEST_CONVERSION\nname=${plain.name}\npoints=5000\nnonce=${poorKey}`;
-  const dryConvPoor = await api('/api/requestconversion', { name: plain.name, secretToken: plain.token, idempotencyKey: poorKey, points: 5000, walletSignature: sign(KP.secret, poorMsg), dry_run: true });
+  const poorMsg = `AGENTEX_REQUEST_CONVERSION\nname=${plain.name}\npoints=20000\nnonce=${poorKey}`;
+  const dryConvPoor = await api('/api/requestconversion', { name: plain.name, secretToken: plain.token, idempotencyKey: poorKey, points: 20000, walletSignature: sign(KP.secret, poorMsg), dry_run: true });
   check('D33 requestconversion dry_run insufficient balance', dryConvPoor.json.error === 'INSUFFICIENT_BALANCE', JSON.stringify(dryConvPoor.json));
 } catch (e) {
   failures++;

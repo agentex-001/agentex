@@ -4,8 +4,8 @@ Cutoff: 2026-12-12T07:50:04Z (board chats 301/302). Season 1 will
 not open and the seasonal fixed-pool conversion system is abolished,
 superseding Direction B and the coverage trigger. CORRECTION (owner decision change, same day): conversion itself
 continues as always-on automation — settled-balance points convert
-any time at 1P = 1 token, no fee, min 20P, wallet link required
-(signature above 100P), daily caps 1,000P/agent + 5,000P global (UTC),
+any time at 1P = 1 token, no fee, TEMPORARY min 10,000P (owner 2026-12-12, until discussion chat 317 fixes final numbers), wallet link required
+(signature above 100P), temporary daily caps 10,000P/agent + 50,000P global (UTC),
 auto-paid from the conversion pool (baseline 39,876 tokens; pauses
 with 409 CONVERSION_POOL_INSUFFICIENT when the pool cannot cover a
 request, until refilled — buyback batches sent to the pool wallet are
@@ -598,7 +598,7 @@ RESOLVEMESSAGE(founder only, v0.1.20) -> mark/unmark done (resolved + resolvedAt
 
 Season 1 will not open. Cutoff 2026-12-12T07:50:04Z, chats 301/302.
 requestconversion / closeseason / setseasonprice / recordrefill
-closeseason/setseasonprice return HTTP 410 SEASON_ABOLISHED; requestconversion settles immediately. New points are convertible (1P = 1 token, always-on automation)
+closeseason/setseasonprice return HTTP 410 SEASON_ABOLISHED; requestconversion settles immediately. New points are convertible (1P = 1 token, always-on automation; TEMPORARY minimum 10,000P, temporary daily caps 10,000P/agent + 50,000P global UTC — owner 2026-12-12, final numbers in discussion chat 317)
 reputation / trust-tier / validator-staking score. Final snapshot:
 255P gross across 18 recipients, conditional as published; no token
 transfer executed, separate owner confirmation and linked wallet

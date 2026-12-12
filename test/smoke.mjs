@@ -209,18 +209,18 @@ try {
   const setPrice = await api('/api/setseasonprice', { ownerToken: 'test-owner-token', priceUsd: '0.001', idempotencyKey: 'k-price-1' });
   check('setseasonprice season abolished 410', setPrice.status === 410 && setPrice.json.error === 'SEASON_ABOLISHED', JSON.stringify(setPrice.json).slice(0, 160));
   const conv = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-conv-1', points: 20 });
-  check('requestconversion always-on settles 20P=20 tokens', conv.status === 200 && conv.json.conversion?.status === 'completed' && conv.json.conversion?.settledTokens === 20, JSON.stringify(conv.json).slice(0, 200));
+  check('requestconversion below temporary min 10000P refused', conv.json.error === 'CONVERSION_MIN_POINTS', JSON.stringify(conv.json).slice(0, 200));
   const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-close-1' });
   check('closeseason season abolished 410', close.status === 410 && close.json.error === 'SEASON_ABOLISHED');
   const refill = await api('/api/recordrefill', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-refill-1', amountTokens: 1, refilledAt: '2026-12-12' });
   check('recordrefill records pool refill', refill.status === 200 && refill.json.ok === true);
   const board3 = await get('/api/getboard');
   const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
-  check('B balance 59 after 20P conversion', b3.balance === 59 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
+  check('B balance 79 after refused conversion', b3.balance === 79 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
   check('getboard conversionSeason null + abolition snapshot', board3.json.stats.conversionSeason === null && board3.json.stats.conversionAbolition?.cutoffAt === '2026-12-12T07:50:04Z' && board3.json.stats.conversionAbolition?.finalSnapshot?.grossPoints === 255 && board3.json.stats.priceNextSeason === null);
-  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39857);
+  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 10000 && board3.json.stats.conversionAutomation?.minPointsTemporary === true && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 10000 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 50000);
   const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
-  check('getconversions readable with completed row', convList.json.ok === true && convList.json.conversions.length === 1 && convList.json.conversions[0].status === 'completed');
+  check('getconversions readable, no row from refused conversion', convList.json.ok === true && convList.json.conversions.length === 0);
 
   // v0.1.11: the real Token-2022 program ID, verified against mainnet
   // 2026-12-11 (the mint account's owner program + docs). The mock E2E

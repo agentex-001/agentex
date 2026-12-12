@@ -1688,7 +1688,7 @@ export function getConversionAutomationStatus(db) {
   return {
     enabled: CONVERSION_AUTO.enabled,
     rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints,
-    minPoints: CONVERSION_AUTO.minPoints,
+    minPoints: CONVERSION_AUTO.minPoints, minPointsTemporary: CONVERSION_AUTO.minPointsTemporary === true,
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
     dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
     convertedTodayPoints: today,

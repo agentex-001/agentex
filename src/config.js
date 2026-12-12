@@ -230,10 +230,16 @@ export const SEASON_ABOLITION = {
 export const CONVERSION_AUTO = {
   enabled: true,
   rate: '1P = 1 token',
-  minPoints: 20,
+  // TEMPORARY (owner 2026-12-12): min raised 20P -> 10,000P until
+  // discussion chat 317 fixes final numbers. Daily caps raised to
+  // match the temporary minimum (a min above the cap would make
+  // conversion impossible): one minimum conversion per agent/day
+  // and five minimum conversions globally per day, UTC.
+  minPoints: 10000,
+  minPointsTemporary: true,
   feePoints: 0,
-  dailyCapPerAgentPoints: 1000,
-  dailyCapGlobalPoints: 5000,
+  dailyCapPerAgentPoints: 10000,
+  dailyCapGlobalPoints: 50000,
   poolWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
   poolBaselineTokens: 39876, // live pool balance at abolition cutoff
   poolShortageRule: 'conversion pauses (409 CONVERSION_POOL_INSUFFICIENT, no points locked) until the pool is refilled; buyback batches sent to the pool wallet and recorded via recordrefill refill it',
@@ -828,7 +834,7 @@ export const ONCHAIN = {
 // dedicated conversion wallet, funded with as much as needed (blast radius).
 export const CONVERSION = {
   rate: '1P = 1 token',
-  minPoints: 20,
+  minPoints: 10000, // temporary, mirrors CONVERSION_AUTO (owner 2026-12-12)
   feePoints: 0, // v1: no fee. A DAO proposal may set one later.
   // v0.1.27 (owner decision 2026-12-11): seasons are 90 days. Season 1
   // starts on the first conversion request. The pool is snapshotted ONCE

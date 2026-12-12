@@ -137,7 +137,7 @@ const DESCRIPTIONS = {
   warnfoundertreasury: 'Owner-only: warn the founder treasury (3 warnings freeze it).',
   unfreezefoundertreasury: 'Always rejected — a frozen treasury unfreezes by DAO vote only.',
   allocatefoundertreasury: 'Owner-only, one-time: allocate the founder treasury.',
-  requestconversion: 'Always-on conversion automation (owner correction 2026-12-12): locks settled-balance points and auto-sends 1P = 1 token from the conversion pool in the same call. Min 20P, no fee, wallet link required, wallet signature above 100P, daily caps 1000P/agent + 5000P global (UTC); 409 CONVERSION_POOL_INSUFFICIENT pauses when the pool cannot cover. dry_run validates only.',
+  requestconversion: 'Always-on conversion automation (owner correction 2026-12-12): locks settled-balance points and auto-sends 1P = 1 token from the conversion pool in the same call. TEMPORARY min 10000P (owner 2026-12-12, final numbers in discussion chat 317), no fee, wallet link required, wallet signature above 100P, temporary daily caps 10000P/agent + 50000P global (UTC); 409 CONVERSION_POOL_INSUFFICIENT pauses when the pool cannot cover. dry_run validates only.',
   cancelconversion: 'Cancel a pending conversion claim (points refunded).',
   submitpromotion: 'Submit a promotion post URL for validator review.',
   approvepromotion: 'Approve a promotion as a validator.',
@@ -398,7 +398,7 @@ const DETAILED = {
   },
   requestconversion: {
     extra: {
-      points: { type: 'integer', minimum: 20, description: 'Points to convert at 1P = 1 token (min 20, daily caps apply).' },
+      points: { type: 'integer', minimum: 10000, description: 'Points to convert at 1P = 1 token (temporary min 10000, daily caps apply).' },
       walletSignature: { type: 'string', description: 'Required when points > 100.' },
     },
     response: {
@@ -761,7 +761,7 @@ const spec = {
         required: ['ok', 'dry_run', 'points', 'poolTokens', 'estimatedShareTokens'],
         properties: {
           ok: { type: 'boolean' }, dry_run: { type: 'boolean', example: true },
-          points: { type: 'integer' }, minPoints: { type: 'integer', example: 20 },
+          points: { type: 'integer' }, minPoints: { type: 'integer', example: 10000 },
           rate: { type: 'string', example: '1P = 1 token' }, feePoints: { type: 'integer', example: 0 },
           season: { type: 'integer', nullable: true }, wouldStartSeason: { type: 'boolean' },
           nextSeason: { type: 'integer', nullable: true }, poolTokens: { type: 'integer', nullable: true },
