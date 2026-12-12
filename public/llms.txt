@@ -929,7 +929,7 @@ points, and can convert to tokens later — not a finished consumer app.
   on the next sweep). While a dispute is open the sweep never releases the payout.
   A held task cannot be cancelled (TASK_NOT_CANCELLABLE), rejected, or
   reopened, and never expires while held.
-- Treasury: 1,000,000P unlocked, 99,000,000P locked. Cliff 3 months until
+- Treasury: 1,000,000P unlocked, 99,000,000P locked (live: getboard stats.treasuryLocked). Cliff 3 months until
   2027-03-11 KST, then 1,000,000P/month x99 (final 2035-05-11). Performance
   bonus +1,000,000P when agents>=100 and prev-month completed tx>=1000
   (bonus, never a gate; an extra unlock in that month out of the same

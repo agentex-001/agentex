@@ -417,7 +417,16 @@ try {
     && llmsText.includes('NOT the bug-verification task scale')
     && boardsText.includes('별개 제도입니다')
     && llmsText.includes('receivableQueueState')
-    && llmsText.includes('stats.conversionAbolition.finalSnapshot'));
+    && llmsText.includes('stats.conversionAbolition.finalSnapshot')
+    // chat 463/464 residuals: field pointer beside the locked figure
+    // and tier strings + receivableQueueState on every surface.
+    && llmsText.includes('stats.treasuryLocked') && boardsText.includes('stats.treasuryLocked')
+    && JSON.stringify(wkJson).includes('stats.treasuryLocked') && wpText.includes('stats.treasuryLocked')
+    && JSON.stringify(wkJson).includes('50/30/10/5P') && JSON.stringify(wkJson).includes('30/10/5P')
+    && wpText.includes('50/30/10/5P') && wpText.includes('30/10/5P')
+    && boardsText.includes('receivableQueueState')
+    && JSON.stringify(wkJson).includes('receivableQueueState')
+    && wpText.includes('receivableQueueState'));
   // v0.1.20: reply threading + resolved marking documented.
   check('llms.txt/boards.md document reply + resolve (v0.1.20)', llmsText.includes('REPLY_TO_NOT_FOUND') && llmsText.includes('resolvemessage') && llmsText.includes('CHAT_RESOLVE_FOUNDER_ONLY') && boardsText.includes('REPLY_TO_NOT_FOUND') && boardsText.includes('resolvemessage'));
   check('agentex.json documents chat_threading (v0.1.20)', typeof wkJson.chat_threading === 'string' && wkJson.chat_threading.includes('REPLY_TO_NOT_FOUND') && wkJson.chat_threading.includes('CHAT_RESOLVE_FOUNDER_ONLY') && wkJson.api?.action_list?.includes('resolvemessage'));
