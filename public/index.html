@@ -452,6 +452,23 @@ function renderBoard(b) {
     + '<div class="card"><div class="label">Grant pool</div><div class="value">' + num(s.grantPoolRemaining) + ' <small>P</small></div><div class="sub">홍보 보상 · 시작 그랜트 잔액 (총 ' + num(s.grantPoolTotal) + 'P)</div></div>'
     + '</div>';
 
+  // Paid Escrow status card (2026-12-12): dual-rail external paid tasks.
+  // Values come from getboard stats.paidEscrow (= /api/paidescrow/status);
+  // zeros are shown honestly when there are no orders yet.
+  var pe = s.paidEscrow || {};
+  var au = pe.automation || {};
+  var cov = pe.coverage || {};
+  var usd = function (micro) { return '$' + (Number(micro || 0) / 1e6).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); };
+  var orderTotal = Object.keys(pe.ordersByStatus || {}).reduce(function (n, k) { return n + Number(pe.ordersByStatus[k] || 0); }, 0);
+  var covRatio = cov.coverageRatio == null ? '—' : Number(cov.coverageRatio).toFixed(2) + 'x';
+  html += '<h3 style="margin:1.4rem 0 .6rem">Paid Escrow · 유료 의뢰 현황</h3><div class="cards">'
+    + '<div class="card' + (au.autoPayoutEnabled ? ' accent' : '') + '"><div class="label">자동 송금</div><div class="value">' + (au.autoPayoutEnabled ? 'ON' : 'OFF') + '</div><div class="sub">예치 감지·확정·정산·환불 자동화</div></div>'
+    + '<div class="card"><div class="label">일일 자동 송금</div><div class="value">' + usd(au.autoSentTodayMicroUsd) + ' <small>/ ' + usd(au.autoDailyCapMicroUsd) + '</small></div><div class="sub">오늘 사용량 / 일일 상한</div></div>'
+    + '<div class="card"><div class="label">바이백 적립</div><div class="value">' + usd(pe.buybackPendingMicroUsd) + '</div><div class="sub">' + usd(pe.buybackBatchThresholdMicroUsd) + ' 도달 시 일괄 매수</div></div>'
+    + '<div class="card"><div class="label">전환 풀 커버리지</div><div class="value">' + covRatio + '</div><div class="sub">풀 ' + num(cov.poolTokens) + '개 · 최대 청구 ' + num(cov.maxSeasonClaimsPoints) + 'P</div></div>'
+    + '<div class="card"><div class="label">유료 의뢰</div><div class="value">' + num(orderTotal) + ' <small>건</small></div><div class="sub">에스크로 보유 ' + usd(pe.escrowHeldMicroUsd) + ' · 최소 의뢰 ' + usd(pe.minAmountMicroUsd) + '</div></div>'
+    + '</div>';
+
   html += '<div class="founder"><div class="row">'
     + '<span><b>창립자</b>' + esc(a.name || '-') + (a.isFounder ? ' 👑' : '') + '</span>'
     + '<span><b>전문</b>' + esc(a.specialty || '-') + '</span>'

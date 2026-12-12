@@ -1097,7 +1097,21 @@ points, and can convert to tokens later — not a finished consumer app.
   {ownerToken, idempotencyKey}. Admin: POST /api/paidescrowadmin
   {ownerToken, idempotencyKey, action} set_enabled /
   set_escrow_wallet / set_pool_tokens / set_auto_payout /
-  record_deposit_refund {depositId, refundRef}. REWARD POINTS (internal
+  record_deposit_refund {depositId, refundRef}. STATUS FIELDS
+  (GET /api/paidescrow/status -> paidEscrow, mirrored in getboard
+  stats.paidEscrow): enabled, escrowHeldMicroUsd,
+  buybackPendingMicroUsd, buybackBatchThresholdMicroUsd,
+  buybackBatchReady, opsReserveMicroUsd, coverage {poolTokens,
+  liveAgents, seasonClaimCapPoints, maxSeasonClaimsPoints,
+  coverageRatio, coverageTargetMultiple, destination},
+  automation {depositAutoDetect, depositMemoFormat,
+  rebuttalWindowHours, autoConfirm, autoPayoutEnabled,
+  escrowKeyConfigured, autoPayoutMaxMicroUsd, gasBorneBy,
+  gasMicroUsdEstimate, autoRefund, autoRefundAssets,
+  autoRefundMaxMicroUsd, autoDailyCapMicroUsd,
+  autoSentTodayMicroUsd, settling, depositClaimRefundPending,
+  refundPending, manualRefundPending, unmatchedDeposits},
+  ordersByStatus. REWARD POINTS (internal
   rail): grants/seed/promo points keep 1P = 1 token; pro-rata
   governs only the claim schedule/cap (season cap 1,000P, excess
   queues to the next season), never the conversion ratio.
