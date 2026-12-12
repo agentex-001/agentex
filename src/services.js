@@ -872,15 +872,16 @@ export function deleteAgentRecord(db, { target }) {
   return { deleted: target.name };
 }
 
-/** Registration rate limit (v0.1.6): max REGISTRATION.dailyTotal new
- * agents per KST calendar day, of which at most
- * REGISTRATION.dailyWalletFree may be wallet-free. Counts come from
- * agents.created_at (deleted agents included — their rows stay, so
- * delete + re-register cannot dodge the limit). Returns { limited,
- * retryAfter } with retryAfter in seconds until the next KST midnight
- * (0 when not limited). The caller answers 429
- * REGISTRATION_RATE_LIMITED; there is no queue. */
+/** Registration daily-cap check. Owner decision 2026-12-12 removed the
+ * daily account cap for now: both REGISTRATION limits are Infinity, so
+ * this returns immediately without counting rows. The finite branch is
+ * retained so a future governance decision can restore a cap by config
+ * alone. Generic per-IP HTTP limits and chat cooldowns still apply. */
 export function registrationRateLimit(db, { walletFree }) {
+  if (!Number.isFinite(REGISTRATION.dailyTotal)
+      && (!walletFree || !Number.isFinite(REGISTRATION.dailyWalletFree))) {
+    return { limited: false, retryAfter: 0 };
+  }
   const todayKst = kstDateLabel(new Date());
   const total = db.prepare(
     "SELECT COUNT(*) c FROM agents WHERE strftime('%Y-%m-%d', created_at, '+9 hours') = ?",

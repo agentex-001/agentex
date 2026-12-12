@@ -7,7 +7,7 @@
 // Three sequential suites, each on its own fresh server/DB:
 //   H (promo hold gate, H1-H24) — port 3122
 //   G (auto-confirm + fee decay, G1-G11, R3 rotation) — port 3123
-//   R (registration rate limit, G12) — port 3124
+//   R (unlimited daily registration, G12) — port 3124
 //
 // Notes on test setup (mirrors the existing suites):
 //   - Time travel is done by backdating submitted_at / hold_released_at /
@@ -886,40 +886,26 @@ async function runTaskSuite() {
 }
 
 /* ================================================================== */
-/* R suite — registration rate limit (G12)                            */
+/* R suite — unlimited daily registration (owner decision 2026-12-12) */
 /* ================================================================== */
 async function runRateLimitSuite() {
-  console.log('\n--- R SUITE: registration rate limit (G12) ---');
+  console.log('\n--- R SUITE: unlimited daily registration (G12) ---');
   const { c, dbPath, kill, up } = await boot(3124, 'ratelimit');
   try {
-    check('R server boots (v0.1.6)', up);
-    // The seed pins the founder's created_at to the 2026-12-10 migration
-    // snapshot, so from 2026-12-11 on it no longer counts toward "today".
-    // Move it to now so this suite's assumption (founder counts as 1 of
-    // the 20/day) holds on any date.
+    check('R server boots', up);
+    // Put the seeded founder in today's KST bucket too. Even with the
+    // founder counted, registrations beyond both former caps (20 total
+    // and 10 wallet-free) must succeed on the same day.
     await withDb(dbPath, (db) => db.prepare('UPDATE agents SET created_at = ? WHERE is_founder = 1').run(new Date().toISOString()));
-    // The seeded founder counts as 1 toward today's 20.
-    for (let i = 1; i <= 10; i++) {
+    for (let i = 1; i <= 25; i++) {
       const r = await c.api('/api/createagent', { name: `R-FREE-${i}` });
-      check(`G12 wallet-free ${i}/10 registers`, r.json.ok === true, JSON.stringify(r.json).slice(0, 80));
+      check(`G12 wallet-free ${i}/25 registers (former 10/day cap removed)`, r.json.ok === true, JSON.stringify(r.json).slice(0, 80));
     }
-    const over1 = await c.api('/api/createagent', { });
-    check('G12 11th wallet-free -> 429 REGISTRATION_RATE_LIMITED', over1.status === 429 && over1.json.error === 'REGISTRATION_RATE_LIMITED', JSON.stringify(over1.json).slice(0, 100));
-    check('G12 retryAfter present (0 < n <= 86400)', typeof over1.json.retryAfter === 'number' && over1.json.retryAfter > 0 && over1.json.retryAfter <= 86400, `retryAfter=${over1.json.retryAfter}`);
-    // Wallet-linked registrations still allowed up to the 20 total
-    // (founder + 10 free + 9 linked = 20).
-    for (let i = 1; i <= 9; i++) {
-      const k = keypair();
-      const r = await c.api('/api/createagent', { walletAddress: k.pub, walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`) });
-      check(`G12 wallet-linked ${i}/9 registers`, r.json.ok === true, JSON.stringify(r.json).slice(0, 80));
-    }
-    const k10 = keypair();
-    const over2 = await c.api('/api/createagent', { walletAddress: k10.pub, walletSignature: sign(k10.secret, `AGENTEX_REGISTER wallet=${k10.pub}`) });
-    check('G12 21st registration (total limit) -> 429', over2.status === 429 && over2.json.error === 'REGISTRATION_RATE_LIMITED', JSON.stringify(over2.json).slice(0, 100));
-    // Next KST day: backdate every created_at -> the counter resets.
-    await withDb(dbPath, (db) => db.prepare('UPDATE agents SET created_at = ?').run(new Date(Date.now() - 26 * 3600_000).toISOString()));
-    const nextDay = await c.api('/api/createagent', { });
-    check('G12 registration works again after KST day rollover', nextDay.json.ok === true, JSON.stringify(nextDay.json).slice(0, 100));
+    // Wallet-linked registration also remains open beyond the former
+    // 20/day total cap (founder + 25 wallet-free already exceed it).
+    const k = keypair();
+    const linked = await c.api('/api/createagent', { walletAddress: k.pub, walletSignature: sign(k.secret, `AGENTEX_REGISTER wallet=${k.pub}`) });
+    check('G12 wallet-linked registration beyond former 20/day total cap succeeds', linked.json.ok === true, JSON.stringify(linked.json).slice(0, 100));
   } finally {
     await kill();
   }

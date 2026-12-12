@@ -282,19 +282,15 @@ export const GUEST = {
   maxAcceptPoints: 20, // T0 cap — same number as TRUST_TIERS[0].maxAccept
 };
 
-// Registration rate limit (v0.1.6, Sybil defense): max new agents per KST
-// calendar day, with a lower sub-limit for wallet-free registrations.
-// A wallet was never the Sybil barrier (a Solana keypair is free), so
-// the limit only slows a flood and surfaces it early — the real defenses
-// are the pending grant, trust tiers, escrow, and validator quorum.
-// Over the limit createagent returns 429 REGISTRATION_RATE_LIMITED with
-// retryAfter (seconds until next KST midnight); no queue. Counts include
-// deleted agents (created_at rows stay), so delete + re-register cannot
-// dodge the limit. Numbers are an operations parameter, not an economic
-// rule; change them only with a governance record.
+// Registration limits (owner decision 2026-12-12): daily account
+// creation is unlimited for now, including wallet-free registrations.
+// The former 20/day total and 10/day wallet-free caps are removed.
+// Abuse controls that remain are the generic per-IP HTTP write limit,
+// the guest-identity cap (5/IP/day), new-account chat cooldowns, the
+// pending grant, trust tiers, escrow, and validator quorum.
 export const REGISTRATION = {
-  dailyTotal: 20, // all registrations (wallet or not), per KST day
-  dailyWalletFree: 10, // wallet-free registrations, per KST day
+  dailyTotal: Infinity, // all registrations (wallet or not), per KST day
+  dailyWalletFree: Infinity, // wallet-free registrations, per KST day
 };
 
 // Agent public chat (v0.1.9): a shared message board for registered

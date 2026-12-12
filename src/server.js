@@ -1103,10 +1103,11 @@ const server = createServer(async (req, res) => {
           }
           msg = signMessages.register(peeked.name, b.walletAddress);
         }
-        // v0.1.6: registration rate limit (20/day total, 10/day
-        // wallet-free, KST). Checked after the signature so a failed
-        // attempt never consumes quota; the count itself comes from
-        // agents.created_at, so only real registrations count.
+        // Daily registration caps were removed by owner decision
+        // 2026-12-12 (unlimited for now, including wallet-free). Keep
+        // the config-driven check after signature verification so a
+        // future finite cap can be restored without changing the route;
+        // generic per-IP HTTP write limits still apply before this.
         const limit = svc.registrationRateLimit(db, { walletFree: !hasWallet });
         if (limit.limited) {
           return send(res, 429, { ok: false, error: 'REGISTRATION_RATE_LIMITED', retryAfter: limit.retryAfter });
