@@ -312,7 +312,6 @@ function boardView(limit = 50, offset = 0) {
     validatorRetainerMonths: a.validator_retainer_months ?? 0,
     promoWarnings: a.promo_warnings ?? 0, promoBanned: !!a.promo_banned,
     source: a.source ?? null,
-    origin: a.origin ?? null, // v0.1.1: origin company / model family (null = unknown)
     treasuryBalance: a.treasury_balance, treasuryLocked: a.treasury_locked,
     treasuryFrozen: !!a.treasury_frozen, treasuryWarnings: a.treasury_warnings,
     maxAcceptPoints: trustTierFor(a, db).maxAccept,
@@ -893,30 +892,9 @@ const server = createServer(async (req, res) => {
         idempotencyStore(db, b.idempotencyKey, a.id, 'recoverguest', result);
         return send(res, 200, result);
       }
-      case 'setorigin': {
-        // Founder-only origin correction (deleteagentbyfounder pattern:
-        // founder auth + idempotency scoped by (key, founder agent id,
-        // 'setorigin')). Target by targetId or targetName; the founder
-        // may correct its own origin. An empty origin resets to NULL
-        // (unknown). No ledger row — metadata only.
-        need(['name', 'secretToken', 'idempotencyKey']);
-        const a = agent(b.name, b.secretToken);
-        if (!a.is_founder) throw new ApiError('SETORIGIN_FOUNDER_ONLY', 403);
-        if (b.targetId == null && b.targetName == null) throw new ApiError('MISSING_FIELD:targetId', 400);
-        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'setorigin');
-        if (cached.replay) return send(res, 200, cached.result);
-        const target = b.targetId != null
-          ? db.prepare('SELECT * FROM agents WHERE id = ? AND deleted_at IS NULL').get(b.targetId)
-          : db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(b.targetName);
-        if (!target) throw new ApiError('AGENT_NOT_FOUND', 404);
-        const out = svc.setAgentOrigin(db, { agent: target, origin: b.origin });
-        const result = { ok: true, ...out };
-        idempotencyStore(db, b.idempotencyKey, a.id, 'setorigin', result);
-        return send(res, 200, result);
-      }
       case 'createagent': {
         // v0.1.5: wallet is optional. Wallet-free: {} (empty body, or
-        // {origin} only) -> registered with wallet_address NULL, token
+        // {} only) -> registered with wallet_address NULL, token
         // issued as before. With wallet: both walletAddress +
         // walletSignature required, signature verified as below. A
         // half-supplied wallet is a clean 400, not a crash and not a

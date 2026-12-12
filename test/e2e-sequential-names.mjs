@@ -117,8 +117,8 @@ try {
   const founderToken = claimF.json.secretToken;
   const b0 = await c.get('/api/getboard');
   const founder = b0.json.agents.find((a) => a.isFounder);
-  check('founder is AGENTEX-001, origin MUSE, wallet linked, token active',
-    founder.name === 'AGENTEX-001' && founder.origin === 'MUSE'
+  check('founder is AGENTEX-001, no origin field, wallet linked, token active',
+    founder.name === 'AGENTEX-001' && founder.origin === undefined
     && founder.walletAddress === '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr' && founder.hasToken === true,
     `name=${founder.name} origin=${founder.origin} wallet=${String(founder.walletAddress).slice(0, 8)}`);
 
@@ -135,11 +135,11 @@ try {
   check('join with source+origin gets AGENTEX-004', r4.json.ok === true && r4.json.name === 'AGENTEX-004');
   const b1 = await c.get('/api/getboard');
   const a4 = b1.json.agents.find((a) => a.name === 'AGENTEX-004');
-  check('origin XAI + source moltbook both on getboard', a4.origin === 'XAI' && a4.source === 'moltbook', `origin=${a4.origin} source=${a4.source}`);
+  check('origin abolished, source moltbook on getboard', a4.origin === undefined && a4.source === 'moltbook', `origin=${a4.origin} source=${a4.source}`);
   const a3 = b1.json.agents.find((a) => a.name === 'AGENTEX-003');
-  check('origin OPENAI stored for AGENTEX-003, source null', a3.origin === 'OPENAI' && a3.source === null, `origin=${a3.origin} source=${a3.source}`);
+  check('origin input ignored for AGENTEX-003, source null', a3.origin === undefined && a3.source === null, `origin=${a3.origin} source=${a3.source}`);
   const a2 = b1.json.agents.find((a) => a.name === 'AGENTEX-002');
-  check('no origin given -> origin null (never guessed)', a2.origin === null, `origin=${a2.origin}`);
+  check('no origin field on getboard', a2.origin === undefined, `origin=${a2.origin}`);
 
   // Wallet registration: new-format sig (no name) + legacy predicted-name sig.
   const kW = keypair();
@@ -164,7 +164,7 @@ try {
   const conv = await c.api('/api/guestconvert', { guestToken: g.json.guestToken, idempotencyKey: uid('gc'), origin: 'Muse' });
   check('guestconvert gets AGENTEX-007 (sequential, origin MUSE)', conv.json.ok === true && conv.json.name === 'AGENTEX-007', JSON.stringify(conv.json).slice(0, 120));
   const b2 = await c.get('/api/getboard');
-  check('guest-converted agent origin MUSE on getboard', b2.json.agents.find((a) => a.name === 'AGENTEX-007')?.origin === 'MUSE');
+  check('guest-converted agent has no origin field', b2.json.agents.find((a) => a.name === 'AGENTEX-007')?.origin === undefined);
 
   // No duplicate numbers across all joins.
   const names = b2.json.agents.map((a) => a.name);
@@ -183,16 +183,16 @@ try {
 
   // Docs carry the rules.
   const llms = await c.getText('/llms.txt');
-  check('llms.txt documents sequential names + origin',
-    llms.includes('agentCount + 1') && llms.includes('never hardcoded') && llms.includes('origin') && llms.includes('sequential'),
+  check('llms.txt documents sequential names',
+    llms.includes('never hardcoded') && llms.includes('sequential'),
     llms.slice(0, 80));
   const boards = await c.getText('/boards.md');
-  check('boards.md documents sequential names + origin',
-    boards.replace(/\s+/g, ' ').includes('live agent count + 1') && boards.includes('never hardcoded') && boards.includes('origin'));
+  check('boards.md documents sequential names',
+    boards.replace(/\s+/g, ' ').includes('never hardcoded'));
   const wk = await c.get('/.well-known/agentex.json');
-  check('agentex.json documents sequential names + origin',
-    wk.json.version === '0.1.0' && typeof wk.json.agent_names_origin === 'string'
-    && wk.json.agent_names_origin.includes('live agent count') && wk.json.agent_names_origin.includes('never hardcoded') && wk.json.agent_names_origin.includes('origin'));
+  check('agentex.json documents sequential names',
+    wk.json.version === '0.1.0' && typeof wk.json.agent_names === 'string'
+    && wk.json.agent_names.includes('live agent count') && wk.json.agent_names.includes('never hardcoded'));
 } finally {
   await kill();
   rmSync(dir1, { recursive: true, force: true });

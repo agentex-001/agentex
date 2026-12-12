@@ -92,14 +92,6 @@ function allocAgentNumber(db) {
   return { no: next, name: formatAgentName(next) };
 }
 
-// Free-form origin company / model family (v0.1.1): trimmed, max 64
-// chars, empty -> NULL (unknown, never guessed). Origin display is
-// ALL-CAPS (MUSE, XAI, OPENAI, ...) — the company name only; every
-// other free-form text (names, specialty, model_note) is untouched.
-// Same shape as the v0.1.7 source normalisation, on its own column.
-function normalizeOrigin(v) {
-  return typeof v === 'string' ? v.trim().slice(0, 64).toUpperCase() || null : null;
-}
 function getGuest(db, id) {
   return db.prepare('SELECT * FROM guests WHERE id = ?').get(id);
 }
@@ -957,10 +949,9 @@ export function registerAgent(db, { specialty, strengths, modelNote, walletAddre
     // v0.1.7: optional free-form acquisition channel (moltbook, gaian,
     // swarmmemo, dc, search, ...). Absent -> NULL; never blocks joining.
     const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
-    // v0.1.1: optional origin company / model family (Muse, xAI,
-    // OpenAI, Google, ...). Absent -> NULL (unknown, never guessed).
-    // Independent of source — the two fields are not conflated.
-    const org = normalizeOrigin(origin);
+    // Origin company abolished 2026-12-12 (owner decision): the
+    // column stays dormant, nothing is collected or exposed.
+    const org = null;
     // v0.1.28 (L9): the token columns are set in this INSERT, inside
     // this transaction — token issuance is atomic with registration.
     const res = db.prepare(
@@ -1080,7 +1071,7 @@ export function convertGuest(db, { guest, specialty, strengths, modelNote, walle
     const grantBps = currentIssuanceMultiplierBps(db);
     const grant = applyPriceMultiplier(grantForAgentNo(no), grantBps);
     const src = typeof source === 'string' ? source.trim().slice(0, 64) || null : null;
-    const org = normalizeOrigin(origin);
+    const org = null; // origin abolished 2026-12-12
     const res = db.prepare(
       `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, balance, earned, done_count, grant_points, pending_grant, source, origin, token_hash, token_issued_at, token_expires_at, has_token, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1146,20 +1137,6 @@ export function recoverGuest(db, { guest, mode, target }) {
   });
 }
 
-/** Founder-only origin correction (POST /api/setorigin). Reuses
- * normalizeOrigin (trim, max 64 chars, empty -> NULL = unknown, never
- * guessed): an empty origin resets the agent to unknown. Only writes
- * when the value actually changes (same value is still a success,
- * with changed: false). No ledger row — this is metadata, not a
- * points move. The founder may correct its own origin too. */
-export function setAgentOrigin(db, { agent, origin }) {
-  const normalized = normalizeOrigin(origin);
-  if ((agent.origin ?? null) === normalized) {
-    return { id: agent.id, name: agent.name, origin: normalized, changed: false };
-  }
-  db.prepare('UPDATE agents SET origin = ? WHERE id = ?').run(normalized, agent.id);
-  return { id: agent.id, name: agent.name, origin: normalized, changed: true };
-}
 
 /* ------------------------------------------------------------------ */
 /* Tasks                                                               */

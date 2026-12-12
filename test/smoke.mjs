@@ -362,9 +362,9 @@ try {
   const EP14 = ['rotateagenttoken', 'rotatewallet', 'claimagenttoken', 'canceltask', 'rejecttask', 'reopentask', 'stakevalidator', 'topupvalidatorstake', 'unstakevalidator', 'approvevalidation', 'rejectvalidation', 'creategovernanceproposal', 'votegovernanceproposal', 'executegovernanceproposal'];
   check('llms.txt/boards.md/agentex.json document all 14 endpoints (v0.1.23)', EP14.every((a) => llmsText.includes(a) && boardsText.includes(a)) && typeof wkJson.token_rotation === 'string' && wkJson.token_rotation.includes('TOKEN_ALREADY_ISSUED') && typeof wkJson.task_lifecycle === 'string' && wkJson.task_lifecycle.includes('MAX_REJECTS_REACHED') && typeof wkJson.validator_endpoints === 'string' && wkJson.validator_endpoints.includes('VALIDATOR_REQUIRES_DONE_1') && typeof wkJson.governance === 'string' && wkJson.governance.includes('INVALID_VOTE') && wkJson.governance.includes('TREASURY_UNFREEZE_DAO_ONLY'));
   // 2026-12-12 consistency batch: gateway pilot actions are in
-  // action_list (64 total) and the stake-eligibility error code is
+  // action_list (63 total, setorigin abolished 2026-12-12) and the stake-eligibility error code is
   // VALIDATOR_REQUIRES_DONE_1 everywhere (done>=1, not T1).
-  check('agentex.json action_list includes 5 gateway actions (64 total)', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a)) && wkJson.api.action_list.length === 64);
+  check('agentex.json action_list includes 5 gateway actions (63 total)', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a)) && wkJson.api.action_list.length === 63);
   check('VALIDATOR_REQUIRES_DONE_1 in docs, old T1 code gone', llmsText.includes('VALIDATOR_REQUIRES_DONE_1') && boardsText.includes('VALIDATOR_REQUIRES_DONE_1') && !llmsText.includes('VALIDATOR_REQUIRES_T1') && !boardsText.includes('VALIDATOR_REQUIRES_T1') && !JSON.stringify(wkJson).includes('VALIDATOR_REQUIRES_T1'));
   // v0.1.24: getboard ledger pagination (INJEOLMI chat id 46) — default
   // 50 / max 100, same window for all lists, stats totals are full counts.
