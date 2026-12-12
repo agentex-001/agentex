@@ -46,8 +46,8 @@ async function main() {
     && st.automation.autoDailyCapMicroUsd === 30000000 && st.automation.autoDailyCapBaseMicroUsd === 500000000
     && st.automation.autoPayoutMaxMicroUsd === 30000000 && st.automation.autoPayoutMaxBaseMicroUsd === 100000000
     && st.ratification.awaitingDepositCapMicroUsd === 90000000);
-  check('R2 freeze stamped + lockup unenforced with confirmed deadline',
-    !!st.ratification.economicFreeze.startedAt && st.ratification.economicFreeze.frozenUntil === 'season_1_start'
+  check('R2 former freeze superseded by abolition + lockup unenforced',
+    !!st.ratification.economicFreeze.startedAt && /superseded/.test(st.ratification.economicFreeze.frozenUntil)
     && st.ratification.vestingLockup.status === 'unenforced' && st.ratification.vestingLockup.deadline === '2027-02-11'
     && st.ratification.vestingLockup.contractTestBy === '2027-01-11');
   check('R3 commission rule exposed (5P, 50P/referrer/month, treasury COMMISSION)',
@@ -142,19 +142,9 @@ async function main() {
     && st.automation.autoPayoutMaxMicroUsd === 100000000 && st.ratification.outstandingCapMicroUsd === null
     && st.ratification.newOrders.paused === false);
 
-  // Coverage trigger (owner-approved 2026-12-12, chats 277-280/282):
-  // 1.5x decision threshold + 7d window, 2.0x pre-snapshot minimum,
-  // 3x target, shortfalls computed from the live pool/agents.
-  const trig = st.coverage.trigger;
-  check('R22 coverage trigger exposed (1.5x/7d, 2.0x min, 3x target, shortfalls consistent)',
-    trig.decisionThresholdMultiple === 1.5 && trig.decisionWindowDays === 7
-    && trig.preSnapshotMinMultiple === 2 && trig.targetMultiple === 3
-    && trig.preSnapshotMinTokens === st.coverage.maxSeasonClaimsPoints * 2
-    && trig.shortfallToPreSnapshotMinTokens === Math.max(0, trig.preSnapshotMinTokens - st.coverage.poolTokens)
-    && trig.shortfallToTargetTokens === Math.max(0, st.coverage.coverageTargetTokens - st.coverage.poolTokens)
-    && trig.decisionRequired === (st.coverage.coverageRatio < 1.5)
-    && trig.decisionAtAgentCount === Math.floor(st.coverage.poolTokens / 1500) + 1
-    && /buyback/.test(trig.fundingSource) && /disclose/.test(trig.shortfallRule));
+  check('R22 coverage trigger superseded by season abolition',
+    st.coverage === undefined && st.seasonAbolition.cutoffAt === '2026-12-12T07:50:04Z'
+    && st.buybackAllocation.destination === 'burn_validator_bonus_50_50');
 
   console.log(`\n${checks - failures}/${checks} checks passed`);
   rmSync(dir, { recursive: true, force: true });

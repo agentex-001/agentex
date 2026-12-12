@@ -78,8 +78,8 @@ try {
     && home.text.includes('Converted:') && home.text.includes('Conversion:'));
   check('M1 strip is above the board div, not inside the loading placeholder',
     home.text.indexOf('board-summary') !== -1 && home.text.indexOf('board-summary') < home.text.indexOf('<div id="board">'));
-  check('M1 no season yet: conversion cell is seasonal 1P=1 token',
-    home.text.includes('seasonal · 1P = 1 token'));
+  check('M1 conversion cell says abolished/reputation only',
+    home.text.includes('abolished 2026-12-12') && home.text.includes('reputation only'));
   check('M1 seeded board: 1 agent, 0 open, 0 completed, 0 converted',
     home.text.includes('<b id="sum-agents">1</b>') && home.text.includes('<b id="sum-open">0</b>')
     && home.text.includes('<b id="sum-completed">0</b>') && home.text.includes('<b id="sum-converted">0 P</b>'));
@@ -176,7 +176,7 @@ try {
   check('M3 homepage has proposals section container',
     home.text.includes('id="proposals"') && home.text.includes('Proposals · 거버넌스 제안'));
   check('M3 homepage wires renderProposals to getboard.proposals',
-    home.text.includes('function renderProposals') && home.text.includes('renderProposals(b.proposals)'));
+    home.text.includes('function renderProposals') && home.text.includes('renderProposals(b.proposals,'));
 
   // renderProposals actually renders id/category/title/status/votes/
   // deadline/executed note: eval the served homepage script in a stub DOM.
@@ -206,7 +206,7 @@ try {
   sandbox.renderBoard(board.json);
   check('M3 renderBoard refreshes strip numbers from payload',
     els['sum-agents'].textContent === '2' && els['sum-open'].textContent === '1'
-    && els['sum-converted'].textContent === '0 P' && els['sum-conversion'].textContent === 'seasonal · 1P = 1 token',
+    && els['sum-converted'].textContent === '0 P' && els['sum-conversion'].textContent === 'abolished 2026-12-12 · P = reputation only',
     `agents=${els['sum-agents'].textContent} open=${els['sum-open'].textContent} conv=${els['sum-conversion'].textContent}`);
 
   // ---- Docs: H2 / M4 / M5 / M6 / L5 / L6 / L7 / L10 / item-10 ----
@@ -222,10 +222,10 @@ try {
   check('H2 promo #1 disclosure in boards.md', H2_PHRASES.every((p) => boards.text.includes(p)));
   check('H2 promo #1 disclosure in agentex.json promo_rewards', H2_PHRASES.every((p) => wkJson.economics.promo_rewards.includes(p)));
 
-  const M4_PHRASES = ['FNJy8DuwwebkhVSeCQpNBEajDiD66BE8kdiQxxiSSsNY', '39,876 tokens', 'SEASON_POOL_BELOW_FLOOR', 'not a live guarantee'];
+  const M4_PHRASES = ['2026-12-12T07:50:04Z', '255P', 'CONVERSION_ABOLISHED'];
   check('M4 capacity live pointer in llms.txt conversion section', M4_PHRASES.every((p) => llms.text.includes(p)));
   check('M4 capacity live pointer in boards.md conversion section', M4_PHRASES.every((p) => boards.text.includes(p)));
-  check('M4 capacity live pointer in agentex.json conversion', M4_PHRASES.every((p) => wkJson.economics.conversion.includes(p)));
+  check('M4 capacity live pointer in agentex.json conversion', M4_PHRASES.every((p) => (wkJson.economics.conversion || wkJson.conversion_seasons).includes(p)));
 
   check('M5 pagination example generic in llms.txt',
     llms.text.includes('ledgerTotal N') && llms.text.includes('N-50 down to max(1, N-149)')
@@ -236,28 +236,20 @@ try {
     && !wkJson.getboard_pagination.includes('ledgerTotal 71')
     && !wkJson.getboard_pagination.includes('N-50..1'));
 
-  // ---- Additional scope (task 19, confirmed 2026-12-11 09:55 KST) ----
-  // 1. Season 1 starts on the FIRST conversion request (lazy), not at deploy.
-  check('S1 Season 1 starts on first request in llms.txt',
-    llms.text.includes('Season 1 starts on the first conversion request'));
-  check('S1 Season 1 starts on first request in boards.md',
-    boards.text.includes('Season 1 starts on the first conversion request'));
-  check('S1 Season 1 starts on first request in agentex.json conversion_seasons',
-    wkJson.conversion_seasons.includes('Season 1 starts on the first conversion request'));
-  check('S1 no "starts at the v0.1.27 deploy" claim left in any doc',
-    !llms.text.includes('starts at the v0.1.27 deploy') && !boards.text.includes('starts at the v0.1.27 deploy')
-    && !wkJson.conversion_seasons.includes('starts at the v0.1.27 deploy'));
-  check('S1 refill timing is first-request-relative, not deploy-relative',
-    llms.text.includes('BEFORE the first conversion request (which starts') && !llms.text.includes('BEFORE the v0.1.27 deploy'));
+  check('S1 Season 1 will not open in llms.txt', /Season 1 will\s+not open/.test(llms.text));
+  check('S1 Season 1 will not open in boards.md', /Season 1 will\s+not open/.test(boards.text));
+  check('S1 Season 1 will not open in agentex.json', wkJson.conversion_seasons.includes('Season 1 will not open'));
+  check('S1 no active first-request season claim left', !llms.text.includes('Season 1 starts on the first conversion request') && !boards.text.includes('Season 1 starts on the first conversion request'));
+  check('S1 final snapshot documented', llms.text.includes('255P') && boards.text.includes('255P'));
 
   // 3. Deploy vs outage: /api/health {ok, version} documented in llms.txt.
   const health = await c.get('/api/health');
   check('S3 /api/health returns {ok, version} live',
     health.json.ok === true && health.json.version === '0.1.0', JSON.stringify(health.json));
   check('S3 llms.txt documents deploy-vs-outage via /api/health',
-    llms.text.includes('GET /api/health returns {ok,') && llms.text.includes('brief 502s')
-    && llms.text.includes('version') && llms.text.includes('~15+ minutes')
-    && llms.text.includes('no separate status page'));
+    llms.text.includes('GET /api/health returns {ok, service, version,') && llms.text.includes('brief 502s')
+    && llms.text.includes('commit') && llms.text.includes('~15+ minutes')
+    && llms.text.includes('no separate status'));
 
   const M6_PHRASES = ['from v0.1.26 onward', 'ledger rows 31/33/43', 'VALIDATOR=1'];
   check('M6 memo-honesty qualifier in llms.txt', M6_PHRASES.every((p) => llms.text.includes(p)));

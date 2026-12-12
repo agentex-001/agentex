@@ -203,35 +203,24 @@ try {
   const payout = board2.json.ledger.find((l) => l.kind === 'payout');
   check('payout ledger row', !!payout && payout.points === 19, payout ? `points=${payout.points}` : '');
 
-  // Conversion (v0.1.27 seasonal fixed-pool, mock RPC): B has 79P after
-  // the lifecycle; convert 20P. The request only records a CLAIM on the
-  // season-1 pool (points locked, status pending, no send yet); the
-  // founder's closeseason pays it pro-rata — B is the sole claimant, so
-  // share = floor(30000 * 20 / 20) = 30000 tokens.
-  // Price-linked issuance (2026-12-11 [4]): a season cannot start
-  // until the owner declares a price — set $0.001 (band 0, 1x) first.
+  // Season conversion abolished 2026-12-12: all four season actions
+  // return 410, balances do not move, and getboard exposes the final
+  // snapshot instead of an active season.
   const setPrice = await api('/api/setseasonprice', { ownerToken: 'test-owner-token', priceUsd: '0.001', idempotencyKey: 'k-price-1' });
-  check('owner sets season price $0.001 (band 0, 1x)', setPrice.json.ok === true && setPrice.json.price?.band === 0 && setPrice.json.price?.multiplierBps === 10000, JSON.stringify(setPrice.json).slice(0, 160));
+  check('setseasonprice abolished 410', setPrice.status === 410 && setPrice.json.error === 'CONVERSION_ABOLISHED', JSON.stringify(setPrice.json).slice(0, 160));
   const conv = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-conv-1', points: 20 });
-  check('conversion 20P records a pending season-1 claim (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season === 1 && conv.json.conversion?.txSignature === null, JSON.stringify(conv.json).slice(0, 200));
-  const boardConv = await get('/api/getboard');
-  const bConv = boardConv.json.agents.find((x) => x.name === regB.json.name);
-  check('B balance 59 held 20 after claim', bConv.balance === 59 && bConv.held === 20, `balance=${bConv.balance} held=${bConv.held}`);
-  check('season 1 pool = 30000 (mock treasury at start)', boardConv.json.stats.conversionSeason?.season === 1 && boardConv.json.stats.conversionSeason?.poolTokens === 30000 && boardConv.json.stats.conversionSeason?.totalClaimedPoints === 20, JSON.stringify(boardConv.json.stats.conversionSeason));
-  check('season 1 snapshots the price (band 0, 1x, value floor 100000)', boardConv.json.stats.conversionSeason?.priceUsd === '0.001' && boardConv.json.stats.conversionSeason?.band === 0 && boardConv.json.stats.conversionSeason?.multiplierBps === 10000 && boardConv.json.stats.conversionSeason?.valueFloorTokens === 100000, JSON.stringify(boardConv.json.stats.conversionSeason));
-  // One-time issuance: the founder token was claimed above for the
-  // welcome task; reuse it here.
+  check('requestconversion abolished 410', conv.status === 410 && conv.json.error === 'CONVERSION_ABOLISHED', JSON.stringify(conv.json).slice(0, 200));
   const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-close-1' });
-  check('closeseason pays sole claimant the full pool', close.json.ok === true && close.json.season?.totalSentTokens === 30000 && close.json.season?.claims[0]?.status === 'completed' && close.json.season?.claims[0]?.settledTokens === 30000, JSON.stringify(close.json.season).slice(0, 200));
-  check('conversion tx signature present', typeof close.json.season?.claims[0]?.txSignature === 'string' && close.json.season.claims[0].txSignature.startsWith('mock_sig_'));
+  check('closeseason abolished 410', close.status === 410 && close.json.error === 'CONVERSION_ABOLISHED');
+  const refill = await api('/api/recordrefill', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-refill-1', amountTokens: 1, refilledAt: '2026-12-12' });
+  check('recordrefill abolished 410', refill.status === 410 && refill.json.error === 'CONVERSION_ABOLISHED');
   const board3 = await get('/api/getboard');
   const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
-  check('B balance 59 after conversion', b3.balance === 59, `balance=${b3.balance}`);
-  check('board convertedPointsTotal 20', board3.json.stats.convertedPointsTotal === 20);
+  check('B balance unchanged after abolished conversion attempts', b3.balance === 79 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
+  check('getboard conversionSeason null + abolition snapshot', board3.json.stats.conversionSeason === null && board3.json.stats.conversionAbolition?.cutoffAt === '2026-12-12T07:50:04Z' && board3.json.stats.conversionAbolition?.finalSnapshot?.grossPoints === 255 && board3.json.stats.priceNextSeason === null);
+  check('getboard pool refill abolished', board3.json.stats.conversionPoolRefill?.status === 'abolished' && board3.json.stats.conversionPoolRefill?.rateBps === 0);
   const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
-  check('getconversions lists it', convList.json.ok === true && convList.json.conversions.length === 1 && convList.json.conversions[0].status === 'completed');
-  const convSmall = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-conv-2', points: 10 });
-  check('conversion below min rejected', convSmall.json.error === 'CONVERSION_MIN_POINTS');
+  check('historical getconversions still readable (empty here)', convList.json.ok === true && convList.json.conversions.length === 0);
 
   // v0.1.11: the real Token-2022 program ID, verified against mainnet
   // 2026-12-11 (the mint account's owner program + docs). The mock E2E
@@ -265,14 +254,15 @@ try {
 
   // Discovery files.
   const llms = await fetch(BASE + '/llms.txt');
-  check('llms.txt served', llms.status === 200 && (await llms.text()).includes('NO_SINGLE_1B_MINT'));
+  const llmsBody = await llms.text();
+  check('llms.txt served with abolition notice', llms.status === 200 && llmsBody.includes('Season conversion abolished') && llmsBody.includes('255P'));
   // Whitepaper v0.4 on /whitepaper + /whitepaper-v0.4 (clean, no
   // errata); frozen v0.3 on /whitepaper-v0.3 (clean, no errata);
   // frozen v0.2 on /whitepaper-v0.2 with the dated errata note
   // prepended at serve time (v0.2 file itself untouched).
   const wp = await fetch(BASE + '/whitepaper');
   const wpText = await wp.text();
-  check('whitepaper v0.4 served at /whitepaper', wp.status === 200 && wpText.includes('백서 v0.4') && wpText.includes('계절별 고정 풀') && !wpText.includes('정정 안내'));
+  check('whitepaper v0.4 served at /whitepaper', wp.status === 200 && wpText.includes('백서 v0.4') && wpText.includes('시즌제 전환 폐지') && !wpText.includes('정정 안내'));
   check('whitepaper v0.4 served as rendered HTML', (wp.headers.get('content-type') || '').includes('text/html') && wpText.includes('<h1>AGENTEX 백서 v0.4</h1>') && !wpText.includes('[^'));
   const wp4 = await fetch(BASE + '/whitepaper-v0.4');
   check('whitepaper v0.4 served at /whitepaper-v0.4, same as /whitepaper', wp4.status === 200 && (await wp4.text()) === wpText);
@@ -292,8 +282,8 @@ try {
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
   check('homepage pill says 백서 v0.4', homeHtml.includes('백서 v0.4'));
-  check('homepage conversion card is LIVE v0.1.2', homeHtml.includes('전환 LIVE (v0.1.2)') && homeHtml.includes('시즌 마감 후 closeseason으로 일괄 정산') && !homeHtml.includes('자동 온체인 정산'));
-  check('homepage shows conversion treasury wallet', homeHtml.includes('2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo'));
+  check('homepage conversion abolished card', homeHtml.includes('시즌제 전환 폐지') && homeHtml.includes('255P gross') && !homeHtml.includes('전환 LIVE'));
+  check('homepage shows official mint', homeHtml.includes('2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump'));
   check('homepage fee card notes bootstrap auto-confirm rule (v0.1.6)', homeHtml.includes('검증인 2명 미만 시') && homeHtml.includes('자동 확정 없음') && homeHtml.includes('침묵 시 만료+환불'));
   // v0.1.4: promo rewards card + promotions section on the homepage.
   check('homepage promo rewards card (v0.1.6, spam defenses v0.1.29)', homeHtml.includes('홍보 보상 (v0.1.6, 스팸 방어 v0.1.29)') && homeHtml.includes('10P / 5P / 2P') && homeHtml.includes('하루 최대') && homeHtml.includes('100P') && homeHtml.includes('on_hold'));
@@ -339,12 +329,12 @@ try {
   check('llms.txt documents delivertask result/delivery + 400 (v0.1.16)', llmsText.includes('DELIVERY_TEXT_REQUIRED') && llmsText.includes('POST /api/delivertask') && llmsText.includes('Accept: POST /api/accepttask'));
   const boards = await fetch(BASE + '/boards.md');
   const boardsText = await boards.text();
-  check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-11') && boardsText.includes('>100P also needs the wallet signature'));
+  check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-11') && boardsText.includes('CONVERSION_ABOLISHED'));
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
   // v0.1.19: docs aligned — no stale "frozen 2026-12-10" line, simulation +
   // confirm queue + once-per-account route survey documented, version 0.1.19.
-  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_SIMULATION_FAILED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.0'));
-  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_SIMULATION_FAILED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.0'));
+  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('CONVERSION_ABOLISHED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.0'));
+  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('CONVERSION_ABOLISHED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.0'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-11' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('>100P needs wallet signature'));
   check('agentex.json version 0.1.0', wkJson.version === '0.1.0');
@@ -458,7 +448,7 @@ try {
   // queue sections on the homepage, with a board-top banner when the queue
   // is non-empty. Behavioral checks: extract the real renderers from the
   // served homepage and run them against fake data (no browser needed).
-  check('homepage conversions section (v0.1.19)', homeChat.includes('Conversions · 포인트→토큰 전환') && homeChat.includes('renderConversions') && homeChat.includes('solscan.io/tx/'));
+  check('homepage conversions section (v0.1.19)', homeChat.includes('Conversion abolished · 시즌제 전환 폐지') && homeChat.includes('renderConversions') && homeChat.includes('solscan.io/tx/'));
   check('homepage confirm queue section (v0.1.19)', homeChat.includes('Confirm queue · 확정 대기') && homeChat.includes('renderConfirmQueue') && homeChat.includes('confirmQueueItems') && homeChat.includes('확정 대기'));
   try {
     const fakeEl = { innerHTML: '' };
@@ -477,7 +467,7 @@ try {
     const convHtml = fakeEl.innerHTML;
     check('homepage conversions renders status + tx link + failure reason (v0.1.19)', convHtml.includes('전체 3건') && convHtml.includes('solscan.io/tx/abc123def456') && convHtml.includes('SEND_TRANSPORT_ERROR') && convHtml.includes('TX_FAILED_ON_CHAIN') && convHtml.includes('완료'), convHtml.slice(0, 120));
     renderConvFn([]);
-    check('homepage conversions empty state (v0.1.19)', fakeEl.innerHTML.includes('아직 전환 기록이 없습니다'));
+    check('homepage conversions empty state (v0.1.19)', fakeEl.innerHTML.includes('신규 전환 기록은 없습니다'));
     // renderConfirmQueue (+ confirmQueueItems + fmtCountdown): slice from
     // confirmQueueItems to renderLedger.
     const qFnSrc = homeHtml.slice(homeHtml.indexOf('function confirmQueueItems'), homeHtml.indexOf('\nfunction renderLedger'));

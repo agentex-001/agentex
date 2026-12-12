@@ -7,6 +7,13 @@
 // Run: node test/e2e-pool-refill.mjs   (from the app root)
 // NEVER points at the real data/agentex.db. All test tokens are generated
 // here and discarded with the temp dir.
+// OBSOLETE 2026-12-12: seasonal conversion abolished (chats 301/302).
+// Retained as historical coverage; set AGENTEX_LEGACY_CONVERSION_TESTS=1
+// only when testing a pre-abolition checkout.
+if (process.env.AGENTEX_LEGACY_CONVERSION_TESTS !== '1') {
+  console.log('SKIP obsolete seasonal-conversion test (abolished 2026-12-12)');
+  process.exit(0);
+}
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

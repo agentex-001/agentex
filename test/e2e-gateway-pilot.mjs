@@ -218,9 +218,9 @@ async function main() {
   const q100 = await withDb((db) => gw.quoteGatewayPurchase(db, { actor: buyerRow, points: 100, price: PRICE }));
   const p100 = await withDb((db) => gw.createGatewayPurchase(db, { actor: buyerRow, quoteId: q100.id }));
   const c100 = await withDb((db) => gw.confirmGatewayPurchase(db, { purchaseId: p100.id, paymentRef: 'tx_test_100', confirmedBy: 'owner' }));
-  check('A10e 100P sale: net 5P, attributed 2P to pool', c100.netRevenuePoints === 5 && c100.attributedPoints === 2);
+  check('A10e 100P sale: net 5P, no pool attribution after abolition', c100.netRevenuePoints === 5 && c100.attributedPoints === 0);
   const attrRow = await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'pool_attribution' AND memo LIKE ?").get('%SALE_GATEWAY_' + p100.id + '%'));
-  check('A10f pool_attribution ledger row for the gateway sale', !!attrRow && attrRow.points === 2 && attrRow.memo.includes('SOURCE_GATEWAY'));
+  check('A10f no pool_attribution ledger row after abolition', !attrRow);
 
   // A10g: legacy reconcile — a reserve allocated before funding was
   // ledger-backed (funded meta absent) is backed by the next
@@ -250,9 +250,9 @@ async function main() {
   const balOtherPre = await bal(other.id);
   const refundedC = await withDb((db) => gw.refundGatewayPurchase(db, { purchaseId: pC.id, reason: 'buyer asked within window' }));
   const reversal = await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'pool_attribution' AND memo LIKE ?").get('%POOL_ATTRIBUTION_REVERSAL%PURCHASE_' + pC.id + '%'));
-  check('A12 confirmed refund: balance -100P, reserve restored, attribution reversed',
+  check('A12 confirmed refund: balance -100P, reserve restored, no attribution reversal',
     refundedC.status === 'refunded' && (await bal(other.id)) === balOtherPre - 100
-    && (await withDb((db) => gw.getGatewayReserve(db))) === reservePre + 100 && !!reversal && reversal.points === -2);
+    && (await withDb((db) => gw.getGatewayReserve(db))) === reservePre + 100 && !reversal);
 
   // A13: refund refused once the points are spent on a task. Use a
   // fresh agent with a zero balance so "spent" is observable: after
@@ -367,8 +367,16 @@ async function main() {
     await api('/api/gatewayadmin', { ownerToken: OWNER, idempotencyKey: uid('ga'), action: 'set_reserve', points: 200 });
     const enOk = await api('/api/gatewayadmin', { ownerToken: OWNER, idempotencyKey: uid('ga'), action: 'set_enabled', enabled: true });
     check('B4c pilot enabled and ready', enOk.json.gateway.ready === true);
-    const priceSet = await api('/api/setseasonprice', { ownerToken: OWNER, idempotencyKey: uid('sp'), priceUsd: '0.10' });
-    check('B5 manual price set for quoting', priceSet.json.ok === true);
+    await withDb((db) => {
+      const now = new Date().toISOString();
+      const put = db.prepare('INSERT INTO board_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at');
+      put.run('price_next_season_usd', '0.10', now);
+      put.run('price_next_season_micro', '100000', now);
+      put.run('price_next_season_source', 'manual', now);
+      put.run('price_next_season_fetched_at', now, now);
+      put.run('price_next_season_set_at', now, now);
+    });
+    check('B5 manual quote price seeded (setseasonprice abolished)', true);
     const q = await api('/api/gatewayquote', { name: liveBuyer.name, secretToken: liveBuyer.token, idempotencyKey: uid('gq'), points: 10 });
     check('B6 quote live: $0.105/point, $1.05 total',
       q.json.ok && q.json.quote.priceMicroUsdPerPoint === 105000 && q.json.quote.totalUsd === '1.05' && q.json.quote.status === 'open');

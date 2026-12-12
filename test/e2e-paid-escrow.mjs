@@ -81,8 +81,8 @@ async function main() {
   let st = await withDb((db) => pe.getPaidEscrowStatus(db));
   check('A1 status: enabled, $3 standard min + $1 first-order pilot, 5% fee (2.5/2.5), pending 0, pool 39876, refill destination',
     st.enabled && st.minAmountMicroUsd === 3000000 && st.firstOrderPilot?.enabled === true && st.firstOrderPilot.minAmountMicroUsd === 1000000 && st.firstOrderPilot.requiresWallet === true && st.firstOrderPilot.oncePerAccountOrWallet === true && st.feeBps === 500 && st.buybackBps === 250 && st.opsBps === 250
-    && st.workerBps === 9500 && st.buybackPendingMicroUsd === 0 && st.coverage.poolTokens === 39876
-    && st.coverage.destination === 'pool_refill' && st.settlementAssetDefault === 'USDC');
+    && st.workerBps === 9500 && st.buybackPendingMicroUsd === 0 && st.buybackAllocation.formerPoolTokens === 39876
+    && st.buybackAllocation.destination === 'burn_validator_bonus_50_50' && st.buybackAllocation.burnBps === 5000 && st.seasonAbolition.finalSnapshot.grossPoints === 255 && st.settlementAssetDefault === 'USDC');
 
   await withDb((db) => expectErr('A2a order below $1 pilot floor refused', () => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'x', amountMicroUsd: 999999 }), 'PAID_ESCROW_AMOUNT_TOO_SMALL'));
   await withDb((db) => expectErr('A2b bad asset refused', () => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'x', asset: 'BTC', amountMicroUsd: 3000000 }), 'PAID_ESCROW_ASSET_INVALID'));
@@ -159,10 +159,10 @@ async function main() {
   await withDb((db) => pe.confirmPaidEscrowOrder(db, { actor: reqRow, orderId: o2.id }));
   await withDb((db) => db.prepare('UPDATE paid_escrow_orders SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), o2.id));
   const settled2 = await withDb((db) => pe.settlePaidEscrowOrder(db, { orderId: o2.id, payoutRef: 'pay-tx-2' }));
-  check('A9 AGENTEX tranche direct: 50 tokens to pool_refill, own ledger kind',
-    settled2.buybackTokenMicro === 50_000_000 && settled2.buybackDestination === 'pool_refill');
+  check('A9 AGENTEX tranche direct: 50 tokens to burn/validator-bonus, own ledger kind',
+    settled2.buybackTokenMicro === 50_000_000 && settled2.buybackDestination === 'burn_validator_bonus_50_50');
   st = await withDb((db) => pe.getPaidEscrowStatus(db));
-  check('A9b pending still USD-only 100000, pool 39876+50', st.buybackPendingMicroUsd === 100000 && st.coverage.poolTokens === 39926);
+  check('A9b pending still USD-only 100000, former pool unchanged 39876', st.buybackPendingMicroUsd === 100000 && st.buybackAllocation.formerPoolTokens === 39876);
   const direct = await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'paid_escrow_buyback_direct'").get());
   check('A9c direct ledger row exists', !!direct && direct.memo.includes('NO_MARKET_BUY'));
 
@@ -183,12 +183,12 @@ async function main() {
   await withDb((db) => db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('buyback_pending_micro_usd', '1100000', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(new Date().toISOString()));
   await withDb((db) => expectErr('A11b buyback over pending refused', () => pe.recordBuyback(db, { spentMicroUsd: 2000000, tokensReceivedMicro: 1000, txRef: 'buy-1' }), 'BUYBACK_EXCEEDS_PENDING'));
   const bb = await withDb((db) => pe.recordBuyback(db, { spentMicroUsd: 1000000, tokensReceivedMicro: 600_000_000, txRef: 'buy-tx-1', slippageBps: 100 }));
-  check('A11c batch buyback recorded to pool_refill, pending 100000 left',
-    bb.destination === 'pool_refill' && bb.buybackPendingMicroUsd === 100000 && bb.coverage.poolTokens === 39926 + 600);
+  check('A11c batch buyback recorded to burn/validator-bonus, pending 100000 left',
+    bb.destination === 'burn_validator_bonus_50_50' && bb.buybackPendingMicroUsd === 100000 && bb.buybackAllocation.formerPoolTokens === 39876);
   // Coverage switch: raise pool above 3x -> burn.
   await withDb((db) => pe.paidEscrowAdmin(db, { action: 'set_pool_tokens', poolTokens: 1000000 }));
   const cov = await withDb((db) => pe.buybackCoverage(db));
-  check('A12 coverage above 3x switches to burn', cov.destination === 'burn' && cov.coverageRatio > 3);
+  check('A12 buyback allocation fixed 50/50 after abolition', cov.destination === 'burn_validator_bonus_50_50' && cov.burnBps === 5000 && cov.validatorAuditorBonusBps === 5000);
 
   // ---- Part B: live server ----
   DB = dbPathB;

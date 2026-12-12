@@ -12,6 +12,13 @@
 // share = floor(pool * points / totalClaimedPoints). Dust / unclaimed
 // tokens stay in the treasury wallet and enter the next season's pool
 // snapshot. No vesting.
+// OBSOLETE 2026-12-12: seasonal conversion abolished (chats 301/302).
+// Retained as historical coverage; set AGENTEX_LEGACY_CONVERSION_TESTS=1
+// only when testing a pre-abolition checkout.
+if (process.env.AGENTEX_LEGACY_CONVERSION_TESTS !== '1') {
+  console.log('SKIP obsolete seasonal-conversion test (abolished 2026-12-12)');
+  process.exit(0);
+}
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

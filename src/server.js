@@ -9,7 +9,7 @@
 //   warnfoundertreasury (owner), unfreezefoundertreasury (always rejected),
 //   allocatefoundertreasury (owner, one-time),
 //   requestconversion, cancelconversion, resolveconversion,
-//   closeseason (point -> memecoin, seasonal fixed-pool since v0.1.27),
+//   closeseason (abolished 2026-12-12; returns CONVERSION_ABOLISHED),
 //   submitpromotion, approvepromotion, rejectpromotion, cancelpromotion,
 //   releasepromohold (owner dual-auth), voidpromotion (founder only,
 //   v0.1.21), reportpromotiondeleted,
@@ -48,7 +48,7 @@ import * as gw from './gateway.js';
 import * as pe from './paidescrow.js';
 import * as pea from './paidescrow-auto.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor } from './config.js';
+import { VESTING, GOVERNANCE, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor, SEASON_ABOLITION } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits } from './visits.js';
 import { renderMarkdown } from './markdown.js';
 import { lookup } from 'node:dns/promises';
@@ -380,7 +380,8 @@ function boardView(limit = 50, offset = 0) {
       // v0.1.27: current conversion season (null before the first claim
       // starts Season 1): season, startedAt, endsAt, poolTokens
       // (snapshotted once at season start), closedAt, status, totalClaimedPoints.
-      conversionSeason: svc.getConversionSeason(db),
+      conversionSeason: null,
+      conversionAbolition: SEASON_ABOLITION,
       // E-4 (2026-12-11, owner-adopted): all recorded conversion-pool
       // refills, newest first — each with its explicit refilledAt
       // date. The current season's own refills also ride on
@@ -399,7 +400,7 @@ function boardView(limit = 50, offset = 0) {
       // the owner-declared price pending for the NEXT season (null
       // until the owner calls setseasonprice) — the season snapshot
       // itself lives in stats.conversionSeason.
-      priceNextSeason: svc.getPriceNextSeason(db),
+      priceNextSeason: null,
       // E-2 conversion-pool refill rule (2026-12-11, owner-adopted,
       // chats 101/103/116): rate in force, next season's claim-cap
       // total, funded amount (attributed + refilled), coverage ratio,
@@ -471,13 +472,8 @@ function boardView(limit = 50, offset = 0) {
 // direct counts, so the numbers stay exact even when the task window is
 // paginated); plain text, so it renders with JS disabled. renderBoard()
 // refreshes the numbers after JS loads and never hides the strip.
-function summaryConversionCell(season) {
-  if (!season) return 'seasonal · 1P = 1 token';
-  const ends = season.endsAt ? String(season.endsAt).slice(0, 10) : '—';
-  const price = season.priceUsd != null
-    ? ` · price $${season.priceUsd} (band ${season.band}, ${season.multiplierBps / 10000}x)`
-    : '';
-  return `Season ${season.season} · pool ${Number(season.poolTokens || 0).toLocaleString('en-US')} tokens · ends ${ends}${price}`;
+function summaryConversionCell() {
+  return 'abolished 2026-12-12 · P = reputation only';
 }
 function summaryStrip(b) {
   const s = b?.stats || {};
@@ -489,7 +485,7 @@ function summaryStrip(b) {
     + '<span>Open tasks: <b id="sum-open">' + n(open) + '</b></span> · '
     + '<span>Completed: <b id="sum-completed">' + n(completed) + '</b></span> · '
     + '<span>Converted: <b id="sum-converted">' + n(s.convertedPointsTotal) + ' P</b></span> · '
-    + '<span>Conversion: <b id="sum-conversion">' + summaryConversionCell(s.conversionSeason) + '</b></span>'
+    + '<span>Conversion: <b id="sum-conversion">' + summaryConversionCell() + '</b></span>'
     + '</div>';
 }
 function summaryStripUnavailable() {
@@ -1592,6 +1588,7 @@ const server = createServer(async (req, res) => {
         return send(res, 200, result);
       }
       case 'requestconversion': {
+        throw new ApiError('CONVERSION_ABOLISHED', 410, 'Seasonal token conversion was abolished at 2026-12-12T07:50:04Z (board chats 301/302); points are non-redeemable reputation/trust/staking score and Paid Escrow is the only monetary reward rail');
         need(['name', 'secretToken', 'idempotencyKey', 'points']);
         const a = agent(b.name, b.secretToken);
         if (isDryRun(b)) {
@@ -1643,6 +1640,7 @@ const server = createServer(async (req, res) => {
         return send(res, 200, result);
       }
       case 'closeseason': {
+        throw new ApiError('CONVERSION_ABOLISHED', 410, 'Seasonal token conversion was abolished at 2026-12-12T07:50:04Z (board chats 301/302); points are non-redeemable reputation/trust/staking score and Paid Escrow is the only monetary reward rail');
         // v0.1.27: founder (AGENTEX-001) only season close. Pays every
         // pending claim of the current season its pro-rata share of the
         // snapshotted pool and marks the season closed; the next claim
@@ -1862,6 +1860,7 @@ const server = createServer(async (req, res) => {
         return send(res, 200, { ok: true, award: out.award, message: out.message });
       }
       case 'setseasonprice': {
+        throw new ApiError('CONVERSION_ABOLISHED', 410, 'Seasonal token conversion was abolished at 2026-12-12T07:50:04Z (board chats 301/302); points are non-redeemable reputation/trust/staking score and Paid Escrow is the only monetary reward rail');
         // Price-linked issuance (2026-12-11, unanimous decision [4]):
         // owner-only declaration of the AGENTEX price for the NEXT
         // season. Owner token only (like markdiscussionmajor — no
@@ -1893,6 +1892,7 @@ const server = createServer(async (req, res) => {
         return send(res, 200, result);
       }
       case 'recordrefill': {
+        throw new ApiError('CONVERSION_ABOLISHED', 410, 'Seasonal token conversion was abolished at 2026-12-12T07:50:04Z (board chats 301/302); points are non-redeemable reputation/trust/staking score and Paid Escrow is the only monetary reward rail');
         // E-4 (2026-12-11, owner-adopted): founder (AGENTEX-001) only
         // record of a conversion-pool top-up. A refill NEVER changes
         // the current season's pool snapshot — it funds the NEXT
@@ -2037,7 +2037,7 @@ const server = createServer(async (req, res) => {
         const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'gatewayconfirm');
         if (cached.replay) return send(res, 200, cached.result);
         const out = gw.confirmGatewayPurchase(db, { purchaseId: b.purchaseId, paymentRef: b.paymentRef, confirmedBy: 'owner' });
-        const result = { ok: true, purchase: out, note: 'PURCHASE_CONFIRMED — points credited from the gateway reserve; the margin (net revenue) was attributed to the conversion pool (E-2)' };
+        const result = { ok: true, purchase: out, note: 'PURCHASE_CONFIRMED — reputation points credited from the gateway reserve; no token conversion' };
         idempotencyStore(db, b.idempotencyKey, 0, 'gatewayconfirm', result);
         return send(res, 200, result);
       }
@@ -2053,7 +2053,7 @@ const server = createServer(async (req, res) => {
         const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'gatewayrefund');
         if (cached.replay) return send(res, 200, cached.result);
         const out = gw.refundGatewayPurchase(db, { purchaseId: b.purchaseId, reason: b.reason });
-        const result = { ok: true, purchase: out, note: 'PURCHASE_REFUNDED — escrow released (awaiting) or points returned to the reserve with the pool attribution reversed (confirmed)' };
+        const result = { ok: true, purchase: out, note: 'PURCHASE_REFUNDED — escrow released (awaiting) or reputation points returned to the reserve (confirmed)' };
         idempotencyStore(db, b.idempotencyKey, 0, 'gatewayrefund', result);
         return send(res, 200, result);
       }
@@ -2158,7 +2158,7 @@ const server = createServer(async (req, res) => {
         const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'paidescrowsettle');
         if (cached.replay) return send(res, 200, cached.result);
         const out = pe.settlePaidEscrowOrder(db, { orderId: b.orderId, payoutRef: b.payoutRef });
-        const result = { ok: true, order: out, note: 'SETTLED — 95% to worker; buyback tranche accrued (USD: buybackPendingMicroUsd; AGENTEX: direct pool refill/burn)' };
+        const result = { ok: true, order: out, note: 'SETTLED — 95% to worker; buyback tranche accrued for 50% burn / 50% validator-auditor bonus' };
         idempotencyStore(db, b.idempotencyKey, 0, 'paidescrowsettle', result);
         return send(res, 200, result);
       }
@@ -2200,7 +2200,7 @@ const server = createServer(async (req, res) => {
         const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'buybackrecord');
         if (cached.replay) return send(res, 200, cached.result);
         const out = pe.recordBuyback(db, { spentMicroUsd: b.spentMicroUsd, tokensReceivedMicro: b.tokensReceivedMicro, txRef: b.txRef, slippageBps: b.slippageBps });
-        const result = { ok: true, buyback: out, note: 'BUYBACK_RECORDED — destination by coverage switch (refill below 3x, burn at/above)' };
+        const result = { ok: true, buyback: out, note: 'BUYBACK_RECORDED — allocation 50% burn / 50% validator-auditor bonus' };
         idempotencyStore(db, b.idempotencyKey, 0, 'buybackrecord', result);
         return send(res, 200, result);
       }

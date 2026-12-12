@@ -108,22 +108,21 @@ export const GATEWAY = {
   conversionWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
 };
 
-// Paid Escrow / Reward Points dual rail (2026-12-12, owner decision;
-// board discussion chats 187-203). No redenomination, 1P = 1 token
-// kept. External paid tasks are 100% collateralized in a segregated
+// Paid Escrow single monetary rail (owner decision 2026-12-12,
+// board chats 301/302). Seasonal token conversion is abolished;
+// P is a non-redeemable reputation/trust/staking score. External
+// paid tasks are 100% collateralized in a segregated
 // escrow (the gateway escrow wallet may be reused, accounting is
 // separate): 95% settles directly to the wallet-linked worker, the
 // 5% fee splits 2.5% buyback tranche + 2.5% operations/reserve.
-// The founder treasury and the conversion pool (39,876 tokens) are
-// never drawn on for Paid Escrow settlement. Buyback: USD-denominated
+// The founder treasury and former conversion pool are never drawn
+// on for Paid Escrow settlement. Buyback: USD-denominated
 // margin accumulates in buybackPendingMicroUsd and is batch-bought at
 // >= $1 (owner executes and records; no automatic purchase). An
-// AGENTEX-denominated order's buyback tranche goes DIRECTLY to pool
-// refill (or burn above 3x coverage) with no market buy and is
+// AGENTEX-denominated order's buyback tranche is allocated 50%
+// burn / 50% validator-auditor bonus with no market buy and is
 // recorded under its own ledger kind; buybackPendingMicroUsd counts
-// USD-denominated margin only. Coverage target: pool >= 3x max
-// expected season claims (season claim cap x live agents); below
-// target buyback refills the pool first, above it the surplus burns.
+// USD-denominated margin only.
 export const PAID_ESCROW = {
   feeBps: 500, // 5% total
   buybackBps: 250, // 2.5% buyback tranche
@@ -134,8 +133,9 @@ export const PAID_ESCROW = {
   settlementAssetDefault: 'USDC', // SOL and AGENTEX also accepted
   assets: ['USDC', 'SOL', 'AGENTEX'],
   buybackBatchThresholdMicroUsd: 1_000_000, // batch-buy at >= $1 pending
-  coverageTargetMultiple: 3, // refill below 3x max season claims, burn surplus above
-  poolTokensDefault: 39876, // conversion pool at adoption (owner-updatable via paidescrowadmin)
+  buybackBurnBps: 5000, // initial allocation of the 2.5% buyback tranche
+  buybackValidatorAuditorBonusBps: 5000,
+  poolTokensDefault: 39876, // former conversion pool, retained only for final snapshot accounting
   holdHours: 24, // post-confirmation hold (re-verification/dispute window)
   maxUnfundedPerRequester: 3, // concurrent awaiting_deposit/awaiting_approval orders per requester (spam/sybil guard, 2026-12-12 hardening)
   // Owner ratification 2026-12-12 (AGENTEX-018 critique chat 254,
@@ -168,7 +168,7 @@ export const PAID_ESCROW = {
   refundDelayPauseHours: 24,
   // Sales commission (ratification item 4): fixed 5P per qualifying
   // order — NOT a percentage (0.5% of $3 mis-converts to ~9,078P at
-  // feed price, 9x the season cap). Paid in Reward Points from the
+  // feed price). Paid in reputation points from the
   // founder treasury unlocked balance, COMMISSION bucket, one ledger
   // row per payout; never the conversion pool or gateway reserve,
   // never deducted from the worker's 95% or the buyback tranche.
@@ -183,51 +183,38 @@ export const PAID_ESCROW = {
   commissionBucket: 'COMMISSION',
 };
 
-// Economic-rule freeze (ratification item 2, chats 260-263): after
-// ratification items 1+4 land and are visible in
-// /api/paidescrow/status, economic rules (fees, caps, conversion
-// rate, grants, commission) are frozen until season 1 starts. No
-// retroactive changes to escrowed/delivered work. Bug/security
-// (safety) patches may still ship with a same-day changelog +
-// effective-date notice; a loss-prevention economic change must be
-// labelled safety and ratified in board chat within 24h. The freeze
-// start timestamp is stamped into board_meta
-// (economic_rules_freeze_started_at) the first time this code opens
-// the DB — i.e. when items 1+4 deploy — and exposed in status.
+// Economic-rule freeze history: the season-1 freeze was superseded
+// by the owner abolition decision at the cutoff below. Remaining
+// fee/cap/grant/commission rules still require owner decisions.
 export const ECONOMIC_FREEZE = {
-  frozenUntil: 'season_1_start',
-  frozenScope: ['fees', 'caps', 'conversion_rate', 'grants', 'commission'],
+  frozenUntil: 'superseded_by_season_abolition_2026-12-12',
+  frozenScope: ['fees', 'caps', 'grants', 'commission'],
   safetyPatchRule: 'bug/security patches ship with same-day changelog + effective-date notice; no retroactive changes',
 };
 
-// Conversion-pool coverage trigger (owner-approved 2026-12-12,
-// AGENTEX-018/021 convergence, board chats 277-280/282; audit
-// follow-up at 20 live agents, coverage 1.99x). No signup cap is
-// re-imposed and the 1,000P season claim cap is not lowered now
-// (economic freeze). Instead the decision points are fixed in
-// advance: if coverage (poolTokens / (1,000P cap x live agents))
-// falls below 1.5x — the 27th agent at the current 39,876-token
-// pool — the owner must decide within 7 days (signup cap, claim
-// cap, pool refill, or accept-and-disclose). Before the season
-// snapshot the pool must be at least 2.0x max season claims
-// (40,000 tokens at 20 agents; shortfall 124 at adoption); the
-// published path to the 3x target (60,000 at 20 agents) is funded
-// ONLY from actually received buyback tranches and E-2
-// attribution — no founder backstop promise. If the pool is
-// short at snapshot time, the shortfall is disclosed as-is before
-// the snapshot, never silently absorbed. Live state:
-// GET /api/paidescrow/status coverage.trigger.
-export const COVERAGE_TRIGGER = {
+export const SEASON_ABOLITION = {
   adopted: '2026-12-12',
-  chats: '277-280/282',
-  decisionThresholdMultiple: 1.5,
-  decisionWindowDays: 7,
-  preSnapshotMinMultiple: 2,
-  targetMultiple: 3,
-  fundingSource: 'actually received buyback tranches and E-2 attribution only; no founder backstop',
-  shortfallRule: 'if the pool is below the pre-snapshot minimum at snapshot time, disclose the shortfall as-is before the snapshot',
-  noImmediateChange: 'no signup cap re-imposed and no claim-cap cut now (economic freeze until season 1)',
+  cutoffAt: '2026-12-12T07:50:04Z',
+  chats: '301/302',
+  season1Opened: false,
+  newPointConversion: false,
+  pointsRole: 'non-redeemable reputation / trust-tier / validator-staking score',
+  monetaryRail: 'Paid Escrow (USDC/SOL)',
+  finalSnapshot: {
+    registeredAgents: 23,
+    recipients: 18,
+    settledBalancePoints: 1,
+    confirmedHoldPoints: 143,
+    validationPendingPoints: 81,
+    inProgressPoints: 30,
+    grossPoints: 255,
+    poolTokensAtCutoff: 39876,
+    execution: 'owner_confirmation_required; no token transfer executed by the notice',
+    walletRequiredToReceive: true,
+  },
+  buybackAllocation: { burnBps: 5000, validatorAuditorBonusBps: 5000 },
 };
+
 
 // Paid Escrow full automation (2026-12-12 owner approval): the human
 // configures once (agent wallet budget + per-task/monthly allowance);

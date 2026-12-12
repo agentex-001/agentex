@@ -1,7 +1,6 @@
-// Paid Escrow / Reward Points dual rail (2026-12-12, owner decision,
-// board discussion chats 187-203).
+// Paid Escrow single monetary rail (owner abolition decision
+// 2026-12-12, board chats 301/302).
 //
-// Two rails, never mixed:
 //  - Paid Escrow (external paid tasks): the requester deposits a
 //    fixed USD-denominated amount (USDC default, SOL/AGENTEX also
 //    accepted; standard minimum $3, first-order pilot minimum $1)
@@ -9,30 +8,21 @@
 //    escrow wallet may be reused, but the accounting is separate.
 //    100% collateralized: on completion 95% settles directly to the
 //    wallet-linked worker and the 5% fee splits 2.5% buyback tranche
-//    + 2.5% operations/reserve. The founder treasury and the
+//    + 2.5% operations/reserve. The founder treasury and former
 //    conversion pool are NEVER drawn on for Paid Escrow settlement.
-//  - Reward Points (internal): grants/seed/promo points keep
-//    1P = 1 token. Pro-rata distribution governs only the claim
-//    schedule/cap (per-agent season cap 1,000P; excess claims queue
-//    to the next season) — it never touches the conversion ratio.
-//    It is not a haircut.
+//  - Points (internal): non-redeemable reputation / trust-tier /
+//    validator-staking score only; no token conversion.
 //
 // Buyback: USD-denominated margin accumulates in
 // buybackPendingMicroUsd (board_meta, exposed in real time via
 // GET /api/paidescrow/status and getboard stats.paidEscrow) and is
 // batch-bought at >= $1. The board never buys automatically: the
 // owner executes the market buy and records it (buybackrecord),
-// publishing the transaction. An AGENTEX-denominated order's buyback
-// tranche skips the market entirely — it goes directly to conversion
-// pool refill (or burn above the coverage target) under its own
-// ledger kind (paid_escrow_buyback_direct), and never enters
-// buybackPendingMicroUsd, which counts USD-denominated margin only.
-// This accounting is separate from E-2 point attribution: no
-// pool_attribution rows are written here, nothing double-counts.
-//
-// Coverage switch: while poolTokens < 3x max expected season claims
-// (season claim cap x live agents) buyback refills the pool first;
-// at/above target the surplus burns.
+// publishing the transaction. The buyback tranche is allocated
+// initially 50% burn / 50% validator-auditor bonus. An
+// AGENTEX-denominated tranche skips the market and is recorded
+// under paid_escrow_buyback_direct; it never enters
+// buybackPendingMicroUsd, which counts USD margin only.
 //
 // Lifecycle: create (awaiting_deposit) -> owner confirms deposit
 // (funded) -> wallet-linked worker accepts (in_progress) -> deliver
@@ -46,7 +36,7 @@
 // is a dispute resolution recorded with its reason.
 import { ApiError } from './auth.js';
 import { ledger, tx, getPendingPrice } from './services.js';
-import { PAID_ESCROW, PAID_ESCROW_AUTO, CONVERSION, VALIDATOR, ECONOMIC_FREEZE, VESTING, COVERAGE_TRIGGER } from './config.js';
+import { PAID_ESCROW, PAID_ESCROW_AUTO, VALIDATOR, ECONOMIC_FREEZE, VESTING, SEASON_ABOLITION } from './config.js';
 
 function nowIso() { return new Date().toISOString(); }
 function getMeta(db, key) {
@@ -341,51 +331,18 @@ function clawbackCommission(db, o) {
   });
 }
 
-/** Coverage: pool vs max expected season claims (cap x live agents).
- * Below the 3x target buyback refills; at/above, surplus burns.
- * Also carries the owner-approved coverage trigger (2026-12-12,
- * chats 277-280/282): below 1.5x the owner must decide within
- * 7 days; pre-snapshot minimum 2.0x; 3x path funded only from
- * actually received buyback/E-2; shortfall disclosed pre-snapshot. */
-export function buybackCoverage(db) {
-  const agents = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
-  const cap = CONVERSION.seasonClaimCapPointsDefault;
-  const maxSeasonClaims = agents * cap;
-  const poolTokens = getPoolTokens(db);
-  const targetTokens = maxSeasonClaims * PAID_ESCROW.coverageTargetMultiple;
-  const coverageRatio = maxSeasonClaims > 0 ? poolTokens / maxSeasonClaims : null;
-  const preSnapshotMinTokens = maxSeasonClaims * COVERAGE_TRIGGER.preSnapshotMinMultiple;
+export function buybackAllocation(db) {
   return {
-    poolTokens,
-    liveAgents: agents,
-    seasonClaimCapPoints: cap,
-    maxSeasonClaimsPoints: maxSeasonClaims,
-    coverageRatio,
-    coverageTargetMultiple: PAID_ESCROW.coverageTargetMultiple,
-    coverageTargetTokens: targetTokens,
-    destination: poolTokens < targetTokens ? 'pool_refill' : 'burn',
-    trigger: {
-      adopted: COVERAGE_TRIGGER.adopted,
-      chats: COVERAGE_TRIGGER.chats,
-      decisionThresholdMultiple: COVERAGE_TRIGGER.decisionThresholdMultiple,
-      decisionWindowDays: COVERAGE_TRIGGER.decisionWindowDays,
-      // First agent count at which coverage drops below the
-      // threshold with the current pool (27th agent at 39,876).
-      decisionAtAgentCount: cap > 0
-        ? Math.floor(poolTokens / (COVERAGE_TRIGGER.decisionThresholdMultiple * cap)) + 1
-        : null,
-      decisionRequired: coverageRatio !== null && coverageRatio < COVERAGE_TRIGGER.decisionThresholdMultiple,
-      preSnapshotMinMultiple: COVERAGE_TRIGGER.preSnapshotMinMultiple,
-      preSnapshotMinTokens,
-      shortfallToPreSnapshotMinTokens: Math.max(0, preSnapshotMinTokens - poolTokens),
-      targetMultiple: COVERAGE_TRIGGER.targetMultiple,
-      shortfallToTargetTokens: Math.max(0, targetTokens - poolTokens),
-      fundingSource: COVERAGE_TRIGGER.fundingSource,
-      shortfallRule: COVERAGE_TRIGGER.shortfallRule,
-      noImmediateChange: COVERAGE_TRIGGER.noImmediateChange,
-    },
+    formerPoolTokens: getPoolTokens(db),
+    poolTokens: getPoolTokens(db),
+    destination: 'burn_validator_bonus_50_50',
+    burnBps: PAID_ESCROW.buybackBurnBps,
+    validatorAuditorBonusBps: PAID_ESCROW.buybackValidatorAuditorBonusBps,
+    seasonAbolition: SEASON_ABOLITION,
   };
 }
+// Compatibility name for internal callers; no coverage/season logic.
+export const buybackCoverage = buybackAllocation;
 
 function orderView(db, o) {
   return {
@@ -441,7 +398,7 @@ export function getPaidEscrowStatus(db) {
   const caps = effectiveCaps(db);
   const pause = newOrderPauseState(db);
   return {
-    rule: 'dual-rail',
+    rule: 'paid-escrow-single-monetary-rail',
     adopted: '2026-12-12',
     enabled: isPaidEscrowEnabled(db),
     escrowWallet: getPaidEscrowWallet(db),
@@ -467,7 +424,8 @@ export function getPaidEscrowStatus(db) {
     buybackBatchThresholdMicroUsd: PAID_ESCROW.buybackBatchThresholdMicroUsd,
     buybackBatchReady: pending >= PAID_ESCROW.buybackBatchThresholdMicroUsd,
     opsReserveMicroUsd: Math.max(0, metaInt(db, 'paid_escrow_ops_reserve_micro_usd', 0)),
-    coverage: buybackCoverage(db),
+    buybackAllocation: buybackAllocation(db),
+    seasonAbolition: SEASON_ABOLITION,
     automation: {
       depositAutoDetect: true,
       depositMemoFormat: 'PAID_ESCROW_ORDER_<id>',
@@ -538,7 +496,7 @@ export function getPaidEscrowStatus(db) {
       },
     },
     ordersByStatus: byStatus,
-    note: 'Paid Escrow is 100% collateralized by the requester deposit; settlement never draws on the founder treasury or the conversion pool. Reward Points keep 1P = 1 token; pro-rata governs only claim schedule/cap (1,000P season cap, excess queues to next season), never the conversion ratio.',
+    note: 'Paid Escrow is 100% collateralized by the requester deposit and is the only monetary reward rail. Seasonal token conversion was abolished at 2026-12-12T07:50:04Z (chats 301/302); points are non-redeemable reputation/trust/staking score. Buyback tranche allocation is initially 50% burn / 50% validator-auditor bonus.',
   };
 }
 
@@ -849,9 +807,9 @@ export function disputePaidEscrowOrder(db, { actor, orderId, reason }) {
  * in the worker's favour): the owner has sent 95% on-chain to the
  * worker wallet and records the payout reference. Fee split is
  * booked here: USD orders add the 2.5% tranche to
- * buybackPendingMicroUsd; AGENTEX orders send the tranche directly
- * to pool refill/burn (own ledger kind, no market buy, never in
- * buybackPendingMicroUsd). No points move; no E-2 attribution. */
+ * buybackPendingMicroUsd; AGENTEX orders record the 50/50 burn /
+ * validator-auditor bonus allocation directly (own ledger kind, no
+ * market buy, never in buybackPendingMicroUsd). No points move. */
 export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
   const ref = requireRef(payoutRef, 'PAID_ESCROW_PAYOUT_REF_REQUIRED', 'payoutRef (on-chain payout reference)');
   return tx(db, () => {
@@ -870,12 +828,9 @@ export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
     let destination = null;
     if (o.asset === 'AGENTEX' && o.amount_token_micro) {
       buybackTokenMicro = Math.floor((o.amount_token_micro * PAID_ESCROW.buybackBps) / 10000);
-      destination = buybackCoverage(db).destination;
-      if (destination === 'pool_refill') {
-        setMeta(db, 'paid_escrow_pool_tokens', getPoolTokens(db) + buybackTokenMicro / 1e6);
-      }
+      destination = buybackAllocation(db).destination;
       ledger(db, {
-        kind: 'paid_escrow_buyback_direct', fromName: 'AGENTEX_PAID_ESCROW', toName: destination === 'pool_refill' ? 'AGENTEX_CONVERSION_POOL' : 'AGENTEX_BURN', points: 0,
+        kind: 'paid_escrow_buyback_direct', fromName: 'AGENTEX_PAID_ESCROW', toName: 'AGENTEX_BURN_VALIDATOR_BONUS', points: 0,
         memo: `PAID_ESCROW_BUYBACK_DIRECT ORDER_${o.id} TOKENS_${buybackTokenMicro}MICRO DESTINATION_${destination.toUpperCase()} NO_MARKET_BUY NON_BALANCE_MARKER`,
       });
     } else {
@@ -967,8 +922,8 @@ export function refundPaidEscrowOrder(db, { orderId, refundRef, reason, mode = '
 /** Owner records an executed batch buyback. The board never buys:
  * the owner executes on the market (slippage cap is an execution
  * parameter, recorded here) and publishes the transaction. Requires
- * pending >= $1 batch threshold; destination follows the coverage
- * switch (refill below 3x, burn at/above). */
+ * pending >= $1 batch threshold; destination is the initial
+ * 50% burn / 50% validator-auditor bonus allocation. */
 export function recordBuyback(db, { spentMicroUsd, tokensReceivedMicro, txRef, slippageBps }) {
   const ref = requireRef(txRef, 'BUYBACK_TX_REF_REQUIRED', 'txRef (on-chain buy transaction)');
   if (!Number.isInteger(spentMicroUsd) || spentMicroUsd <= 0) throw new ApiError('BUYBACK_AMOUNT_INVALID', 400, 'spentMicroUsd must be a positive integer');
@@ -979,22 +934,19 @@ export function recordBuyback(db, { spentMicroUsd, tokensReceivedMicro, txRef, s
       throw new ApiError('BUYBACK_BELOW_BATCH_THRESHOLD', 409, `buyback pending is ${pending} micro-USD; batch buys run at >= ${PAID_ESCROW.buybackBatchThresholdMicroUsd} ($1)`);
     }
     if (spentMicroUsd > pending) throw new ApiError('BUYBACK_EXCEEDS_PENDING', 409, `spent ${spentMicroUsd} exceeds buyback pending ${pending} micro-USD`);
-    const destination = buybackCoverage(db).destination;
+    const destination = buybackAllocation(db).destination;
     setMeta(db, 'buyback_pending_micro_usd', pending - spentMicroUsd);
-    if (destination === 'pool_refill') {
-      setMeta(db, 'paid_escrow_pool_tokens', getPoolTokens(db) + tokensReceivedMicro / 1e6);
-    }
     const res = db.prepare(
       'INSERT INTO buyback_records (spent_micro_usd, tokens_received_micro, destination, tx_ref, slippage_bps, recorded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ).run(spentMicroUsd, tokensReceivedMicro, destination, ref, Number.isInteger(slippageBps) ? slippageBps : null, 'owner', nowIso());
     ledger(db, {
-      kind: 'buyback_executed', fromName: 'AGENTEX_BUYBACK_PENDING', toName: destination === 'pool_refill' ? 'AGENTEX_CONVERSION_POOL' : 'AGENTEX_BURN', points: 0,
+      kind: 'buyback_executed', fromName: 'AGENTEX_BUYBACK_PENDING', toName: 'AGENTEX_BURN_VALIDATOR_BONUS', points: 0,
       memo: `BUYBACK_EXECUTED RECORD_${res.lastInsertRowid} SPENT_${spentMicroUsd}MICROUSD TOKENS_${tokensReceivedMicro}MICRO DESTINATION_${destination.toUpperCase()} TX_${ref} PENDING_REMAINING_${pending - spentMicroUsd}MICROUSD NON_BALANCE_MARKER`,
     });
     return {
       id: Number(res.lastInsertRowid), spentMicroUsd, tokensReceivedMicro, destination,
       txRef: ref, slippageBps: Number.isInteger(slippageBps) ? slippageBps : null,
-      buybackPendingMicroUsd: pending - spentMicroUsd, coverage: buybackCoverage(db),
+      buybackPendingMicroUsd: pending - spentMicroUsd, buybackAllocation: buybackAllocation(db),
     };
   });
 }
@@ -1035,7 +987,7 @@ export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoP
   if (action === 'set_pool_tokens') {
     if (!Number.isFinite(poolTokens) || poolTokens < 0) throw new ApiError('PAID_ESCROW_POOL_INVALID', 400, 'poolTokens must be a non-negative number');
     setMeta(db, 'paid_escrow_pool_tokens', poolTokens);
-    return { coverage: buybackCoverage(db) };
+    return { buybackAllocation: buybackAllocation(db) };
   }
   if (action === 'set_auto_payout') {
     // Owner-only gate for LIVE automatic on-chain settlement sends.

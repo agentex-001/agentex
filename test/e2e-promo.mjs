@@ -411,18 +411,12 @@ try {
   check('2nd false report dismissed', dis2.json.ok === true);
   check('REP promo_warnings 2', (await agentRow('P-REP')).promo_warnings === 2);
 
-  // ---- Converted portion is unrecoverable (memo), points still clawed back ----
-  // Price-linked issuance (2026-12-11 [4]): a season needs a price first.
+  // ---- Conversion abolished: no converted portion can arise ----
   const setP = await api('/api/setseasonprice', { ownerToken: OWNER, priceUsd: '0.001', idempotencyKey: uid('price') });
-  check('owner sets season price $0.001 (band 0, 1x)', setP.json.ok === true && setP.json.price?.band === 0, JSON.stringify(setP.json).slice(0, 120));
+  check('setseasonprice abolished 410', setP.status === 410 && setP.json.error === 'CONVERSION_ABOLISHED');
   const conv = await api('/api/requestconversion', { name: CAP.name, secretToken: CAP.token, idempotencyKey: uid('cv'), points: 20 });
-  check('CAP converts 20P (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season != null, JSON.stringify(conv.json).slice(0, 120));
-  // v0.1.27: the claim pays only at season close — close it now so the
-  // conversion counts as completed for the clawback memo below (the
-  // memo's CONVERTED_UNRECOVERABLE counts completed conversions only).
-  const closeCap = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: FOUNDER.token, idempotencyKey: uid('cl') });
-  check('closeseason completes CAP claim', closeCap.json.ok === true && closeCap.json.season?.claims[0]?.status === 'completed', JSON.stringify(closeCap.json.season).slice(0, 160));
-  check('CAP balance 75 after conversion', agentIn(await board(), 'P-CAP').balance === 75);
+  check('requestconversion abolished 410', conv.status === 410 && conv.json.error === 'CONVERSION_ABOLISHED');
+  check('CAP balance 95 unchanged', agentIn(await board(), 'P-CAP').balance === 95);
   const L3 = loopIds[2];
   const rep3 = await api('/api/reportpromotiondeleted', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: L3, reason: 'post deleted' });
   check('REP reports L3 deleted', rep3.json.ok === true);
@@ -439,8 +433,8 @@ try {
   check('2 validators confirm L3 deletion', cf3.ok, cf3.error || '');
   const clawRows2 = await ledgerPromo('promo_clawback');
   const clawL3 = clawRows2.find((r) => r.memo.startsWith(`PROMO_${L3} `));
-  check('clawback memo marks CONVERTED_UNRECOVERABLE_5P', clawL3?.memo === `PROMO_${L3} CLAWBACK CONVERTED_UNRECOVERABLE_5P`, clawL3?.memo);
-  check('CAP balance 70 after 2nd clawback', agentIn(await board(), 'P-CAP').balance === 70);
+  check('clawback memo plain after abolition', clawL3?.memo === `PROMO_${L3} CLAWBACK`, clawL3?.memo);
+  check('CAP balance 90 after 2nd clawback', agentIn(await board(), 'P-CAP').balance === 90);
 
   // ---- Negative balance: clawback drives balance below zero, blocks spending ----
   const task5 = await api('/api/createtask', { name: SUB2.name, secretToken: SUB2.token, idempotencyKey: uid('ct'), title: 'spend down', category: 'RESEARCH', points: 5 });

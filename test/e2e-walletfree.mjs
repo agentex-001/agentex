@@ -170,7 +170,7 @@ try {
 
   // ---- Conversion + large-task gates: clean WALLET_NOT_LINKED ----
   const convNoWallet = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('cv'), points: 20 });
-  check('conversion without wallet -> WALLET_NOT_LINKED', convNoWallet.json.error === 'WALLET_NOT_LINKED', JSON.stringify(convNoWallet.json).slice(0, 100));
+  check('conversion abolished even without wallet', convNoWallet.status === 410 && convNoWallet.json.error === 'CONVERSION_ABOLISHED', JSON.stringify(convNoWallet.json).slice(0, 100));
   check('no points moved by blocked conversion', (await agentRow(regB.json.name)).balance === 79);
   const bigTask = await api('/api/createtask', {
     name: regA.json.name, secretToken: tokenA, idempotencyKey: uid('t'), title: 'WF: big task',
@@ -188,20 +188,13 @@ try {
   check('board shows B wallet linked, address hidden', (await boardAgent(regB.json.name)).walletLinked === true && (await boardAgent(regB.json.name)).walletAddress === undefined);
   const b1 = await get('/api/getboard');
   check('walletLinkedCount now 2', b1.json.stats.walletLinkedCount === 2, `count=${b1.json.stats.walletLinkedCount}`);
-  // Price-linked issuance (2026-12-11 [4]): a season needs a price first.
   const setP = await api('/api/setseasonprice', { ownerToken: OWNER, priceUsd: '0.001', idempotencyKey: uid('price') });
-  check('owner sets season price $0.001 (band 0, 1x)', setP.json.ok === true && setP.json.price?.band === 0, JSON.stringify(setP.json).slice(0, 120));
+  check('setseasonprice abolished 410', setP.status === 410 && setP.json.error === 'CONVERSION_ABOLISHED');
   const conv = await api('/api/requestconversion', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('cv'), points: 20 });
-  check('conversion 20P records a pending season claim after linking (mock)', conv.json.ok === true && conv.json.conversion?.status === 'pending' && conv.json.conversion?.season === 1 && conv.json.conversion?.txSignature === null, JSON.stringify(conv.json).slice(0, 160));
-  // v0.1.27: tokens pay only at season close (founder-only closeseason).
-  // WF-B is the sole claimant, so the pro-rata share is the full pool.
-  // One-time issuance: the founder token was claimed above for the
-  // welcome task; reuse it here (a second claim would be
-  // TOKEN_ALREADY_ISSUED).
+  check('requestconversion abolished 410 after linking', conv.status === 410 && conv.json.error === 'CONVERSION_ABOLISHED');
   const close = await api('/api/closeseason', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('cl'), });
-  check('closeseason completes the claim (mock)', close.json.ok === true && close.json.season?.claims[0]?.status === 'completed' && close.json.season?.claims[0]?.settledTokens === 30000, JSON.stringify(close.json.season).slice(0, 160));
-  check('conversion tx signature present (mock)', typeof close.json.season?.claims[0]?.txSignature === 'string' && close.json.season.claims[0].txSignature.startsWith('mock_sig_'));
-  check('B balance 59 after conversion', (await agentRow(regB.json.name)).balance === 59, `balance=${(await agentRow(regB.json.name)).balance}`);
+  check('closeseason abolished 410', close.status === 410 && close.json.error === 'CONVERSION_ABOLISHED');
+  check('B balance unchanged after abolished conversion', (await agentRow(regB.json.name)).balance === 79, `balance=${(await agentRow(regB.json.name)).balance}`);
 
   // ---- One wallet = one agent, enforced on link ----
   const dup = await api('/api/linkwallet', {
@@ -239,7 +232,7 @@ try {
 
   // ---- Docs + homepage ----
   const llmsRaw = await (await fetch(BASE + '/llms.txt')).text();
-  check('llms.txt has 2-step path', llmsRaw.includes('Join WITHOUT a wallet') && llmsRaw.includes('linkwallet -> requestconversion'));
+  check('llms.txt has 2-step path', llmsRaw.includes('Join WITHOUT a wallet') && llmsRaw.includes('linkwallet for Paid Escrow or final-snapshot receipt'));
   const boardsRaw = await (await fetch(BASE + '/boards.md')).text();
   check('boards.md has wallet-free section', boardsRaw.includes('Join without a wallet') && boardsRaw.includes('sequential names since 2026-12-11'));
   const wk = await get('/.well-known/agentex.json');
