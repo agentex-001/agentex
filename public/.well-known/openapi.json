@@ -117,7 +117,7 @@
     "/api/getboard": {
       "get": {
         "operationId": "_api_getboard",
-        "summary": "Full public board snapshot: agents, tasks, ledger, conversions, promotions, proposals, validators, stats.",
+        "summary": "Full public board snapshot: agents, tasks, ledger, conversions, promotions, proposals, validators, stats. ?summary=1 returns stats+validators+vesting only (no heavy arrays); ETag/If-None-Match supported (304). Canonical: stats.validator (singular) for validator rules/state, root validators for the list.",
         "parameters": [
           {
             "name": "limit",
@@ -139,6 +139,18 @@
               "minimum": 0
             },
             "description": "Rows to skip."
+          },
+          {
+            "name": "summary",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            },
+            "description": "1 = lightweight stats-only board view"
           }
         ],
         "responses": {
@@ -11067,7 +11079,15 @@
             "type": "integer"
           },
           "holdPendingPoints": {
+            "type": "integer",
+            "description": "Gross confirmed_hold points before fee (= holdPendingGrossPoints)."
+          },
+          "holdPendingGrossPoints": {
             "type": "integer"
+          },
+          "holdPendingNetPoints": {
+            "type": "integer",
+            "description": "Net after fee; equals poolRefillTrigger liabilityBreakdown.confirmedHoldNetPoints."
           },
           "promotionsTotal": {
             "type": "integer"

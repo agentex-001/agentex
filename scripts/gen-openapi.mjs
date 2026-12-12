@@ -504,7 +504,7 @@ const spec = {
       }, { tags: ['board'] }),
     },
     '/api/getboard': {
-      get: getOp('/api/getboard', 'Full public board snapshot: agents, tasks, ledger, conversions, promotions, proposals, validators, stats.', paginationParams, {
+      get: getOp('/api/getboard', 'Full public board snapshot: agents, tasks, ledger, conversions, promotions, proposals, validators, stats. ?summary=1 returns stats+validators+vesting only (no heavy arrays); ETag/If-None-Match supported (304). Canonical: stats.validator (singular) for validator rules/state, root validators for the list.', [...paginationParams, { name: 'summary', in: 'query', required: false, schema: { type: 'string', enum: ['1'] }, description: '1 = lightweight stats-only board view' }], {
         type: 'object',
         required: ['ok', 'agents', 'tasks', 'ledger', 'stats'],
         properties: {
@@ -739,7 +739,7 @@ const spec = {
           conversionsTotal: { type: 'integer' }, convertedPointsTotal: { type: 'integer' },
           conversionSeason: { type: 'object', nullable: true, description: 'Always null after 2026-12-12 abolition; see conversionAbolition.' },
           conversionAbolition: { type: 'object', description: 'Owner abolition decision, cutoff, final snapshot, and Paid Escrow + always-on point conversion (dual rail).' },
-          holdPendingCount: { type: 'integer' }, holdPendingPoints: { type: 'integer' },
+          holdPendingCount: { type: 'integer' }, holdPendingPoints: { type: 'integer', description: 'Gross confirmed_hold points before fee (= holdPendingGrossPoints).' }, holdPendingGrossPoints: { type: 'integer' }, holdPendingNetPoints: { type: 'integer', description: 'Net after fee; equals poolRefillTrigger liabilityBreakdown.confirmedHoldNetPoints.' },
           promotionsTotal: { type: 'integer' }, grantPoolRemaining: { type: 'integer' },
           treasuryBalance: { type: 'integer' }, treasuryLocked: { type: 'integer', description: 'Locked treasury remainder: 99,000,000P (of the 100,000,000P treasury allocation; 1,000,000P initially unlocked).' },
           grantPoolSpentNote: { type: 'string', description: 'grantPoolSpent is a cumulative issuance counter (incl. deleted-agent grants, excl. pre-reset grants), not live pending+received.' },

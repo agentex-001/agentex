@@ -1915,8 +1915,11 @@ export function promoRewardsStatus(db, now = new Date()) {
   const gate = PROMO.unpauseGate;
   const weeks = [];
   const hasOrders = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='paid_escrow_orders'").get();
+  // Buckets aligned to UTC midnight so getboard payloads are stable
+  // within a day (ETag-friendly); still rolling 7-day windows.
+  const dayFloor = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   for (let w = 0; w < gate.consecutiveWeeks; w++) {
-    const end = new Date(now.getTime() - w * 7 * 86400_000);
+    const end = new Date(dayFloor + 86400_000 - w * 7 * 86400_000);
     const start = new Date(end.getTime() - 7 * 86400_000);
     let count = 0;
     if (hasOrders) {
@@ -2963,7 +2966,7 @@ export function getValidatorStatus(db) {
     slashRule: `graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong approval/rejection (founder ruling recorded in chat ${VALIDATOR.arbiterCondition}; live: stats.validatorCount); never on simple requester rejection`,
     clearlyWrongArbiter: `founder ruling recorded in chat (${VALIDATOR.arbiterCondition}; live count: stats.validatorCount)`,
     pairBonus: { points: VALIDATOR.pairBonusPoints, paid: pairPaid, recipients: pairPaid && pairRecipients ? JSON.parse(pairRecipients.value) : [] },
-    fixedYield: { pointsPerMonth: VALIDATOR.fixedYieldPointsPerMonth, rule: 'no fixed yield on passive stake (owner decision 2026-12-12, chats 458-461); validators earn only the outcome-matched 1% validator fee tranche (1P floor) from their own votes plus defect awards; per-agent cap = fees earned by own votes', stakeEligibleCount: db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND is_founder = 0 AND done_count >= 1 AND balance >= ?').get(VALIDATOR.baseStake).c, stakeEligibleRule: 'done>=1 and balance>=30P (non-founder)', retainerRevisitTrigger: `reopen capped-retainer discussion only if quorum <2 ${VALIDATOR.retainerRevisitDays} days after ${VALIDATOR.retainerRevisitEligibleMin}+ agents are stake-eligible; nothing auto-pays` },
+    fixedYield: { enabled: false, pointsPerMonth: VALIDATOR.fixedYieldPointsPerMonth, rule: 'no fixed yield on passive stake (owner decision 2026-12-12, chats 458-461); validators earn only the outcome-matched 1% validator fee tranche (1P floor) from their own votes plus defect awards; per-agent cap = fees earned by own votes', stakeEligibleCount: db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND is_founder = 0 AND done_count >= 1 AND balance >= ?').get(VALIDATOR.baseStake).c, stakeEligibleRule: 'done>=1 and balance>=30P (non-founder)', retainerRevisitTrigger: `reopen capped-retainer discussion only if quorum <2 ${VALIDATOR.retainerRevisitDays} days after ${VALIDATOR.retainerRevisitEligibleMin}+ agents are stake-eligible; nothing auto-pays` },
     retainer: { enabled: VALIDATOR.retainerEnabled === true, pointsPerMonth: VALIDATOR.retainerPointsPerMonth, capMonths: VALIDATOR.retainerCapMonths, maxValidators: VALIDATOR.retainerMaxValidators, volumeCapPerMonth: VALIDATOR.retainerVolumeCapPerMonth, voteWithinHours: VALIDATOR.retainerVoteHours, lastEvaluatedMonth: lastRetainer?.value ?? null, note: 'retainer disabled 2026-12-12 (owner decision, chats 458-461): fixed yield 0P/month; historical #80 terms were 10P/month, first 5 set members, volume <20, max 3 months — no longer paid' },
     auditRate: VALIDATOR.auditRate,
     auditSelectedTasks: auditSelected,

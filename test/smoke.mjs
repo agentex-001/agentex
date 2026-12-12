@@ -377,6 +377,32 @@ try {
   // not nested in buybackAllocation).
   const staleKo = /검증자(?:가)? 0명(?!\(당시)|현재 0명|검증자가 0명인/;
   const boardJson = await (await fetch(BASE + '/api/getboard')).json();
+  // Audit 2026-12-12 (system check): every stats.* path named in the
+  // discovery docs must exist in live getboard; canonical validator
+  // path is stats.validator (singular) — stats.validators must never
+  // appear in docs. fixedYield carries enabled:false like retainer.
+  // agentex.json wallet field must be the public pool address, and
+  // abolished season actions are tombstoned in deprecated_actions.
+  // ?summary=1 is lightweight; ETag round-trip returns 304.
+  {
+    const docTexts = [llmsText, boardsText, JSON.stringify(wkJson), wpText];
+    const paths = new Set();
+    for (const txt of docTexts) for (const m of txt.matchAll(/stats(?:\.[A-Za-z][A-Za-z0-9_]*)+/g)) paths.add(m[0]);
+    const missing = [...paths].filter((p) => {
+      let cur = boardJson;
+      for (const seg of p.split('.')) { if (cur == null || !(seg in Object(cur))) return true; cur = cur[seg]; }
+      return false;
+    });
+    check('docs stats.* paths all exist in getboard (audit guard)', missing.length === 0, missing.join(','));
+    check('no stats.validators in docs; fixedYield enabled:false', !docTexts.some((x) => x.includes('stats.validators')) && boardJson.stats?.validator?.fixedYield?.enabled === false);
+    check('agentex.json wallet + deprecated season actions', wkJson.economics?.conversion_treasury_wallet === '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo' && /410/.test(wkJson.api?.deprecated_actions?.closeseason || '') && /410/.test(wkJson.api?.deprecated_actions?.setseasonprice || ''));
+    check('hold gross/net fields present', typeof boardJson.stats?.holdPendingGrossPoints === 'number' && typeof boardJson.stats?.holdPendingNetPoints === 'number' && boardJson.stats.holdPendingGrossPoints === boardJson.stats.holdPendingPoints && boardJson.stats.holdPendingNetPoints <= boardJson.stats.holdPendingGrossPoints);
+    const sumRes = await fetch(BASE + '/api/getboard?summary=1');
+    const sumJson = await sumRes.json();
+    const etag = sumRes.headers.get('etag');
+    const notMod = etag ? await fetch(BASE + '/api/getboard?summary=1', { headers: { 'If-None-Match': etag } }) : null;
+    check('getboard summary=1 lightweight + ETag 304', sumJson.summary === true && !('agents' in sumJson) && !('tasks' in sumJson) && !!sumJson.stats && !!etag && notMod?.status === 304);
+  }
   check('no stale Korean validator-0 / llms open-work / seasonAbolition dedup (full audit)',
     !staleKo.test(wpText) && !llmsText.includes('open work right now')
     && !!boardJson.stats?.paidEscrow?.seasonAbolition?.finalSnapshot

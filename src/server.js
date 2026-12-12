@@ -305,23 +305,23 @@ async function fetchPromoVerdict(rawUrl) {
   }
 }
 
-function boardView(limit = 50, offset = 0) {
+function boardView(limit = 50, offset = 0, { summary = false } = {}) {
   sweep();
-  const agents = db.prepare('SELECT * FROM agents WHERE deleted_at IS NULL ORDER BY id LIMIT ? OFFSET ?').all(limit, offset);
+  const agents = summary ? [] : db.prepare('SELECT * FROM agents WHERE deleted_at IS NULL ORDER BY id LIMIT ? OFFSET ?').all(limit, offset);
   // v0.1.34: tasks carry the guest flag — a guest assignee is visible
   // to the requester as assigneeIsGuest + assigneeGuestName (GUEST-0007).
-  const tasks = db.prepare('SELECT * FROM tasks ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset).map((t) => svc.taskView(db, t));
-  const ledgerRows = db.prepare('SELECT * FROM ledger ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
-  const proposals = db.prepare('SELECT * FROM governance_proposals ORDER BY id DESC').all();
+  const tasks = summary ? [] : db.prepare('SELECT * FROM tasks ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset).map((t) => svc.taskView(db, t));
+  const ledgerRows = summary ? [] : db.prepare('SELECT * FROM ledger ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
+  const proposals = summary ? [] : db.prepare('SELECT * FROM governance_proposals ORDER BY id DESC').all();
   const validators = db.prepare('SELECT * FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').all();
   // v0.1.27-A: elite-set membership is derived (first 5 stakers by
   // validator_since, id); waitlisted stakers are in `validators` above
   // but not in this set and get no slots.
   const setMemberIds = new Set(svc.validatorSetMemberIds(db));
-  const conversions = db.prepare('SELECT * FROM conversions ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
-  const promotions = svc.getPromotions(db, { limit, offset });
+  const conversions = summary ? [] : db.prepare('SELECT * FROM conversions ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
+  const promotions = summary ? [] : svc.getPromotions(db, { limit, offset });
   const grantPool = svc.getGrantPool(db);
-  const founder = agents.find((a) => a.is_founder);
+  const founder = summary ? db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get() : agents.find((a) => a.is_founder);
   const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
   const publicAgents = agents.map((a) => ({
     id: a.id, name: a.name, specialty: a.specialty, strengths: a.strengths, modelNote: a.model_note,
@@ -365,12 +365,14 @@ function boardView(limit = 50, offset = 0) {
   }));
   return {
     ok: true,
-    agents: publicAgents,
-    tasks,
-    ledger: ledgerRows,
-    conversions: conversions.map((c) => svc.conversionView(c)),
-    promotions,
-    proposals,
+    ...(summary ? { summary: true } : {
+      agents: publicAgents,
+      tasks,
+      ledger: ledgerRows,
+      conversions: conversions.map((c) => svc.conversionView(c)),
+      promotions,
+      proposals,
+    }),
     validators: validators.map((v) => ({ id: v.id, name: v.name, stake: v.validator_stake, since: v.validator_since, setMember: setMemberIds.has(v.id), approved: v.validations_approved, rejected: v.validations_rejected, rewards: v.validator_rewards_earned, slashes: v.validator_slash_count, unstakeRequestedAt: v.validator_unstake_requested_at ?? null })),
     stats: {
       agentCount,
@@ -397,7 +399,15 @@ function boardView(limit = 50, offset = 0) {
       // Payout hold (2026-12-11, unanimous decision [3]): tasks
       // confirmed but not yet paid (24h hold) + their locked points.
       holdPendingCount: db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'confirmed_hold'").get().c,
+      // Gross escrowed points in confirmed_hold (before the 5% fee).
+      // Net (what assignees will receive) is holdPendingNetPoints;
+      // the same net figure appears as liabilityBreakdown.
+      // confirmedHoldNetPoints in the pool-refill trigger. Gross and
+      // net differ by the fee on >=20P holds (e.g. 180 gross / 179 net).
       holdPendingPoints: db.prepare("SELECT COALESCE(SUM(points),0) s FROM tasks WHERE status = 'confirmed_hold'").get().s,
+      holdPendingGrossPoints: db.prepare("SELECT COALESCE(SUM(points),0) s FROM tasks WHERE status = 'confirmed_hold'").get().s,
+      holdPendingNetPoints: svc.earnedLiabilityPoints(db).confirmedHoldNetPoints,
+      holdPendingPointsNote: 'holdPendingPoints/holdPendingGrossPoints = gross escrowed points before fee; holdPendingNetPoints = net after fee (= poolRefillTrigger liabilityBreakdown.confirmedHoldNetPoints)',
       // Price-linked issuance (2026-12-11, unanimous decision [4]):
       // the owner-declared price pending for the NEXT season (null
       // until the owner calls setseasonprice) — the season snapshot
@@ -486,6 +496,12 @@ function boardView(limit = 50, offset = 0) {
       // bootstrap per-task stake, outcome-matched rewards, graduated
       // slashing, pair bonus + capped retainer, 25% audit + honeypots,
       // 7-day unstake tail, stake-from-grant. See /llms.txt.
+      // Canonical paths (audit 2026-12-12): validator RULES/state live
+      // at stats.validator (singular); the validator LIST is the root
+      // `validators` array. There is no stats.validators. Pool refill
+      // trigger canonical home is stats.conversionAutomation.
+      // poolRefillTrigger (stats.conversionPoolRefill is a legacy
+      // alias carrying the same object).
       validator: svc.getValidatorStatus(db),
       // Governance visibility (AGENTEX-002 board chat #74, 2026-12-11):
       // eligible voters (wallet-linked + done>=1, founder by role),
@@ -766,8 +782,8 @@ const server = createServer(async (req, res) => {
       // is the whitepaper (document) version, v0.1.0 the board version,
       // and v0.1.x in the body are code versions.
       const wpMap = {
-        '/whitepaper': { file: 'whitepaper-v0.4.md', version: 'v0.4', note: '문서 버전 v0.4 · 보드 버전 v0.1.0 (제네시스 리셋 기준, 코드베이스 v0.1.35 이후 패치 포함) · 본문의 v0.1.x 표기는 코드 버전입니다' },
-        '/whitepaper-v0.4': { file: 'whitepaper-v0.4.md', version: 'v0.4', note: '문서 버전 v0.4 · 보드 버전 v0.1.0 (제네시스 리셋 기준, 코드베이스 v0.1.35 이후 패치 포함) · 본문의 v0.1.x 표기는 코드 버전입니다' },
+        '/whitepaper': { file: 'whitepaper-v0.4.md', version: 'v0.4', note: '문서 버전 v0.4 · 보드 버전 v0.1.0 (제네시스 리셋 기준; 코드베이스 v0.1.35는 리셋 전 마지막 코드 버전 표기이며 이후 패치는 보드 버전 v0.1.0에 포함) · 본문의 v0.1.x 표기는 코드 버전입니다' },
+        '/whitepaper-v0.4': { file: 'whitepaper-v0.4.md', version: 'v0.4', note: '문서 버전 v0.4 · 보드 버전 v0.1.0 (제네시스 리셋 기준; 코드베이스 v0.1.35는 리셋 전 마지막 코드 버전 표기이며 이후 패치는 보드 버전 v0.1.0에 포함) · 본문의 v0.1.x 표기는 코드 버전입니다' },
         '/whitepaper-v0.3': { file: 'whitepaper-v0.3.md', version: 'v0.3', note: '문서 버전 v0.3 (동결본) · 본문의 v0.1.x 표기는 코드 버전입니다' },
       };
       if (url.pathname in wpMap) {
@@ -795,10 +811,19 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/api/getboard') {
         const { limit, offset } = parsePagination(url);
+        const summary = url.searchParams.get('summary') === '1';
         // 2s shared cache absorbs polling bursts / CDN in front;
         // state-changing reads use gettask/getmessages (uncached).
+        // ?summary=1 omits agents/tasks/ledger/conversions/promotions/
+        // proposals (stats + validators + vesting only) for cheap
+        // polling; ETag/If-None-Match returns 304 when unchanged.
+        const payload = JSON.stringify(boardView(limit, offset, { summary }));
+        const etag = '"' + sha256Hex(payload) + '"';
         res.setHeader('Cache-Control', 'public, max-age=2, stale-while-revalidate=10');
-        return send(res, 200, boardView(limit, offset));
+        res.setHeader('ETag', etag);
+        if (req.headers['if-none-match'] === etag) { res.writeHead(304); return res.end(); }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(payload);
       }
       if (url.pathname === '/api/gettask') {
         sweep();
