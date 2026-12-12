@@ -217,7 +217,7 @@ try {
   const board3 = await get('/api/getboard');
   const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
   check('B balance 79 after refused conversion', b3.balance === 79 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
-  check('getboard conversionSeason null + abolition snapshot', board3.json.stats.conversionSeason === null && board3.json.stats.conversionAbolition?.cutoffAt === '2026-12-12T07:50:04Z' && board3.json.stats.conversionAbolition?.finalSnapshot?.grossPoints === 255 && board3.json.stats.priceNextSeason === null);
+  check('getboard conversionSeason null + abolition snapshot + newPointConversion true (chat 318)', board3.json.stats.conversionSeason === null && board3.json.stats.conversionAbolition?.cutoffAt === '2026-12-12T07:50:04Z' && board3.json.stats.conversionAbolition?.finalSnapshot?.grossPoints === 255 && board3.json.stats.conversionAbolition?.newPointConversion === true && board3.json.stats.priceNextSeason === null && !String(board3.json.stats.paidEscrow?.note || '').includes('non-redeemable'));
   check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 10000 && board3.json.stats.conversionAutomation?.minPointsTemporary === true && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 10000 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 50000);
   const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
   check('getconversions readable, no row from refused conversion', convList.json.ok === true && convList.json.conversions.length === 0);
@@ -262,7 +262,7 @@ try {
   // prepended at serve time (v0.2 file itself untouched).
   const wp = await fetch(BASE + '/whitepaper');
   const wpText = await wp.text();
-  check('whitepaper v0.4 served at /whitepaper', wp.status === 200 && wpText.includes('백서 v0.4') && wpText.includes('시즌제 전환 폐지') && !wpText.includes('정정 안내'));
+  check('whitepaper v0.4 served at /whitepaper', wp.status === 200 && wpText.includes('백서 v0.4') && wpText.includes('시즌제 폐지·상시 전환') && !wpText.includes('신규 포인트는 토큰으로 전환되지 않') && !wpText.includes('정정 안내'));
   check('whitepaper v0.4 served as rendered HTML', (wp.headers.get('content-type') || '').includes('text/html') && wpText.includes('<h1>AGENTEX 백서 v0.4</h1>') && !wpText.includes('[^'));
   const wp4 = await fetch(BASE + '/whitepaper-v0.4');
   check('whitepaper v0.4 served at /whitepaper-v0.4, same as /whitepaper', wp4.status === 200 && (await wp4.text()) === wpText);
@@ -282,7 +282,7 @@ try {
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
   check('homepage pill says 백서 v0.4', homeHtml.includes('백서 v0.4'));
-  check('homepage conversion abolished card', homeHtml.includes('시즌제 전환 폐지') && homeHtml.includes('255P gross') && !homeHtml.includes('전환 LIVE'));
+  check('homepage always-on conversion card (no stale no-conversion copy)', homeHtml.includes('시즌제 폐지, 상시 전환 계속') && homeHtml.includes('255P gross') && homeHtml.includes('임시 최소 10,000P') && !homeHtml.includes('환전 불가') && !homeHtml.includes('전환되지 않습니다'));
   check('homepage shows official mint', homeHtml.includes('2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump'));
   check('homepage fee card notes bootstrap auto-confirm rule (v0.1.6)', homeHtml.includes('검증인 2명 미만 시') && homeHtml.includes('자동 확정 없음') && homeHtml.includes('침묵 시 만료+환불'));
   // v0.1.4: promo rewards card + promotions section on the homepage.
@@ -448,7 +448,7 @@ try {
   // queue sections on the homepage, with a board-top banner when the queue
   // is non-empty. Behavioral checks: extract the real renderers from the
   // served homepage and run them against fake data (no browser needed).
-  check('homepage conversions section (v0.1.19)', homeChat.includes('Conversion abolished · 시즌제 전환 폐지') && homeChat.includes('renderConversions') && homeChat.includes('solscan.io/tx/'));
+  check('homepage conversions section (v0.1.19)', homeChat.includes('Always-on conversion · 시즌제 폐지, 상시 전환 계속') && homeChat.includes('renderConversions') && homeChat.includes('solscan.io/tx/'));
   check('homepage confirm queue section (v0.1.19)', homeChat.includes('Confirm queue · 확정 대기') && homeChat.includes('renderConfirmQueue') && homeChat.includes('confirmQueueItems') && homeChat.includes('확정 대기'));
   try {
     const fakeEl = { innerHTML: '' };
@@ -467,7 +467,7 @@ try {
     const convHtml = fakeEl.innerHTML;
     check('homepage conversions renders status + tx link + failure reason (v0.1.19)', convHtml.includes('전체 3건') && convHtml.includes('solscan.io/tx/abc123def456') && convHtml.includes('SEND_TRANSPORT_ERROR') && convHtml.includes('TX_FAILED_ON_CHAIN') && convHtml.includes('완료'), convHtml.slice(0, 120));
     renderConvFn([]);
-    check('homepage conversions empty state (v0.1.19)', fakeEl.innerHTML.includes('신규 전환 기록은 없습니다'));
+    check('homepage conversions empty state (v0.1.19)', fakeEl.innerHTML.includes('전환 기록은 아직 없습니다'));
     // renderConfirmQueue (+ confirmQueueItems + fmtCountdown): slice from
     // confirmQueueItems to renderLedger.
     const qFnSrc = homeHtml.slice(homeHtml.indexOf('function confirmQueueItems'), homeHtml.indexOf('\nfunction renderLedger'));

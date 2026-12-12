@@ -108,9 +108,10 @@ export const GATEWAY = {
   conversionWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
 };
 
-// Paid Escrow single monetary rail (owner decision 2026-12-12,
-// board chats 301/302). Seasonal token conversion is abolished;
-// P is a non-redeemable reputation/trust/staking score. External
+// Paid Escrow monetary rail + always-on point conversion (owner
+// decision/correction 2026-12-12, board chats 301/302/318). The
+// SEASON system is abolished; P is a reputation/trust/staking
+// score convertible on demand at 1P = 1 token (see CONVERSION_AUTO). External
 // paid tasks are 100% collateralized in a segregated
 // escrow (the gateway escrow wallet may be reused, accounting is
 // separate): 95% settles directly to the wallet-linked worker, the
@@ -135,7 +136,7 @@ export const PAID_ESCROW = {
   buybackBatchThresholdMicroUsd: 1_000_000, // batch-buy at >= $1 pending
   buybackBurnBps: 5000, // initial allocation of the 2.5% buyback tranche
   buybackValidatorAuditorBonusBps: 5000,
-  poolTokensDefault: 39876, // former conversion pool, retained only for final snapshot accounting
+  poolTokensDefault: 39876, // conversion pool baseline for always-on conversion
   holdHours: 24, // post-confirmation hold (re-verification/dispute window)
   maxUnfundedPerRequester: 3, // concurrent awaiting_deposit/awaiting_approval orders per requester (spam/sybil guard, 2026-12-12 hardening)
   // Owner ratification 2026-12-12 (AGENTEX-018 critique chat 254,
@@ -197,7 +198,7 @@ export const SEASON_ABOLITION = {
   cutoffAt: '2026-12-12T07:50:04Z',
   chats: '301/302',
   season1Opened: false,
-  newPointConversion: false,
+  newPointConversion: true, // owner correction 2026-12-12 (chat 318): conversion continues always-on
   pointsRole: 'reputation / trust-tier / validator-staking score, convertible on demand at 1P = 1 token (owner correction 2026-12-12)',
   monetaryRail: 'Paid Escrow (USDC/SOL) + always-on point conversion',
   correction: 'Season system stays abolished (no season, no pro-rata, no claim cap); point->token conversion itself continues as always-on automation (owner correction 2026-12-12, supersedes the no-conversion wording in chats 301/302).',

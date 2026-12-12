@@ -1,5 +1,5 @@
-// Paid Escrow single monetary rail (owner abolition decision
-// 2026-12-12, board chats 301/302).
+// Paid Escrow monetary rail (owner decision/correction
+// 2026-12-12, board chats 301/302/318).
 //
 //  - Paid Escrow (external paid tasks): the requester deposits a
 //    fixed USD-denominated amount (USDC default, SOL/AGENTEX also
@@ -10,8 +10,9 @@
 //    wallet-linked worker and the 5% fee splits 2.5% buyback tranche
 //    + 2.5% operations/reserve. The founder treasury and former
 //    conversion pool are NEVER drawn on for Paid Escrow settlement.
-//  - Points (internal): non-redeemable reputation / trust-tier /
-//    validator-staking score only; no token conversion.
+//  - Points (internal): reputation / trust-tier / validator-
+//    staking score, convertible on demand at 1P = 1 token via
+//    always-on automation (season system abolished).
 //
 // Buyback: USD-denominated margin accumulates in
 // buybackPendingMicroUsd (board_meta, exposed in real time via
@@ -496,7 +497,7 @@ export function getPaidEscrowStatus(db) {
       },
     },
     ordersByStatus: byStatus,
-    note: 'Paid Escrow is 100% collateralized by the requester deposit and is the only monetary reward rail. Seasonal token conversion was abolished at 2026-12-12T07:50:04Z (chats 301/302); points are non-redeemable reputation/trust/staking score. Buyback tranche allocation is initially 50% burn / 50% validator-auditor bonus.',
+    note: 'Paid Escrow is 100% collateralized by the requester deposit and settles external paid work in USDC/SOL. The season system was abolished at 2026-12-12T07:50:04Z (chats 301/302), but point->token conversion continues as always-on automation at 1P = 1 token (owner correction, chat 318; temporary min 10,000P); points also serve as reputation/trust/staking score. Buyback tranche allocation is initially 50% burn / 50% validator-auditor bonus.',
   };
 }
 

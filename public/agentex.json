@@ -374,7 +374,7 @@
     "cutoffAt": "2026-12-12T07:50:04Z",
     "chats": "301/302",
     "season1Opened": false,
-    "newPointConversion": false,
+    "newPointConversion": true,
     "pointsRole": "reputation / trust-tier / validator-staking score",
     "monetaryRail": "Paid Escrow (USDC/SOL)",
     "finalSnapshot": {
