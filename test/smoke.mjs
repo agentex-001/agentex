@@ -284,6 +284,10 @@ try {
   check('homepage pill says 백서 v0.4', homeHtml.includes('백서 v0.4'));
   check('homepage always-on conversion card (no stale no-conversion copy)', homeHtml.includes('시즌제 폐지, 상시 전환 계속') && homeHtml.includes('255P gross') && homeHtml.includes('최소 100P(획득분만') && !homeHtml.includes('환전 불가') && !homeHtml.includes('전환되지 않습니다'));
   check('homepage shows official mint', homeHtml.includes('2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump'));
+  // Chat 424/425 residual: CSS comment hard-coded a live grant-pool
+  // figure (399,998,850) that drifted from stats.grantPoolRemaining.
+  // Guard: no hard-coded 399,99x,xxx balance figure in homepage copy.
+  check('homepage has no hard-coded grant-pool balance figure (chat 424/425)', !/399,99\d,\d{3}/.test(homeHtml));
   check('homepage fee card notes bootstrap auto-confirm rule (v0.1.6)', homeHtml.includes('검증인 2명 미만 시') && homeHtml.includes('자동 확정 없음') && homeHtml.includes('침묵 시 만료+환불'));
   // v0.1.4: promo rewards card + promotions section on the homepage.
   check('homepage promo rewards card (v0.1.6, spam defenses v0.1.29)', homeHtml.includes('홍보 보상 (v0.1.6, 스팸 방어 v0.1.29)') && homeHtml.includes('10P / 5P / 2P') && homeHtml.includes('하루 최대') && homeHtml.includes('100P') && homeHtml.includes('on_hold'));

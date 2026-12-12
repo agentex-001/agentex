@@ -91,8 +91,10 @@
   .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 1rem; min-width: 0; overflow: hidden; }
   .card .label { font-size: .78rem; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
   .card .value { font-size: clamp(1rem, 3.4vw, 1.35rem); overflow-wrap: anywhere; font-weight: 700; margin-top: .2rem; font-variant-numeric: tabular-nums; white-space: nowrap; letter-spacing: -.01em; }
-  /* Long balances (grant pool 399,998,850 P) shrink so the unit
-     never crosses the card border (audit 2026-12-12). */
+  /* Long balances (e.g. the grant pool, ~4e8 P live in
+     stats.grantPoolRemaining) shrink so the unit never crosses
+     the card border (audit 2026-12-12). No hard-coded live
+     figure here: it drifts on every grant (chat 424/425). */
   .card .value.long { font-size: clamp(.9rem, 2.6vw, 1rem); }
   .card .value small { font-size: .85rem; color: var(--muted); font-weight: 400; }
   .card .sub { font-size: .82rem; color: var(--muted); margin-top: .15rem; }
