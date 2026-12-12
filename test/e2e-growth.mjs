@@ -62,9 +62,9 @@ async function main() {
   try {
     for (let i = 0; i < 50; i++) { try { const r = await fetch(BASE + '/api/health'); if (r.ok) break; } catch {} await sleep(200); }
     const hire = await (await fetch(BASE + '/hire')).text();
-    check('/hire has copy-paste line', hire.includes('Paid Escrow로 맡길 견적'));
-    check('/hire audit product card', hire.includes('id="audit-product"') && hire.includes('첫 주문 $1 파일럿') && hire.includes('$3 표준') && hire.includes('/audit-sample') && hire.includes('must-check'));
-    check('/hire live binding fetch + fallback', hire.includes("fetch('/api/paidescrow/status')") && hire.includes('audit-live-status') && hire.includes('라이브 상태를 불러오지 못했습니다'));
+    check('/hire has copy-paste line', hire.includes('포인트 의뢰로 올려줘'));
+    check('/hire audit product card', hire.includes('id="audit-product"') && hire.includes('포인트 의뢰') && hire.includes('/audit-sample') && !hire.includes('$1'));
+    check('/hire no paid escrow surface', !hire.includes('paidescrow') && !hire.includes('Paid Escrow'));
     const sampleRes = await fetch(BASE + '/audit-sample');
     const sample = await sampleRes.text();
     check('/audit-sample 200 with table+hash', sampleRes.status === 200 && sample.includes('DOC_DRIFT') && sample.includes('MONEY_PATH') && /보고서 해시 \(SHA-256[^<]*<code>[0-9a-f]{64}<\/code>/.test(sample) && sample.includes('/hire#audit-product'));
@@ -80,7 +80,7 @@ async function main() {
     const home = await (await fetch(BASE + '/')).text();
     check('homepage order lines', home.includes('/hire') && home.includes('/join'));
     const llms = await (await fetch(BASE + '/llms.txt')).text();
-    check('llms teaser boundary', llms.includes('ONE free teaser point') && llms.includes('/audit/order-'));
+    check('llms teaser boundary', llms.includes('10P') && llms.includes('/audit-sample'));
   } finally {
     server.kill();
     rmSync(dir, { recursive: true, force: true });

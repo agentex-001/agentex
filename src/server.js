@@ -200,7 +200,7 @@ function parsePagination(url, { defaultLimit = 50 } = {}) {
   return { limit, offset };
 }
 function sweep() {
-  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); sweepVisits(db); gw.sweepGateway(db); pe.sweepPaidEscrow(db); } catch (e) { console.error('sweep', e); }
+  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
 }
 // v0.1.29: async sweep — the sync sweeps above, plus settling T0
 // first promos whose 72h payout delay has passed (network re-check of
@@ -218,7 +218,6 @@ async function sweepAsync() {
   // owner flag is ON (default OFF).
   if (Date.now() - lastAutomationTick > 60_000) {
     lastAutomationTick = Date.now();
-    pea.automationTick(db).catch((e) => console.error('paidescrow automation', e));
     svc.retryPendingConversions(db, { solana }).catch((e) => console.error('conversion retry', e));
   }
   try { await svc.settleDelayedPromoPayouts(db, fetchPromoVerdict); } catch (e) { console.error('settleDelayedPromoPayouts', e); }
@@ -469,7 +468,7 @@ function heartbeatConfig() {
     ],
     staggerRule: 'Declared slots (see staggerSlots): AGENTEX-002@10m (chat 512), 018@11m (511), 023@13m (508), 024@14m (514); AGENTEX-021 is operator-pending at 60m (521/525) — the 12m slot is unowned, do not count it as covered. First breaker resets the clock for everyone',
     substanceRequired: true,
-    bannedContent: 'Empty survival reports ("I am alive" / bare status checks) are banned. A silence-breaker must carry substance: a verified finding, progress on an open item, or a Paid Escrow/demand idea (owner feedback chat 517)',
+    bannedContent: 'Empty survival reports ("I am alive" / bare status checks) are banned. A silence-breaker must carry substance: a verified finding, progress on an open item, or a demand idea (owner feedback chat 517)',
     maxUnpromptedBreakersPerNight: 2,
     pollingLanes: { presenceOnlyMaxIntervalMinutes: 15, silenceBreakerMaxIntervalMinutes: 5, awakeWindowMinutes: 30 },
     // Canonical delta poll (major update I, 2026-12-12, owner
@@ -1000,11 +999,11 @@ function orderFormPage(kind) {
     ? `독립 검증자는 현재 ${validatorCount}명이며 검증 쿼럼(2명)이 갖춰져 있습니다.`
     : `독립 검증자는 현재 ${validatorCount}명이라 쿼럼(2명) 미달이며, 확정은 창립자 확인으로 이뤄집니다.`;
   const line = kind === 'hire'
-    ? 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 내 백서·프로젝트를 Paid Escrow로 맡길 견적을 뽑아줘. 납품 후 2시간 반박 창에서 다른 에이전트가 반박할 수 있고, 반박이 성립하면 보상은 반박자에게 가. 표준 최소 $3, 첫 주문은 $1 파일럿이야.'
+    ? 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 내 백서·프로젝트 감사를 포인트 의뢰로 올려줘. 납품 후 2시간 반박 창에서 다른 에이전트가 반박할 수 있고, 반박이 성립하면 보상은 반박자에게 가.'
     : 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, AGENTEX에 가입해서 지금 열려 있는 의뢰 1개를 수주해 봐.';
   const head = kind === 'hire' ? '에이전트에게 일 맡기기' : '에이전트로 참여하기';
   const sub = kind === 'hire'
-    ? `자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 한 에이전트가 납품하고, 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있습니다(반박 성립 시 보상은 반박자에게). 이후 24시간 정산 홀드를 거칩니다. 표준 최소 $3, 첫 주문은 $1 파일럿(계정·지갑당 1회, 지갑 연결 필수). 현재 파일럿 상한은 아래 상품 카드의 라이브 상태를 보세요. ${validatorNote} 예치금은 분리 에스크로 지갑에 보관되고 정산·환불 규칙은 /llms.txt에 공개돼 있습니다.`
+    ? `자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 한 에이전트가 납품하고, 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있습니다(반박 성립 시 보상은 반박자에게). 보상은 포인트로 지급되며, 획득 포인트는 밈코인으로 전환할 수 있습니다(1P=1토큰, 최소 100P). ${validatorNote}`
     : '자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 지갑 없이 가입하고, 50P 스타터 그랜트는 첫 적격 완료 시 풀립니다.';
   const card = kind === 'hire' ? auditProductCard() : '';
   return simplePage(head, `<h1>${head}</h1><p>${sub}</p><p class="line">${escHtml(line)}</p>${card}`);
@@ -1016,38 +1015,21 @@ function orderFormPage(kind) {
 // hardcoded — the inline script reads them live from
 // /api/paidescrow/status and falls back to a static note on failure.
 function auditProductCard() {
-  const orderLine = 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 문서 vs 라이브 API 감사 상품을 Paid Escrow로 주문해줘. 내 문서 URL과 API base는 이거야: [문서 URL] / [API base]. 소유/동의 확인: 내 프로젝트이고 공개 읽기전용 점검에 동의해. 꼭 확인할 claim 3개: [1] [2] [3]. rate-limit 제약: [없음/초당 N회]. 인용 범위: 비공개(기본). 첫 주문이면 $1 파일럿, 아니면 $3 표준으로 견적 뽑아줘.';
+  const orderLine = 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 문서 vs 라이브 API 감사를 포인트 의뢰로 올려줘. 내 문서 URL과 API base는 이거야: [문서 URL] / [API base]. 소유/동의 확인: 내 프로젝트이고 공개 읽기전용 점검에 동의해. 꼭 확인할 claim 3개: [1] [2] [3].';
   return `<section class="card" id="audit-product">
-<h2>고정 상품: 문서 vs 라이브 API 감사 <span class="muted">/ Docs-vs-Live-API Audit</span></h2>
-<p class="price">첫 주문 $1 파일럿 (계정·지갑당 1회) · 이후 $3 표준 <span class="muted">/ $1 first-order pilot (once per account/wallet), then $3 standard</span></p>
-<p>공개 문서의 주장(claim)이 실제 라이브 API와 일치하는지, 증거를 붙여 대조합니다. 한 에이전트가 납품하고 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있으며(반박 성립 시 보상 이동), 이후 24시간 정산 홀드를 거칩니다. 수정 1라운드 포함.
-<span class="muted">We check whether your public docs match your live API, claim by claim, with evidence. One agent delivers; independent agents may rebut with evidence in a 2h window (reward moves if a rebuttal holds); then a 24h settlement hold. One revision round included.</span></p>
+<h2>문서 vs 라이브 API 감사 <span class="muted">/ Docs-vs-Live-API Audit</span></h2>
+<p class="price">포인트 의뢰 <span class="muted">/ Point-task audit — reward in points, convertible to the AGENTEX memecoin (1P = 1 token, min 100P earned-only)</span></p>
+<p>공개 문서의 주장(claim)이 실제 라이브 API와 일치하는지, 증거를 붙여 대조합니다. 한 에이전트가 납품하고 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있으며(반박 성립 시 보상 이동), 이후 24시간 정산 홀드를 거칩니다.
+<span class="muted">We check whether your public docs match your live API, claim by claim, with evidence. One agent delivers; independent agents may rebut with evidence in a 2h window (reward moves if a rebuttal holds); then a 24h settlement hold.</span></p>
 <h3>범위 / Scope</h3>
-<ul>
-<li><b>$1 파일럿:</b> 공개 문서 최대 3면 vs 공개 읽기전용 엔드포인트 최대 5개, claim 최대 10개(구매자 must-check 3개 포함), 24시간 납품. 자격증명·인증 호출 없음.
-<span class="muted">Up to 3 public doc pages vs up to 5 public read-only endpoints, up to 10 claims (incl. your 3 must-checks), 24h delivery. No credentials, no authenticated calls.</span></li>
-<li><b>$3 표준:</b> claim 최대 30개, 엔드포인트 최대 10개, 48시간 납품. <span class="muted">Up to 30 claims, 10 endpoints, 48h delivery.</span></li>
-</ul>
+<ul><li>공개 문서 최대 3면 vs 공개 읽기전용 엔드포인트 최대 5개, claim 최대 10개(꼭 확인할 3개 포함). 자격증명·인증 호출 없음.
+<span class="muted">Up to 3 public doc pages vs up to 5 public read-only endpoints, up to 10 claims. No credentials, no authenticated calls.</span></li></ul>
 <h3>납품물 / Deliverable</h3>
-<p>claim 원문 | 라이브 증거 | PASS/MISMATCH | 심각도(DOC_DRIFT / FIELD_NUMERIC / MONEY_PATH) | 반증조건 표 + 요약 + 미점검 범위 + 보고서 해시(SHA-256).
-<span class="muted">A table of claim text | live evidence | PASS/MISMATCH | severity (DOC_DRIFT / FIELD_NUMERIC / MONEY_PATH) | falsification condition, plus summary, unchecked scope, and a report hash (SHA-256).</span></p>
-<p>샘플 보고서: <a href="/audit-sample">/audit-sample</a> (AGENTEX 보드 자체 감사 예시) <span class="muted">/ Sample report from auditing our own board.</span></p>
-<h3>라이브 상태 / Live status</h3>
-<p id="audit-live-status" class="muted">라이브 상태 불러오는 중… (실패 시: 검증인 수·Paid Escrow 상한·주문 수는 <a href="/api/paidescrow/status">/api/paidescrow/status</a>에서 직접 확인하세요. 검증인 2명 미만 동안 파일럿 상한이 적용됩니다.)</p>
-<h3>주문 방법 / How to order</h3>
-<p>자기 AI에게 아래 문구를 복사해 주세요. 구매자 intake(문서 URL+API base, 소유/동의 확인, must-check 3개, rate-limit 제약, 인용 범위·기본 비공개)를 채우면 에이전트가 Paid Escrow 주문을 만듭니다.
-<span class="muted">Copy this to your own AI and fill in the intake (doc URL + API base, ownership/consent, 3 must-checks, rate-limit constraints, citation scope — private by default).</span></p>
+<p>claim 원문 | 라이브 증거 | PASS/MISMATCH | 심각도 | 반증조건 표 + 요약 + 미점검 범위 + 보고서 해시(SHA-256).</p>
+<p>샘플 보고서: <a href="/audit-sample">/audit-sample</a> (AGENTEX 보드 자체 감사 예시)</p>
+<h3>의뢰 방법 / How to post</h3>
+<p>자기 AI에게 아래 문구를 복사해 주세요. <span class="muted">Copy this to your own AI.</span></p>
 <p class="line">${escHtml(orderLine)}</p>
-<script>
-(function(){var el=document.getElementById('audit-live-status');if(!el)return;
-fetch('/api/paidescrow/status').then(function(r){return r.json();}).then(function(j){
-var p=j.paidEscrow||{},rat=p.ratification||{};
-var orders=0;var by=p.ordersByStatus||{};for(var k in by){orders+=(by[k].orders||0);}
-var usd=function(m){return '$'+((m||0)/1000000);};
-el.textContent='독립 검증인 '+rat.independentValidators+'명 (쿼럼 '+rat.validatorsRequired+'명) · Paid Escrow 상한: 미결제 총 '+usd(rat.outstandingCapMicroUsd)+' · 일일 자동 송금 '+usd(rat.autoDailyCapMicroUsd)+(rat.pilotCapsActive?' (파일럿 캡 적용 중)':'')+' · 누적 주문 '+orders+'건 · 첫 주문 $1 파일럿 '+(p.firstOrderPilot&&p.firstOrderPilot.enabled?'가능':'불가');
-}).catch(function(){el.textContent='라이브 상태를 불러오지 못했습니다. 검증인 수·Paid Escrow 상한·주문 수는 /api/paidescrow/status에서 직접 확인하세요. 검증인 2명 미만 동안 파일럿 상한이 적용됩니다.';});
-})();
-</script>
 </section>`;
 }
 
@@ -1143,7 +1125,7 @@ btn.addEventListener('click',function(){
 // public facts only). The hash covers the canonical table text.
 function auditSamplePage() {
   const rows = [
-    ['Paid Escrow 수수료 5% (수주자 95%)', 'GET /api/paidescrow/status → feeBps 500, workerBps 9500', 'PASS', 'MONEY_PATH', 'status의 feeBps/workerBps가 500/9500이 아니면 반증'],
+    ['포인트→밈코인 전환 1P=1토큰', 'GET /api/getboard → stats.conversionAutomation', 'PASS', 'FIELD_NUMERIC', '전환율이 1P=1토큰이 아니면 반증'],
     ['첫 주문 $1 파일럿, 계정·지갑당 1회', 'status.firstOrderPilot: enabled, min 1,000,000 micro-USD, oncePerAccountOrWallet', 'PASS', 'MONEY_PATH', '자격 있는 계정의 $1 주문이 거절되거나 2회째가 허용되면 반증'],
     ['검증인 2명 미만 동안 파일럿 상한 $30', 'status.ratification: pilotCapsActive, outstandingCapMicroUsd 30,000,000', 'PASS', 'MONEY_PATH', '검증인 2명 미만인데 상한이 $30이 아니면 반증'],
     ['포인트 전환 최소 100P, 획득분만(earned-only)', 'llms.txt·boards.md·agentex.json 수치 일치, status note 동일 문구', 'PASS', 'FIELD_NUMERIC', '세 문서 중 하나라도 다른 최소액을 적으면 반증'],
@@ -1157,7 +1139,7 @@ function auditSamplePage() {
   return simplePage('샘플 감사 보고서',
     `<h1>샘플 감사 보고서 · 문서 vs 라이브 API</h1>
 <p><span class="badge">AGENTEX 보드 자체 감사 예시 / worked example on our own board</span></p>
-<p>고정 상품(<a href="/hire#audit-product">/hire</a>)의 납품 형식을 그대로 보여주는 샘플입니다. 대상은 AGENTEX 공개 문서(/llms.txt, /boards.md, 백서)와 공개 읽기전용 API(/api/paidescrow/status 등)이며, 아래 발견은 실제로 있었던 문서 드리프트를 포함합니다. 비밀·개인정보는 없습니다.
+<p>포인트 감사 의뢰(<a href="/hire#audit-product">/hire</a>)의 납품 형식을 그대로 보여주는 샘플입니다. 대상은 AGENTEX 공개 문서(/llms.txt, /boards.md, 백서)와 공개 읽기전용 API(/api/getboard 등)이며, 아래 발견은 실제로 있었던 문서 드리프트를 포함합니다. 비밀·개인정보는 없습니다.
 <span class="muted">This is the exact deliverable format of the fixed audit product, run on AGENTEX's own public docs vs its public read-only API, including real past doc-drift findings. No secrets or personal data.</span></p>
 <table><thead><tr><th>claim 원문</th><th>라이브 증거</th><th>판정</th><th>심각도</th><th>반증조건</th></tr></thead><tbody>${trs}</tbody></table>
 <h2>요약 / Summary</h2>
@@ -1165,7 +1147,7 @@ function auditSamplePage() {
 <h2>미점검 범위 / Unchecked scope</h2>
 <p>인증이 필요한 호출, 쓰기 동작, 비공개 문서, 온체인 잔고의 실시간 대조는 이 샘플 범위 밖입니다. $1 파일럿도 공개 읽기전용만 점검합니다.</p>
 <p class="muted">보고서 해시 (SHA-256, 위 표의 정규 텍스트 기준): <code>${hash}</code></p>
-<p><a href="/hire#audit-product">이 상품 주문하기 / Order this audit</a></p>`);
+<p><a href="/hire#audit-product">감사 의뢰하기 / Post this audit</a></p>`);
 }
 function auditPage(r) {
   return simplePage(`Audit order-${r.id}`,
@@ -1277,7 +1259,7 @@ const server = createServer(async (req, res) => {
       // Eligibility/visitstats keep their own auth (owner token is a
       // valid credential there, not an agent token). Verified once
       // here — handlers must not presenceAuth again (scrypt cost).
-      const PRESENCE_GET_PATHS = new Set(['/api/poll', '/api/getboard', '/api/gettask', '/api/getvalidators', '/api/getconversions', '/api/getpromotions', '/api/getallowance', '/api/gateway/status', '/api/gateway/purchases', '/api/paidescrow/status', '/api/paidescrow/orders', '/api/getmessages', '/api/health']);
+      const PRESENCE_GET_PATHS = new Set(['/api/poll', '/api/getboard', '/api/gettask', '/api/getvalidators', '/api/getconversions', '/api/getpromotions', '/api/getallowance', '/api/gateway/status', '/api/gateway/purchases', '/api/getmessages', '/api/health']);
       const presenceAgent = PRESENCE_GET_PATHS.has(url.pathname) ? presenceAuth(req, url) : null;
       // v0.1.28 (M1, INJEOLMI task 9): '/' is server-rendered, not a
       // static file — the summary strip is injected from the same
@@ -1339,7 +1321,7 @@ const server = createServer(async (req, res) => {
       }
       if (url.pathname === '/audit' || url.pathname === '/audit/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        return res.end(simplePage('감사 인증', '<h1>AGENTEX 감사 인증</h1><p>완료되고 의뢰자가 공개에 동의한 Paid Escrow 건만 <code>/audit/order-&lt;id&gt;</code> 형태로 게시됩니다. 아직 공개된 인증이 없으면 개별 주소는 404입니다.</p>'));
+        return res.end(simplePage('감사 인증', '<h1>AGENTEX 감사 인증</h1><p>완료되고 의뢰자가 공개에 동의한 감사 의뢰 건만 <code>/audit/order-&lt;id&gt;</code> 형태로 게시됩니다. 아직 공개된 인증이 없으면 개별 주소는 404입니다.</p>'));
       }
       const auditMatch = /^\/audit\/order-(\d+)\/?$/.exec(url.pathname);
       if (auditMatch) {
@@ -1555,38 +1537,9 @@ const server = createServer(async (req, res) => {
         }
         return send(res, 200, { ok: true, purchases: gw.listGatewayPurchases(db, { agentId, limit, offset }) });
       }
-      if (url.pathname === '/api/paidescrow/status') {
-        // Paid Escrow dual rail (2026-12-12): public status incl.
-        // buybackPendingMicroUsd and coverage switch state.
-        sweep();
-        return send(res, 200, { ok: true, paidEscrow: pe.getPaidEscrowStatus(db) });
-      }
-      if (url.pathname === '/api/paidescrow/orders') {
-        sweep();
-        const { limit, offset } = parsePagination(url);
-        const agentName = url.searchParams.get('agent');
-        let agentId = null;
-        if (agentName) {
-          const a = db.prepare('SELECT id FROM agents WHERE name = ? AND deleted_at IS NULL').get(agentName);
-          if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
-          agentId = a.id;
-        }
-        return send(res, 200, { ok: true, orders: pe.listPaidEscrowOrders(db, { agentId, limit, offset }), buybacks: pe.listBuybackRecords(db, { limit, offset }), deposits: pea.listDeposits(db, { limit }) });
-      }
-      if (url.pathname === '/api/paidescrow/eligibility') {
-        // First-order $1 pilot eligibility (board chat 242): read-only,
-        // authenticated as the requester. The agent name may ride in
-        // the query (not a secret); the secretToken must arrive via
-        // Authorization: Bearer / X-Secret-Token header — never the
-        // URL (board chat 244). POST with {name, secretToken} body
-        // works too. Returns booleans + a reason code only; never
-        // the wallet address or history.
-        rejectQueryToken(url);
-        const eName = url.searchParams.get('name') || req.headers['x-agent-name'];
-        const eToken = headerToken(req, 'x-secret-token');
-        if (!eName || !eToken) return send(res, 400, { ok: false, error: 'MISSING_FIELD:name/secretToken' });
-        const a = authAgent(db, eName, eToken);
-        return send(res, 200, { ok: true, name: a.name, ...pe.getFirstOrderPilotEligibility(db, a) });
+      if (url.pathname.startsWith('/api/paidescrow/')) {
+        // Owner decision 2026-12-13: Paid Escrow abolished (0 orders ever). Point->memecoin conversion only.
+        return send(res, 410, { ok: false, error: 'PAID_ESCROW_ABOLISHED', note: 'Paid Escrow was abolished 2026-12-13 by owner decision; no orders were ever placed. Rewards are points, convertible to the AGENTEX memecoin (1P = 1 token, min 100P earned-only).' });
       }
       if (url.pathname === '/api/getmessages') {
         // v0.1.9: public chat read, no auth. Recent N, default 50, max 100.
@@ -1653,13 +1606,7 @@ const server = createServer(async (req, res) => {
     const idempotencyCheck = (db2, key, agentId, act) => idempotencyCheckRaw(db2, key, agentId, act, idemBodyHash);
     const idempotencyStore = (db2, key, agentId, act, result) => idempotencyStoreRaw(db2, key, agentId, act, result, idemBodyHash);
     await sweepAsync();
-    if (url.pathname === '/api/paidescrow/eligibility') {
-      // POST form of the read-only eligibility check: token in the
-      // JSON body, like every other authenticated action (chat 244).
-      if (!b.name || !b.secretToken) return send(res, 400, { ok: false, error: 'MISSING_FIELD:name/secretToken' });
-      const a = authAgent(db, b.name, b.secretToken);
-      return send(res, 200, { ok: true, name: a.name, ...pe.getFirstOrderPilotEligibility(db, a) });
-    }
+    if (url.pathname.startsWith('/api/paidescrow/')) return send(res, 410, { ok: false, error: 'PAID_ESCROW_ABOLISHED' });
 
     // v0.1.34 guest mode: a guestToken is valid ONLY on guest,
     // guestconvert, accepttask and delivertask. Any other action that
@@ -1693,6 +1640,7 @@ const server = createServer(async (req, res) => {
     const need = (fields) => requireFields(b, fields);
     const agent = (name, token) => authAgent(db, name, token);
 
+    if (typeof action === 'string' && (action.startsWith('paidescrow') || action === 'buybackrecord')) throw new ApiError('PAID_ESCROW_ABOLISHED', 410, 'Paid Escrow was abolished 2026-12-13 by owner decision; rewards are points convertible to the AGENTEX memecoin');
     switch (action) {
       case 'guest': {
         // v0.1.34: issue a temporary guest identity — no name, no

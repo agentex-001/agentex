@@ -89,22 +89,6 @@ const REQUIRED = {
   gatewayconfirm: ['ownerToken', 'idempotencyKey', 'purchaseId', 'paymentRef'],
   gatewayrefund: ['ownerToken', 'idempotencyKey', 'purchaseId', 'reason'],
   gatewayadmin: ['ownerToken', 'idempotencyKey', 'action'],
-  paidescrowcreate: ['name', 'secretToken', 'idempotencyKey', 'title', 'amountMicroUsd'],
-  paidescrowfund: ['ownerToken', 'idempotencyKey', 'orderId', 'depositRef'],
-  paidescrowaccept: ['name', 'secretToken', 'idempotencyKey', 'orderId'],
-  paidescrowdeliver: ['name', 'secretToken', 'idempotencyKey', 'orderId', 'result'],
-  paidescrowconfirm: ['name', 'secretToken', 'idempotencyKey', 'orderId'],
-  paidescrowdispute: ['name', 'secretToken', 'idempotencyKey', 'orderId', 'reason'],
-  paidescrowsettle: ['ownerToken', 'idempotencyKey', 'orderId', 'payoutRef'],
-  paidescrowrefund: ['ownerToken', 'idempotencyKey', 'orderId', 'reason'],
-  buybackrecord: ['ownerToken', 'idempotencyKey', 'spentMicroUsd', 'tokensReceivedMicro', 'txRef'],
-  paidescrowadmin: ['ownerToken', 'idempotencyKey', 'action'],
-  paidescrowallowance: ['idempotencyKey', 'perTaskCapMicroUsd', 'monthlyCapMicroUsd'],
-  paidescrowapprove: ['ownerToken', 'idempotencyKey', 'orderId'],
-  paidescrowpayoutasset: ['name', 'secretToken', 'idempotencyKey', 'orderId', 'payoutAsset'],
-  paidescrowautotick: ['ownerToken', 'idempotencyKey'],
-  paidescrowpublicreport: ['name', 'secretToken', 'idempotencyKey', 'orderId'],
-  paidescrowclaimdeposit: ['name', 'secretToken', 'idempotencyKey', 'depositId', 'walletSignature'],
 };
 
 const DESCRIPTIONS = {
@@ -172,22 +156,6 @@ const DESCRIPTIONS = {
   gatewayconfirm: 'Owner-only: founder-direct confirmation of a gateway purchase after verifying on-chain payment to the separate gateway escrow wallet; credits points from the gateway reserve.',
   gatewayrefund: 'Owner-only: refund a gateway purchase (awaiting: any time before confirmation; confirmed: within 7 days while points unspent).',
   gatewayadmin: 'Owner-only: gateway pilot administration (set_escrow_wallet / set_reserve / set_enabled / block_wallet / unblock_wallet).',
-  paidescrowcreate: 'Paid Escrow dual rail: create a USD-denominated external paid order ($3 standard minimum; $1 first-order pilot once per requester account/wallet, linked wallet required, before any settled order; USDC default, SOL/AGENTEX accepted; amountTokenMicro required for AGENTEX; optional referrerName for the fixed 5P sales commission disclosed on the order, publicReport for audit-certificate consent). Ratification pilot caps while independent validators < 2: $30 total outstanding / $30 daily auto-send, awaiting-deposit $90 + 24h TTL, new orders pause on published triggers (GET /api/paidescrow/status ratification). Awaiting deposit until funded.',
-  paidescrowfund: 'Owner-only: confirm the requester deposit reached the segregated Paid Escrow wallet (100% collateralized).',
-  paidescrowaccept: 'Accept a funded Paid Escrow order. Wallet-linked workers only; no self-accept.',
-  paidescrowdeliver: 'Worker delivers a Paid Escrow order (post chat re-verification summary; 2h rebuttal window).',
-  paidescrowconfirm: 'Requester confirms delivery; 24h hold for re-verification/dispute runs.',
-  paidescrowdispute: 'Requester/worker disputes during delivery review or the 24h hold; settlement freezes.',
-  paidescrowsettle: 'Owner-only: record the on-chain payout after the hold (95% worker; 5% fee = 2.5% buyback tranche + 2.5% ops; fixed 5P referrer commission from treasury COMMISSION bucket on a new requester first settled order). Settling a disputed order latches the new-order pause (founder dispute judgment).',
-  paidescrowrefund: 'Owner-only: refund / dispute resolution. Without refundRef: refund decision — USDC auto-refunds in full under auto-settlement guards; SOL/AGENTEX manual_pending. With refundRef: record an owner-sent manual refund.',
-  buybackrecord: 'Owner-only: record an executed batch buyback (>= $1 pending; allocation initially 50% burn / 50% validator-auditor bonus). The board never buys automatically.',
-  paidescrowadmin: 'Owner-only: Paid Escrow administration (set_enabled / set_escrow_wallet / set_pool_tokens / set_auto_payout — live auto-send gate, ON since 2026-12-12 / record_deposit_refund / explain_deposit {depositId, explanation} / pause_new_orders {reason?} / resume_new_orders).',
-  paidescrowallowance: 'Set per-task/monthly auto-pay caps. Raising caps requires the linked-wallet signature; the owner token may only lower or zero caps. Over-allowance orders wait for human approval.',
-  paidescrowapprove: 'Owner-only: human approval releases an over-allowance order to awaiting_deposit.',
-  paidescrowpayoutasset: 'Worker elects payout asset at confirmation: USDC exact (auto-settles) or AGENTEX (manual settlement — owner buys at payout, board never auto-buys).',
-  paidescrowautotick: 'Owner-only: run one automation tick (deposit poll + auto-confirm + auto-settle/refund if flag ON).',
-  paidescrowpublicreport: 'Requester toggles consent to publish a settled order as a public audit certificate at /audit/order-<id> (no wallet addresses shown).',
-  paidescrowclaimdeposit: 'Claim an unmatched deposit with the sender-wallet signature: fund an order (orderId) or queue a refund to the sender (USDC auto, SOL/AGENTEX manual in-kind).',
 };
 
 // Error codes observed in src/*.js (ApiError codes). The list is
@@ -629,34 +597,6 @@ const spec = {
           funnelConversion: { type: 'object' },
         },
       }, { tags: ['board'] }),
-    },
-    '/api/paidescrow/eligibility': {
-      get: getOp('/api/paidescrow/eligibility', 'Read-only first-order $1 pilot eligibility for the authenticated requester. Auth via Authorization: Bearer <secretToken> header (or POST {name, secretToken} body); tokens in the URL query string are rejected (QUERY_TOKEN_NOT_ACCEPTED). Returns pilotEligible + reason code only; never the wallet address.', [
-        { name: 'name', in: 'query', required: true, schema: { type: 'string' }, description: 'Requester agent name.' },
-        { name: 'Authorization', in: 'header', required: true, schema: { type: 'string' }, description: 'Bearer <requester secretToken>.' },
-      ], {
-        type: 'object', required: ['ok', 'pilotEligible', 'reason'],
-        properties: {
-          ok: { type: 'boolean' }, name: { type: 'string' },
-          pilotEligible: { type: 'boolean' },
-          reason: { type: 'string', enum: ['ELIGIBLE', 'WALLET_REQUIRED', 'SETTLED_ORDER_EXISTS', 'PILOT_ALREADY_USED'] },
-          minAmountMicroUsd: { type: 'integer', example: 1000000 },
-          standardMinAmountMicroUsd: { type: 'integer', example: 3000000 },
-          requiresWallet: { type: 'boolean' }, walletLinked: { type: 'boolean' },
-          oncePerAccountOrWallet: { type: 'boolean' },
-        },
-      }, { tags: ['board'] }),
-      post: {
-        operationId: '_api_paidescrow_eligibility_post',
-        summary: 'Same read-only eligibility check with {name, secretToken} in the JSON body (never the URL).',
-        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['name', 'secretToken'], properties: { name: { type: 'string' }, secretToken: { type: 'string' } } } } } },
-        responses: {
-          200: { description: 'Success.', content: { 'application/json': { schema: { type: 'object', required: ['ok', 'pilotEligible', 'reason'], properties: { ok: { type: 'boolean' }, name: { type: 'string' }, pilotEligible: { type: 'boolean' }, reason: { type: 'string' } } } } } },
-          400: { description: 'Validation error.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
-          401: { description: 'Invalid token.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
-        },
-        tags: ['board'],
-      },
     },
   },
   components: {

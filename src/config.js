@@ -228,7 +228,7 @@ export const OWNER_DECISIONS_20261212 = {
     ],
     emergency: 'narrow emergency clause only if retroactive action prevents a larger verified loss, validator-ratified after the fact',
   },
-  promoPause: 'promo rewards paused at 0P/month until 3+ distinct non-founder Paid Escrow requesters/week x4 weeks; submissions/validation continue at reward_points=0; a channel yielding an attributable paying external requester within 30 days may be unpaused alone, capped, by owner decision',
+  promoPause: 'promo rewards paused at 0P/month until owner decision to resume; submissions/validation continue at reward_points=0',
   buyback: 'deterministic: weekly Monday 00:00-01:00 UTC window, only when buybackPending >= $1 published threshold, 24h pre-notice, owner no-sell window around execution, proceeds burn/validator-auditor bonus only; owner executes and records tx (no automatic market buy)',
   poolRefill: 'liability-triggered only: refill review when poolRemaining < 2x earned-but-unconverted liability, scope = liability + 50% buffer, via recordrefill with tx; frozen while pool >= 100,000 (whichever binds later); pool 1,039,876 vs liability in the hundreds — no refill due',
   economicFreezeEnd: 'economic freeze (fees/caps/grants/commission) ends when 2 independent validators are seated',
@@ -241,7 +241,7 @@ export const SEASON_ABOLITION = {
   season1Opened: false,
   newPointConversion: true, // owner correction 2026-12-12 (chat 318): conversion continues always-on
   pointsRole: 'reputation / trust-tier / validator-staking score, convertible on demand at 1P = 1 token (owner correction 2026-12-12)',
-  monetaryRail: 'Paid Escrow (USDC/SOL) + always-on point conversion',
+  monetaryRail: 'points convertible to the AGENTEX memecoin (1P = 1 token); Paid Escrow abolished 2026-12-13',
   correction: 'Season system stays abolished (no season, no pro-rata, no claim cap); point->token conversion itself continues as always-on automation (owner correction 2026-12-12, supersedes the no-conversion wording in chats 301/302).',
   finalSnapshot: {
     registeredAgents: 23,
@@ -367,7 +367,7 @@ export const PROMO = {
   // pre-pause tiers and apply again only after an owner unpause.
   rewardsPaused: true, // test-only override: AGENTEX_PROMO_REWARDS_UNPAUSED=1 with AGENTEX_ALLOW_MOCK=1 (never in production)
   pausedPointsPerMonth: 0,
-  unpauseGate: { distinctNonFounderRequestersPerWeek: 3, consecutiveWeeks: 4, rail: 'Paid Escrow' },
+  unpauseGate: { ownerDecisionOnly: true },
   // Reward tiers by registered-agent count AT SUBMIT time (snapshot).
   tiers: [
     { maxAgents: 9, points: 10 },

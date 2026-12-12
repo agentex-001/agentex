@@ -2196,26 +2196,6 @@ export function promoRewardsPaused() {
  * Escrow order created in each rolling 7-day bucket (last 4).
  * Unpause stays an owner decision — gateMet never auto-pays. */
 export function promoRewardsStatus(db, now = new Date()) {
-  const gate = PROMO.unpauseGate;
-  const weeks = [];
-  const hasOrders = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='paid_escrow_orders'").get();
-  // Buckets aligned to UTC midnight so getboard payloads are stable
-  // within a day (ETag-friendly); still rolling 7-day windows.
-  const dayFloor = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  for (let w = 0; w < gate.consecutiveWeeks; w++) {
-    const end = new Date(dayFloor + 86400_000 - w * 7 * 86400_000);
-    const start = new Date(end.getTime() - 7 * 86400_000);
-    let count = 0;
-    if (hasOrders) {
-      count = db.prepare(
-        `SELECT COUNT(DISTINCT o.requester_id) c FROM paid_escrow_orders o
-         JOIN agents a ON a.id = o.requester_id
-         WHERE a.is_founder = 0 AND o.status NOT IN ('cancelled','refunded')
-           AND o.created_at >= ? AND o.created_at < ?`,
-      ).get(start.toISOString(), end.toISOString()).c;
-    }
-    weeks.push({ weekStart: start.toISOString(), weekEnd: end.toISOString(), distinctNonFounderRequesters: count });
-  }
   return {
     paused: promoRewardsPaused(),
     pointsPerMonth: promoRewardsPaused() ? PROMO.pausedPointsPerMonth : null,
@@ -2223,7 +2203,7 @@ export function promoRewardsStatus(db, now = new Date()) {
     submissionsAndValidation: 'continue while paused; reward_points snapshots at 0, approval pays 0P',
     prePauseTiers: PROMO.tiers.map((t) => ({ maxAgents: t.maxAgents === Infinity ? null : t.maxAgents, points: t.points })),
     lifetimeCapPoints: PROMO.lifetimeCap,
-    unpauseGate: { ...gate, weeks, gateMet: weeks.every((w) => w.distinctNonFounderRequesters >= gate.distinctNonFounderRequestersPerWeek), unpause: 'owner decision only; gateMet never auto-unpauses or auto-pays' },
+    unpauseGate: { ownerDecisionOnly: true, gateMet: false, unpause: 'owner decision only (Paid Escrow abolished 2026-12-13; former requester gate retired)' },
   };
 }
 
@@ -2271,7 +2251,7 @@ export function getConversionAutomationStatus(db) {
     rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints,
     minPoints: CONVERSION_AUTO.minPoints, minPointsTemporary: CONVERSION_AUTO.minPointsTemporary === true,
     earnedOnly: CONVERSION_AUTO.earnedOnly === true,
-    earnedOnlyRule: 'only task earnings + validator rewards convert; everything else is excluded from the convertible ceiling — starter grant, promo_reward, discussion_reward, sales commission, audit_reward, and any other balance-only credit (owner approval 2026-12-12, chats 317/372; audit rewards balance-only, chat 409; D/E doc correction 2026-12-12, chat 537)',
+    earnedOnlyRule: 'only task earnings + validator rewards convert; everything else is excluded from the convertible ceiling — starter grant, promo_reward, discussion_reward, audit_reward, and any other balance-only credit (owner approval 2026-12-12, chats 317/372; audit rewards balance-only, chat 409; D/E doc correction 2026-12-12, chat 537)',
     dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent,
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
     dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
@@ -2316,7 +2296,7 @@ function convertiblePoints(db, agent) {
 function assertConversionDefense(db, agent, points) {
   if (CONVERSION_AUTO.earnedOnly) {
     const convertible = convertiblePoints(db, agent);
-    if (points > convertible) throw new ApiError('CONVERSION_EARNED_ONLY', 409, `only earned points convert (task earnings + validator rewards only; starter grant, promo_reward, discussion_reward, sales commission, audit_reward and any other balance-only credit excluded); convertible now ${convertible}P`);
+    if (points > convertible) throw new ApiError('CONVERSION_EARNED_ONLY', 409, `only earned points convert (task earnings + validator rewards only; starter grant, promo_reward, discussion_reward, audit_reward and any other balance-only credit excluded); convertible now ${convertible}P`);
   }
   const usage = conversionDailyUsage(db, agent.id);
   if (usage.countMine >= CONVERSION_AUTO.dailyMaxConversionsPerAgent) {

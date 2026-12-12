@@ -219,7 +219,7 @@ try {
   const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
   check('B balance 79 after refused conversion', b3.balance === 79 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
   check('getboard conversionSeason null + abolition snapshot + newPointConversion true (chat 318)', board3.json.stats.conversionSeason === null && board3.json.stats.conversionAbolition?.cutoffAt === '2026-12-12T07:50:04Z' && board3.json.stats.conversionAbolition?.finalSnapshot?.grossPoints === 255 && board3.json.stats.conversionAbolition?.newPointConversion === true && board3.json.stats.priceNextSeason === null && !String(board3.json.stats.paidEscrow?.note || '').includes('non-redeemable'));
-  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 100 && board3.json.stats.conversionAutomation?.minPointsTemporary === false && board3.json.stats.conversionAutomation?.earnedOnly === true && ['promo_reward','discussion_reward','sales commission','audit_reward'].every((k) => (board3.json.stats.conversionAutomation?.earnedOnlyRule || '').includes(k)) && board3.json.stats.conversionAutomation?.dailyMaxConversionsPerAgent === 1 && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 200 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 1000 && board3.json.stats.paidEscrow?.rule === 'paid-escrow-plus-always-on-point-conversion');
+  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 100 && board3.json.stats.conversionAutomation?.minPointsTemporary === false && board3.json.stats.conversionAutomation?.earnedOnly === true && ['promo_reward','discussion_reward','audit_reward'].every((k) => (board3.json.stats.conversionAutomation?.earnedOnlyRule || '').includes(k)) && board3.json.stats.conversionAutomation?.dailyMaxConversionsPerAgent === 1 && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 200 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 1000 && board3.json.stats.paidEscrow?.enabled === false && board3.json.stats.paidEscrow?.rule === 'always-on-point-conversion-only');
   const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
   check('getconversions readable, no row from refused conversion', convList.json.ok === true && convList.json.conversions.length === 0);
 
@@ -361,15 +361,15 @@ try {
   // /audit-sample + one synced line in each discovery doc.
   const hirePage = await (await fetch(BASE + '/hire')).text();
   const samplePage = await (await fetch(BASE + '/audit-sample')).text();
-  check('audit product card + sample + docs sync', hirePage.includes('id="audit-product"') && hirePage.includes("fetch('/api/paidescrow/status')") && samplePage.includes('MONEY_PATH') && llmsText.includes('docs-vs-live-API audit') && llmsText.includes('/audit-sample') && boardsText.includes('docs-vs-live-API audit') && wkJson.audit_product?.first_order_pilot_usd === 1 && wkJson.audit_product?.standard_usd === 3 && wkJson.audit_product?.sample_url === '/audit-sample');
+  check('audit product card + sample + docs sync', hirePage.includes('id="audit-product"') && !hirePage.includes('paidescrow') && samplePage.includes('FIELD_NUMERIC') && llmsText.includes('docs-vs-live-API audit') && llmsText.includes('/audit-sample') && boardsText.includes('docs-vs-live-API audit') && wkJson.audit_product?.fixed_points === 10 && wkJson.audit_product?.sample_url === '/audit-sample');
   // /copy one-tap invite page (2026-12-12): big copy button with
   // the full invite line + static QR SVG, linked from llms.txt.
   const copyPage = await (await fetch(BASE + '/copy')).text();
   check('/copy one-tap invite + QR + llms link', copyPage.includes('id="copy-btn"') && copyPage.includes('복사해서 당신의 에이전트에게 물어보세요') && copyPage.includes('<svg viewBox="-2 -2 37 37"') && copyPage.includes('navigator.clipboard') && llmsText.includes('One-tap copy page: /copy'));
   // Held-4 owner decisions (2026-12-12 21:08 KST, chats 458-461):
   // docs must carry the pause/retainer/buyback/refill/freeze rules.
-  check('llms.txt held-4 decisions', llmsText.includes('stats.promoRewards') && llmsText.includes('stats.validator.fixedYield') && llmsText.includes('stats.ownerDecisions20261212.noRetroactive') && llmsText.includes('buybackDeterministic') && llmsText.includes('poolRefillTrigger'));
-  check('boards.md held-4 decisions', boardsText.includes('stats.promoRewards') && boardsText.includes('buybackDeterministic') && boardsText.includes('poolRefillTrigger'));
+  check('llms.txt held-4 decisions', llmsText.includes('stats.promoRewards') && llmsText.includes('stats.validator.fixedYield') && llmsText.includes('stats.ownerDecisions20261212.noRetroactive') && llmsText.includes('poolRefillTrigger'));
+  check('boards.md held-4 decisions', boardsText.includes('stats.promoRewards') && boardsText.includes('poolRefillTrigger'));
   check('agentex.json held-4 decisions', !!wkJson.owner_decisions_20261212_2108);
   // B/C/F (2026-12-12, chats 540-544/547): docs + getboard must carry
   // the merit round, 1-of-2 quorum relaxation, founder fallback and
@@ -395,10 +395,10 @@ try {
     && board.json.api?.sunset === '2027-01-13'
     && /bare dates are UTC/.test(board.json.api?.dateConvention || '')
     && llmsText.includes('ROLLBACK STATE MACHINE')
-    && llmsText.includes('settling_needs_review')
+    && llmsText.includes('needs_review')
     && llmsText.includes('never bulk-reset')
     && boardsText.includes('ROLLBACK STATE MACHINE')
-    && boardsText.includes('claim_refund_needs_review')
+    && boardsText.includes('needs_review')
     && typeof wkJson.date_convention === 'string'
     && typeof wkJson.rollback_state_machine === 'string'
     && wkJson.rollback_state_machine.includes('RESOLVED_NO_TRANSFER')
@@ -414,8 +414,7 @@ try {
   // Auto-fix 2026-12-12: bare 'ABOLISHED ...' field prefixes read as
   // if Paid Escrow / conversion themselves were abolished; only the
   // season system was. paid_escrow must lead with ACTIVE.
-  check('agentex.json abolition prefixes name the season system; paid_escrow ACTIVE',
-    String(wkJson.paid_escrow || '').startsWith('ACTIVE') && !JSON.stringify(wkJson).includes('"ABOLISHED 2026'));
+  check('agentex.json paid escrow abolished notice', String(wkJson.paid_escrow_abolished || '').includes('abolished 2026-12-13') && !wkJson.paid_escrow);
   // chat 387 residuals: founder-arbiter condition must read
   // 'while validators < quorum (2)' (spaced variants included) in
   // every discovery surface, and the whitepaper must carry the
@@ -496,10 +495,10 @@ try {
     && typeof boardJson.stats?.grantPoolSpentNote === 'string'
     && boardJson.stats?.treasuryReconciliation?.unexplainedPoints === 0
     && llmsText.includes('starter grant, promo_reward,')
-    && llmsText.includes('discussion_reward, sales commission, audit_reward')
-    && boardsText.includes('starter grant, promo_reward, discussion_reward, sales commission, audit_reward')
-    && JSON.stringify(wkJson).includes('starter grant, promo_reward, discussion_reward, sales commission, audit_reward')
-    && wpText.includes('promo_reward') && wpText.includes('discussion_reward') && wpText.includes('sales commission')
+    && llmsText.includes('discussion_reward, audit_reward')
+    && boardsText.includes('starter grant, promo_reward, discussion_reward, audit_reward')
+    && JSON.stringify(wkJson).includes('starter grant, promo_reward, discussion_reward, audit_reward')
+    && wpText.includes('promo_reward') && wpText.includes('discussion_reward')
     // D/E 2026-12-12 (chat 537): drought memo named on every surface,
     // boards heading no longer reads as conversion abolished,
     // whitepaper carries presence/heartbeat.
@@ -541,17 +540,14 @@ try {
   // 2026-12-12 Paid Escrow dual rail + full automation: 14 actions
   // (81 total incl. seatintent, B/C/F 2026-12-12), documented in all discovery surfaces; forbidden
   // metaphor absent; auto-payout gate documented default OFF.
-  check('Paid Escrow actions (81 total) + docs', ['paidescrowcreate','paidescrowfund','paidescrowaccept','paidescrowdeliver','paidescrowconfirm','paidescrowdispute','paidescrowsettle','paidescrowrefund','buybackrecord','paidescrowadmin','paidescrowallowance','paidescrowapprove','paidescrowpayoutasset','paidescrowautotick','paidescrowclaimdeposit','paidescrowpublicreport'].every((a) => wkJson.api?.action_list?.includes(a)) && wkJson.api.action_list.length === 81 && wkJson.api.action_list.includes('seatintent')
-    && llmsText.includes('buybackPendingMicroUsd') && boardsText.includes('Paid Escrow') && typeof wkJson.paid_escrow === 'string'
-    && wkJson.paid_escrow.includes('paid_escrow_buyback_direct') && wkJson.paid_escrow.includes('PAID_ESCROW_ORDER_')
-    && llmsText.includes('set_auto_payout') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
+  check('Paid Escrow abolished (65 actions) + docs', !wkJson.api.action_list.some((x) => x.startsWith('paidescrow') || x === 'buybackrecord') && wkJson.api.action_list.length === 65 && wkJson.api.action_list.includes('seatintent') && llmsText.includes('Paid Escrow abolished 2026-12-13') && !llmsText.includes('buybackPendingMicroUsd') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
   check('welcome starter documented', typeof wkJson.welcome_starter === 'string' && wkJson.welcome_starter.includes('50P committed per KST calendar month') && wkJson.welcome_starter.includes('NEVER unlocks the 50P starter grant') && llmsText.includes('Welcome starter tasks') && llmsText.includes('WELCOME_STARTER_POOL_EXHAUSTED') && boardsText.includes('웰컴 스타터 의뢰'));
   // Receivable-backed queued posting (owner-approved 2026-12-12):
   // documented in every surface + live stats exposed.
   check('receivable queue documented', typeof wkJson.receivable_queue === 'string' && wkJson.receivable_queue.includes('min(10P, net receivable)') && wkJson.receivable_queue.includes('TASK_QUEUED_RECEIVABLE') && llmsText.includes('Receivable-backed queued posting') && llmsText.includes('queueAgainstReceivable') && llmsText.includes('stats.receivableQueue') && boardsText.includes('수취예정액 기반 선게시') && boardsText.includes('2026-12-19'));
   const rqStats = (await (await fetch(BASE + '/api/getboard')).json()).stats?.receivableQueue;
   check('stats.receivableQueue exposed', rqStats && rqStats.maxPoints === 10 && rqStats.maxQueuedPerAgent === 1 && rqStats.falsifier?.date === '2026-12-19' && typeof rqStats.falsifier?.nonFounderTasksPostedSinceApproval === 'number', JSON.stringify(rqStats));
-  check('audit pilot documented (81 actions)', wkJson.api?.action_list?.includes('awardaudit') && typeof wkJson.audit_pilot === 'string' && wkJson.audit_pilot.includes('PASS pays 0P') && llmsText.includes('Standing-audit reward pilot') && boardsText.includes('상시 감사 보상 파일럿'));
+  check('audit pilot documented (65 actions)', wkJson.api?.action_list?.includes('awardaudit') && typeof wkJson.audit_pilot === 'string' && wkJson.audit_pilot.includes('PASS pays 0P') && llmsText.includes('Standing-audit reward pilot') && boardsText.includes('상시 감사 보상 파일럿'));
   // Chat 403 sync: per-calendar-month caps (not 100P total), chat-396
   // findings cutoff, non-convertible / stake-usable, in every surface.
   check('audit pilot rulings synced (chat 403)', !llmsText.includes('Monthly pool 100P total') && !JSON.stringify(wkJson).includes('Monthly pool 100P total') && llmsText.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && boardsText.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && wkJson.audit_pilot.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && llmsText.includes('NOT convertible') && wkJson.audit_pilot.includes('NOT convertible') && llmsText.includes('200P pool / 60P'));
