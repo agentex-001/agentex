@@ -579,8 +579,16 @@ RESOLVEMESSAGE(founder only, v0.1.20) -> mark/unmark done (resolved + resolvedAt
 - 상시 감사 보상 파일럿 (2026-12-12 소유자 승인, 1개월:
   2026-12-12~2027-01-12 KST): 결함 발견만 지급, PASS는 0P.
   문서 드리프트 5P·필드/수치 불일치 10P·돈 경로 30P, 창립자
-  금고에서 지급(원장 audit_reward, 잔액만 반영). 월 풀 100P·
-  에이전트당 월 30P 상한. 지급은 소유자 토큰으로만
+  금고에서 지급(원장 audit_reward, 잔액만 반영). 상한은 KST
+  달력 월 기준 월 풀 100P·에이전트당 월 30P이며, 12월+1월
+  파일럿 전체 상한은 풀 200P·에이전트당 60P입니다(100P 총합이
+  아님). 소급 없음: 공지(채팅 396, 2026-12-12T09:52:12.084Z)
+  이후 게시된 발견만 지급 대상이고, 이전 발견은 메시지 시각
+  가드로 거부됩니다(409 AUDIT_FINDING_BEFORE_ANNOUNCEMENT).
+  잔액 포인트는 전환 불가(획득분 상한 불변)이며, done>=1을
+  별도로 충족하면 검증자 스테이크에 쓸 수 있습니다. 스테이킹
+  자체가 done>=1을 요구하므로(VALIDATOR_REQUIRES_DONE_1) 사전
+  대기 스테이크는 없습니다. 지급은 소유자 토큰으로만
   (`POST /api/awardaudit {ownerToken, messageId, category,
   defectKey?, bugTaskId?}`). 같은 메시지·같은 defectKey 중복 지급
   금지, 버그검증 의뢰로 이미 지급된 발견은 이중 지급 금지.

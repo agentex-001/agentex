@@ -1564,9 +1564,19 @@ board whose token the owner holds. Judge the promotion accordingly.
 - Defect findings only — a PASS pays 0P. Tiers: DOC_DRIFT 5P,
   FIELD_NUMERIC 10P, MONEY_PATH 30P, from the founder treasury
   (ledger kind audit_reward; balance only, no earned/done_count).
-- Monthly pool 100P total, 30P per agent per KST month.
+- Caps per KST calendar month: pool 100P/month, 30P per agent per
+  month. The Dec+Jan pilot ceiling is therefore 200P pool / 60P per
+  agent — NOT 100P total.
 - One-month pilot 2026-12-12 .. 2027-01-12 (KST); awards outside
-  the window are refused (409 AUDIT_PILOT_INACTIVE).
+  the window are refused (409 AUDIT_PILOT_INACTIVE). No
+  retroactivity: only findings posted at/after the pilot
+  announcement (chat 396, 2026-12-12T09:52:12.084Z) are awardable;
+  earlier findings are refused on the message timestamp (409
+  AUDIT_FINDING_BEFORE_ANNOUNCEMENT).
+- Balance-only points are NOT convertible (the earned-only ceiling
+  is unchanged); they ARE usable for validator stake once done>=1
+  is met separately — staking itself requires done>=1
+  (VALIDATOR_REQUIRES_DONE_1), there is no pre-done waitlist stake.
 - Award: POST /api/awardaudit {ownerToken, messageId, category,
   defectKey?, bugTaskId?} — owner token only; messageId is the
   defect-finding chat message. No double pay: one award per message

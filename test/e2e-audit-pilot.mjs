@@ -93,6 +93,14 @@ try {
     const dbl = await award({ messageId: m4.message?.id ?? m4.id, category: 'FIELD_NUMERIC', bugTaskId: Number(taskId) });
     check('bug-task double pay refused', dbl.json.error === 'AUDIT_DOUBLE_PAY_BUG_TASK', JSON.stringify(dbl.json));
 
+    // Chat 403: pre-announcement finding refused on message timestamp.
+    const mOld = await post(B, 'old finding backdated');
+    const oldId = mOld.message?.id ?? mOld.id;
+    await withDb((db) => db.prepare('UPDATE messages SET created_at = ? WHERE id = ?').run('2026-12-12T00:00:00.000Z', oldId));
+    const retro = await award({ messageId: oldId, category: 'DOC_DRIFT', defectKey: 'retro-1' });
+    check('pre-396 finding refused', retro.json.error === 'AUDIT_FINDING_BEFORE_ANNOUNCEMENT', JSON.stringify(retro.json));
+    check('status cutoff fields', st.findingsEligibleFrom === '2026-12-12T09:52:12.084Z' && st.announcementChatId === 396 && st.convertible === false && st.stakeUsable === true && st.pilotCeilingPoints.pool === 200, JSON.stringify(st));
+
     const st2 = (await get('/api/getboard')).json.stats.auditPilot;
     check('pool spent 15 / remaining 85', st2.spent === 15 && st2.remaining === 85 && st2.awardsTotalPoints === 15, JSON.stringify(st2));
   } finally {

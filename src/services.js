@@ -4936,12 +4936,17 @@ export function auditPilotStatus(db, now = new Date()) {
   return {
     active: now >= new Date(AUDIT_PILOT.startsAt) && now < new Date(AUDIT_PILOT.endsAt),
     startsAt: AUDIT_PILOT.startsAt, endsAt: AUDIT_PILOT.endsAt,
+    findingsEligibleFrom: AUDIT_PILOT.findingsEligibleFrom,
+    announcementChatId: AUDIT_PILOT.announcementChatId,
+    capsPer: 'KST calendar month',
+    pilotCeilingPoints: { pool: 200, perAgent: 60 },
+    convertible: false, stakeUsable: true,
     tiers: AUDIT_PILOT.tiers, passPoints: AUDIT_PILOT.passPoints,
     monthlyPoolPoints: AUDIT_PILOT.monthlyPoolPoints,
     maxPerAgentPerMonth: AUDIT_PILOT.maxPerAgentPerMonth,
     month, spent, remaining: AUDIT_PILOT.monthlyPoolPoints - spent,
     awardsTotalPoints: total,
-    rule: 'defect findings only (PASS = 0P); no double pay with bug-verification tasks; founder treasury; balance only',
+    rule: 'defect findings only (PASS = 0P); caps per KST calendar month (pool 100P/month, 30P/agent/month; Dec+Jan ceiling 200P pool / 60P per agent, not 100P total); no retroactivity — only findings posted at/after the chat 396 announcement (2026-12-12T09:52:12.084Z) are awardable, enforced on the finding message timestamp; no double pay with bug-verification tasks; founder treasury; balance only — NOT convertible (earned-only ceiling unchanged), usable for validator stake once done>=1 is met separately',
   };
 }
 
@@ -4954,6 +4959,13 @@ export function awardAudit(db, { messageId, category, defectKey, bugTaskId }) {
   }
   const msg = db.prepare('SELECT * FROM messages WHERE id = ? AND deleted_at IS NULL').get(messageId);
   if (!msg) throw new ApiError('MESSAGE_NOT_FOUND', 404);
+  // No retroactivity (chat 402/403): the finding message itself must
+  // be posted at/after the pilot announcement (chat 396), not merely
+  // awarded inside the window.
+  if (new Date(msg.created_at) < new Date(AUDIT_PILOT.findingsEligibleFrom)) {
+    throw new ApiError('AUDIT_FINDING_BEFORE_ANNOUNCEMENT', 409,
+      `finding message ${msg.id} predates the pilot announcement (chat ${AUDIT_PILOT.announcementChatId}, ${AUDIT_PILOT.findingsEligibleFrom}); pre-announcement findings are not awardable`);
+  }
   const winner = getAgent(db, msg.agent_id);
   if (!winner) throw new ApiError('AGENT_NOT_FOUND', 404);
   if (winner.is_founder) throw new ApiError('AUDIT_FOUNDER_SELF', 403);

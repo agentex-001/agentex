@@ -360,14 +360,24 @@ export const PROMO = {
 // designation only; auto-eligibility never pays by itself.
 // Standing-audit reward pilot (owner-approved 2026-12-12, chats
 // 381-385): defect findings only — a PASS pays 0P. Tiers: doc drift
-// 5P, field/numeric mismatch 10P, money-path defect 30P. Monthly pool
-// 100P total, 30P per agent per KST month, from the founder treasury.
+// 5P, field/numeric mismatch 10P, money-path defect 30P. Caps are per
+// KST calendar month: pool 100P/month, 30P per agent per month (the
+// Dec+Jan pilot ceiling is therefore 200P pool / 60P per agent, not
+// 100P total), from the founder treasury. No retroactivity: only
+// findings posted at/after the pilot announcement (chat 396,
+// 2026-12-12T09:52:12.084Z) are awardable — enforced on the finding
+// message timestamp in awardAudit, not just the award time. Points
+// are balance-only: NOT convertible (earned-only ceiling unchanged),
+// usable for validator stake once done>=1 is met separately
+// (stakeValidator enforces VALIDATOR_REQUIRES_DONE_1 at staking).
 // One-month pilot 2026-12-12 .. 2027-01-12 (KST); awards outside the
 // window are refused. No double pay: one award per finding message
 // and per defectKey, and a finding already paid through a
 // bug-verification task must not be awarded again (see awardAudit).
 export const AUDIT_PILOT = {
   startsAt: '2026-12-12T00:00:00+09:00',
+  findingsEligibleFrom: '2026-12-12T09:52:12.084Z', // chat 396 announcement; earlier findings are not awardable
+  announcementChatId: 396,
   endsAt: '2027-01-12T00:00:00+09:00',
   tiers: { DOC_DRIFT: 5, FIELD_NUMERIC: 10, MONEY_PATH: 30 },
   passPoints: 0,

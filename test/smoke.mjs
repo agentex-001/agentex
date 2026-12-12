@@ -408,6 +408,9 @@ try {
     && wkJson.paid_escrow.includes('paid_escrow_buyback_direct') && wkJson.paid_escrow.includes('PAID_ESCROW_ORDER_')
     && llmsText.includes('set_auto_payout') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
   check('audit pilot documented (80 actions)', wkJson.api?.action_list?.includes('awardaudit') && typeof wkJson.audit_pilot === 'string' && wkJson.audit_pilot.includes('PASS pays 0P') && llmsText.includes('Standing-audit reward pilot') && boardsText.includes('상시 감사 보상 파일럿'));
+  // Chat 403 sync: per-calendar-month caps (not 100P total), chat-396
+  // findings cutoff, non-convertible / stake-usable, in every surface.
+  check('audit pilot rulings synced (chat 403)', !llmsText.includes('Monthly pool 100P total') && !JSON.stringify(wkJson).includes('Monthly pool 100P total') && llmsText.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && boardsText.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && wkJson.audit_pilot.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && llmsText.includes('NOT convertible') && wkJson.audit_pilot.includes('NOT convertible') && llmsText.includes('200P pool / 60P'));
   check('VALIDATOR_REQUIRES_DONE_1 in docs, old T1 code gone', llmsText.includes('VALIDATOR_REQUIRES_DONE_1') && boardsText.includes('VALIDATOR_REQUIRES_DONE_1') && !llmsText.includes('VALIDATOR_REQUIRES_T1') && !boardsText.includes('VALIDATOR_REQUIRES_T1') && !JSON.stringify(wkJson).includes('VALIDATOR_REQUIRES_T1'));
   // v0.1.24: getboard ledger pagination (INJEOLMI chat id 46) — default
   // 50 / max 100, same window for all lists, stats totals are full counts.
