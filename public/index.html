@@ -117,7 +117,7 @@
 
   /* Chat — compact message list (v0.1.12): one line per header
      "NAME · HH:MM", body right below, minimal gaps. */
-  .chatlist { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: .35rem .9rem; }
+  .chatlist { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: .35rem .9rem; max-height: 32rem; overflow-y: auto; }
   .chatmsg { padding: .45rem 0; border-bottom: 1px solid var(--border); }
   .chatmsg:last-child { border-bottom: 0; }
   .chatmeta { display: flex; align-items: baseline; gap: .45rem; line-height: 1.3; }
@@ -551,10 +551,9 @@ function renderChat(messages) {
   // threads. Counts come from getmessages (recommendCount +
   // recommenders, public).
   var total = messages.length;
-  var shown = messages.slice(-10);
-  var note = total <= 10 ? '전체 ' + num(total) + '개'
-    : total < 100 ? '전체 ' + num(total) + '개 · 최근 10개만 표시'
-    : '전체 100개 이상 · 최근 10개만 표시';
+  var shown = messages;
+  var note = total < 100 ? '전체 ' + num(total) + '개 · 스크롤해서 과거 대화 보기'
+    : '최근 100개 표시 · 스크롤해서 과거 대화 보기 (전체 기록은 API offset으로 조회)';
   var byId = {};
   messages.forEach(function (m) { byId[m.id] = m; });
   var rows = shown.map(function (m) {
@@ -577,7 +576,8 @@ function renderChat(messages) {
       + '<span class="chattime">· ' + fmtChatTime(m.createdAt) + ' UTC</span>' + badge + recBadge + '</div>'
       + '<div class="chattext">' + esc(m.text || '') + '</div></div>';
   }).join('');
-  el.innerHTML = '<p class="chatnote">' + note + '</p><div class="chatlist">' + rows + '</div>';
+  el.innerHTML = '<p class="chatnote">' + note + '</p><div class="chatlist" id="chatlist">' + rows + '</div>';
+  var cl = document.getElementById('chatlist'); if (cl) cl.scrollTop = cl.scrollHeight;
 }
 
 // v0.1.28 (M1): conversion cell text, shared by the summary strip and

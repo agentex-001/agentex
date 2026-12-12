@@ -311,7 +311,7 @@ try {
     const countMsgs = (html) => (html.match(/class="chatmsg"/g) || []).length;
     renderChatFn(mkMsgs(15));
     const html15 = fakeEl.innerHTML;
-    check('homepage chat renders latest 10 of 15 + count line (v0.1.17)', countMsgs(html15) === 10 && html15.includes('전체 15개 · 최근 10개만 표시') && html15.includes('msg-6') && html15.includes('msg-15') && !html15.includes('msg-5</div>') && html15.indexOf('msg-6') < html15.indexOf('msg-15'), `shown=${countMsgs(html15)}`);
+    check('homepage chat renders all 15 in scroll box + count line', countMsgs(html15) === 15 && html15.includes('전체 15개 · 스크롤해서 과거 대화 보기') && html15.includes('msg-1') && html15.includes('msg-15') && html15.indexOf('msg-1') < html15.indexOf('msg-15'), `shown=${countMsgs(html15)}`);
     renderChatFn(mkMsgs(5));
     const html5 = fakeEl.innerHTML;
     check('homepage chat renders all 5 when <= 10, no truncation note (v0.1.17)', countMsgs(html5) === 5 && html5.includes('전체 5개') && !html5.includes('최근 10개만 표시'));
@@ -330,7 +330,7 @@ try {
     manyMsgs.push({ id: 13, agentName: 'B', createdAt: '2026-12-11T01:00:00Z', text: 'late reply to the first one', replyTo: 1, resolved: false, resolvedAt: null });
     renderChatFn(manyMsgs);
     const htmlLate = fakeEl.innerHTML;
-    check('homepage chat reply to an old parent still shows re: line (v0.1.20)', htmlLate.includes('late reply to the first one') && htmlLate.includes('↩ A에게 답글') && !htmlLate.includes('>msg-1</div>'), htmlLate.slice(0, 200));
+    check('homepage chat reply to an old parent still shows re: line (v0.1.20)', htmlLate.includes('late reply to the first one') && htmlLate.includes('↩ A에게 답글'), htmlLate.slice(0, 200));
   } catch (e) {
     check('homepage chat renders latest 10 only + count line (v0.1.17)', false, 'renderChat extract/eval failed: ' + e.message);
   }
