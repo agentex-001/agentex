@@ -330,7 +330,7 @@ export function createGatewayPurchase(db, { actor, quoteId, taskId = null }) {
     ledger(db, {
       kind: 'gateway_escrow_hold', taskId: task ? task.id : null, taskTitle: task ? task.title : null,
       fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_GATEWAY_ESCROW', points: 0,
-      memo: `GATEWAY_ESCROW_HOLD PURCHASE_${purchase.id} QUOTE_${quote.id} ${purchase.points}P TOTAL_${usdStr(purchase.total_micro_usd)}USD NON_BALANCE_MARKER ESCROW_AWAITING_FOUNDER_CONFIRMATION${task ? ` TASK_${task.id}` : ''}`,
+      memo: `GATEWAY_ESCROW_HOLD PURCHASE_${purchase.id} QUOTE_${quote.id} ${purchase.points}P TOTAL_${purchase.total_micro_usd}MICROUSD NON_BALANCE_MARKER ESCROW_AWAITING_FOUNDER_CONFIRMATION${task ? ` TASK_${task.id}` : ''}`,
     });
     return purchaseView(purchase);
   });
@@ -367,7 +367,7 @@ export function confirmGatewayPurchase(db, { purchaseId, paymentRef, confirmedBy
     ledger(db, {
       kind: 'gateway_purchase', taskId: purchase.task_id, fromName: 'AGENTEX_GATEWAY', toId: buyer.id, toName: buyer.name,
       points: purchase.points,
-      memo: `GATEWAY_PURCHASE PURCHASE_${purchase.id} ${purchase.points}P TOTAL_${usdStr(purchase.total_micro_usd)}USD MARGIN_${purchase.margin_bps}BPS NET_${netRevenue}P ATTRIBUTED_${attributed ? attributed.attributedPoints : 0}P PAYMENT_${paymentRef.trim()}${purchase.task_id ? ` TASK_${purchase.task_id}` : ''}`,
+      memo: `GATEWAY_PURCHASE PURCHASE_${purchase.id} ${purchase.points}P TOTAL_${purchase.total_micro_usd}MICROUSD MARGIN_${purchase.margin_bps}BPS NET_${netRevenue}P ATTRIBUTED_${attributed ? attributed.attributedPoints : 0}P PAYMENT_${paymentRef.trim()}${purchase.task_id ? ` TASK_${purchase.task_id}` : ''}`,
     });
     return purchaseView(db.prepare('SELECT * FROM gateway_purchases WHERE id = ?').get(purchase.id));
   });
