@@ -1748,17 +1748,20 @@ const server = createServer(async (req, res) => {
         if (auth.replay) return send(res, 200, auth.replay);
         const g = auth.guest;
         const token = newSecretToken();
+        const ref = sanitizeRef(b.ref);
         const r = svc.convertGuest(db, {
           guest: g,
           ...b,
+          ref,
           message: msg,
           expectedName: peeked.name,
           tokenHash: hashToken(token),
           tokenIssuedAt: new Date().toISOString(),
           tokenExpiresAt: new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(),
         });
+        if (ref) { try { recordRefEvent(db, { ref, event: 'registration', path: '/api/guestconvert', agentId: r.id }); } catch (e) { console.error('ref log', e); } }
         const result = {
-          ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant,
+          ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, ...(ref ? { ref } : {}),
           transferredBalance: r.transferredBalance, transferredDone: r.transferredDone,
           transferredEarned: r.transferredEarned, walletLinked: hasWallet,
           convertedInGrace: g.inGrace === true,

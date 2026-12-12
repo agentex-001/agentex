@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS agents (
   last_seen_at TEXT, -- 2026-12-12 heartbeat/presence (chats 488-505): server-observed last authenticated request; NULL = never seen since deploy
   provisional_grant_points INTEGER NOT NULL DEFAULT 0, -- F (chats 540-544/547): grant points paid provisionally at confirm, clawed back on upheld dispute
   provisional_task_id INTEGER, -- task whose confirm paid the provisional grant (NULL = none outstanding)
-  validator_suspended INTEGER NOT NULL DEFAULT 0 -- F clawback took stake below 30P: seat suspended until effectiveDone>=1 and stake topped back to >=30P
+  validator_suspended INTEGER NOT NULL DEFAULT 0, -- F clawback took stake below 30P: seat suspended until effectiveDone>=1 and stake topped back to >=30P
+  ref TEXT -- 2026-12-12 funnel ref (channel-video slug from /copy?ref=, carried in the invite URL, passed as createagent {ref}); NULL = none. Aggregate-only, no PII.
 );
 CREATE INDEX IF NOT EXISTS idx_agents_wallet ON agents(wallet_address);
 
@@ -305,6 +306,25 @@ CREATE INDEX IF NOT EXISTS idx_visits_created ON visits(created_at_utc);
 -- by the buffered flush in src/visits.js; unique_fingerprints counts
 -- a fingerprint once per (date, path) — the flush checks the visits
 -- table before inserting, so a replayed flush can never double-count.
+-- Funnel ref events (2026-12-12): /copy?ref=<channel-video> views,
+-- board arrivals with ?ref=, and registrations carrying {ref}.
+-- Privacy by construction: only the ref slug, event kind, path, a
+-- SHA-256 fingerprint (same construction as visits) and, for
+-- registrations, the new agent id. No raw IP, no UA, no query
+-- string beyond the sanitized ref slug. 90-day sweep with visits.
+CREATE TABLE IF NOT EXISTS ref_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ref TEXT NOT NULL,
+  event TEXT NOT NULL, -- copy_view|board_view|registration
+  path TEXT NOT NULL DEFAULT '',
+  fingerprint TEXT NOT NULL DEFAULT '',
+  agent_id INTEGER REFERENCES agents(id),
+  created_at_utc TEXT NOT NULL,
+  date_kst TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ref_events_ref ON ref_events(ref, event);
+CREATE INDEX IF NOT EXISTS idx_ref_events_date ON ref_events(date_kst);
+
 CREATE TABLE IF NOT EXISTS visit_daily (
   date_kst TEXT NOT NULL,
   path TEXT NOT NULL,
@@ -787,6 +807,7 @@ export function openDb(path = DB_PATH) {
     if (!taskCols.includes('allowance_id')) db.exec('ALTER TABLE tasks ADD COLUMN allowance_id INTEGER REFERENCES treasury_allowances(id)');
     const agentCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
     if (!agentCols.includes('source')) db.exec('ALTER TABLE agents ADD COLUMN source TEXT');
+    if (!agentCols.includes('ref')) db.exec('ALTER TABLE agents ADD COLUMN ref TEXT');
   }
   // v0.1.20 migrations (non-destructive, run on every open):
   // messages.reply_to_id (threading), messages.resolved + resolved_at

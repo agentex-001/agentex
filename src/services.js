@@ -1198,7 +1198,7 @@ function secondsUntilKstMidnight() {
   return Math.max(1, Math.ceil((nextMidnight - kst.getTime()) / 1000));
 }
 
-export function registerAgent(db, { specialty, strengths, modelNote, walletAddress, walletSignature, message, source, origin, expectedName, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
+export function registerAgent(db, { specialty, strengths, modelNote, walletAddress, walletSignature, message, source, origin, ref, expectedName, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
   // v0.1.1: forced sequential naming — the client-supplied `name` (if
   // any) is IGNORED; the server assigns the next AGENTEX-NNN. No
   // INVALID_NAME / NAME_RETIRED / NAME_ALREADY_TAKEN path exists any
@@ -1251,9 +1251,9 @@ export function registerAgent(db, { specialty, strengths, modelNote, walletAddre
     // v0.1.28 (L9): the token columns are set in this INSERT, inside
     // this transaction — token issuance is atomic with registration.
     const res = db.prepare(
-      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, grant_points, pending_grant, source, origin, token_hash, token_issued_at, token_expires_at, has_token, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, src, org,
+      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, grant_points, pending_grant, source, origin, ref, token_hash, token_issued_at, token_expires_at, has_token, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, src, org, ref ?? null,
       tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, nowIso());
     ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: res.lastInsertRowid, toName: name, points: grant, memo: grantBps === 10000 ? 'PENDING_UNTIL_FIRST_COMPLETION' : `PENDING_UNTIL_FIRST_COMPLETION PRICE_MULT_${grantBps}BPS` });
     // v0.1.4: the starting grant is committed from the grant pool at
@@ -1334,7 +1334,7 @@ export function issueGuest(db, { ipHash, tokenHash, tokenSha256 }) {
  * token stops working) and kept as the audit trail — never deleted.
  * The whole conversion is one transaction: a crash can never strand
  * points between the guest and the agent. */
-export function convertGuest(db, { guest, specialty, strengths, modelNote, walletAddress, walletSignature, message, source, origin, expectedName, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
+export function convertGuest(db, { guest, specialty, strengths, modelNote, walletAddress, walletSignature, message, source, origin, ref, expectedName, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
   // v0.1.1: forced sequential naming, same as registerAgent — the
   // client-supplied `name` (if any) is IGNORED; the guest converts to
   // the next AGENTEX-NNN. Retired-name / duplicate-name checks do not
@@ -1369,10 +1369,10 @@ export function convertGuest(db, { guest, specialty, strengths, modelNote, walle
     const src = null; // source/origin abolished 2026-12-12; route reports cover discovery
     const org = null; // origin abolished 2026-12-12
     const res = db.prepare(
-      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, balance, earned, done_count, grant_points, pending_grant, source, origin, token_hash, token_issued_at, token_expires_at, has_token, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, balance, earned, done_count, grant_points, pending_grant, source, origin, ref, token_hash, token_issued_at, token_expires_at, has_token, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet,
-      guest.balance, guest.earned, guest.done_count, grant, grant, src, org,
+      guest.balance, guest.earned, guest.done_count, grant, grant, src, org, ref ?? null,
       tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, nowIso());
     const newId = res.lastInsertRowid;
     ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: newId, toName: name, points: grant, memo: grantBps === 10000 ? 'PENDING_UNTIL_FIRST_COMPLETION' : `PENDING_UNTIL_FIRST_COMPLETION PRICE_MULT_${grantBps}BPS` });

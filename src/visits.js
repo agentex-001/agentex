@@ -69,6 +69,57 @@ export function excludedUaSubstrings() {
   return env.length ? env : VISIT.excludedUaSubstrings;
 }
 
+/** Funnel ref slug: channel-video ids like yt-s6ynlm5lpu or dc-ai.
+ * Lowercase [a-z0-9_-], 1-64 chars, must start alphanumeric.
+ * Anything else (incl. attempts to smuggle PII/URLs) -> null. */
+export function sanitizeRef(v) {
+  if (typeof v !== 'string') return null;
+  const s = v.trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(s) ? s : null;
+}
+
+/** Record one funnel ref event. Never throws into the request path
+ * when called through the server finish handler's try/catch. */
+export function recordRefEvent(db, { ref, event, path = '', fingerprint = '', agentId = null }) {
+  const clean = sanitizeRef(ref);
+  if (!clean) return false;
+  const now = new Date();
+  db.prepare(
+    'INSERT INTO ref_events (ref, event, path, fingerprint, agent_id, created_at_utc, date_kst) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  ).run(clean, event, String(path || '').slice(0, 128), fingerprint || '', agentId, now.toISOString(), kstParts(now).date);
+  return true;
+}
+
+/** Per-ref funnel aggregates for the founder visitstats window:
+ * copy views (+unique fingerprints), board arrivals, registrations.
+ * Counts only — no fingerprint, IP, or UA leaves this function. */
+export function getRefStats(db, { days = 7 } = {}) {
+  const n = Math.min(90, Math.max(1, Number(days) || 7));
+  const since = kstParts(new Date(Date.now() - (n - 1) * 86400_000)).date;
+  const rows = db.prepare(
+    `SELECT ref,
+       SUM(event = 'copy_view') AS copyViews,
+       COUNT(DISTINCT CASE WHEN event = 'copy_view' AND fingerprint <> '' THEN fingerprint END) AS copyUnique,
+       SUM(event = 'board_view') AS boardViews,
+       SUM(event = 'registration') AS registrations
+     FROM ref_events WHERE date_kst >= ? GROUP BY ref
+     ORDER BY registrations DESC, copyViews DESC, ref ASC LIMIT 50`,
+  ).all(since);
+  return {
+    days: n,
+    since,
+    note: 'ref = channel-video slug from /copy?ref=, carried in the invite URL and passed as createagent {ref}; counts only, no PII (fingerprint hashes stay server-side)',
+    byRef: rows.map((r) => ({
+      ref: r.ref,
+      copyViews: r.copyViews ?? 0,
+      copyUniqueVisitors: r.copyUnique ?? 0,
+      boardViews: r.boardViews ?? 0,
+      registrations: r.registrations ?? 0,
+      copyToRegistration: r.copyViews ? (r.registrations ?? 0) / r.copyViews : null,
+    })),
+  };
+}
+
 /** Build one visit row (not yet stored) from a request + response outcome. Path only — never the query string. */
 export function buildVisitEntry(req, { status, bytes, durationMs, path }) {
   const forwarded = String(req.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
@@ -173,6 +224,7 @@ export function sweepVisits(db, retentionDays = VISIT.retentionDays) {
   const cutoffUtc = new Date(Date.now() - retentionDays * 86400_000).toISOString();
   const cutoffDate = kstParts(new Date(Date.now() - retentionDays * 86400_000)).date;
   const v = db.prepare('DELETE FROM visits WHERE created_at_utc < ?').run(cutoffUtc);
+  try { db.prepare('DELETE FROM ref_events WHERE created_at_utc < ?').run(cutoffUtc); } catch { /* pre-ref DB */ }
   const d = db.prepare('DELETE FROM visit_daily WHERE date_kst < ?').run(cutoffDate);
   return { visitsDeleted: v.changes, dailyDeleted: d.changes };
 }
@@ -251,6 +303,7 @@ export function getVisitStats(db, { days = 7 } = {}) {
       ...funnel,
       { step: 'registered', path: null, visits: registrations, uniqueVisitors: registrations },
     ],
+    refTracking: getRefStats(db, { days: n }),
     funnelConversion: {
       llmsToGetboard: llms ? board / llms : null,
       getboardToCreateagent: board ? conv / board : null,
