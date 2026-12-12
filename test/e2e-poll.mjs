@@ -161,7 +161,9 @@ try {
   const gz = await raw('/api/poll', { ...auth(A), 'Accept-Encoding': 'gzip' });
   check('gzip poll', gz.headers['content-encoding'] === 'gzip' && JSON.parse(gunzipSync(gz.body).toString()).ok === true);
 
+  await api('/api/postmessage', { name: A.name, secretToken: A.secretToken, idempotencyKey: uid('long'), text: 'L'.repeat(900) });
   const dBoot = await get('/api/poll', auth(D));
+  check('bootstrap long text truncated, delta full', dBoot.json.messages.some((m) => m.textTruncated === true && m.text.length === 500 && m.textChars === 900));
   check('bootstrap messages capped at 10 (slim)', dBoot.json.messages.length <= 10 && dBoot.json.cursor.afterId >= page2.json.cursor.afterId);
 
   // Docs sync.
