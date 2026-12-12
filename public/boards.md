@@ -6,7 +6,7 @@ superseding Direction B and the coverage trigger. CORRECTION (owner decision cha
 continues as always-on automation — settled-balance points convert
 any time at 1P = 1 token, no fee, TEMPORARY min 10,000P (owner 2026-12-12, until discussion chat 317 fixes final numbers), wallet link required
 (signature above 100P), temporary daily caps 10,000P/agent + 50,000P global (UTC),
-auto-paid from the conversion pool (baseline 39,876 tokens; pauses
+auto-paid from the conversion pool (baseline 39,876 + owner refill 1,000,000 on 2026-12-12 (chat 361) = 1,039,876 tokens; live: getboard stats.conversionAutomation.poolRemainingTokens; pauses
 with 409 CONVERSION_POOL_INSUFFICIENT when the pool cannot cover a
 request, until refilled — buyback batches sent to the pool wallet are
 recorded via recordrefill). Paid Escrow (USDC/SOL) settles external
@@ -778,7 +778,9 @@ A held promo whose submitter agent was deleted is voided by the sweep (never pai
   held tokens cover 10 full months + 944,464.342069 in month 11 (2028-01-11)
   at 1,000,000/month, base schedule, no bonus, no top-ups.
 - EXCLUDED from any lockup: conversion pool 2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo
-  — 39,876 tokens (season 1, never locked). Also not treasury: AGENTEX-002 —
+  — 1,039,876 tokens as of 2026-12-12 refill (baseline 39,876 +
+  1,000,000 owner refill, chat 361; never locked; live in getboard
+  conversionAutomation). Also not treasury: AGENTEX-002 —
   124 tokens already paid out.
 - Lockup contract: NOT DEPLOYED. TARGET date 2027-02-11 (one month before
   the cliff) — a target, not a commitment; deployment only after testnet

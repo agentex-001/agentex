@@ -274,11 +274,12 @@
     },
     "excluded": {
       "conversionPool": {
-        "label": "Season 1 conversion pool - EXCLUDED, never locked",
+        "label": "Always-on conversion pool - EXCLUDED, never locked",
         "wallet": "2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo",
         "tokenAccount": "FNJy8DuwwebkhVSeCQpNBEajDiD66BE8kdiQxxiSSsNY",
-        "balanceTokens": 39876,
-        "reason": "Conversion pool for season 1 (90-day seasons, pool snapshotted once at season start from this wallet live; season-start floor 30,000). Locking it would break season 1 payouts, so it is explicitly segregated from any lockup."
+        "balanceTokens": 1039876,
+        "balanceNote": "Baseline 39,876 + 1,000,000 owner refill 2026-12-12 (chat 361, recordrefill #1); live: getboard stats.conversionAutomation.poolRemainingTokens. Dated attestations below keep their as-of balances.",
+        "reason": "Always-on conversion pool (season system abolished 2026-12-12). Locking it would break point->token conversion payouts, so it is explicitly segregated from any lockup."
       },
       "distributed": [
         {
