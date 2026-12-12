@@ -228,10 +228,13 @@ async function main() {
   await withDb((db) => pe.confirmPaidEscrowOrder(db, { actor: reqRow, orderId: o7.id }));
   await withDb((db) => db.prepare('UPDATE paid_escrow_orders SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), o7.id));
   const usedToday = await withDb((db) => pe.autoSentTodayMicroUsd(db));
-  await withDb((db) => pe.reserveAutoSend(db, 500_000_000 - usedToday));
+  // Effective daily cap is $30 while <2 validators (ratification
+  // 2026-12-12); exhaust whatever cap status currently exposes.
+  const dailyCap = await withDb((db) => pe.getPaidEscrowStatus(db).automation.autoDailyCapMicroUsd);
+  await withDb((db) => pe.reserveAutoSend(db, dailyCap - usedToday));
   const dc = await withDb((db) => pea.autoSettleDue(db, { sender: pea.mockSender() }));
   check('A23 daily auto-send cap blocks settlement', dc.settled === 0 && dc.skipped.some((x) => x.reason === 'daily_auto_cap'));
-  await withDb((db) => pe.releaseAutoSend(db, 500_000_000 - usedToday));
+  await withDb((db) => pe.releaseAutoSend(db, dailyCap - usedToday));
   // Dispute cannot freeze a settling (claimed) order.
   await withDb((db) => db.prepare("UPDATE paid_escrow_orders SET status = 'settling' WHERE id = ?").run(o7.id));
   let dispErr = null;

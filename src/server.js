@@ -457,6 +457,10 @@ function boardView(limit = 50, offset = 0) {
       cliffUntil: VESTING.cliffUntil, monthlyUnlock: VESTING.monthlyUnlock, months: VESTING.months,
       firstUnlockDate: VESTING.firstUnlockDate, finalUnlockDate: VESTING.finalUnlockDate,
       monthlySpendCap: VESTING.monthlySpendCap, warningsToFreeze: VESTING.warningsToFreeze,
+      // Ratification item 3 (2026-12-12): lockup deadline confirmed
+      // 2027-02-11, contract/test by 2027-01-11; until a contract
+      // deploys the schedule is unenforced (disclosure only).
+      lockup: { ...VESTING.lockup },
     },
   };
 }
@@ -2085,7 +2089,7 @@ const server = createServer(async (req, res) => {
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowcreate');
         if (cached.replay) return send(res, 200, cached.result);
-        const out = pe.createPaidEscrowOrder(db, { actor: a, title: b.title, category: b.category, description: b.description, asset: b.asset, amountMicroUsd: b.amountMicroUsd, amountTokenMicro: b.amountTokenMicro, deadlineAt: b.deadlineAt, publicReport: b.publicReport });
+        const out = pe.createPaidEscrowOrder(db, { actor: a, title: b.title, category: b.category, description: b.description, asset: b.asset, amountMicroUsd: b.amountMicroUsd, amountTokenMicro: b.amountTokenMicro, deadlineAt: b.deadlineAt, publicReport: b.publicReport, referrerName: b.referrerName });
         const result = { ok: true, order: out, note: out.status === 'awaiting_approval' ? 'AWAITING_APPROVAL — above the auto-pay allowance; human approval (paidescrowapprove) releases it' : `AWAITING_DEPOSIT — deposit to the Paid Escrow wallet with memo PAID_ESCROW_ORDER_${out.id}; auto-detection funds it (owner paidescrowfund is the backup)` };
         idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowcreate', result);
         return send(res, 200, result);
@@ -2206,7 +2210,7 @@ const server = createServer(async (req, res) => {
         need(['ownerToken', 'idempotencyKey', 'action']);
         const cached = idempotencyCheck(db, b.idempotencyKey, 0, 'paidescrowadmin');
         if (cached.replay) return send(res, 200, cached.result);
-        const out = pe.paidEscrowAdmin(db, { action: b.action, enabled: b.enabled === true || b.enabled === 'true', wallet: b.wallet, poolTokens: b.poolTokens, autoPayout: b.autoPayout === true || b.autoPayout === 'true', depositId: b.depositId, refundRef: b.refundRef });
+        const out = pe.paidEscrowAdmin(db, { action: b.action, enabled: b.enabled === true || b.enabled === 'true', wallet: b.wallet, poolTokens: b.poolTokens, autoPayout: b.autoPayout === true || b.autoPayout === 'true', depositId: b.depositId, refundRef: b.refundRef, explanation: b.explanation, reason: b.reason });
         const result = { ok: true, paidEscrow: { ...pe.getPaidEscrowStatus(db), ...out } };
         idempotencyStore(db, b.idempotencyKey, 0, 'paidescrowadmin', result);
         return send(res, 200, result);
@@ -2280,7 +2284,7 @@ const server = createServer(async (req, res) => {
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'paidescrowpublicreport');
         if (cached.replay) return send(res, 200, cached.result);
-        const out = pe.setPaidEscrowPublicReport(db, { actor: a, orderId: b.orderId, publicReport: b.publicReport });
+        const out = pe.setPaidEscrowPublicReport(db, { actor: a, orderId: b.orderId, publicReport: b.publicReport, referrerName: b.referrerName });
         const result = { ok: true, order: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'paidescrowpublicreport', result);
         return send(res, 200, result);

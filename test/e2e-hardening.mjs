@@ -42,9 +42,11 @@ const uid = (p) => `${p}-${Date.now()}-${keySeq++}`;
 {
   const db = openDb(join(dir, 'unit1.db'));
   let okCount = 0;
-  for (let i = 0; i < 5; i++) if (reserveAutoSend(db, 10_000_000)) okCount++;
+  // Pilot caps (ratification 2026-12-12): $30/day + $30 burst while
+  // validators < 2, so 5 x $5 fits and the 6th trips on count.
+  for (let i = 0; i < 5; i++) if (reserveAutoSend(db, 5_000_000)) okCount++;
   check('breaker: first 5 auto-sends in window reserve', okCount === 5, `ok=${okCount}`);
-  check('breaker: 6th send in 10min trips', reserveAutoSend(db, 10_000_000) === false);
+  check('breaker: 6th send in 10min trips', reserveAutoSend(db, 5_000_000) === false);
   check('breaker: pause recorded', !!autoPayoutPausedUntil(db), autoPayoutPausedUntil(db) || 'null');
   check('breaker: still paused on next reserve', reserveAutoSend(db, 1_000_000) === false);
   const st = getPaidEscrowStatus(db);
@@ -56,8 +58,8 @@ const uid = (p) => `${p}-${Date.now()}-${keySeq++}`;
 // ---- Unit: burst circuit breaker (amount) ----
 {
   const db = openDb(join(dir, 'unit2.db'));
-  check('breaker: $150 first send reserves', reserveAutoSend(db, 150_000_000) === true);
-  check('breaker: +$100 in window exceeds $200 burst cap -> trip', reserveAutoSend(db, 100_000_000) === false);
+  check('breaker: $20 first send reserves (pilot $30 caps)', reserveAutoSend(db, 20_000_000) === true);
+  check('breaker: +$15 in window exceeds $30 pilot burst/daily cap -> refused', reserveAutoSend(db, 15_000_000) === false);
   db.close();
 }
 // ---- Unit: markdown links https-only + escaping ----

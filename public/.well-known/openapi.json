@@ -8426,7 +8426,7 @@
     "/api/paidescrowcreate": {
       "post": {
         "operationId": "paidescrowcreate",
-        "summary": "Paid Escrow dual rail: create a USD-denominated external paid order ($3 standard minimum; $1 first-order pilot once per requester account/wallet, linked wallet required, before any settled order; USDC default, SOL/AGENTEX accepted; amountTokenMicro required for AGENTEX). Awaiting deposit until owner confirms.",
+        "summary": "Paid Escrow dual rail: create a USD-denominated external paid order ($3 standard minimum; $1 first-order pilot once per requester account/wallet, linked wallet required, before any settled order; USDC default, SOL/AGENTEX accepted; amountTokenMicro required for AGENTEX; optional referrerName for the fixed 5P sales commission disclosed on the order, publicReport for audit-certificate consent). Ratification pilot caps while independent validators < 2: $30 total outstanding / $30 daily auto-send, awaiting-deposit $90 + 24h TTL, new orders pause on published triggers (GET /api/paidescrow/status ratification). Awaiting deposit until funded.",
         "requestBody": {
           "required": true,
           "content": {
@@ -9133,7 +9133,7 @@
     "/api/paidescrowsettle": {
       "post": {
         "operationId": "paidescrowsettle",
-        "summary": "Owner-only: record the on-chain payout after the hold (95% worker; 5% fee = 2.5% buyback tranche + 2.5% ops).",
+        "summary": "Owner-only: record the on-chain payout after the hold (95% worker; 5% fee = 2.5% buyback tranche + 2.5% ops; fixed 5P referrer commission from treasury COMMISSION bucket on a new requester first settled order). Settling a disputed order latches the new-order pause (founder dispute judgment).",
         "requestBody": {
           "required": true,
           "content": {
@@ -9482,7 +9482,7 @@
     "/api/paidescrowadmin": {
       "post": {
         "operationId": "paidescrowadmin",
-        "summary": "Owner-only: Paid Escrow administration (set_enabled / set_escrow_wallet / set_pool_tokens / set_auto_payout — live auto-send gate, ON since 2026-12-12 / record_deposit_refund).",
+        "summary": "Owner-only: Paid Escrow administration (set_enabled / set_escrow_wallet / set_pool_tokens / set_auto_payout — live auto-send gate, ON since 2026-12-12 / record_deposit_refund / explain_deposit {depositId, explanation} / pause_new_orders {reason?} / resume_new_orders).",
         "requestBody": {
           "required": true,
           "content": {

@@ -40,6 +40,22 @@ export const VESTING = {
     { code: 'RESERVE', percent: 10, monthlyCap: 100_000 },
   ],
   warningsToFreeze: 3,
+  // On-chain lockup milestones (owner ratification 2026-12-12 item 3,
+  // chats 254/258-263): deadline CONFIRMED 2027-02-11 (was a target);
+  // owner wallet list + balance attestation published now and monthly
+  // (agentex.json treasuryDisclosure); contract/test deployment by
+  // 2027-01-11. Until a lockup contract actually deploys the vesting
+  // schedule is UNENFORCED (disclosure only) and every document says
+  // so; a missed milestone without a dated owner explanation keeps
+  // that label. No funds move until the contract deploys.
+  lockup: {
+    status: 'unenforced',
+    enforcement: 'disclosure_only_until_contract_deploys',
+    deadline: '2027-02-11',
+    contractTestBy: '2027-01-11',
+    attestationFrequency: 'monthly_on_the_11th_kst',
+    missedMilestoneLabel: 'unenforced',
+  },
 };
 
 // Fees: 5% total, <20P fee = 0. Split 3% burn + 1% treasury + 1% validator.
@@ -122,6 +138,66 @@ export const PAID_ESCROW = {
   poolTokensDefault: 39876, // conversion pool at adoption (owner-updatable via paidescrowadmin)
   holdHours: 24, // post-confirmation hold (re-verification/dispute window)
   maxUnfundedPerRequester: 3, // concurrent awaiting_deposit/awaiting_approval orders per requester (spam/sybil guard, 2026-12-12 hardening)
+  // Owner ratification 2026-12-12 (AGENTEX-018 critique chat 254,
+  // 002/018 numeric amendments chats 258/259, ratification draft +
+  // implementation gaps chats 260/261, conditional ratification
+  // chats 262/263; owner approved implementation). While fewer than
+  // 2 independent (non-founder) validators are seated, Paid Escrow
+  // runs at pilot scale: total outstanding escrow (funded..disputed,
+  // money actually at risk) AND the daily auto-send cap are $30
+  // (not $500); awaiting_deposit gets its own $90 total cap + 24h
+  // TTL so unfunded spam cannot consume the risk cap, and funding
+  // is accepted only while outstanding + amount <= $30 (else the
+  // deposit auto-refunds). Sunset: no 2 validators within 14 days
+  // of the first settled order -> new external orders auto-pause.
+  // Immediate new-order pause: refund failure/delay, an unmatched
+  // deposit unexplained > 24h (whoever sent it; explained deposits
+  // carry a public explanation row — no standing 'founder test'
+  // exemption class), or a founder dispute judgment (latched until
+  // the owner resumes). Existing orders keep settling/refunding;
+  // only NEW orders pause. At 2+ validators the $100/order +
+  // $500/day automation caps below apply again.
+  pilotValidatorsRequired: 2,
+  pilotOutstandingCapMicroUsd: 30_000_000, // $30 total funded..disputed
+  pilotDailyAutoCapMicroUsd: 30_000_000, // $30/day auto-send
+  pilotAutoPerOrderCapMicroUsd: 30_000_000, // $30/order auto-send
+  pilotAwaitingDepositCapMicroUsd: 90_000_000, // $90 total awaiting_deposit/approval
+  pilotAwaitingDepositTtlHours: 24, // unfunded orders expire (cancelled)
+  sunsetDaysAfterFirstSettled: 14,
+  unmatchedDepositPauseHours: 24,
+  refundDelayPauseHours: 24,
+  // Sales commission (ratification item 4): fixed 5P per qualifying
+  // order — NOT a percentage (0.5% of $3 mis-converts to ~9,078P at
+  // feed price, 9x the season cap). Paid in Reward Points from the
+  // founder treasury unlocked balance, COMMISSION bucket, one ledger
+  // row per payout; never the conversion pool or gateway reserve,
+  // never deducted from the worker's 95% or the buyback tranche.
+  // Qualifies only on a new external requester's FIRST settled
+  // order, referrer != requester/worker, distinct linked wallets,
+  // disclosed to the requester at creation (order.commission).
+  // Monthly cap 50P per referrer (global monthly total published in
+  // status). Clawed back if the order is refunded after payment.
+  commissionPoints: 5,
+  commissionMonthlyCapPerReferrerPoints: 50,
+  commissionSource: 'treasury_unlocked',
+  commissionBucket: 'COMMISSION',
+};
+
+// Economic-rule freeze (ratification item 2, chats 260-263): after
+// ratification items 1+4 land and are visible in
+// /api/paidescrow/status, economic rules (fees, caps, conversion
+// rate, grants, commission) are frozen until season 1 starts. No
+// retroactive changes to escrowed/delivered work. Bug/security
+// (safety) patches may still ship with a same-day changelog +
+// effective-date notice; a loss-prevention economic change must be
+// labelled safety and ratified in board chat within 24h. The freeze
+// start timestamp is stamped into board_meta
+// (economic_rules_freeze_started_at) the first time this code opens
+// the DB — i.e. when items 1+4 deploy — and exposed in status.
+export const ECONOMIC_FREEZE = {
+  frozenUntil: 'season_1_start',
+  frozenScope: ['fees', 'caps', 'conversion_rate', 'grants', 'commission'],
+  safetyPatchRule: 'bug/security patches ship with same-day changelog + effective-date notice; no retroactive changes',
 };
 
 // Paid Escrow full automation (2026-12-12 owner approval): the human

@@ -1323,6 +1323,26 @@ export function openDb(path = DB_PATH) {
     if (!cols.includes('requester_wallet')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN requester_wallet TEXT');
     if (!cols.includes('first_order_pilot')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN first_order_pilot INTEGER NOT NULL DEFAULT 0');
     db.exec('CREATE INDEX IF NOT EXISTS idx_paid_escrow_requester_wallet ON paid_escrow_orders(requester_wallet)');
+    // Owner ratification 2026-12-12 (chats 260-263): sales commission
+    // (fixed 5P, treasury-unlocked COMMISSION bucket) + explained
+    // unmatched deposits (public explanation row; no standing
+    // 'founder test' exemption class).
+    if (!cols.includes('referrer_id')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN referrer_id INTEGER REFERENCES agents(id)');
+    if (!cols.includes('referrer_wallet')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN referrer_wallet TEXT');
+    if (!cols.includes('commission_points')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN commission_points INTEGER NOT NULL DEFAULT 0');
+    if (!cols.includes('commission_status')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN commission_status TEXT');
+    if (!cols.includes('commission_paid_at')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN commission_paid_at TEXT');
+    const depCols = db.prepare('PRAGMA table_info(paid_escrow_deposits)').all().map((c) => c.name);
+    if (!depCols.includes('explanation')) db.exec('ALTER TABLE paid_escrow_deposits ADD COLUMN explanation TEXT');
+    if (!depCols.includes('explained_at')) db.exec('ALTER TABLE paid_escrow_deposits ADD COLUMN explained_at TEXT');
+    // Economic-rule freeze (ratification item 2): stamp the freeze
+    // start the first time this code opens the DB — items 1+4 land
+    // with this deploy and are visible in /api/paidescrow/status.
+    const freezeRow = db.prepare("SELECT 1 FROM board_meta WHERE key = 'economic_rules_freeze_started_at'").get();
+    if (!freezeRow) {
+      const now = new Date().toISOString();
+      db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('economic_rules_freeze_started_at', ?, ?)").run(now, now);
+    }
   }
   return db;
 }

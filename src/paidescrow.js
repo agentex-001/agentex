@@ -45,8 +45,8 @@
 // acceptance a funded order refunds in full, after delivery a refund
 // is a dispute resolution recorded with its reason.
 import { ApiError } from './auth.js';
-import { ledger, tx } from './services.js';
-import { PAID_ESCROW, PAID_ESCROW_AUTO, CONVERSION } from './config.js';
+import { ledger, tx, getPendingPrice } from './services.js';
+import { PAID_ESCROW, PAID_ESCROW_AUTO, CONVERSION, VALIDATOR, ECONOMIC_FREEZE, VESTING } from './config.js';
 
 function nowIso() { return new Date().toISOString(); }
 function getMeta(db, key) {
@@ -96,7 +96,9 @@ export function reserveAutoSend(db, amountMicroUsd, now = new Date()) {
   if (pausedUntil && Date.parse(pausedUntil) > now.getTime()) return false;
   const key = `paid_escrow_auto_sent_${now.toISOString().slice(0, 10)}`;
   const used = Math.max(0, metaInt(db, key, 0));
-  if (used + amountMicroUsd > PAID_ESCROW_AUTO.autoDailyCapMicroUsd) return false;
+  // Ratification 2026-12-12: daily auto-send cap is $30 while fewer
+  // than 2 independent validators are seated, $500 after.
+  if (used + amountMicroUsd > effectiveCaps(db).autoDailyCapMicroUsd) return false;
   // Burst window accounting (fixed window in board_meta).
   let burst = { start: now.getTime(), count: 0, amount: 0 };
   try { burst = { ...burst, ...JSON.parse(getMeta(db, 'paid_escrow_auto_burst') || '{}') }; } catch { /* reset below */ }
@@ -104,7 +106,7 @@ export function reserveAutoSend(db, amountMicroUsd, now = new Date()) {
     burst = { start: now.getTime(), count: 0, amount: 0 };
   }
   if (burst.count + 1 > PAID_ESCROW_AUTO.burstMaxSends
-      || burst.amount + amountMicroUsd > PAID_ESCROW_AUTO.burstMaxMicroUsd) {
+      || burst.amount + amountMicroUsd > effectiveCaps(db).burstMaxMicroUsd) {
     const until = new Date(now.getTime() + PAID_ESCROW_AUTO.burstPauseMinutes * 60_000).toISOString();
     setMeta(db, 'paid_escrow_auto_paused_until', until);
     ledger(db, { kind: 'paid_escrow_auto_circuit_breaker', fromName: 'AGENTEX_PAID_ESCROW', toName: 'AGENTEX_PAID_ESCROW', points: 0,
@@ -123,6 +125,220 @@ export function releaseAutoSend(db, amountMicroUsd, now = new Date()) {
 }
 export function getPoolTokens(db) {
   return Math.max(0, metaInt(db, 'paid_escrow_pool_tokens', PAID_ESCROW.poolTokensDefault));
+}
+
+/* ---- Owner ratification 2026-12-12 (chats 254/258-263) ---- */
+
+/** Independent validators seated: elite-set members who are not the
+ * founder (same membership rule as services.validatorSetMembers). */
+export function independentValidatorCount(db) {
+  return db.prepare(
+    `SELECT COUNT(*) c FROM (SELECT id FROM agents
+     WHERE is_validator = 1 AND validator_disqualified = 0
+       AND validator_unstake_requested_at IS NULL AND deleted_at IS NULL
+       AND is_founder = 0
+     ORDER BY (validator_since IS NULL), validator_since ASC, id ASC LIMIT ?)`,
+  ).get(VALIDATOR.maxSetSize).c;
+}
+
+/** Effective caps: pilot scale ($30 outstanding / $30 daily / $30
+ * per auto-send / $90 awaiting-deposit) until 2 independent
+ * validators are seated; the pre-ratification automation caps
+ * ($100/order, $500/day, $200 burst) after. Outstanding/awaiting
+ * caps lift entirely (null) once validators are seated. */
+export function effectiveCaps(db) {
+  const validators = independentValidatorCount(db);
+  const pilot = validators < PAID_ESCROW.pilotValidatorsRequired;
+  return {
+    independentValidators: validators,
+    validatorsRequired: PAID_ESCROW.pilotValidatorsRequired,
+    pilotCapsActive: pilot,
+    outstandingCapMicroUsd: pilot ? PAID_ESCROW.pilotOutstandingCapMicroUsd : null,
+    awaitingDepositCapMicroUsd: pilot ? PAID_ESCROW.pilotAwaitingDepositCapMicroUsd : null,
+    awaitingDepositTtlHours: pilot ? PAID_ESCROW.pilotAwaitingDepositTtlHours : null,
+    autoDailyCapMicroUsd: pilot ? PAID_ESCROW.pilotDailyAutoCapMicroUsd : PAID_ESCROW_AUTO.autoDailyCapMicroUsd,
+    autoPerOrderCapMicroUsd: pilot ? PAID_ESCROW.pilotAutoPerOrderCapMicroUsd : PAID_ESCROW_AUTO.autoSettleMaxMicroUsd,
+    burstMaxMicroUsd: pilot
+      ? Math.min(PAID_ESCROW_AUTO.burstMaxMicroUsd, PAID_ESCROW.pilotDailyAutoCapMicroUsd)
+      : PAID_ESCROW_AUTO.burstMaxMicroUsd,
+  };
+}
+
+const OUTSTANDING_STATUSES = "'funded','in_progress','delivered','confirmed_hold','payout_ready','settling','disputed','refund_pending','refund_sending'";
+export function outstandingMicroUsd(db) {
+  return db.prepare(
+    `SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN (${OUTSTANDING_STATUSES})`,
+  ).get().s;
+}
+export function awaitingDepositMicroUsd(db) {
+  return db.prepare(
+    "SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN ('awaiting_deposit','awaiting_approval')",
+  ).get().s;
+}
+
+/** New-order pause state (ratification item 1). Computed live from
+ * the trigger conditions plus a latched founder-dispute/manual
+ * pause in board_meta. Existing orders are never blocked — only
+ * creating new external orders. */
+export function newOrderPauseState(db, now = new Date()) {
+  const reasons = [];
+  const caps = effectiveCaps(db);
+  // Latched pause: founder dispute judgment or owner manual pause.
+  const latchedRaw = getMeta(db, 'paid_escrow_new_orders_paused');
+  if (latchedRaw) {
+    try {
+      const latched = JSON.parse(latchedRaw);
+      if (latched?.reason) reasons.push({ code: latched.reason, orderId: latched.orderId ?? null, since: latched.at ?? null });
+    } catch { reasons.push({ code: 'manual_pause', since: null }); }
+  }
+  // Sunset: first settled order + 14 days without 2 validators.
+  const firstSettled = db.prepare(
+    "SELECT MIN(settled_at) t FROM paid_escrow_orders WHERE status = 'settled' AND settled_at IS NOT NULL",
+  ).get().t;
+  let sunsetAt = null;
+  if (firstSettled) {
+    sunsetAt = new Date(Date.parse(firstSettled) + PAID_ESCROW.sunsetDaysAfterFirstSettled * 86400_000).toISOString();
+    if (caps.pilotCapsActive && now.getTime() >= Date.parse(sunsetAt)) {
+      reasons.push({ code: 'sunset_no_validators', firstSettledAt: firstSettled, sunsetAt });
+    }
+  }
+  // Refund failure / delay.
+  const refundFailed = db.prepare(
+    "SELECT COUNT(*) c FROM paid_escrow_orders WHERE refund_error IS NOT NULL AND status IN ('refund_pending','refund_sending')",
+  ).get().c;
+  if (refundFailed > 0) reasons.push({ code: 'refund_failure', orders: refundFailed });
+  const refundDelayCutoff = new Date(now.getTime() - PAID_ESCROW.refundDelayPauseHours * 3600_000).toISOString();
+  const refundDelayed = db.prepare(
+    "SELECT COUNT(*) c FROM paid_escrow_orders WHERE status IN ('refund_pending','refund_sending') AND refund_decided_at IS NOT NULL AND refund_decided_at <= ?",
+  ).get(refundDelayCutoff).c;
+  if (refundDelayed > 0) reasons.push({ code: 'refund_delay', orders: refundDelayed, thresholdHours: PAID_ESCROW.refundDelayPauseHours });
+  // Unmatched deposit unexplained > 24h, whoever sent it. Explained
+  // deposits (public explanation row, paidescrowadmin explain_deposit)
+  // do not trigger; there is no 'founder test' exemption class.
+  const unmatchedCutoff = new Date(now.getTime() - PAID_ESCROW.unmatchedDepositPauseHours * 3600_000).toISOString();
+  const unexplained = db.prepare(
+    "SELECT COUNT(*) c FROM paid_escrow_deposits WHERE status = 'unmatched' AND explanation IS NULL AND created_at <= ?",
+  ).get(unmatchedCutoff).c;
+  if (unexplained > 0) reasons.push({ code: 'unmatched_deposit_unexplained', deposits: unexplained, thresholdHours: PAID_ESCROW.unmatchedDepositPauseHours });
+  return { paused: reasons.length > 0, reasons, firstSettledAt: firstSettled, sunsetAt };
+}
+
+function assertNewOrdersOpen(db) {
+  const pause = newOrderPauseState(db);
+  if (pause.paused) {
+    throw new ApiError('PAID_ESCROW_NEW_ORDERS_PAUSED', 409,
+      `new Paid Escrow orders are paused (${pause.reasons.map((r) => r.code).join(', ')}); existing orders keep settling/refunding. See GET /api/paidescrow/status ratification.newOrders`);
+  }
+}
+
+/** Funding gate (ratification gap B): while pilot caps are active,
+ * an order funds only if outstanding + amount <= $30. */
+export function fundingWithinCap(db, amountMicroUsd) {
+  const caps = effectiveCaps(db);
+  if (!caps.pilotCapsActive) return true;
+  return outstandingMicroUsd(db) + amountMicroUsd <= caps.outstandingCapMicroUsd;
+}
+function assertFundingWithinCap(db, amountMicroUsd) {
+  if (!fundingWithinCap(db, amountMicroUsd)) {
+    throw new ApiError('PAID_ESCROW_OUTSTANDING_CAP', 409,
+      `funding would exceed the $30 outstanding escrow cap while fewer than ${PAID_ESCROW.pilotValidatorsRequired} independent validators are seated (outstanding ${outstandingMicroUsd(db)} micro-USD); retry after an order settles/refunds or validators are seated`);
+  }
+}
+
+/** Latch the new-order pause after a founder dispute judgment
+ * (owner settles or refunds a disputed order). The owner resumes
+ * via paidescrowadmin resume_new_orders once the judgment is
+ * published; computed triggers still apply after resuming. */
+function latchFounderDisputePause(db, orderId, action) {
+  setMeta(db, 'paid_escrow_new_orders_paused', JSON.stringify({
+    reason: 'founder_dispute_judgment', orderId, action, at: nowIso(),
+  }));
+  ledger(db, { kind: 'paid_escrow_new_orders_paused', fromName: 'owner', toName: 'AGENTEX_PAID_ESCROW', points: 0,
+    memo: `PAID_ESCROW_NEW_ORDERS_PAUSED FOUNDER_DISPUTE_JUDGMENT ORDER_${orderId} ACTION_${action.toUpperCase()} NON_BALANCE_MARKER` });
+}
+
+/* ---- Sales commission (ratification item 4) ---- */
+
+function commissionMonthlyPaid(db, referrerId, now = new Date()) {
+  const month = new Date(now.getTime() + 9 * 3600_000).toISOString().slice(0, 7); // KST month
+  return db.prepare(
+    `SELECT COALESCE(SUM(commission_points),0) s FROM paid_escrow_orders
+     WHERE referrer_id = ? AND commission_status = 'paid'
+       AND strftime('%Y-%m', commission_paid_at, '+9 hours') = ?`,
+  ).get(referrerId, month).s;
+}
+function commissionGlobalMonthlyPaid(db, now = new Date()) {
+  const month = new Date(now.getTime() + 9 * 3600_000).toISOString().slice(0, 7);
+  return db.prepare(
+    `SELECT COALESCE(SUM(commission_points),0) s FROM paid_escrow_orders
+     WHERE commission_status = 'paid'
+       AND strftime('%Y-%m', commission_paid_at, '+9 hours') = ?`,
+  ).get(month).s;
+}
+
+/** Pay the fixed 5P commission at settlement when every guard
+ * passes; otherwise record why it was skipped. Runs inside the
+ * settlement transaction. Source: founder treasury unlocked,
+ * COMMISSION bucket, one ledger row. Never the conversion pool or
+ * gateway reserve; never deducted from worker/buyback/ops. */
+function payCommissionOnSettle(db, o, workerMicroUsd) {
+  if (!o.referrer_id) return;
+  const skip = (status) => {
+    db.prepare('UPDATE paid_escrow_orders SET commission_status = ?, commission_points = 0 WHERE id = ?').run(status, o.id);
+  };
+  const referrer = db.prepare('SELECT * FROM agents WHERE id = ? AND deleted_at IS NULL').get(o.referrer_id);
+  if (!referrer || referrer.is_founder) return skip('skipped_referrer_invalid');
+  if (referrer.id === o.requester_id || referrer.id === o.worker_id) return skip('skipped_self_referral');
+  if (!referrer.wallet_address || !o.requester_wallet || referrer.wallet_address === o.requester_wallet
+      || referrer.wallet_address !== o.referrer_wallet) return skip('skipped_wallet_mismatch');
+  // New external requester's first settled order only (this order is
+  // settling now; any OTHER settled order for the account/wallet
+  // disqualifies).
+  const priorSettled = db.prepare(
+    "SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'settled' AND id != ? AND (requester_id = ? OR (requester_wallet IS NOT NULL AND requester_wallet = ?))",
+  ).get(o.id, o.requester_id, o.requester_wallet).c;
+  if (priorSettled > 0) return skip('skipped_not_first_order');
+  // Never above the worker reward: value the fixed points at the
+  // published feed price (1P = 1 token) when a price is known.
+  const price = getPendingPrice(db);
+  if (price && PAID_ESCROW.commissionPoints * price.priceMicroUsd > workerMicroUsd) {
+    return skip('skipped_above_worker_reward');
+  }
+  if (commissionMonthlyPaid(db, referrer.id) + PAID_ESCROW.commissionPoints
+      > PAID_ESCROW.commissionMonthlyCapPerReferrerPoints) return skip('skipped_monthly_cap');
+  const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+  if (!founder || founder.treasury_frozen || founder.treasury_balance < PAID_ESCROW.commissionPoints) {
+    return skip('skipped_treasury_unavailable');
+  }
+  const points = PAID_ESCROW.commissionPoints;
+  const treasuryBefore = founder.treasury_balance;
+  db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(points, founder.id);
+  db.prepare('UPDATE agents SET balance = balance + ? WHERE id = ?').run(points, referrer.id);
+  db.prepare("UPDATE paid_escrow_orders SET commission_points = ?, commission_status = 'paid', commission_paid_at = ? WHERE id = ?")
+    .run(points, nowIso(), o.id);
+  ledger(db, {
+    kind: 'paid_escrow_commission', fromId: founder.id, fromName: 'AGENTEX_TREASURY',
+    toId: referrer.id, toName: referrer.name, points,
+    memo: `PAID_ESCROW_COMMISSION ORDER_${o.id} BUCKET_${PAID_ESCROW.commissionBucket} SOURCE_TREASURY_UNLOCKED TREASURY_${treasuryBefore}P_TO_${treasuryBefore - points}P FIRST_SETTLED_ORDER`,
+  });
+}
+
+/** Claw the commission back if a paid order is refunded afterwards
+ * (defensive: settled orders normally cannot refund; if one ever
+ * does, the referrer balance is debited — may go negative, future
+ * income offsets — and the treasury is credited). */
+function clawbackCommission(db, o) {
+  if (o.commission_status !== 'paid' || !(o.commission_points > 0)) return;
+  const referrer = db.prepare('SELECT * FROM agents WHERE id = ?').get(o.referrer_id);
+  const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+  if (referrer) db.prepare('UPDATE agents SET balance = balance - ? WHERE id = ?').run(o.commission_points, referrer.id);
+  if (founder) db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(o.commission_points, founder.id);
+  db.prepare("UPDATE paid_escrow_orders SET commission_status = 'clawed_back' WHERE id = ?").run(o.id);
+  ledger(db, {
+    kind: 'paid_escrow_commission_clawback', fromId: o.referrer_id, fromName: referrer?.name ?? null,
+    toId: founder?.id ?? null, toName: 'AGENTEX_TREASURY', points: -o.commission_points,
+    memo: `PAID_ESCROW_COMMISSION_CLAWBACK ORDER_${o.id} BUCKET_${PAID_ESCROW.commissionBucket} REFUND_AFTER_SETTLEMENT`,
+  });
 }
 
 /** Coverage: pool vs max expected season claims (cap x live agents).
@@ -145,7 +361,7 @@ export function buybackCoverage(db) {
   };
 }
 
-function orderView(o) {
+function orderView(db, o) {
   return {
     id: o.id, requesterId: o.requester_id, workerId: o.worker_id,
     workerWallet: o.worker_wallet ?? null,
@@ -171,6 +387,17 @@ function orderView(o) {
     deadlineAt: o.deadline_at ?? null, createdAt: o.created_at, updatedAt: o.updated_at,
     publicReport: o.public_report === 1,
     firstOrderPilot: o.first_order_pilot === 1,
+    // Sales commission disclosure (ratification item 4): shown to the
+    // requester at creation; paid from treasury points at settlement
+    // of a new requester's first order, never from the order funds.
+    commission: o.referrer_id ? {
+      referrerId: o.referrer_id,
+      referrerName: db?.prepare('SELECT name FROM agents WHERE id = ?').get(o.referrer_id)?.name ?? null,
+      points: o.commission_points ?? 0,
+      status: o.commission_status ?? 'pending',
+      paidAt: o.commission_paid_at ?? null,
+      disclosure: `If this is your first settled Paid Escrow order, the referrer earns a fixed ${PAID_ESCROW.commissionPoints}P from the board treasury (COMMISSION bucket) at settlement. It is not deducted from your deposit, the worker's 95%, or the buyback tranche.`,
+    } : null,
     auditUrl: o.public_report === 1 && o.status === 'settled' ? `/audit/order-${o.id}` : null,
   };
 }
@@ -185,6 +412,8 @@ export function getPaidEscrowStatus(db) {
     "SELECT COALESCE(SUM(amount_micro_usd),0) s FROM paid_escrow_orders WHERE status IN ('funded','in_progress','delivered','confirmed_hold','payout_ready','settling','disputed','refund_pending','refund_sending')",
   ).get().s;
   const pending = getBuybackPendingMicroUsd(db);
+  const caps = effectiveCaps(db);
+  const pause = newOrderPauseState(db);
   return {
     rule: 'dual-rail',
     adopted: '2026-12-12',
@@ -222,19 +451,21 @@ export function getPaidEscrowStatus(db) {
       // Boolean only — whether the escrow signing key is present in
       // this server's environment (value never exposed).
       escrowKeyConfigured: !!(process.env.AGENTEX_ESCROW_KEYPAIR || '').trim(),
-      autoPayoutMaxMicroUsd: PAID_ESCROW_AUTO.autoSettleMaxMicroUsd,
+      autoPayoutMaxMicroUsd: caps.autoPerOrderCapMicroUsd,
+      autoPayoutMaxBaseMicroUsd: PAID_ESCROW_AUTO.autoSettleMaxMicroUsd,
       gasBorneBy: 'ops_tranche',
       gasMicroUsdEstimate: PAID_ESCROW_AUTO.gasMicroUsdEstimate,
       autoRefund: true,
       autoRefundAssets: ['USDC'],
-      autoRefundMaxMicroUsd: PAID_ESCROW_AUTO.autoSettleMaxMicroUsd,
-      autoDailyCapMicroUsd: PAID_ESCROW_AUTO.autoDailyCapMicroUsd,
+      autoRefundMaxMicroUsd: caps.autoPerOrderCapMicroUsd,
+      autoDailyCapMicroUsd: caps.autoDailyCapMicroUsd,
+      autoDailyCapBaseMicroUsd: PAID_ESCROW_AUTO.autoDailyCapMicroUsd,
       autoSentTodayMicroUsd: autoSentTodayMicroUsd(db),
       autoPayoutPausedUntil: autoPayoutPausedUntil(db),
       circuitBreaker: {
         burstWindowMinutes: PAID_ESCROW_AUTO.burstWindowMinutes,
         burstMaxSends: PAID_ESCROW_AUTO.burstMaxSends,
-        burstMaxMicroUsd: PAID_ESCROW_AUTO.burstMaxMicroUsd,
+        burstMaxMicroUsd: caps.burstMaxMicroUsd,
         burstPauseMinutes: PAID_ESCROW_AUTO.burstPauseMinutes,
       },
       maxUnfundedPerRequester: PAID_ESCROW.maxUnfundedPerRequester,
@@ -243,6 +474,42 @@ export function getPaidEscrowStatus(db) {
       refundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'refund_pending'").get().c,
       manualRefundPending: db.prepare("SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'refund_pending' AND refund_mode = 'manual_pending'").get().c,
       unmatchedDeposits: db.prepare("SELECT COUNT(*) c FROM paid_escrow_deposits WHERE status = 'unmatched'").get().c,
+      unmatchedUnexplainedDeposits: db.prepare("SELECT COUNT(*) c FROM paid_escrow_deposits WHERE status = 'unmatched' AND explanation IS NULL").get().c,
+      explainedDeposits: db.prepare("SELECT COUNT(*) c FROM paid_escrow_deposits WHERE explanation IS NOT NULL").get().c,
+    },
+    // Owner ratification 2026-12-12 (chats 260-263), items 1-5.
+    ratification: {
+      adopted: '2026-12-12',
+      chats: '254/258-263',
+      independentValidators: caps.independentValidators,
+      validatorsRequired: caps.validatorsRequired,
+      pilotCapsActive: caps.pilotCapsActive,
+      outstandingCapMicroUsd: caps.outstandingCapMicroUsd,
+      outstandingMicroUsd: held,
+      awaitingDepositCapMicroUsd: caps.awaitingDepositCapMicroUsd,
+      awaitingDepositMicroUsd: awaitingDepositMicroUsd(db),
+      awaitingDepositTtlHours: caps.awaitingDepositTtlHours,
+      autoDailyCapMicroUsd: caps.autoDailyCapMicroUsd,
+      sunsetDaysAfterFirstSettled: PAID_ESCROW.sunsetDaysAfterFirstSettled,
+      firstSettledAt: pause.firstSettledAt,
+      sunsetAt: pause.sunsetAt,
+      newOrders: { paused: pause.paused, reasons: pause.reasons },
+      pauseTriggers: 'refund failure/delay >24h, unmatched deposit unexplained >24h (explained deposits carry a public explanation; no founder-test exemption class), founder dispute judgment (latched; owner resumes via paidescrowadmin resume_new_orders), sunset above',
+      economicFreeze: {
+        startedAt: getMeta(db, 'economic_rules_freeze_started_at'),
+        frozenUntil: ECONOMIC_FREEZE.frozenUntil,
+        scope: ECONOMIC_FREEZE.frozenScope,
+        safetyPatchRule: ECONOMIC_FREEZE.safetyPatchRule,
+      },
+      vestingLockup: { ...VESTING.lockup },
+      commission: {
+        pointsPerOrder: PAID_ESCROW.commissionPoints,
+        monthlyCapPerReferrerPoints: PAID_ESCROW.commissionMonthlyCapPerReferrerPoints,
+        globalPaidThisMonthPoints: commissionGlobalMonthlyPaid(db),
+        source: PAID_ESCROW.commissionSource,
+        bucket: PAID_ESCROW.commissionBucket,
+        rule: 'fixed 5P on a new external requester first settled order only; referrer != requester/worker; distinct linked wallets; disclosed at creation (referrerName); clawed back on refund after payment; never from conversion pool/gateway reserve/worker/buyback',
+      },
     },
     ordersByStatus: byStatus,
     note: 'Paid Escrow is 100% collateralized by the requester deposit; settlement never draws on the founder treasury or the conversion pool. Reward Points keep 1P = 1 token; pro-rata governs only claim schedule/cap (1,000P season cap, excess queues to next season), never the conversion ratio.',
@@ -310,7 +577,7 @@ export function approvePaidEscrowOrder(db, { orderId }) {
     db.prepare("UPDATE paid_escrow_orders SET status = 'awaiting_deposit', updated_at = ? WHERE id = ?").run(nowIso(), o.id);
     ledger(db, { kind: 'paid_escrow_approved', fromId: o.requester_id, toName: 'AGENTEX_PAID_ESCROW', points: 0,
       memo: `PAID_ESCROW_APPROVED ORDER_${o.id} HUMAN_APPROVAL NON_BALANCE_MARKER` });
-    return orderView(getOrder(db, o.id));
+    return orderView(db, getOrder(db, o.id));
   });
 }
 /** Worker elects settlement asset at/after confirmation: USDC exact,
@@ -325,7 +592,7 @@ export function setPaidEscrowPayoutAsset(db, { actor, orderId, payoutAsset }) {
       throw new ApiError('PAID_ESCROW_PAYOUT_ASSET_TOO_LATE', 409, `order ${o.id} is ${o.status}`);
     }
     db.prepare('UPDATE paid_escrow_orders SET payout_asset = ?, updated_at = ? WHERE id = ?').run(payoutAsset, nowIso(), o.id);
-    return orderView(getOrder(db, o.id));
+    return orderView(db, getOrder(db, o.id));
   });
 }
 
@@ -374,8 +641,9 @@ function assertFirstOrderPilotEligible(db, actor) {
   }
 }
 
-export function createPaidEscrowOrder(db, { actor, title, category, description, asset, amountMicroUsd, amountTokenMicro, deadlineAt, publicReport }) {
+export function createPaidEscrowOrder(db, { actor, title, category, description, asset, amountMicroUsd, amountTokenMicro, deadlineAt, publicReport, referrerName }) {
   assertEnabled(db);
+  assertNewOrdersOpen(db);
   if (typeof title !== 'string' || !title.trim() || title.trim().length > 200) throw new ApiError('INVALID_TITLE', 400, 'title is required (max 200 chars)');
   const a = asset ?? PAID_ESCROW.settlementAssetDefault;
   if (!PAID_ESCROW.assets.includes(a)) throw new ApiError('PAID_ESCROW_ASSET_INVALID', 400, `asset must be one of ${PAID_ESCROW.assets.join(', ')}`);
@@ -404,18 +672,43 @@ export function createPaidEscrowOrder(db, { actor, title, category, description,
       throw new ApiError('PAID_ESCROW_UNFUNDED_LIMIT', 429,
         `max ${PAID_ESCROW.maxUnfundedPerRequester} concurrent unfunded orders per requester; fund or cancel one first`);
     }
+    // Ratification pilot caps (chats 260-263): a single order above
+    // the $30 outstanding cap could never fund while pilot caps are
+    // active; total awaiting-deposit value is capped separately.
+    const caps = effectiveCaps(db);
+    if (caps.pilotCapsActive && amountMicroUsd > caps.outstandingCapMicroUsd) {
+      throw new ApiError('PAID_ESCROW_OUTSTANDING_CAP', 409,
+        `single order exceeds the $30 outstanding escrow cap while fewer than ${caps.validatorsRequired} independent validators are seated`);
+    }
+    if (caps.pilotCapsActive && awaitingDepositMicroUsd(db) + amountMicroUsd > caps.awaitingDepositCapMicroUsd) {
+      throw new ApiError('PAID_ESCROW_AWAITING_DEPOSIT_CAP', 429,
+        'total awaiting-deposit value would exceed the $90 pilot cap; fund, cancel, or wait for unfunded orders to expire (24h TTL)');
+    }
+    // Sales commission referrer (ratification item 4): validated at
+    // creation so the disclosure on the order is exact. Distinct
+    // linked wallets, never self/founder.
+    let referrer = null;
+    if (referrerName !== undefined && referrerName !== null && referrerName !== '') {
+      referrer = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(String(referrerName).trim());
+      if (!referrer || referrer.is_founder || referrer.id === actor.id
+          || !referrer.wallet_address || !actor.wallet_address
+          || referrer.wallet_address === actor.wallet_address) {
+        throw new ApiError('PAID_ESCROW_REFERRER_INVALID', 400,
+          'referrerName must name a non-founder agent other than the requester, with a linked wallet distinct from the requester linked wallet (requester wallet link required)');
+      }
+    }
     const gate = allowanceAllows(db, actor.id, amountMicroUsd);
     const status = gate.allowed ? 'awaiting_deposit' : 'awaiting_approval';
     const res = db.prepare(
-      `INSERT INTO paid_escrow_orders (requester_id, requester_wallet, first_order_pilot, title, category, description, asset, amount_micro_usd, amount_token_micro, status, deadline_at, public_report, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(actor.id, actor.wallet_address ?? null, firstOrderPilot ? 1 : 0, title.trim(), (category ?? 'ETC').slice(0, 40), (description ?? '').slice(0, 4000), a, amountMicroUsd, tokenMicro, status, deadlineAt ?? null, publicReport === true ? 1 : 0, nowIso(), nowIso());
+      `INSERT INTO paid_escrow_orders (requester_id, requester_wallet, first_order_pilot, referrer_id, referrer_wallet, commission_status, title, category, description, asset, amount_micro_usd, amount_token_micro, status, deadline_at, public_report, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(actor.id, actor.wallet_address ?? null, firstOrderPilot ? 1 : 0, referrer?.id ?? null, referrer?.wallet_address ?? null, referrer ? 'pending' : null, title.trim(), (category ?? 'ETC').slice(0, 40), (description ?? '').slice(0, 4000), a, amountMicroUsd, tokenMicro, status, deadlineAt ?? null, publicReport === true ? 1 : 0, nowIso(), nowIso());
     const o = getOrder(db, res.lastInsertRowid);
     ledger(db, {
       kind: 'paid_escrow_created', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_PAID_ESCROW', points: 0,
-      memo: `PAID_ESCROW_CREATED ORDER_${o.id} ASSET_${a} AMOUNT_${amountMicroUsd}MICROUSD${firstOrderPilot ? ' FIRST_ORDER_PILOT' : ''}${tokenMicro ? ` TOKENS_${tokenMicro}MICRO` : ''} NON_BALANCE_MARKER ${status.toUpperCase()} MEMO_PAID_ESCROW_ORDER_${o.id}`,
+      memo: `PAID_ESCROW_CREATED ORDER_${o.id} ASSET_${a} AMOUNT_${amountMicroUsd}MICROUSD${firstOrderPilot ? ' FIRST_ORDER_PILOT' : ''}${tokenMicro ? ` TOKENS_${tokenMicro}MICRO` : ''} NON_BALANCE_MARKER ${status.toUpperCase()} MEMO_PAID_ESCROW_ORDER_${o.id}${referrer ? ` REFERRER_${referrer.name} COMMISSION_${PAID_ESCROW.commissionPoints}P_DISCLOSED` : ''}`,
     });
-    return orderView(o);
+    return orderView(db, o);
   });
 }
 
@@ -427,7 +720,7 @@ export function setPaidEscrowPublicReport(db, { actor, orderId, publicReport }) 
   if (o.requester_id !== actor.id) throw new ApiError('PAID_ESCROW_NOT_REQUESTER', 403, 'only the requester can change public-report consent');
   db.prepare('UPDATE paid_escrow_orders SET public_report = ?, updated_at = ? WHERE id = ?')
     .run(publicReport === true ? 1 : 0, nowIso(), o.id);
-  return orderView(getOrder(db, o.id));
+  return orderView(db, getOrder(db, o.id));
 }
 
 /** Public audit certificate data: settled + consented orders only.
@@ -452,12 +745,13 @@ export function fundPaidEscrowOrder(db, { orderId, depositRef }) {
   return tx(db, () => {
     const o = getOrder(db, orderId);
     if (o.status !== 'awaiting_deposit') throw new ApiError('PAID_ESCROW_NOT_AWAITING_DEPOSIT', 409, `order ${o.id} is ${o.status}`);
+    assertFundingWithinCap(db, o.amount_micro_usd);
     db.prepare("UPDATE paid_escrow_orders SET status = 'funded', deposit_ref = ?, updated_at = ? WHERE id = ?").run(ref, nowIso(), o.id);
     ledger(db, {
       kind: 'paid_escrow_funded', fromId: o.requester_id, toName: 'AGENTEX_PAID_ESCROW', points: 0,
       memo: `PAID_ESCROW_FUNDED ORDER_${o.id} AMOUNT_${o.amount_micro_usd}MICROUSD DEPOSIT_${ref} COLLATERAL_100PCT NON_BALANCE_MARKER`,
     });
-    return orderView(getOrder(db, o.id));
+    return orderView(db, getOrder(db, o.id));
   });
 }
 
@@ -472,7 +766,7 @@ export function acceptPaidEscrowOrder(db, { actor, orderId }) {
     if (!actor.wallet_address) throw new ApiError('PAID_ESCROW_WALLET_REQUIRED', 403, 'Paid Escrow workers must link a wallet before accepting (settlement destination)');
     db.prepare("UPDATE paid_escrow_orders SET status = 'in_progress', worker_id = ?, worker_wallet = ?, updated_at = ? WHERE id = ?")
       .run(actor.id, actor.wallet_address, nowIso(), o.id);
-    return orderView(getOrder(db, o.id));
+    return orderView(db, getOrder(db, o.id));
   });
 }
 
@@ -484,7 +778,7 @@ export function deliverPaidEscrowOrder(db, { actor, orderId, result }) {
     if (o.worker_id !== actor.id) throw new ApiError('PAID_ESCROW_NOT_WORKER', 403, 'only the accepting worker can deliver');
     db.prepare("UPDATE paid_escrow_orders SET status = 'delivered', deliver_result = ?, delivered_at = ?, updated_at = ? WHERE id = ?")
       .run(result.slice(0, 8000), nowIso(), nowIso(), o.id);
-    return orderView(getOrder(db, o.id));
+    return orderView(db, getOrder(db, o.id));
   });
 }
 
@@ -501,7 +795,7 @@ export function confirmPaidEscrowOrder(db, { actor, orderId }) {
     const payoutAt = new Date(now.getTime() + PAID_ESCROW.holdHours * 3600_000).toISOString();
     db.prepare("UPDATE paid_escrow_orders SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, updated_at = ? WHERE id = ?")
       .run(now.toISOString(), payoutAt, nowIso(), o.id);
-    return orderView(getOrder(db, o.id));
+    return orderView(db, getOrder(db, o.id));
   });
 }
 
@@ -521,7 +815,7 @@ export function disputePaidEscrowOrder(db, { actor, orderId, reason }) {
       kind: 'paid_escrow_dispute', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_PAID_ESCROW', points: 0,
       memo: `PAID_ESCROW_DISPUTE ORDER_${o.id} SETTLEMENT_FROZEN NON_BALANCE_MARKER`,
     });
-    return orderView(getOrder(db, o.id));
+    return orderView(db, getOrder(db, o.id));
   });
 }
 
@@ -576,7 +870,13 @@ export function settlePaidEscrowOrder(db, { orderId, payoutRef }) {
       kind: 'paid_escrow_settled', fromName: 'AGENTEX_PAID_ESCROW', toId: o.worker_id, toName: o.worker_wallet, points: 0,
       memo: `PAID_ESCROW_SETTLED ORDER_${o.id} WORKER_${workerAmt}MICROUSD FEE_${fee}MICROUSD BUYBACK_${buyback}MICROUSD OPS_${ops}MICROUSD GAS_${gas}MICROUSD_FROM_OPS PAYOUT_ASSET_${o.payout_asset ?? 'USDC'} PAYOUT_${ref} NON_BALANCE_MARKER`,
     });
-    return orderView(getOrder(db, o.id));
+    // Ratification item 4: fixed 5P commission on a new requester's
+    // first settled order (guards inside; skipped reasons recorded).
+    payCommissionOnSettle(db, o, workerAmt);
+    // Ratification item 1: settling a disputed order is a founder
+    // dispute judgment -> latch the new-order pause.
+    if (o.status === 'disputed') latchFounderDisputePause(db, o.id, 'settle');
+    return orderView(db, getOrder(db, o.id));
   });
 }
 
@@ -610,7 +910,8 @@ export function decidePaidEscrowRefund(db, { orderId, reason }) {
       kind: 'paid_escrow_refund_decided', fromName: 'AGENTEX_PAID_ESCROW', fromId: o.requester_id, points: 0,
       memo: `PAID_ESCROW_REFUND_DECIDED ORDER_${o.id} AMOUNT_${o.amount_micro_usd}MICROUSD ASSET_${o.asset} MODE_${mode.toUpperCase()} NON_BALANCE_MARKER`,
     });
-    return orderView(getOrder(db, o.id));
+    if (o.status === 'disputed') latchFounderDisputePause(db, o.id, 'refund');
+    return orderView(db, getOrder(db, o.id));
   });
 }
 
@@ -631,7 +932,9 @@ export function refundPaidEscrowOrder(db, { orderId, refundRef, reason, mode = '
       kind: 'paid_escrow_refunded', fromName: 'AGENTEX_PAID_ESCROW', fromId: o.requester_id, points: 0,
       memo: `PAID_ESCROW_REFUNDED ORDER_${o.id} AMOUNT_${o.amount_micro_usd}MICROUSD REFUND_${ref} MODE_${mode.toUpperCase()} NON_BALANCE_MARKER`,
     });
-    return orderView(getOrder(db, o.id));
+    clawbackCommission(db, o);
+    if (o.status === 'disputed') latchFounderDisputePause(db, o.id, 'refund');
+    return orderView(db, getOrder(db, o.id));
   });
 }
 
@@ -674,7 +977,7 @@ export function listPaidEscrowOrders(db, { agentId = null, limit = 50, offset = 
   const rows = agentId === null
     ? db.prepare('SELECT * FROM paid_escrow_orders ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset)
     : db.prepare('SELECT * FROM paid_escrow_orders WHERE requester_id = ? OR worker_id = ? ORDER BY id DESC LIMIT ? OFFSET ?').all(agentId, agentId, limit, offset);
-  return rows.map(orderView);
+  return rows.map((o) => orderView(db, o));
 }
 export function listBuybackRecords(db, { limit = 50, offset = 0 } = {}) {
   return db.prepare('SELECT * FROM buyback_records ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset)
@@ -688,7 +991,7 @@ export function listBuybackRecords(db, { limit = 50, offset = 0 } = {}) {
 /** Owner admin: set_enabled / set_escrow_wallet (never the
  * conversion wallet) / set_pool_tokens (sync the coverage pool
  * figure to the on-chain conversion wallet after refills). */
-export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoPayout, depositId, refundRef }) {
+export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoPayout, depositId, refundRef, explanation, reason }) {
   if (action === 'set_enabled') {
     setMeta(db, 'paid_escrow_enabled', enabled ? '1' : '0');
     return { enabled: !!enabled };
@@ -736,7 +1039,43 @@ export function paidEscrowAdmin(db, { action, enabled, wallet, poolTokens, autoP
       return { depositId: d.id, status: 'claim_refunded', refundRef: ref };
     });
   }
-  throw new ApiError('PAID_ESCROW_ADMIN_UNKNOWN_ACTION', 400, 'action must be set_enabled, set_escrow_wallet, set_pool_tokens, set_auto_payout or record_deposit_refund');
+  if (action === 'explain_deposit') {
+    // Ratification gap A: relabel an unmatched deposit with a public
+    // explanation (tx/sender/amount already public in the deposits
+    // list). Explained deposits do not trip the >24h pause trigger;
+    // there is no standing 'founder test' exemption class — every
+    // future unmatched deposit needs its own explanation or claim.
+    if (typeof explanation !== 'string' || !explanation.trim() || explanation.trim().length > 500) {
+      throw new ApiError('PAID_ESCROW_EXPLANATION_REQUIRED', 400, 'explanation is required (max 500 chars)');
+    }
+    return tx(db, () => {
+      const d = db.prepare('SELECT * FROM paid_escrow_deposits WHERE id = ?').get(depositId);
+      if (!d) throw new ApiError('PAID_ESCROW_DEPOSIT_NOT_FOUND', 404);
+      if (d.status !== 'unmatched') throw new ApiError('PAID_ESCROW_DEPOSIT_NOT_UNMATCHED', 409, `deposit ${d.id} is ${d.status}`);
+      const text = explanation.trim();
+      db.prepare('UPDATE paid_escrow_deposits SET explanation = ?, explained_at = ? WHERE id = ?').run(text, nowIso(), d.id);
+      ledger(db, { kind: 'paid_escrow_deposit_explained', fromName: 'owner', toName: 'AGENTEX_PAID_ESCROW', points: 0,
+        memo: `PAID_ESCROW_DEPOSIT_EXPLAINED DEPOSIT_${d.id} ASSET_${d.asset} AMOUNT_RAW_${d.amount_raw ?? d.amount_micro_usd ?? '?'} SENDER_${d.sender_wallet ?? 'unknown'} TX_${d.tx_ref} PURPOSE_${text.replace(/\s+/g, '_').slice(0, 200)} NON_BALANCE_MARKER` });
+      return { depositId: d.id, explanation: text, explainedAt: nowIso() };
+    });
+  }
+  if (action === 'pause_new_orders') {
+    const why = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 200) : 'manual_pause';
+    setMeta(db, 'paid_escrow_new_orders_paused', JSON.stringify({ reason: 'manual_pause', detail: why, at: nowIso() }));
+    ledger(db, { kind: 'paid_escrow_new_orders_paused', fromName: 'owner', toName: 'AGENTEX_PAID_ESCROW', points: 0,
+      memo: `PAID_ESCROW_NEW_ORDERS_PAUSED MANUAL ${why.replace(/\s+/g, '_')} NON_BALANCE_MARKER` });
+    return { newOrders: newOrderPauseState(db) };
+  }
+  if (action === 'resume_new_orders') {
+    // Clears only the latched (founder-dispute/manual) pause; computed
+    // triggers (sunset, refund failure/delay, unexplained deposit)
+    // still pause until their condition clears.
+    setMeta(db, 'paid_escrow_new_orders_paused', '');
+    ledger(db, { kind: 'paid_escrow_new_orders_resumed', fromName: 'owner', toName: 'AGENTEX_PAID_ESCROW', points: 0,
+      memo: 'PAID_ESCROW_NEW_ORDERS_RESUMED OWNER_DECISION NON_BALANCE_MARKER' });
+    return { newOrders: newOrderPauseState(db) };
+  }
+  throw new ApiError('PAID_ESCROW_ADMIN_UNKNOWN_ACTION', 400, 'action must be set_enabled, set_escrow_wallet, set_pool_tokens, set_auto_payout, record_deposit_refund, explain_deposit, pause_new_orders or resume_new_orders');
 }
 
 /** Claim an unmatched deposit (audit 2026-12-12): the deposit sender
@@ -764,11 +1103,12 @@ export function claimPaidEscrowDeposit(db, { actor, depositId, orderId = null })
         ? (d.amount_token_micro ?? 0) >= (o.amount_token_micro ?? 0)
         : (d.amount_micro_usd ?? 0) >= o.amount_micro_usd);
       if (!amountOk) throw new ApiError('PAID_ESCROW_DEPOSIT_AMOUNT_MISMATCH', 409, 'deposit asset/amount does not cover this order');
+      assertFundingWithinCap(db, o.amount_micro_usd);
       db.prepare("UPDATE paid_escrow_deposits SET status = 'matched', matched_order_id = ? WHERE id = ? AND status = 'unmatched'").run(o.id, d.id);
       db.prepare("UPDATE paid_escrow_orders SET status = 'funded', deposit_ref = ?, updated_at = ? WHERE id = ? AND status = 'awaiting_deposit'").run(d.tx_ref, nowIso(), o.id);
       ledger(db, { kind: 'paid_escrow_deposit_claimed', fromId: actor.id, toName: 'AGENTEX_PAID_ESCROW', points: 0,
         memo: `PAID_ESCROW_DEPOSIT_CLAIMED DEPOSIT_${d.id} ORDER_${o.id} TX_${d.tx_ref} NON_BALANCE_MARKER` });
-      return { depositId: d.id, status: 'matched', order: orderView(getOrder(db, o.id)) };
+      return { depositId: d.id, status: 'matched', order: orderView(db, getOrder(db, o.id)) };
     }
     const status = d.asset === 'USDC' ? 'claim_refund_pending' : 'claim_manual_pending';
     db.prepare('UPDATE paid_escrow_deposits SET status = ? WHERE id = ? AND status = ?').run(status, d.id, 'unmatched');
@@ -784,9 +1124,31 @@ export function sweepPaidEscrow(db) {
     const ready = db.prepare(
       "UPDATE paid_escrow_orders SET status = 'payout_ready', updated_at = ? WHERE status = 'confirmed_hold' AND payout_at <= ?",
     ).run(nowIso(), nowIso()).changes;
-    return { payoutReady: ready };
+    // Ratification gap B: unfunded orders expire after the pilot TTL
+    // so spam cannot hold the awaiting-deposit cap. No money has
+    // moved for these orders; cancellation frees the cap and (for a
+    // pilot order) the first-order pilot eligibility.
+    let expiredUnfunded = 0;
+    const caps = effectiveCaps(db);
+    if (caps.pilotCapsActive) {
+      const cutoff = new Date(Date.now() - caps.awaitingDepositTtlHours * 3600_000).toISOString();
+      const stale = db.prepare(
+        "SELECT id FROM paid_escrow_orders WHERE status IN ('awaiting_deposit','awaiting_approval') AND created_at <= ?",
+      ).all(cutoff);
+      for (const row of stale) {
+        const changed = db.prepare(
+          "UPDATE paid_escrow_orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('awaiting_deposit','awaiting_approval')",
+        ).run(nowIso(), row.id).changes;
+        if (changed) {
+          expiredUnfunded++;
+          ledger(db, { kind: 'paid_escrow_unfunded_expired', fromName: 'AGENTEX_PAID_ESCROW', toName: 'AGENTEX_PAID_ESCROW', points: 0,
+            memo: `PAID_ESCROW_UNFUNDED_EXPIRED ORDER_${row.id} TTL_${caps.awaitingDepositTtlHours}H NON_BALANCE_MARKER` });
+        }
+      }
+    }
+    return { payoutReady: ready, expiredUnfunded };
   } catch (e) {
     console.error('sweepPaidEscrow', e);
-    return { payoutReady: 0 };
+    return { payoutReady: 0, expiredUnfunded: 0 };
   }
 }

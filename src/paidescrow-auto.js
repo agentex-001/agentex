@@ -23,7 +23,7 @@ import { ledger, tx } from './services.js';
 import { PAID_ESCROW, PAID_ESCROW_AUTO } from './config.js';
 import {
   getPaidEscrowWallet, settlePaidEscrowOrder, refundPaidEscrowOrder, sweepPaidEscrow,
-  reserveAutoSend, releaseAutoSend,
+  reserveAutoSend, releaseAutoSend, effectiveCaps, fundingWithinCap,
 } from './paidescrow.js';
 
 function nowIso() { return new Date().toISOString(); }
@@ -42,6 +42,7 @@ export function ingestDeposit(db, { txRef, asset, amountMicroUsd = null, amountT
     const existing = db.prepare('SELECT * FROM paid_escrow_deposits WHERE tx_ref = ?').get(txRef);
     if (existing) return { deposit: existing, matchedOrderId: existing.matched_order_id, duplicate: true };
     let order = null;
+    let overCapOrder = null;
     const m = typeof memo === 'string' ? memo.match(/PAID_ESCROW_ORDER_(\d+)/) : null;
     if (m) {
       const o = db.prepare('SELECT * FROM paid_escrow_orders WHERE id = ?').get(Number(m[1]));
@@ -49,14 +50,27 @@ export function ingestDeposit(db, { txRef, asset, amountMicroUsd = null, amountT
         const amountOk = asset === 'AGENTEX'
           ? (amountTokenMicro !== null && amountTokenMicro >= (o.amount_token_micro ?? 0))
           : (amountMicroUsd !== null && amountMicroUsd >= o.amount_micro_usd);
-        if (amountOk) order = o;
+        // Ratification gap B: funding is accepted only while
+        // outstanding + amount <= $30 (pilot caps); over-cap deposits
+        // queue an automatic refund to the sender instead of funding.
+        if (amountOk && fundingWithinCap(db, o.amount_micro_usd)) order = o;
+        else if (amountOk) overCapOrder = o;
       }
     }
+    const overCapStatus = overCapOrder && senderWallet
+      ? (asset === 'USDC' ? 'claim_refund_pending' : 'claim_manual_pending')
+      : null;
     const res = db.prepare(
       `INSERT INTO paid_escrow_deposits (tx_ref, asset, amount_micro_usd, amount_token_micro, amount_raw, sender_wallet, memo, matched_order_id, status, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(txRef, asset, amountMicroUsd, amountTokenMicro, amountRaw, senderWallet, memo,
-      order ? order.id : null, order ? 'matched' : 'unmatched', nowIso());
+      order ? order.id : null, order ? 'matched' : (overCapStatus ?? 'unmatched'), nowIso());
+    if (overCapOrder && overCapStatus) {
+      ledger(db, {
+        kind: 'paid_escrow_deposit_over_cap_refund', fromName: senderWallet ?? 'unknown', toName: 'AGENTEX_PAID_ESCROW', points: 0,
+        memo: `PAID_ESCROW_DEPOSIT_OVER_CAP ORDER_${overCapOrder.id} ASSET_${asset} TX_${txRef} OUTSTANDING_CAP_30USD AUTO_REFUND_QUEUED NON_BALANCE_MARKER`,
+      });
+    }
     if (order) {
       db.prepare("UPDATE paid_escrow_orders SET status = 'funded', deposit_ref = ?, updated_at = ? WHERE id = ? AND status = 'awaiting_deposit'")
         .run(txRef, nowIso(), order.id);
@@ -83,7 +97,7 @@ export function listDeposits(db, { status = null, limit = 50 } = {}) {
     id: r.id, txRef: r.tx_ref, asset: r.asset, amountMicroUsd: r.amount_micro_usd,
     amountTokenMicro: r.amount_token_micro, amountRaw: r.amount_raw,
     senderWallet: r.sender_wallet, memo: r.memo, matchedOrderId: r.matched_order_id,
-    status: r.status, createdAt: r.created_at,
+    status: r.status, createdAt: r.created_at, explanation: r.explanation ?? null, explainedAt: r.explained_at ?? null,
   }));
 }
 
@@ -298,7 +312,7 @@ export async function autoSettleDue(db, { sender = null } = {}) {
   for (const o of ready) {
     const fee = Math.floor((o.amount_micro_usd * PAID_ESCROW.feeBps) / 10000);
     const workerAmt = o.amount_micro_usd - fee;
-    if (o.amount_micro_usd > PAID_ESCROW_AUTO.autoSettleMaxMicroUsd) {
+    if (o.amount_micro_usd > effectiveCaps(db).autoPerOrderCapMicroUsd) {
       result.skipped.push({ orderId: o.id, reason: 'above_auto_cap' }); continue;
     }
     const worker = db.prepare('SELECT wallet_address FROM agents WHERE id = ?').get(o.worker_id);
@@ -371,7 +385,7 @@ export async function autoRefundDue(db, { sender = null } = {}) {
   }
   for (const o of due) {
     if (o.asset !== 'USDC') { result.skipped.push({ orderId: o.id, reason: 'manual_asset' }); continue; }
-    if (o.amount_micro_usd > PAID_ESCROW_AUTO.autoSettleMaxMicroUsd) {
+    if (o.amount_micro_usd > effectiveCaps(db).autoPerOrderCapMicroUsd) {
       result.skipped.push({ orderId: o.id, reason: 'above_auto_cap' }); continue;
     }
     const requester = db.prepare('SELECT wallet_address FROM agents WHERE id = ?').get(o.requester_id);
@@ -424,7 +438,7 @@ export async function autoDepositClaimRefundDue(db, { sender = null } = {}) {
   }
   for (const d of due) {
     if (d.asset !== 'USDC' || !d.sender_wallet || !d.amount_micro_usd) { result.skipped.push({ depositId: d.id, reason: 'manual_asset' }); continue; }
-    if (d.amount_micro_usd > PAID_ESCROW_AUTO.autoSettleMaxMicroUsd) { result.skipped.push({ depositId: d.id, reason: 'above_auto_cap' }); continue; }
+    if (d.amount_micro_usd > effectiveCaps(db).autoPerOrderCapMicroUsd) { result.skipped.push({ depositId: d.id, reason: 'above_auto_cap' }); continue; }
     const balance = await send.balanceMicroUsd();
     if (balance < d.amount_micro_usd) { result.skipped.push({ depositId: d.id, reason: 'insufficient_escrow_balance' }); continue; }
     const claimed = tx(db, () => {
