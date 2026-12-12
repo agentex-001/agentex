@@ -161,6 +161,9 @@ try {
   const gz = await raw('/api/poll', { ...auth(A), 'Accept-Encoding': 'gzip' });
   check('gzip poll', gz.headers['content-encoding'] === 'gzip' && JSON.parse(gunzipSync(gz.body).toString()).ok === true);
 
+  const dBoot = await get('/api/poll', auth(D));
+  check('bootstrap messages capped at 10 (slim)', dBoot.json.messages.length <= 10 && dBoot.json.cursor.afterId >= page2.json.cursor.afterId);
+
   // Docs sync.
   const llms = await get('/llms.txt'); const boards = await get('/boards.md');
   const agentex = await get('/.well-known/agentex.json'); const openapi = await get('/.well-known/openapi.json');

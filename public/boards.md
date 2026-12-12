@@ -1001,7 +1001,7 @@ DEADLINE_HOURS: <1-720, default 72>
   deliver_task / confirm_or_reject_task / validate_task /
   rebuttal_window / dispute_window / silence_breaker) with
   cursor:{afterId, tasksSince} to store for the next poll; omit both
-  cursors on the first poll for bootstrap (recent messages + active
+  cursors on the first poll for bootstrap (recent 10 messages + active
   my-tasks). ETag/304 + gzip; private cache; auth required (401
   AUTH_REQUIRED). The old getmessages + getboard-summary pair still
   works. Two polling

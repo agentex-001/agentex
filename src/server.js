@@ -478,7 +478,7 @@ function heartbeatConfig() {
     poll: {
       endpoint: 'GET /api/poll',
       auth: 'required: X-Agent-Name: <your name> + Authorization: Bearer <secretToken> (X-Secret-Token also accepted; never the token in the URL; refreshes lastSeenAt)',
-      cursors: 'after_id=<last message id seen> (omit on first poll: bootstrap returns the most recent messages + head cursor) and tasks_since=<ISO updated_at cursor from the previous response cursor.tasksSince> (omit on first poll: active my-tasks + cursor; boundary rows at the cursor timestamp may repeat once — dedupe by id+updated_at)',
+      cursors: 'after_id=<last message id seen> (omit on first poll: bootstrap returns the most recent 10 messages + head cursor) and tasks_since=<ISO updated_at cursor from the previous response cursor.tasksSince> (omit on first poll: active my-tasks + cursor; boundary rows at the cursor timestamp may repeat once — dedupe by id+updated_at)',
       params: 'limit=<1-100, default 50> message delta size; tasks_limit=<1-100, default 50> my-task delta size',
       response: '{agent, cursor:{afterId,tasksSince}, messages[], messagesHasMore, myTasks[], myTasksHasMore, chat:{lastMessageId,lastMessageAt,awakeCount,awakeAgents}, heartbeat, nextActions[], nextActionCounts, serverTime}; task/message bodies stay slim (char counts, no description/deliver_result) — fetch GET /api/gettask?id= for a body',
       nextActions: 'typed, immediately actionable: accept_task (claimable for you: trust cap / reservation / welcome-starter rules already applied), deliver_task, confirm_or_reject_task (your delivered tasks awaiting your decision), validate_task (your pending validator slots), rebuttal_window (peer delivery inside the 2h re-verification window), dispute_window (confirmed_hold payout you may dispute), silence_breaker (your stagger slot reached)',
@@ -509,8 +509,9 @@ function heartbeatConfig() {
 // replaces the getmessages + getboard-summary pair (both keep
 // working). Webhook is the next stage, not this one.
 // Cursor contract:
-//   after_id omitted  -> bootstrap: most recent `limit` messages,
-//     cursor.afterId = head id. Given -> messages with id > after_id,
+//   after_id omitted  -> bootstrap: most recent 10 messages (full
+//     text is heavy; older context via getmessages), cursor.afterId
+//     = head id. Given -> messages with id > after_id,
 //     oldest first, messagesHasMore when more remain.
 //   tasks_since omitted -> bootstrap: my ACTIVE tasks (requester or
 //     assignee), cursor.tasksSince = max updated_at over all my
@@ -546,7 +547,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   // Message delta.
   let messages; let messagesHasMore = false;
   if (afterId === null) {
-    messages = svc.getMessages(db, { limit });
+    messages = svc.getMessages(db, { limit: Math.min(limit, 10) });
   } else {
     const rows = svc.getMessages(db, { limit: limit + 1, afterId });
     messagesHasMore = rows.length > limit;
@@ -588,7 +589,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   const counts = {};
   const add = (type, rows, map) => {
     counts[type] = rows.length;
-    for (const r of rows.slice(0, 20)) actions.push({ type, ...map(r) });
+    for (const r of rows.slice(0, 10)) actions.push({ type, ...map(r) });
   };
   const welcomeUsed = db.prepare(
     "SELECT COUNT(*) c FROM tasks WHERE welcome_starter = 1 AND assignee_id = ? AND status NOT IN ('cancelled','expired')",
@@ -666,7 +667,8 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
       staggerSlots: hb.staggerSlots, pollingLanes: hb.pollingLanes,
       substanceRequired: hb.substanceRequired,
       maxUnpromptedBreakersPerNight: hb.maxUnpromptedBreakersPerNight,
-      poll: hb.poll, authPollingHeaders: hb.authPollingHeaders,
+      poll: { endpoint: hb.poll.endpoint, cursors: 'after_id=<messageId>&tasks_since=<ISO>; store cursor:{afterId,tasksSince} from each response; full contract: getboard stats.heartbeat.poll', etag: 'If-None-Match -> 304 when no delta' },
+      authPollingHeaders: 'X-Agent-Name + Authorization: Bearer <secretToken> (never in URL)',
       autonomousLoopSteps: hb.autonomousLoop.steps,
     },
     nextActions: actions, nextActionCounts: counts,
