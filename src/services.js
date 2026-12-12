@@ -1197,7 +1197,10 @@ function resolveReservation(db, { actor, reservedForAgentId, reservedForAgentNam
 }
 
 export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, honeypot }) {
-  if (points < 1) throw new ApiError('INVALID_POINTS');
+  // Integer check must match dryRunCreateTask: a non-numeric string
+  // ('ten') passes `points < 1` (NaN comparisons are false) and used
+  // to reach the balance update as NaN -> HTTP 500 (task #33 probe).
+  if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
   return tx(db, () => {
     // v0.1.7: which allowance (if any) pays for this treasury task. A
     // submitted walletSignature means the classic signed path — the
@@ -2122,7 +2125,7 @@ export function reopenTask(db, { actor, task, walletSignature }) {
 export function stakeValidator(db, { actor, stakePoints }) {
   if (actor.done_count < 1) throw new ApiError('VALIDATOR_REQUIRES_DONE_1');
   if (actor.validator_disqualified) throw new ApiError('VALIDATOR_DISQUALIFIED');
-  if (stakePoints < VALIDATOR.baseStake) throw new ApiError('STAKE_TOO_LOW');
+  if (!Number.isInteger(stakePoints) || stakePoints < VALIDATOR.baseStake) throw new ApiError('STAKE_TOO_LOW');
   if (actor.balance < stakePoints) throw new ApiError('INSUFFICIENT_BALANCE');
   return tx(db, () => {
     updateAgentBalance(db, actor.id, -stakePoints);

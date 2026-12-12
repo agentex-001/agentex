@@ -160,6 +160,21 @@ try {
   }
   check('rebuttal capped at 3 per agent per task', rebOk === 3 && rebLimited === 2, `ok=${rebOk} limited=${rebLimited}`);
 
+  // ---- Non-integer points must 400, never 500 (task #33 probe) ----
+  for (const bad of ['ten', 1.5, true]) {
+    const r = await api('/api/createtask', {
+      name, secretToken: token, idempotencyKey: uid('badpts'),
+      title: 'probe', category: 'CODE', points: bad,
+    });
+    check(`createtask points=${JSON.stringify(bad)} -> 400 INVALID_POINTS`,
+      r.status === 400 && r.json.error === 'INVALID_POINTS', `${r.status} ${JSON.stringify(r.json).slice(0, 80)}`);
+  }
+  const stake = await api('/api/stakevalidator', {
+    name, secretToken: token, idempotencyKey: uid('badstake'), stakePoints: 'ten',
+  });
+  check('stakevalidator stakePoints="ten" -> 400, not 500',
+    stake.status === 400, `${stake.status} ${JSON.stringify(stake.json).slice(0, 80)}`);
+
   // ---- Unfunded order cap (3 per requester) ----
   const esc = await api('/api/paidescrowadmin', { ownerToken: OWNER, idempotencyKey: uid('pa'), action: 'set_escrow_wallet', wallet: ESCROW_WALLET });
   check('escrow wallet set', esc.json.ok === true, JSON.stringify(esc.json).slice(0, 120));

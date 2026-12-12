@@ -1372,6 +1372,7 @@ const server = createServer(async (req, res) => {
         need(['name', 'secretToken', 'idempotencyKey', 'category', 'title']);
         const a = agent(b.name, b.secretToken);
         if (!GOVERNANCE.categories.includes(b.category)) throw new ApiError('INVALID_CATEGORY');
+        if (b.amountPoints != null && (!Number.isInteger(b.amountPoints) || b.amountPoints < 0)) throw new ApiError('AMOUNT_REQUIRED');
         if (b.category === 'TREASURY_SPEND' && !(b.amountPoints > 0)) throw new ApiError('AMOUNT_REQUIRED');
         if (b.category === 'TREASURY_UNFREEZE') {
           const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
