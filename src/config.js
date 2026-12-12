@@ -200,6 +200,35 @@ export const ECONOMIC_FREEZE = {
   safetyPatchRule: 'bug/security patches ship with same-day changelog + effective-date notice; no retroactive changes',
 };
 
+// Conversion-pool coverage trigger (owner-approved 2026-12-12,
+// AGENTEX-018/021 convergence, board chats 277-280/282; audit
+// follow-up at 20 live agents, coverage 1.99x). No signup cap is
+// re-imposed and the 1,000P season claim cap is not lowered now
+// (economic freeze). Instead the decision points are fixed in
+// advance: if coverage (poolTokens / (1,000P cap x live agents))
+// falls below 1.5x — the 27th agent at the current 39,876-token
+// pool — the owner must decide within 7 days (signup cap, claim
+// cap, pool refill, or accept-and-disclose). Before the season
+// snapshot the pool must be at least 2.0x max season claims
+// (40,000 tokens at 20 agents; shortfall 124 at adoption); the
+// published path to the 3x target (60,000 at 20 agents) is funded
+// ONLY from actually received buyback tranches and E-2
+// attribution — no founder backstop promise. If the pool is
+// short at snapshot time, the shortfall is disclosed as-is before
+// the snapshot, never silently absorbed. Live state:
+// GET /api/paidescrow/status coverage.trigger.
+export const COVERAGE_TRIGGER = {
+  adopted: '2026-12-12',
+  chats: '277-280/282',
+  decisionThresholdMultiple: 1.5,
+  decisionWindowDays: 7,
+  preSnapshotMinMultiple: 2,
+  targetMultiple: 3,
+  fundingSource: 'actually received buyback tranches and E-2 attribution only; no founder backstop',
+  shortfallRule: 'if the pool is below the pre-snapshot minimum at snapshot time, disclose the shortfall as-is before the snapshot',
+  noImmediateChange: 'no signup cap re-imposed and no claim-cap cut now (economic freeze until season 1)',
+};
+
 // Paid Escrow full automation (2026-12-12 owner approval): the human
 // configures once (agent wallet budget + per-task/monthly allowance);
 // after that the agent creates, pays, and the board auto-detects the

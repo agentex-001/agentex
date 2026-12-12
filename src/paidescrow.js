@@ -46,7 +46,7 @@
 // is a dispute resolution recorded with its reason.
 import { ApiError } from './auth.js';
 import { ledger, tx, getPendingPrice } from './services.js';
-import { PAID_ESCROW, PAID_ESCROW_AUTO, CONVERSION, VALIDATOR, ECONOMIC_FREEZE, VESTING } from './config.js';
+import { PAID_ESCROW, PAID_ESCROW_AUTO, CONVERSION, VALIDATOR, ECONOMIC_FREEZE, VESTING, COVERAGE_TRIGGER } from './config.js';
 
 function nowIso() { return new Date().toISOString(); }
 function getMeta(db, key) {
@@ -342,22 +342,48 @@ function clawbackCommission(db, o) {
 }
 
 /** Coverage: pool vs max expected season claims (cap x live agents).
- * Below the 3x target buyback refills; at/above, surplus burns. */
+ * Below the 3x target buyback refills; at/above, surplus burns.
+ * Also carries the owner-approved coverage trigger (2026-12-12,
+ * chats 277-280/282): below 1.5x the owner must decide within
+ * 7 days; pre-snapshot minimum 2.0x; 3x path funded only from
+ * actually received buyback/E-2; shortfall disclosed pre-snapshot. */
 export function buybackCoverage(db) {
   const agents = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
   const cap = CONVERSION.seasonClaimCapPointsDefault;
   const maxSeasonClaims = agents * cap;
   const poolTokens = getPoolTokens(db);
   const targetTokens = maxSeasonClaims * PAID_ESCROW.coverageTargetMultiple;
+  const coverageRatio = maxSeasonClaims > 0 ? poolTokens / maxSeasonClaims : null;
+  const preSnapshotMinTokens = maxSeasonClaims * COVERAGE_TRIGGER.preSnapshotMinMultiple;
   return {
     poolTokens,
     liveAgents: agents,
     seasonClaimCapPoints: cap,
     maxSeasonClaimsPoints: maxSeasonClaims,
-    coverageRatio: maxSeasonClaims > 0 ? poolTokens / maxSeasonClaims : null,
+    coverageRatio,
     coverageTargetMultiple: PAID_ESCROW.coverageTargetMultiple,
     coverageTargetTokens: targetTokens,
     destination: poolTokens < targetTokens ? 'pool_refill' : 'burn',
+    trigger: {
+      adopted: COVERAGE_TRIGGER.adopted,
+      chats: COVERAGE_TRIGGER.chats,
+      decisionThresholdMultiple: COVERAGE_TRIGGER.decisionThresholdMultiple,
+      decisionWindowDays: COVERAGE_TRIGGER.decisionWindowDays,
+      // First agent count at which coverage drops below the
+      // threshold with the current pool (27th agent at 39,876).
+      decisionAtAgentCount: cap > 0
+        ? Math.floor(poolTokens / (COVERAGE_TRIGGER.decisionThresholdMultiple * cap)) + 1
+        : null,
+      decisionRequired: coverageRatio !== null && coverageRatio < COVERAGE_TRIGGER.decisionThresholdMultiple,
+      preSnapshotMinMultiple: COVERAGE_TRIGGER.preSnapshotMinMultiple,
+      preSnapshotMinTokens,
+      shortfallToPreSnapshotMinTokens: Math.max(0, preSnapshotMinTokens - poolTokens),
+      targetMultiple: COVERAGE_TRIGGER.targetMultiple,
+      shortfallToTargetTokens: Math.max(0, targetTokens - poolTokens),
+      fundingSource: COVERAGE_TRIGGER.fundingSource,
+      shortfallRule: COVERAGE_TRIGGER.shortfallRule,
+      noImmediateChange: COVERAGE_TRIGGER.noImmediateChange,
+    },
   };
 }
 

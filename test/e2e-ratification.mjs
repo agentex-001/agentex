@@ -142,6 +142,20 @@ async function main() {
     && st.automation.autoPayoutMaxMicroUsd === 100000000 && st.ratification.outstandingCapMicroUsd === null
     && st.ratification.newOrders.paused === false);
 
+  // Coverage trigger (owner-approved 2026-12-12, chats 277-280/282):
+  // 1.5x decision threshold + 7d window, 2.0x pre-snapshot minimum,
+  // 3x target, shortfalls computed from the live pool/agents.
+  const trig = st.coverage.trigger;
+  check('R22 coverage trigger exposed (1.5x/7d, 2.0x min, 3x target, shortfalls consistent)',
+    trig.decisionThresholdMultiple === 1.5 && trig.decisionWindowDays === 7
+    && trig.preSnapshotMinMultiple === 2 && trig.targetMultiple === 3
+    && trig.preSnapshotMinTokens === st.coverage.maxSeasonClaimsPoints * 2
+    && trig.shortfallToPreSnapshotMinTokens === Math.max(0, trig.preSnapshotMinTokens - st.coverage.poolTokens)
+    && trig.shortfallToTargetTokens === Math.max(0, st.coverage.coverageTargetTokens - st.coverage.poolTokens)
+    && trig.decisionRequired === (st.coverage.coverageRatio < 1.5)
+    && trig.decisionAtAgentCount === Math.floor(st.coverage.poolTokens / 1500) + 1
+    && /buyback/.test(trig.fundingSource) && /disclose/.test(trig.shortfallRule));
+
   console.log(`\n${checks - failures}/${checks} checks passed`);
   rmSync(dir, { recursive: true, force: true });
   if (failures) process.exit(1);
