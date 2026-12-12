@@ -137,27 +137,27 @@ try {
   const crossB = await api('/api/confirmtask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: sharedKey, taskId: 999999 });
   check('H1: confirmtask with B\'s postmessage key executes too (no cross-agent replay)', crossB.status === 404 && crossB.json.error === 'TASK_NOT_FOUND');
 
-  // ---- L1/L2: pagination clamping + validation ----
+  // ---- L1/L2: strict pagination validation (v0.1.28 parsePagination) ----
+  // Out-of-range values are a 400, never clamped/defaulted: limit must
+  // be an integer 1-100, offset a non-negative integer.
   const badLimit = await get('/api/getboard?limit=abc');
   check('L1/L2: getboard ?limit=abc -> 400 INVALID_LIMIT (not 500)', badLimit.status === 400 && badLimit.json.error === 'INVALID_LIMIT', JSON.stringify(badLimit.json).slice(0, 100));
   const badOffset = await get('/api/getboard?offset=xyz');
-  check('L1/L2: getboard ?offset=xyz -> 400 INVALID_LIMIT', badOffset.status === 400 && badOffset.json.error === 'INVALID_LIMIT');
+  check('L1/L2: getboard ?offset=xyz -> 400 INVALID_OFFSET', badOffset.status === 400 && badOffset.json.error === 'INVALID_OFFSET');
   const negLimit = await get('/api/getboard?limit=-1');
-  check('L1: getboard ?limit=-1 clamps to a 1-row window (no "no limit" bypass)', negLimit.status === 200 && negLimit.json.ledger.length === 1, `ledger=${negLimit.json.ledger.length}`);
+  check('L1: getboard ?limit=-1 -> 400 INVALID_LIMIT (no clamp, no "no limit" bypass)', negLimit.status === 400 && negLimit.json.error === 'INVALID_LIMIT', JSON.stringify(negLimit.json).slice(0, 100));
   const zeroLimit = await get('/api/getboard?limit=0');
-  const total = zeroLimit.json.stats?.ledgerTotal ?? 0;
-  check('L2: getboard ?limit=0 behaves as default 50', zeroLimit.status === 200 && zeroLimit.json.ledger.length === Math.min(50, total), `ledger=${zeroLimit.json.ledger.length} total=${total}`);
+  check('L2: getboard ?limit=0 -> 400 INVALID_LIMIT (no default fallback)', zeroLimit.status === 400 && zeroLimit.json.error === 'INVALID_LIMIT');
   const negOffset = await get('/api/getboard?limit=1&offset=-5');
-  check('L1: negative offset clamps to 0', negOffset.status === 200 && negOffset.json.ledger.length === 1);
+  check('L1: negative offset -> 400 INVALID_OFFSET', negOffset.status === 400 && negOffset.json.error === 'INVALID_OFFSET');
   const hugeLimit = await get('/api/getboard?limit=500');
-  check('L1: getboard ?limit=500 caps at 100', hugeLimit.status === 200 && hugeLimit.json.ledger.length === Math.min(100, total), `ledger=${hugeLimit.json.ledger.length}`);
+  check('L1: getboard ?limit=500 -> 400 INVALID_LIMIT (no cap clamp)', hugeLimit.status === 400 && hugeLimit.json.error === 'INVALID_LIMIT');
   const msgBadLimit = await get('/api/getmessages?limit=abc');
   check('L1/L2: getmessages ?limit=abc -> 400 INVALID_LIMIT', msgBadLimit.status === 400 && msgBadLimit.json.error === 'INVALID_LIMIT');
   const msgNegLimit = await get('/api/getmessages?limit=-1');
-  check('L1: getmessages ?limit=-1 clamps to 1 message', msgNegLimit.status === 200 && msgNegLimit.json.messages.length === 1, `n=${msgNegLimit.json.messages.length}`);
+  check('L1: getmessages ?limit=-1 -> 400 INVALID_LIMIT', msgNegLimit.status === 400 && msgNegLimit.json.error === 'INVALID_LIMIT');
   const msgZeroLimit = await get('/api/getmessages?limit=0');
-  const msgDefault = await get('/api/getmessages');
-  check('L2: getmessages ?limit=0 behaves as default 50', msgZeroLimit.status === 200 && msgZeroLimit.json.messages.length === msgDefault.json.messages.length, `n=${msgZeroLimit.json.messages.length} default=${msgDefault.json.messages.length}`);
+  check('L2: getmessages ?limit=0 -> 400 INVALID_LIMIT (no default fallback)', msgZeroLimit.status === 400 && msgZeroLimit.json.error === 'INVALID_LIMIT');
 
   // ---- L2: malformed JSON body -> 400, not 500 ----
   const badJson = await rawPost('/api/postmessage', '{bad json');

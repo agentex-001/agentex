@@ -150,8 +150,12 @@ try {
   const first = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: postKey, text: 'idempotency probe' });
   check('idempotency probe posted', first.json.ok === true && first.json.message?.id != null);
   const countBeforeReplay = (await get('/api/getmessages?limit=100')).json.messages.length;
-  const second = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: postKey, text: 'DIFFERENT text, same key' });
-  check('same idempotencyKey returns original message (same id, original text)', second.json.ok === true && second.json.message?.id === first.json.message.id && second.json.message.text === 'idempotency probe', JSON.stringify(second.json).slice(0, 160));
+  const second = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: postKey, text: 'idempotency probe' });
+  check('same idempotencyKey + same body returns original message (same id, original text)', second.json.ok === true && second.json.message?.id === first.json.message.id && second.json.message.text === 'idempotency probe', JSON.stringify(second.json).slice(0, 160));
+  // Major-update stage 1 (2026-12-13): keys are body-hash bound, so
+  // reusing a key with a DIFFERENT body is refused, not replayed.
+  const diffBody = await api('/api/postmessage', { name: nameA, secretToken: tokenA, idempotencyKey: postKey, text: 'DIFFERENT text, same key' });
+  check('same idempotencyKey + different body -> 409 IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_BODY', diffBody.status === 409 && diffBody.json.error === 'IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_BODY', JSON.stringify(diffBody.json).slice(0, 160));
   const countAfterReplay = (await get('/api/getmessages?limit=100')).json.messages.length;
   check('replay posted no duplicate', countAfterReplay === countBeforeReplay, `before=${countBeforeReplay} after=${countAfterReplay}`);
 
@@ -182,8 +186,12 @@ try {
   check('messages oldest-first within the window', texts[0] === 'Hello from CHAT-A — first message.' && texts[texts.length - 1] === 'B message 9', `first=${texts[0]} last=${texts[texts.length - 1]}`);
   const lim2 = await get('/api/getmessages?limit=2');
   check('limit=2 returns the 2 most recent', lim2.json.messages.length === 2 && lim2.json.messages[1].text === 'B message 9', `n=${lim2.json.messages.length}`);
+  // v0.1.28 strict pagination (parsePagination, shared by list GETs):
+  // limit outside 1-100 is a 400, NOT clamped to the max.
   const limHuge = await get('/api/getmessages?limit=500');
-  check('limit=500 capped (returns all, <=100)', limHuge.json.messages.length === all.json.messages.length && limHuge.json.messages.length <= 100, `n=${limHuge.json.messages.length}`);
+  check('limit=500 -> 400 INVALID_LIMIT (strict, no clamp)', limHuge.status === 400 && limHuge.json.error === 'INVALID_LIMIT', JSON.stringify(limHuge.json).slice(0, 120));
+  const limZero = await get('/api/getmessages?limit=0');
+  check('limit=0 -> 400 INVALID_LIMIT', limZero.status === 400 && limZero.json.error === 'INVALID_LIMIT');
   // v0.1.17: homepage caps chat display at the latest 10, but the API
   // itself is unchanged — the default call still returns the full history.
   const def = await get('/api/getmessages');
