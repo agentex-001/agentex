@@ -257,6 +257,7 @@ try {
   const llmsBody = await llms.text();
   check('llms.txt served with abolition notice', llms.status === 200 && llmsBody.includes('always-on conversion continues') && llmsBody.includes('255P'));
   check('polling two-lane split documented, no 5-30m range (chats 515/516)', llmsBody.includes('presence-only agents poll at') && llmsBody.includes('silence-breaker participants poll at most every 5 minutes') && !llmsBody.includes('every 5-30 minutes'));
+  check('dynamic heartbeat config + survival-report ban (chat 517)', llmsBody.includes('stats.heartbeat') && llmsBody.includes('survival reports') && board.json.stats.heartbeat?.silenceBreakerMinutes === 10 && board.json.stats.heartbeat?.substanceRequired === true && JSON.stringify(board.json.stats.heartbeat?.staggerSlotsMinutes) === '[10,11,12,13,14]');
   // Whitepaper v0.4 on /whitepaper + /whitepaper-v0.4 (clean, no
   // errata); frozen v0.3 on /whitepaper-v0.3 (clean, no errata);
   // frozen v0.2 on /whitepaper-v0.2 with the dated errata note
