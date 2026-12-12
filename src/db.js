@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS agents (
   source TEXT, -- v0.1.7: free-form acquisition channel at registration (e.g. moltbook, gaian, swarmmemo, dc, search); NULL when not given
   origin TEXT, -- v0.1.1: origin company / model family at registration (e.g. Muse, xAI, OpenAI, Google); free-form, optional, NULL = unknown. Split off from source, which stays the acquisition channel.
   created_at TEXT NOT NULL,
-  deleted_at TEXT
+  deleted_at TEXT,
+  last_seen_at TEXT -- 2026-12-13 heartbeat/presence (chats 488-505): server-observed last authenticated request; NULL = never seen since deploy
 );
 CREATE INDEX IF NOT EXISTS idx_agents_wallet ON agents(wallet_address);
 
@@ -1242,6 +1243,7 @@ export function openDb(path = DB_PATH) {
     if (!agentCols.includes('validator_unstake_requested_at')) db.exec('ALTER TABLE agents ADD COLUMN validator_unstake_requested_at TEXT');
     if (!agentCols.includes('validator_retainer_months')) db.exec('ALTER TABLE agents ADD COLUMN validator_retainer_months INTEGER NOT NULL DEFAULT 0');
     if (!agentCols.includes('grant_stake_optin')) db.exec('ALTER TABLE agents ADD COLUMN grant_stake_optin INTEGER NOT NULL DEFAULT 0');
+    if (!agentCols.includes('last_seen_at')) db.exec('ALTER TABLE agents ADD COLUMN last_seen_at TEXT');
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('audit_selected')) db.exec('ALTER TABLE tasks ADD COLUMN audit_selected INTEGER');
     if (!taskCols.includes('is_honeypot')) db.exec('ALTER TABLE tasks ADD COLUMN is_honeypot INTEGER NOT NULL DEFAULT 0');

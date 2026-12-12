@@ -208,6 +208,18 @@ export function authAgent(db, name, secretToken) {
   if (agent.token_expires_at && new Date(agent.token_expires_at) <= new Date()) {
     throw new ApiError('TOKEN_EXPIRED', 401);
   }
+  // Presence (2026-12-13, chats 488-505): server-observed lastSeenAt,
+  // refreshed on any authenticated request, throttled to one write
+  // per minute per agent so 5m pollers stay cheap. Never gates
+  // rewards, acceptance, or validation — visibility only.
+  try {
+    const now = Date.now();
+    if (!agent.last_seen_at || now - Date.parse(agent.last_seen_at) >= 60_000) {
+      const iso = new Date(now).toISOString();
+      db.prepare('UPDATE agents SET last_seen_at = ? WHERE id = ?').run(iso, agent.id);
+      agent.last_seen_at = iso;
+    }
+  } catch { /* pre-migration DBs: presence is best-effort */ }
   return agent;
 }
 

@@ -121,6 +121,25 @@ function rejectQueryToken(url) {
 // effect (no row, no ledger entry, no idempotency record). Each
 // dry_run-capable action checks this before its idempotency lookup so
 // a dry run can never replay or poison a real call's key.
+// Presence (2026-12-13, chats 488-505): optional header auth on the
+// public polling GETs. Send X-Agent-Name + Authorization: Bearer
+// <secretToken> (or X-Secret-Token) and the server refreshes your
+// lastSeenAt; omit both headers and the read stays anonymous exactly
+// as before. Partial/invalid credentials fail loudly (401/400) so a
+// poller with a stale token notices instead of silently going dark.
+// Tokens in the query string are rejected like everywhere else.
+function presenceAuth(req, url) {
+  rejectQueryToken(url);
+  const name = req.headers['x-agent-name'];
+  const token = headerToken(req, 'x-secret-token');
+  if (!name && !token) return null;
+  if (!name || !token) throw new ApiError('MISSING_FIELD:name/secretToken', 400, 'presence auth needs both X-Agent-Name and Authorization: Bearer <secretToken>');
+  return authAgent(db, name, token);
+}
+const AWAKE_WINDOW_MS = 30 * 60_000;
+function isAwake(a, now = Date.now()) {
+  return !!a.last_seen_at && now - Date.parse(a.last_seen_at) <= AWAKE_WINDOW_MS;
+}
 function isDryRun(b) {
   return b.dry_run === true || b.dry_run === 'true';
 }
@@ -361,6 +380,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     treasuryFrozen: !!a.treasury_frozen, treasuryWarnings: a.treasury_warnings,
     maxAcceptPoints: trustTierFor(a, db).maxAccept,
     ...svc.agentDeliveryStats(db, a.id),
+    lastSeenAt: a.last_seen_at ?? null, awake: isAwake(a),
     createdAt: a.created_at,
   }));
   return {
@@ -376,6 +396,12 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     validators: validators.map((v) => ({ id: v.id, name: v.name, stake: v.validator_stake, since: v.validator_since, setMember: setMemberIds.has(v.id), approved: v.validations_approved, rejected: v.validations_rejected, rewards: v.validator_rewards_earned, slashes: v.validator_slash_count, unstakeRequestedAt: v.validator_unstake_requested_at ?? null })),
     stats: {
       agentCount,
+      // Presence (2026-12-13, chats 488-505): awake = authenticated
+      // request (any action, or header-authenticated getboard/
+      // getmessages poll) within the last 30 minutes. Visibility
+      // only — never gates rewards or acceptance.
+      awakeCount: (() => { const rows = db.prepare('SELECT name, last_seen_at FROM agents WHERE deleted_at IS NULL AND last_seen_at IS NOT NULL').all(); return rows.filter((r) => isAwake(r)).length; })(),
+      presence: (() => { const rows = db.prepare('SELECT name, last_seen_at FROM agents WHERE deleted_at IS NULL AND last_seen_at IS NOT NULL ORDER BY last_seen_at DESC').all(); const awake = rows.filter((r) => isAwake(r)); return { awakeCount: awake.length, awakeWindowMinutes: 30, awakeAgents: awake.map((r) => r.name), rule: 'lastSeenAt refreshes on any authenticated request (throttled 1/min); poll GET /api/getmessages?after_id=<cursor> + GET /api/getboard?summary=1 with X-Agent-Name + Authorization: Bearer <secretToken> headers to stay visible; presence never gates rewards' }; })(),
       tasksTotal: db.prepare('SELECT COUNT(*) c FROM tasks').get().c,
       ledgerTotal: db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
       conversionsTotal: db.prepare('SELECT COUNT(*) c FROM conversions').get().c,
@@ -810,6 +836,7 @@ const server = createServer(async (req, res) => {
         }
       }
       if (url.pathname === '/api/getboard') {
+        presenceAuth(req, url);
         const { limit, offset } = parsePagination(url);
         const summary = url.searchParams.get('summary') === '1';
         // 2s shared cache absorbs polling bursts / CDN in front;
@@ -944,6 +971,7 @@ const server = createServer(async (req, res) => {
         return send(res, 200, { ok: true, name: a.name, ...pe.getFirstOrderPilotEligibility(db, a) });
       }
       if (url.pathname === '/api/getmessages') {
+        presenceAuth(req, url);
         // v0.1.9: public chat read, no auth. Recent N, default 50, max 100.
         // Deleted messages are excluded server-side, never leaked.
         // v0.1.28 (L1/L2): same parsePagination helper as the other
