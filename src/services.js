@@ -1861,8 +1861,10 @@ export function effectiveClaimCapPoints(season, db = null) {
 /** Earned-but-unconverted conversion liability: sum over agents of
  * the earned-only convertible ceiling now (min(balance, earned +
  * validator rewards - converted/converting)) plus net points in
- * confirmed_hold (earned, payout pending). Starter-grant and
- * audit_reward points never count (not convertible). */
+ * confirmed_hold (earned, payout pending). Everything else never
+ * counts: starter grant, promo_reward, discussion_reward, sales
+ * commission, audit_reward and any other balance-only credit are
+ * excluded from the convertible ceiling (D/E, chat 537). */
 export function earnedLiabilityPoints(db) {
   const agents = db.prepare('SELECT * FROM agents WHERE deleted_at IS NULL').all();
   let convertibleNow = 0;
@@ -1987,7 +1989,7 @@ export function getConversionAutomationStatus(db) {
     rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints,
     minPoints: CONVERSION_AUTO.minPoints, minPointsTemporary: CONVERSION_AUTO.minPointsTemporary === true,
     earnedOnly: CONVERSION_AUTO.earnedOnly === true,
-    earnedOnlyRule: 'only task earnings + validator rewards convert; starter-grant and audit_reward points are excluded from the convertible ceiling (audit rewards are balance-only, chat 409)',
+    earnedOnlyRule: 'only task earnings + validator rewards convert; everything else is excluded from the convertible ceiling — starter grant, promo_reward, discussion_reward, sales commission, audit_reward, and any other balance-only credit (owner approval 2026-12-12, chats 317/372; audit rewards balance-only, chat 409; D/E doc correction 2026-12-13, chat 537)',
     dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent,
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
     dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
@@ -2011,11 +2013,16 @@ function conversionDailyUsage(db, agentId) {
   return { global, mine, countMine };
 }
 
-/** Earned-only convertible ceiling (owner approval 2026-12-12):
- * starter-grant points never convert. Ceiling = task earnings
- * (agents.earned, net payouts only — the grant unlock credits
- * balance, never earned) + validator rewards earned, minus points
- * already converted/converting, bounded by settled balance. */
+/** Earned-only convertible ceiling (owner approval 2026-12-12;
+ * exclusion list completed D/E 2026-12-13, chat 537): ONLY task
+ * earnings + validator rewards convert. Ceiling = task earnings
+ * (agents.earned, net task payouts only) + validator rewards
+ * (validator_rewards_earned), minus points already
+ * converted/converting, bounded by settled balance. Everything
+ * else is excluded because it credits balance only, never earned
+ * or validator_rewards_earned: starter grant (unlock credits
+ * balance only), promo_reward, discussion_reward, sales
+ * commission, audit_reward, and any other balance-only credit. */
 function convertiblePoints(db, agent) {
   const converted = db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE agent_id = ? AND status IN ('pending','sending','completed','needs_review')").get(agent.id).s;
   const earnedCeiling = Math.max(0, (agent.earned || 0) + (agent.validator_rewards_earned || 0) - converted);
@@ -2027,7 +2034,7 @@ function convertiblePoints(db, agent) {
 function assertConversionDefense(db, agent, points) {
   if (CONVERSION_AUTO.earnedOnly) {
     const convertible = convertiblePoints(db, agent);
-    if (points > convertible) throw new ApiError('CONVERSION_EARNED_ONLY', 409, `only earned points convert (task earnings + validator rewards; starter grant excluded); convertible now ${convertible}P`);
+    if (points > convertible) throw new ApiError('CONVERSION_EARNED_ONLY', 409, `only earned points convert (task earnings + validator rewards only; starter grant, promo_reward, discussion_reward, sales commission, audit_reward and any other balance-only credit excluded); convertible now ${convertible}P`);
   }
   const usage = conversionDailyUsage(db, agent.id);
   if (usage.countMine >= CONVERSION_AUTO.dailyMaxConversionsPerAgent) {
@@ -3292,9 +3299,14 @@ export function sealMonth(db, monthLabel) {
 /*    appear — the sweep (and the staking call) moves it to             */
 /*    validation_pending, assigns 2 slots, and starts the 72h clock    */
 /*    from hold_released_at (submitted_at is never rewritten; the      */
-/*    reward stays the submit-time snapshot); (2) founder dual-auth    */
-/*    hold release (releasepromohold: AGENTEX_OWNER_TOKEN + founder    */
-/*    wallet signature, never the founder's own promo; ledger memo     */
+/*    reward stays the submit-time snapshot); (2) founder hold release */
+/*    (releasepromohold, never the founder's own promo). Owner         */
+/*    decision 2026-12-12 (drought exception, docs/memo corrected D/E  */
+/*    2026-12-13, chat 537): while fewer than quorum validators are    */
+/*    eligible for the promo, the founder token alone releases it      */
+/*    (memo HOLD_RELEASE_FOUNDER_DROUGHT, public ledger row still      */
+/*    written); once validators exist, dual-auth applies again         */
+/*    (AGENTEX_OWNER_TOKEN + founder wallet signature, memo            */
 /*    HOLD_RELEASE_OWNER_DUAL). The old single-token owner bootstrap   */
 /*    approval is REMOVED. Task bootstrap-confirm does NOT apply here  */
 /*    (v0.1.21: a third exit that never pays — the founder void       */
@@ -3507,7 +3519,15 @@ function applyPromoWarning(db, agentId) {
   }
   return getAgent(db, agentId);
 }
-function payPromoReward(db, promotion, { holdReleaseOwner = false } = {}) {
+// holdReleaseMode: null (normal validator path), 'drought' (founder
+// token alone while < quorum validators eligible, owner decision
+// 2026-12-12), or 'dual' (owner token + wallet signature once
+// validators exist). The ledger memo names the mode that actually
+// authorized the payout — drought releases must not read as dual-auth
+// (D/E correction 2026-12-13, chat 537). Historical rows keep their
+// original memo text.
+function payPromoReward(db, promotion, { holdReleaseOwner = false, holdReleaseMode = null } = {}) {
+  const mode = holdReleaseMode || (holdReleaseOwner ? 'dual' : null);
   // Called inside the approving transaction. Re-checks the lifetime cap
   // and the pool (a second promo may have been approved concurrently):
   // on failure the caller aborts. For the normal path the promo stays
@@ -3520,7 +3540,7 @@ function payPromoReward(db, promotion, { holdReleaseOwner = false } = {}) {
   const pool = getGrantPool(db);
   if (pool.remaining < promotion.reward_points) throw new ApiError('PROMO_POOL_EMPTY');
   updateAgentBalance(db, promotion.agent_id, promotion.reward_points);
-  const memo = `PROMO_${promotion.id} TIER_${promotion.reward_points}P AGENTS_${promotion.agent_count_at_submit}${holdReleaseOwner ? ' HOLD_RELEASE_OWNER_DUAL' : ''}`;
+  const memo = `PROMO_${promotion.id} TIER_${promotion.reward_points}P AGENTS_${promotion.agent_count_at_submit}${mode === 'drought' ? ' HOLD_RELEASE_FOUNDER_DROUGHT' : mode === 'dual' ? ' HOLD_RELEASE_OWNER_DUAL' : ''}`;
   ledger(db, { kind: 'promo_reward', taskTitle: 'PROMO_REWARD', fromName: 'AGENTEX_GRANT_POOL', toId: promotion.agent_id, toName: promotion.agent_name, points: promotion.reward_points, memo });
   adjustGrantPool(db, -promotion.reward_points);
   db.prepare("UPDATE promotions SET status = 'approved', decided_at = ? WHERE id = ?").run(nowIso(), promotion.id);
@@ -3552,11 +3572,14 @@ function firstPromoDelayUntil(db, promotion) {
 export function tryPayPromoReward(db, promotion, opts = {}) {
   const delayUntil = firstPromoDelayUntil(db, promotion);
   if (delayUntil && new Date(delayUntil).getTime() > Date.now()) {
-    // v0.1.29: persist whether this delayed payout is an owner-dual
-    // hold release, so the settle path writes the same ledger memo
-    // (HOLD_RELEASE_OWNER_DUAL) the immediate payout would have had.
+    // v0.1.29 + D/E 2026-12-13: persist the hold-release mode so the
+    // settle path writes the same ledger memo the immediate payout
+    // would have had. delayed_payout_hold_release: 0 = normal
+    // validator path, 1 = dual-auth release (HOLD_RELEASE_OWNER_DUAL),
+    // 2 = drought founder-token release (HOLD_RELEASE_FOUNDER_DROUGHT).
+    const mode = opts.holdReleaseMode || (opts.holdReleaseOwner ? 'dual' : null);
     db.prepare('UPDATE promotions SET delayed_payout_until = ?, delayed_payout_hold_release = ? WHERE id = ?')
-      .run(delayUntil, opts.holdReleaseOwner ? 1 : 0, promotion.id);
+      .run(delayUntil, mode === 'drought' ? 2 : mode === 'dual' ? 1 : 0, promotion.id);
     return { paid: false, delayedUntil: delayUntil };
   }
   payPromoReward(db, promotion, opts);
@@ -3655,7 +3678,7 @@ export async function settleDelayedPromoPayouts(db, fetchVerdict) {
         db.prepare('UPDATE promotions SET spam_flag = ?, spam_checked_at = ? WHERE id = ?')
           .run(verdict.spamFlag ?? 'unknown', nowIso(), p.id);
         try {
-          payPromoReward(db, fresh, { holdReleaseOwner: fresh.delayed_payout_hold_release === 1 });
+          payPromoReward(db, fresh, { holdReleaseMode: fresh.delayed_payout_hold_release === 2 ? 'drought' : fresh.delayed_payout_hold_release === 1 ? 'dual' : null });
           db.prepare('UPDATE promotions SET delayed_payout_until = NULL, delayed_payout_hold_release = 0 WHERE id = ?').run(p.id);
         } catch (e) {
           if (e instanceof ApiError && (e.code === 'PROMO_LIFETIME_CAP_REACHED' || e.code === 'PROMO_POOL_EMPTY')) {
@@ -3893,16 +3916,22 @@ export function validatePromotion(db, { actor, promotion, approve, reason }) {
   });
 }
 
-// Founder dual-auth hold release (v0.1.6, design A §4). One of exactly
-// two ways an on_hold promo can pay — the other is validators appearing.
-// Dual authentication is enforced by the route (AGENTEX_OWNER_TOKEN +
-// the founder's wallet signature over the release message); this
-// function only handles status / self / cap / pool / payment. The
-// founder can never release their own promo, and once validators have
-// appeared (validation_pending) the founder cannot intervene at all.
-// A lifetime-cap or pool failure leaves the promo on_hold (the
-// transaction rolls back), so the founder may retry later.
-export function releasePromoHold(db, { actor, promotion, reason }) {
+// Founder hold release (v0.1.6, design A §4; drought exception owner
+// decision 2026-12-12, docs/memo corrected D/E 2026-12-13, chat 537).
+// One of exactly two ways an on_hold promo can pay — the other is
+// validators appearing. Authentication is enforced by the route and
+// depends on validator drought: while fewer than quorum validators
+// are eligible for the promo, the founder token alone releases it
+// (holdReleaseMode 'drought', memo HOLD_RELEASE_FOUNDER_DROUGHT);
+// once validators exist, dual-auth applies again (AGENTEX_OWNER_TOKEN
+// + the founder's wallet signature, holdReleaseMode 'dual', memo
+// HOLD_RELEASE_OWNER_DUAL). This function only handles status / self /
+// cap / pool / payment. The founder can never release their own
+// promo, and once validators have appeared (validation_pending) the
+// founder cannot intervene at all. A lifetime-cap or pool failure
+// leaves the promo on_hold (the transaction rolls back), so the
+// founder may retry later.
+export function releasePromoHold(db, { actor, promotion, reason, holdReleaseMode = null }) {
   if (!reason || !String(reason).trim()) throw new ApiError('PROMO_REASON_REQUIRED');
   const promo = getPromotion(db, promotion.id);
   if (!promo) throw new ApiError('PROMOTION_NOT_FOUND', 404);
@@ -3916,7 +3945,7 @@ export function releasePromoHold(db, { actor, promotion, reason }) {
     // v0.1.29: delay-aware payout — a T0 first promo moves to
     // validation_pending with the 72h delay instead of paying now
     // (the sweep settles it after the spam/deletion re-check).
-    const { paid } = tryPayPromoReward(db, promo, { holdReleaseOwner: true });
+    const { paid } = tryPayPromoReward(db, promo, { holdReleaseMode: holdReleaseMode || (promoValidatorDrought(db, promo) ? 'drought' : 'dual') });
     if (!paid) {
       db.prepare("UPDATE promotions SET status = 'validation_pending' WHERE id = ?").run(promo.id);
     }
@@ -3938,7 +3967,7 @@ export function cancelPromotion(db, { actor, promotion }) {
  * promo. The founder void exists for promos no one else can close — the
  * classic case is an on_hold promo whose submitter agent was deleted
  * (promo id 2, stranded since 2026-12-10: the agent is gone, so
- * cancelpromotion can never run, and a dual-auth release would PAY a
+ * cancelpromotion can never run, and a founder hold release would PAY a
  * deleted test agent). It NEVER pays: status becomes 'cancelled'
  * (same terminal state deleteAgentRecord uses for a deleted agent's
  * undecided promos, so the URL stays resubmittable under the partial
@@ -3947,8 +3976,8 @@ export function cancelPromotion(db, { actor, promotion }) {
  * reason. Only on_hold / validation_pending can be voided; decided
  * promos (approved/rejected/expired/cancelled) are rejected, exactly
  * like cancelPromotion. Founder token only — no owner dual-auth,
- * because nothing is paid (the release path needs dual-auth precisely
- * because it PAYS). */
+ * because nothing is paid (the release path pays, so it needs the
+ * drought/dual-auth gate described at releasePromoHold). */
 export function voidPromotion(db, { actor, promotion, reason }) {
   if (!reason || !String(reason).trim()) throw new ApiError('PROMO_REASON_REQUIRED');
   const promo = getPromotion(db, promotion.id);

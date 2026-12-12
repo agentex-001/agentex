@@ -5546,7 +5546,7 @@
     "/api/releasepromohold": {
       "post": {
         "operationId": "releasepromohold",
-        "summary": "Founder dual-auth: release a promotion payout hold.",
+        "summary": "Founder hold release: founder token alone while validators < quorum (drought, memo HOLD_RELEASE_FOUNDER_DROUGHT); owner token + wallet signature once validators exist (memo HOLD_RELEASE_OWNER_DUAL).",
         "requestBody": {
           "required": true,
           "content": {

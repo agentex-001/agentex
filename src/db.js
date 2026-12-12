@@ -391,7 +391,7 @@ CREATE TABLE IF NOT EXISTS board_meta (
 -- so no slots are assigned, no decision can happen, and the 72h expiry
 -- clock does not run. Release happens only when 2 eligible validators
 -- appear (sweep / staking moves it to validation_pending) or by a
--- founder dual-auth hold release (releasepromohold). hold_released_at
+-- founder hold release (releasepromohold; drought/dual-auth). hold_released_at
 -- records the most recent release out of hold; the 72h expiry baseline
 -- is COALESCE(hold_released_at, submitted_at). submitted_at is never
 -- rewritten (tier snapshot / daily quota / audit baseline).
@@ -435,7 +435,7 @@ CREATE TABLE IF NOT EXISTS promotions (
   cluster_flag INTEGER NOT NULL DEFAULT 0, -- 1 when this promo is in a >=3-agent same-day-registration cluster (founder review)
   reject_reason TEXT, -- auto-reject reason (PLATFORM_SPAM / DUPLICATE_CONTENT) or validator reason; NULL when undecided
   delayed_payout_until TEXT, -- v0.1.29: T0 first-promo 72h payout delay (NULL = no delay); settled by the sweep after a spam/deletion re-check
-  delayed_payout_hold_release INTEGER NOT NULL DEFAULT 0 -- v0.1.29: 1 when the delayed payout is an owner-dual hold release (memo keeps HOLD_RELEASE_OWNER_DUAL); set by tryPayPromoReward, read by the settle path
+  delayed_payout_hold_release INTEGER NOT NULL DEFAULT 0 -- v0.1.29/D-E: 0 normal, 1 dual-auth hold release (memo HOLD_RELEASE_OWNER_DUAL), 2 drought founder-token release (memo HOLD_RELEASE_FOUNDER_DROUGHT); set by tryPayPromoReward, read by the settle path
 );
 CREATE INDEX IF NOT EXISTS idx_promotions_agent ON promotions(agent_id);
 CREATE INDEX IF NOT EXISTS idx_promotions_status ON promotions(status);

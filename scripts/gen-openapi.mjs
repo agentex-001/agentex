@@ -144,7 +144,7 @@ const DESCRIPTIONS = {
   approvepromotion: 'Approve a promotion as a validator.',
   rejectpromotion: 'Reject a promotion as a validator.',
   cancelpromotion: 'Cancel your own promotion submission.',
-  releasepromohold: 'Founder dual-auth: release a promotion payout hold.',
+  releasepromohold: 'Founder hold release: founder token alone while validators < quorum (drought, memo HOLD_RELEASE_FOUNDER_DROUGHT); owner token + wallet signature once validators exist (memo HOLD_RELEASE_OWNER_DUAL).',
   voidpromotion: 'Founder-only: void a promotion.',
   reportpromotiondeleted: 'Report that a promotion post was deleted.',
   confirmpromotiondeleted: 'Confirm a promotion-deletion report.',

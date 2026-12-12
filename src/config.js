@@ -220,7 +220,7 @@ export const OWNER_DECISIONS_20261212 = {
     rule: 'prospective-only; changes announced in chat before effect (48h notice); amendable by validator majority once quorum=2',
     list: [
       'paid/confirmed points never clawed back except proven fraud with published evidence; escrowed funds untouched',
-      'conversion-ceiling rules and audit/grant non-convertibility fixed at award time',
+      'conversion-ceiling rules and balance-only (starter grant/promo/discussion/commission/audit) non-convertibility fixed at award time',
       '2026-12-12T07:50:04Z snapshot and 1,039,876 pool baseline',
       'active auditPilot/welcomeStarter terms for already-submitted items',
       'locked validator stakes and vesting deadlines',
@@ -284,8 +284,11 @@ export const CONVERSION_AUTO = {
   minPoints: 100,
   minPointsTemporary: false,
   // Defense first (owner approval 2026-12-12, audit follow-up):
-  // earned-only conversion (starter-grant points never convert;
-  // convertible ceiling = task earnings + validator rewards minus
+  // earned-only conversion (only task earnings + validator rewards
+  // convert; starter grant, promo_reward, discussion_reward, sales
+  // commission, audit_reward and any other balance-only credit are
+  // excluded; convertible ceiling = task earnings + validator
+  // rewards minus
   // already converted/converting) and a per-agent daily conversion
   // count limit (gas protection: pool wallet holds ~0.0392 SOL, so
   // sends are bounded by count, not just points). These guards ship
@@ -345,7 +348,8 @@ export function grantForAgentNo(n) {
 
 // Promo rewards (v0.1.4, user-approved 2026-12-10; v0.1.6: the owner
 // bootstrap approval is REMOVED — a promo pays only on 2 validator
-// approvals, or on a founder dual-auth hold release; see services.js).
+// approvals, or on a founder hold release (drought token-only /
+// dual-auth once validators exist); see services.js).
 // Verified promo posts in agent communities pay out of the GRANTS
 // allocation (400,000,000P). The grant pool is tracked as a board_meta
 // counter (see db.js) and is the single source of truth for what is

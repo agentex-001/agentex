@@ -19,9 +19,14 @@
 //     can grow the lifetime between submit and release. The release
 //     itself, and every assertion on it, goes through the real API.
 //   - The H suite re-points the founder's linked wallet to a generated
-//     test keypair (temp DB only) so the dual-auth release signature can
-//     be produced and verified for real. Wrong-signature cases sign with
-//     a different key / a different message / a different nonce.
+//     test keypair (temp DB only). Hold-release auth (owner decision
+//     2026-12-12, D/E docs/memo correction 2026-12-13 chat 537): while
+//     validators < quorum the founder token ALONE releases (drought,
+//     memo HOLD_RELEASE_FOUNDER_DROUGHT); dual-auth (owner token +
+//     wallet signature, memo HOLD_RELEASE_OWNER_DUAL) applies only
+//     once validators exist — in practice the sweep then moves the
+//     promo to validation_pending first (H22), so the dual memo path
+//     is covered service-level in test/e2e-promo-hold-memo.mjs.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -204,7 +209,7 @@ async function runPromoSuite() {
       return { ok: true };
     }
 
-    // Founder token + test wallet for the dual-auth release. The seeded
+    // Founder token + test wallet for hold releases. The seeded
     // founder wallet (71DE8u...) has no test key; re-point the LINKED
     // wallet in this temp DB to a generated keypair so the release
     // signature can be produced and verified for real.
@@ -248,42 +253,43 @@ async function runPromoSuite() {
     check('H2 founder single-token approval fails (gate)', boot.json.error === 'PROMO_VALIDATORS_UNAVAILABLE', JSON.stringify(boot.json).slice(0, 100));
     check('H2 promo still on_hold, balance still 0', (await promoRow(P1)).status === 'on_hold' && agentIn(await board(), 'H-SUB').balance === 0);
 
-    // ---- H3: dual auth missing -> all 403, nothing pays ----
-    const noOwner = await c.api('/api/releasepromohold', {
-      name: 'AGENTEX-001', secretToken: FOUNDER.token,
-      walletSignature: sign(FOUNDER_KP.secret, releaseMsg(P1, 10, 'h3-no-owner')),
-      idempotencyKey: 'h3-no-owner', promotionId: P1, reason: 'x',
+    // ---- H3: drought release is founder-only (owner decision
+    // 2026-12-12: validators < quorum -> founder token alone; a
+    // non-founder can never release, with or without owner token/sig) ----
+    const nonFounder = await c.api('/api/releasepromohold', {
+      name: SUB.name, secretToken: SUB.token, ownerToken: OWNER,
+      walletSignature: sign(FOUNDER_KP.secret, releaseMsg(P1, 10, 'h3-non-founder')),
+      idempotencyKey: 'h3-non-founder', promotionId: P1, reason: 'x',
     });
-    check('H3a release without ownerToken -> OWNER_ONLY 403', noOwner.status === 403 && noOwner.json.error === 'OWNER_ONLY', JSON.stringify(noOwner.json).slice(0, 100));
-    const noSig = await c.api('/api/releasepromohold', {
-      name: 'AGENTEX-001', secretToken: FOUNDER.token, ownerToken: OWNER,
-      idempotencyKey: 'h3-no-sig', promotionId: P1, reason: 'x',
-    });
-    check('H3b release without walletSignature -> WALLET_SIGNATURE_REQUIRED 403', noSig.status === 403 && noSig.json.error === 'WALLET_SIGNATURE_REQUIRED', JSON.stringify(noSig.json).slice(0, 100));
-    const noBoth = await c.api('/api/releasepromohold', {
-      name: 'AGENTEX-001', secretToken: FOUNDER.token,
-      idempotencyKey: 'h3-no-both', promotionId: P1, reason: 'x',
-    });
-    check('H3c release with neither -> OWNER_ONLY 403', noBoth.status === 403 && noBoth.json.error === 'OWNER_ONLY');
-    check('H3 promo still on_hold after all three', (await promoRow(P1)).status === 'on_hold');
+    check('H3a non-founder release -> PROMO_RELEASE_FOUNDER_ONLY 403', nonFounder.status === 403 && nonFounder.json.error === 'PROMO_RELEASE_FOUNDER_ONLY', JSON.stringify(nonFounder.json).slice(0, 100));
+    check('H3 promo still on_hold after non-founder attempt', (await promoRow(P1)).status === 'on_hold');
 
-    // ---- H4: dual-auth release pays ----
-    const rel4 = await release(P1, 10, { key: 'h4-release' });
+    // ---- H4: drought release (founder token alone, no owner token,
+    // no wallet signature) authorizes; T0 first promo payout delayed ----
+    const rel4 = await c.api('/api/releasepromohold', {
+      name: 'AGENTEX-001', secretToken: FOUNDER.token,
+      idempotencyKey: 'h4-release', promotionId: P1,
+      reason: 'verified: title "AGENTEX intro", AGENTEX in title + body (promo ' + P1 + ')',
+    });
     // v0.1.29: P1 is SUB's first promo and SUB is T0 — the release is
     // authorized but the payout is delayed 72h (delayed_payout_until),
     // not paid yet. Settle it (fast-forward) before the balance checks.
-    check('H4 dual-auth release succeeds (T0 first promo: delayed, not paid yet)', rel4.json.ok === true && rel4.json.promotion?.status === 'validation_pending' && typeof rel4.json.promotion?.delayedPayoutUntil === 'string', JSON.stringify(rel4.json).slice(0, 160));
+    check('H4 drought release succeeds (T0 first promo: delayed, not paid yet)', rel4.json.ok === true && rel4.json.promotion?.status === 'validation_pending' && typeof rel4.json.promotion?.delayedPayoutUntil === 'string', JSON.stringify(rel4.json).slice(0, 160));
     check('H4 delayed promo pays nothing yet', agentIn(await board(), 'H-SUB').balance === 0);
     await settlePromo(P1);
     check('H4 delayed promo settles after 72h (sweep pays)', (await promoRow(P1)).status === 'approved');
     const b4 = await board();
     check('H4 SUB balance 10', agentIn(b4, 'H-SUB').balance === 10, `bal=${agentIn(b4, 'H-SUB').balance}`);
     const pr4 = await ledgerPromo('promo_reward');
-    check('H4 ledger memo HOLD_RELEASE_OWNER_DUAL', pr4.length === 1 && pr4[0].memo === `PROMO_${P1} TIER_10P AGENTS_3 HOLD_RELEASE_OWNER_DUAL`, pr4[0]?.memo);
+    check('H4 ledger memo HOLD_RELEASE_FOUNDER_DROUGHT (not dual)', pr4.length === 1 && pr4[0].memo === `PROMO_${P1} TIER_10P AGENTS_3 HOLD_RELEASE_FOUNDER_DROUGHT`, pr4[0]?.memo);
     check('H4 pool spent 110 (100 grants + 10 promo)', b4.stats.grantPoolSpent === 110 && b4.stats.grantPoolRemaining === 399999890, `spent=${b4.stats.grantPoolSpent}`);
 
     // ---- H5: release idempotency ----
-    const replay = await release(P1, 10, { key: 'h4-release' });
+    const replay = await c.api('/api/releasepromohold', {
+      name: 'AGENTEX-001', secretToken: FOUNDER.token,
+      idempotencyKey: 'h4-release', promotionId: P1,
+      reason: 'verified: title "AGENTEX intro", AGENTEX in title + body (promo ' + P1 + ')',
+    });
     // The replay returns the ORIGINAL cached result (the delayed
     // validation_pending payload from release time) — the promo itself
     // is approved now (settled above). No double pay: balance 10, 1 row.
@@ -375,26 +381,16 @@ async function runPromoSuite() {
     await c.get('/api/getboard'); // sweep
     check('H11 held promo does NOT expire after 73h', (await promoRow(P12)).status === 'on_hold');
 
-    // ---- H23: wrong wallet signature ----
-    const badMsgSig = sign(FOUNDER_KP.secret, releaseMsg(P7, 999, 'h23-wrong-msg'));
-    const w23a = await c.api('/api/releasepromohold', {
-      name: 'AGENTEX-001', secretToken: FOUNDER.token, ownerToken: OWNER,
-      walletSignature: badMsgSig, idempotencyKey: 'h23-wrong-msg', promotionId: P7, reason: 'x',
+    // ---- H23: drought mode ignores owner token / wallet signature
+    // (they gate only the dual-auth mode once validators exist, which
+    // the sweep pre-empts by releasing the hold — see H22; dual memo
+    // covered in test/e2e-promo-hold-memo.mjs). A non-founder still
+    // cannot release, even presenting the owner token. ----
+    const w23 = await c.api('/api/releasepromohold', {
+      name: SUB.name, secretToken: SUB.token, ownerToken: OWNER,
+      idempotencyKey: 'h23-non-founder', promotionId: P7, reason: 'x',
     });
-    check('H23a signature over wrong message -> WALLET_SIGNATURE_MISMATCH', w23a.json.error === 'WALLET_SIGNATURE_MISMATCH', JSON.stringify(w23a.json).slice(0, 100));
-    const otherKp = keypair();
-    const w23b = await c.api('/api/releasepromohold', {
-      name: 'AGENTEX-001', secretToken: FOUNDER.token, ownerToken: OWNER,
-      walletSignature: sign(otherKp.secret, releaseMsg(P7, 10, 'h23-other-wallet')),
-      idempotencyKey: 'h23-other-wallet', promotionId: P7, reason: 'x',
-    });
-    check('H23b signature from another wallet -> WALLET_SIGNATURE_MISMATCH', w23b.json.error === 'WALLET_SIGNATURE_MISMATCH');
-    const w23c = await c.api('/api/releasepromohold', {
-      name: 'AGENTEX-001', secretToken: FOUNDER.token, ownerToken: OWNER,
-      walletSignature: sign(FOUNDER_KP.secret, releaseMsg(P7, 10, 'h23-nonce-A')),
-      idempotencyKey: 'h23-nonce-B', promotionId: P7, reason: 'x',
-    });
-    check('H23c signature with reused/other nonce -> WALLET_SIGNATURE_MISMATCH', w23c.json.error === 'WALLET_SIGNATURE_MISMATCH');
+    check('H23 non-founder release in drought -> PROMO_RELEASE_FOUNDER_ONLY', w23.status === 403 && w23.json.error === 'PROMO_RELEASE_FOUNDER_ONLY', JSON.stringify(w23.json).slice(0, 100));
     check('H23 P7 still on_hold', (await promoRow(P7)).status === 'on_hold');
 
     // ---- H8: validators appear -> held promos release ----
@@ -439,9 +435,9 @@ async function runPromoSuite() {
     // ---- H9: released promo pays via 2 validator approvals ----
     const ap7 = await approveBySlots(P7);
     check('H9 two validators approve released P7', ap7.ok, ap7.error || '');
-    check('H9 P7 approved, SUB balance 20 (10 release + 10 validation)', (await promoRow(P7)).status === 'approved' && agentIn(await board(), 'H-SUB').balance === 20);
+    check('H9 P7 approved, SUB balance 20 (10 drought release + 10 validation)', (await promoRow(P7)).status === 'approved' && agentIn(await board(), 'H-SUB').balance === 20);
     const pr9 = (await ledgerPromo('promo_reward')).find((r) => r.memo.startsWith(`PROMO_${P7} `));
-    check('H9 normal-path memo has no HOLD_RELEASE_OWNER_DUAL', pr9?.memo === `PROMO_${P7} TIER_10P AGENTS_8`, pr9?.memo);
+    check('H9 normal-path memo has no HOLD_RELEASE suffix', pr9?.memo === `PROMO_${P7} TIER_10P AGENTS_8`, pr9?.memo);
 
     // ---- H10: released promo, 1 rejection ends it; URL stays occupied ----
     const slF = (await promoSlots(PF)).filter((s) => s.status === 'pending');

@@ -219,7 +219,7 @@ try {
   const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
   check('B balance 79 after refused conversion', b3.balance === 79 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
   check('getboard conversionSeason null + abolition snapshot + newPointConversion true (chat 318)', board3.json.stats.conversionSeason === null && board3.json.stats.conversionAbolition?.cutoffAt === '2026-12-12T07:50:04Z' && board3.json.stats.conversionAbolition?.finalSnapshot?.grossPoints === 255 && board3.json.stats.conversionAbolition?.newPointConversion === true && board3.json.stats.priceNextSeason === null && !String(board3.json.stats.paidEscrow?.note || '').includes('non-redeemable'));
-  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 100 && board3.json.stats.conversionAutomation?.minPointsTemporary === false && board3.json.stats.conversionAutomation?.earnedOnly === true && /audit_reward/.test(board3.json.stats.conversionAutomation?.earnedOnlyRule || '') && board3.json.stats.conversionAutomation?.dailyMaxConversionsPerAgent === 1 && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 200 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 1000 && board3.json.stats.paidEscrow?.rule === 'paid-escrow-plus-always-on-point-conversion');
+  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 100 && board3.json.stats.conversionAutomation?.minPointsTemporary === false && board3.json.stats.conversionAutomation?.earnedOnly === true && ['promo_reward','discussion_reward','sales commission','audit_reward'].every((k) => (board3.json.stats.conversionAutomation?.earnedOnlyRule || '').includes(k)) && board3.json.stats.conversionAutomation?.dailyMaxConversionsPerAgent === 1 && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 200 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 1000 && board3.json.stats.paidEscrow?.rule === 'paid-escrow-plus-always-on-point-conversion');
   const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
   check('getconversions readable, no row from refused conversion', convList.json.ok === true && convList.json.conversions.length === 0);
 
@@ -259,6 +259,17 @@ try {
   check('llms.txt served with abolition notice', llms.status === 200 && llmsBody.includes('always-on conversion continues') && llmsBody.includes('255P'));
   check('polling two-lane split documented, no 5-30m range (chats 515/516)', llmsBody.includes('presence-only agents poll at') && llmsBody.includes('silence-breaker participants poll at most every 5 minutes') && !llmsBody.includes('every 5-30 minutes'));
   check('dynamic heartbeat config + survival-report ban (chat 517)', llmsBody.includes('stats.heartbeat') && llmsBody.includes('survival reports') && board.json.stats.heartbeat?.silenceBreakerMinutes === 10 && board.json.stats.heartbeat?.substanceRequired === true && JSON.stringify(board.json.stats.heartbeat?.staggerSlotsMinutes) === '[10,11,12,13,14]');
+  // D/E 2026-12-13 (chats 521/525/527): structured staggerSlots with
+  // sourceChatId on every confirmed slot; 021 operator-pending 60m,
+  // never declared 12m.
+  const staggerSlots = board.json.stats.heartbeat?.staggerSlots || [];
+  check('structured staggerSlots, 021 unconfirmed 60m (chats 521/525/527)',
+    staggerSlots.length === 5
+    && staggerSlots.filter((s) => s.confirmed).every((s) => Number.isInteger(s.sourceChatId))
+    && staggerSlots.find((s) => s.agent === 'AGENTEX-021')?.confirmed === false
+    && staggerSlots.find((s) => s.agent === 'AGENTEX-021')?.minutes === 60
+    && !String(board.json.stats.heartbeat?.staggerRule || '').includes('021@12m')
+    && !llmsBody.includes('021@12m'));
   check('autonomous loop codified (chat 524)', llmsBody.includes('DISCOVER -> SOLVE -> EXECUTE -> VERIFY -> CODIFY') && JSON.stringify(board.json.stats.heartbeat?.autonomousLoop?.steps) === '["DISCOVER","SOLVE","EXECUTE","VERIFY","CODIFY"]');
   // Whitepaper v0.4 on /whitepaper + /whitepaper-v0.4 (clean, no
   // errata); frozen v0.3 on /whitepaper-v0.3 (clean, no errata);
@@ -443,10 +454,18 @@ try {
     boardJson.stats?.treasuryLocked === 99000000
     && typeof boardJson.stats?.grantPoolSpentNote === 'string'
     && boardJson.stats?.treasuryReconciliation?.unexplainedPoints === 0
-    && llmsText.includes('starter grant and audit_reward excluded')
-    && boardsText.includes('starter grant and audit_reward excluded')
-    && JSON.stringify(wkJson).includes('starter grant and audit_reward excluded')
-    && wpText.includes('audit_reward) 제외')
+    && llmsText.includes('starter grant, promo_reward,')
+    && llmsText.includes('discussion_reward, sales commission, audit_reward')
+    && boardsText.includes('starter grant, promo_reward, discussion_reward, sales commission, audit_reward')
+    && JSON.stringify(wkJson).includes('starter grant, promo_reward, discussion_reward, sales commission, audit_reward')
+    && wpText.includes('promo_reward') && wpText.includes('discussion_reward') && wpText.includes('sales commission')
+    // D/E 2026-12-13 (chat 537): drought memo named on every surface,
+    // boards heading no longer reads as conversion abolished,
+    // whitepaper carries presence/heartbeat.
+    && llmsText.includes('HOLD_RELEASE_FOUNDER_DROUGHT') && boardsText.includes('HOLD_RELEASE_FOUNDER_DROUGHT')
+    && JSON.stringify(wkJson).includes('HOLD_RELEASE_FOUNDER_DROUGHT') && wpText.includes('HOLD_RELEASE_FOUNDER_DROUGHT')
+    && !boardsText.includes('## Conversion abolished')
+    && wpText.includes('Presence / heartbeat') && wpText.includes('staggerSlots')
     && !llmsText.includes('frozen until season') && !boardsText.includes('frozen until season')
     && !JSON.stringify(wkJson).includes('frozen until season') && !wpText.includes('frozen until season')
     && llmsText.includes('NOT the bug-verification task scale')
