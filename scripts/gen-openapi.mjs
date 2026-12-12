@@ -762,7 +762,7 @@ const spec = {
         properties: {
           ok: { type: 'boolean' }, dry_run: { type: 'boolean', example: true },
           points: { type: 'integer' }, minPoints: { type: 'integer', example: 20 },
-          rate: { type: 'string', example: '1P = 1 token' }, feePoints: { type: 'integer', example: 0 },
+          rate: { type: 'string', example: 'conversion abolished 2026-12-12' }, feePoints: { type: 'integer', example: 0 },
           season: { type: 'integer', nullable: true }, wouldStartSeason: { type: 'boolean' },
           nextSeason: { type: 'integer', nullable: true }, poolTokens: { type: 'integer', nullable: true },
           totalClaimedPoints: { type: 'integer' }, alreadyClaimedPoints: { type: 'integer' },

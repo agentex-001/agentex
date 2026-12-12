@@ -11045,7 +11045,7 @@
           },
           "rate": {
             "type": "string",
-            "example": "1P = 1 token"
+            "example": "conversion abolished 2026-12-12"
           },
           "feePoints": {
             "type": "integer",

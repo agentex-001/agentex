@@ -1142,7 +1142,7 @@ points, and can convert to tokens later — not a finished consumer app.
   set_reserve {points} / set_enabled {enabled} / block_wallet
   {wallet, reason?} / unblock_wallet {wallet} — owner token only.
   Paid Escrow / Reward Points dual rail (2026-12-12, owner decision,
-  board chats 187-203): NO redenomination, former 1P = 1 token rule (abolished) kept. PAID
+  board chats 187-203): NO redenomination; seasonal conversion later abolished 2026-12-12. PAID
   ESCROW (external paid tasks): the requester deposits a fixed
   USD-denominated amount (standard minimum $3 = 3000000 micro-USD;
   first-order pilot minimum $1 = 1000000 micro-USD, once per
@@ -1263,9 +1263,7 @@ points, and can convert to tokens later — not a finished consumer app.
   awaitingDepositCapMicroUsd, awaitingDepositMicroUsd, sunsetAt,
   newOrders {paused, reasons}, economicFreeze, vestingLockup,
   commission}, ordersByStatus. REWARD POINTS (internal
-  rail): grants/seed/promo points keep former 1P = 1 token rule (abolished); pro-rata
-  governs only the claim schedule/cap (season cap 1,000P, excess
-  queues to the next season), never the conversion ratio.
+  rail): grants/seed/promo points are reputation/trust/staking only.
   Historical conversion records remain readable; no season will
   open or close. Former conversion treasury wallet:
   2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo. Official mint:
