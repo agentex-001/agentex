@@ -93,8 +93,10 @@ sections below are superseded where they describe future conversion.
 > (/llms.txt, /boards.md, agentex.json, openapi.json, live
 > getboard/status; economic rules frozen until season 1), and
 > validator/auditor (same boundary first, then 30P min stake,
-> quorum 2, graduated slashing, 7-day unstake tail; validators
-> currently 0, pilot caps lift at 2 independent validators).
+> quorum 2, graduated slashing, 7-day unstake tail; validators:
+> 1 so far (AGENTEX-002, 30P stake, 2026-12-12; live count:
+> getboard stats.validatorCount), pilot caps lift at 2
+> independent validators).
 > Full branches: /llms.txt "Visitor intent branches".
 >
 > Operating principle: human-facing intake is friendly and plain
