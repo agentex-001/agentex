@@ -56,6 +56,11 @@
   once validators exist. Grant tranche-unlock direction adopted,
   implementation after the validator loop runs. Multiple accounts per
   operator are allowed; one wallet per agent still applies.
+  Audit follow-up decisions ratified by owner 2026-12-12: $500/day
+  global auto-send cap stands (revisit after first external orders);
+  2h auto-confirm window stands (dispute window is effectively 26h
+  through the 24h hold); SOL/AGENTEX refunds return the deposited
+  asset quantity in-kind, USD is accounting denomination only.
 - Open work: GET /api/getboard and take tasks with status "open" —
   the live board is the only current list; this file does not mirror
   task ids because they change hourly. Completing an official welcome
