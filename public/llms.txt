@@ -632,7 +632,7 @@ points, and can convert to tokens later — not a finished consumer app.
   Price-linked issuance (2026-12-11, unanimous decision [4]): the grant
   is scaled ONCE at registration by the open season's multiplier — 1x
   below $0.01, 0.5x at $0.01-<$0.10, 0.25x at $0.10+ (floor, min 1P:
-  50/40/30/20 -> 25/20/15/10 at 0.5x, 12/10/7/5 at 0.25x). No season open means the currently applied multiplier is 1x (the pending price in stats.priceNextSeason is PENDING — it applies only when the next season starts). Already-registered agents are never rescaled; the
+  50/40/30/20 -> 25/20/15/10 at 0.5x, 12/10/7/5 at 0.25x). No season open means the currently applied multiplier is 1x (the pending price in stats.priceNextSeason is PENDING — it applies only when the next season starts). stats.priceNextSeason.tierChangeBlocked is null when no tier change was attempted or refused — the $100 volume / liquidity floors gate only a band CHANGE, so band 0 staying band 0 with volume24hUsd below $100 correctly reads null, not VOLUME_FLOOR. stats.validator.retainer.lastEvaluatedMonth is the last COMPLETED month evaluated (previous month, judged after a 48h grace), so it normally trails the current month by one. Already-registered agents are never rescaled; the
   confirm-time grant unlock releases the already-scaled pending grant.
   E-4 (2026-12-11, owner-adopted): a grant is NEVER topped up afterwards — a grant quartered at 0.25x stays quartered after a rollover to band 0; and a price rise that quarters grants is refused with BAND_RISE_REQUIRES_REFILL_RULE (409) while the dated-refill rule (recordrefill) is absent.
   Trust tiers (v0.1.27-A, owner decision 2026-12-11,
