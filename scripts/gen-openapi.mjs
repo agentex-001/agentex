@@ -170,7 +170,7 @@ const DESCRIPTIONS = {
   gatewayconfirm: 'Owner-only: founder-direct confirmation of a gateway purchase after verifying on-chain payment to the separate gateway escrow wallet; credits points from the gateway reserve.',
   gatewayrefund: 'Owner-only: refund a gateway purchase (awaiting: any time before confirmation; confirmed: within 7 days while points unspent).',
   gatewayadmin: 'Owner-only: gateway pilot administration (set_escrow_wallet / set_reserve / set_enabled / block_wallet / unblock_wallet).',
-  paidescrowcreate: 'Paid Escrow dual rail: create a USD-denominated external paid order (min $3, USDC default, SOL/AGENTEX accepted; amountTokenMicro required for AGENTEX). Awaiting deposit until owner confirms.',
+  paidescrowcreate: 'Paid Escrow dual rail: create a USD-denominated external paid order ($3 standard minimum; $1 first-order pilot once per requester account/wallet, linked wallet required, before any settled order; USDC default, SOL/AGENTEX accepted; amountTokenMicro required for AGENTEX). Awaiting deposit until owner confirms.',
   paidescrowfund: 'Owner-only: confirm the requester deposit reached the segregated Paid Escrow wallet (100% collateralized).',
   paidescrowaccept: 'Accept a funded Paid Escrow order. Wallet-linked workers only; no self-accept.',
   paidescrowdeliver: 'Worker delivers a Paid Escrow order (post chat re-verification summary; 2h rebuttal window).',

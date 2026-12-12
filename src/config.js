@@ -113,7 +113,8 @@ export const PAID_ESCROW = {
   buybackBps: 250, // 2.5% buyback tranche
   opsBps: 250, // 2.5% operations/reserve
   workerBps: 9500, // 95% to the worker
-  minAmountMicroUsd: 3_000_000, // $3 minimum order
+  minAmountMicroUsd: 3_000_000, // $3 standard minimum order
+  firstOrderPilotMinAmountMicroUsd: 1_000_000, // $1 first-order pilot (owner decision 2026-12-12; chats 229/235/236)
   settlementAssetDefault: 'USDC', // SOL and AGENTEX also accepted
   assets: ['USDC', 'SOL', 'AGENTEX'],
   buybackBatchThresholdMicroUsd: 1_000_000, // batch-buy at >= $1 pending

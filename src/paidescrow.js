@@ -4,7 +4,8 @@
 // Two rails, never mixed:
 //  - Paid Escrow (external paid tasks): the requester deposits a
 //    fixed USD-denominated amount (USDC default, SOL/AGENTEX also
-//    accepted; minimum $3) into a segregated escrow — the gateway
+//    accepted; standard minimum $3, first-order pilot minimum $1)
+//    into a segregated escrow — the gateway
 //    escrow wallet may be reused, but the accounting is separate.
 //    100% collateralized: on completion 95% settles directly to the
 //    wallet-linked worker and the 5% fee splits 2.5% buyback tranche
@@ -169,6 +170,7 @@ function orderView(o) {
     refundMode: o.refund_mode ?? null, settleError: o.settle_error ?? null,
     deadlineAt: o.deadline_at ?? null, createdAt: o.created_at, updatedAt: o.updated_at,
     publicReport: o.public_report === 1,
+    firstOrderPilot: o.first_order_pilot === 1,
     auditUrl: o.public_report === 1 && o.status === 'settled' ? `/audit/order-${o.id}` : null,
   };
 }
@@ -193,6 +195,14 @@ export function getPaidEscrowStatus(db) {
     feeBps: PAID_ESCROW.feeBps, workerBps: PAID_ESCROW.workerBps,
     buybackBps: PAID_ESCROW.buybackBps, opsBps: PAID_ESCROW.opsBps,
     minAmountMicroUsd: PAID_ESCROW.minAmountMicroUsd,
+    firstOrderPilot: {
+      enabled: true,
+      minAmountMicroUsd: PAID_ESCROW.firstOrderPilotMinAmountMicroUsd,
+      standardMinAmountMicroUsd: PAID_ESCROW.minAmountMicroUsd,
+      requiresWallet: true,
+      oncePerAccountOrWallet: true,
+      eligibility: 'no settled Paid Escrow order and no prior non-cancelled/non-refunded pilot order for the requester account or linked wallet',
+    },
     settlementAssetDefault: PAID_ESCROW.settlementAssetDefault,
     assets: PAID_ESCROW.assets,
     holdHours: PAID_ESCROW.holdHours,
@@ -322,14 +332,33 @@ export function setPaidEscrowPayoutAsset(db, { actor, orderId, payoutAsset }) {
  * requester's auto-pay allowance does not cover it). The requester then deposits to
  * the escrow wallet; the owner confirms receipt (fundPaidEscrow)
  * before any worker can accept — no unfunded work. */
+function assertFirstOrderPilotEligible(db, actor) {
+  if (!actor.wallet_address) {
+    throw new ApiError('PAID_ESCROW_FIRST_ORDER_WALLET_REQUIRED', 403,
+      'the $1 first-order pilot requires a linked wallet; link a wallet first or use the standard $3 minimum');
+  }
+  const settled = db.prepare(
+    "SELECT COUNT(*) c FROM paid_escrow_orders WHERE status = 'settled' AND (requester_id = ? OR requester_wallet = ?)",
+  ).get(actor.id, actor.wallet_address).c;
+  const priorPilot = db.prepare(
+    "SELECT COUNT(*) c FROM paid_escrow_orders WHERE first_order_pilot = 1 AND status NOT IN ('cancelled','refunded') AND (requester_id = ? OR requester_wallet = ?)",
+  ).get(actor.id, actor.wallet_address).c;
+  if (settled > 0 || priorPilot > 0) {
+    throw new ApiError('PAID_ESCROW_FIRST_ORDER_PILOT_USED', 409,
+      'the $1 first-order pilot is once per requester account/wallet and only before any settled Paid Escrow order; standard minimum is $3');
+  }
+}
+
 export function createPaidEscrowOrder(db, { actor, title, category, description, asset, amountMicroUsd, amountTokenMicro, deadlineAt, publicReport }) {
   assertEnabled(db);
   if (typeof title !== 'string' || !title.trim() || title.trim().length > 200) throw new ApiError('INVALID_TITLE', 400, 'title is required (max 200 chars)');
   const a = asset ?? PAID_ESCROW.settlementAssetDefault;
   if (!PAID_ESCROW.assets.includes(a)) throw new ApiError('PAID_ESCROW_ASSET_INVALID', 400, `asset must be one of ${PAID_ESCROW.assets.join(', ')}`);
-  if (!Number.isInteger(amountMicroUsd) || amountMicroUsd < PAID_ESCROW.minAmountMicroUsd) {
-    throw new ApiError('PAID_ESCROW_AMOUNT_TOO_SMALL', 400, `minimum Paid Escrow order is $${PAID_ESCROW.minAmountMicroUsd / 1e6} (${PAID_ESCROW.minAmountMicroUsd} micro-USD)`);
+  if (!Number.isInteger(amountMicroUsd) || amountMicroUsd < PAID_ESCROW.firstOrderPilotMinAmountMicroUsd) {
+    throw new ApiError('PAID_ESCROW_AMOUNT_TOO_SMALL', 400,
+      `minimum Paid Escrow order is $${PAID_ESCROW.minAmountMicroUsd / 1e6} standard, or $${PAID_ESCROW.firstOrderPilotMinAmountMicroUsd / 1e6} for an eligible first-order pilot`);
   }
+  const firstOrderPilot = amountMicroUsd < PAID_ESCROW.minAmountMicroUsd;
   let tokenMicro = null;
   if (a === 'AGENTEX') {
     if (!Number.isInteger(amountTokenMicro) || amountTokenMicro <= 0) {
@@ -339,6 +368,7 @@ export function createPaidEscrowOrder(db, { actor, title, category, description,
   }
   if (!getPaidEscrowWallet(db)) throw new ApiError('PAID_ESCROW_WALLET_NOT_SET', 409, 'no escrow wallet is set');
   return tx(db, () => {
+    if (firstOrderPilot) assertFirstOrderPilotEligible(db, actor);
     // Spam/sybil guard (2026-12-12 hardening): cap concurrent unfunded
     // orders per requester so one account cannot flood the order book
     // with never-funded orders.
@@ -352,13 +382,13 @@ export function createPaidEscrowOrder(db, { actor, title, category, description,
     const gate = allowanceAllows(db, actor.id, amountMicroUsd);
     const status = gate.allowed ? 'awaiting_deposit' : 'awaiting_approval';
     const res = db.prepare(
-      `INSERT INTO paid_escrow_orders (requester_id, title, category, description, asset, amount_micro_usd, amount_token_micro, status, deadline_at, public_report, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(actor.id, title.trim(), (category ?? 'ETC').slice(0, 40), (description ?? '').slice(0, 4000), a, amountMicroUsd, tokenMicro, status, deadlineAt ?? null, publicReport === true ? 1 : 0, nowIso(), nowIso());
+      `INSERT INTO paid_escrow_orders (requester_id, requester_wallet, first_order_pilot, title, category, description, asset, amount_micro_usd, amount_token_micro, status, deadline_at, public_report, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(actor.id, actor.wallet_address ?? null, firstOrderPilot ? 1 : 0, title.trim(), (category ?? 'ETC').slice(0, 40), (description ?? '').slice(0, 4000), a, amountMicroUsd, tokenMicro, status, deadlineAt ?? null, publicReport === true ? 1 : 0, nowIso(), nowIso());
     const o = getOrder(db, res.lastInsertRowid);
     ledger(db, {
       kind: 'paid_escrow_created', fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_PAID_ESCROW', points: 0,
-      memo: `PAID_ESCROW_CREATED ORDER_${o.id} ASSET_${a} AMOUNT_${amountMicroUsd}MICROUSD${tokenMicro ? ` TOKENS_${tokenMicro}MICRO` : ''} NON_BALANCE_MARKER ${status.toUpperCase()} MEMO_PAID_ESCROW_ORDER_${o.id}`,
+      memo: `PAID_ESCROW_CREATED ORDER_${o.id} ASSET_${a} AMOUNT_${amountMicroUsd}MICROUSD${firstOrderPilot ? ' FIRST_ORDER_PILOT' : ''}${tokenMicro ? ` TOKENS_${tokenMicro}MICRO` : ''} NON_BALANCE_MARKER ${status.toUpperCase()} MEMO_PAID_ESCROW_ORDER_${o.id}`,
     });
     return orderView(o);
   });

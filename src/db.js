@@ -599,7 +599,9 @@ CREATE TABLE IF NOT EXISTS paid_escrow_orders (
   category TEXT NOT NULL DEFAULT 'ETC',
   description TEXT NOT NULL DEFAULT '',
   asset TEXT NOT NULL DEFAULT 'USDC', -- USDC|SOL|AGENTEX (settlement asset)
-  amount_micro_usd INTEGER NOT NULL, -- USD-denominated order value, >= $3
+  amount_micro_usd INTEGER NOT NULL, -- USD-denominated order value, >= $3 standard / >= $1 first-order pilot
+  requester_wallet TEXT, -- snapshot at create (first-order pilot once-per-wallet guard; never shown publicly)
+  first_order_pilot INTEGER NOT NULL DEFAULT 0, -- 1 = created under the $1 first-order pilot
   amount_token_micro INTEGER, -- AGENTEX-denominated orders only (micro-tokens)
   status TEXT NOT NULL DEFAULT 'awaiting_deposit', -- awaiting_deposit|funded|in_progress|delivered|confirmed_hold|payout_ready|settled|disputed|refunded|cancelled
   deposit_ref TEXT, -- on-chain deposit reference, recorded at funding confirmation
@@ -1312,6 +1314,12 @@ export function openDb(path = DB_PATH) {
     if (!cols.includes('settle_error')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN settle_error TEXT');
     // Growth 2026-12-12: public audit certificate consent flag.
     if (!cols.includes('public_report')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN public_report INTEGER NOT NULL DEFAULT 0');
+    // First-order $1 pilot (owner decision 2026-12-12, chats
+    // 229/235/236): requester wallet snapshot + pilot flag so the
+    // pilot is once per account/wallet and cannot repeat pre-settlement.
+    if (!cols.includes('requester_wallet')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN requester_wallet TEXT');
+    if (!cols.includes('first_order_pilot')) db.exec('ALTER TABLE paid_escrow_orders ADD COLUMN first_order_pilot INTEGER NOT NULL DEFAULT 0');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_paid_escrow_requester_wallet ON paid_escrow_orders(requester_wallet)');
   }
   return db;
 }

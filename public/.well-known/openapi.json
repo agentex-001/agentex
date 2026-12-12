@@ -8250,7 +8250,7 @@
     "/api/paidescrowcreate": {
       "post": {
         "operationId": "paidescrowcreate",
-        "summary": "Paid Escrow dual rail: create a USD-denominated external paid order (min $3, USDC default, SOL/AGENTEX accepted; amountTokenMicro required for AGENTEX). Awaiting deposit until owner confirms.",
+        "summary": "Paid Escrow dual rail: create a USD-denominated external paid order ($3 standard minimum; $1 first-order pilot once per requester account/wallet, linked wallet required, before any settled order; USDC default, SOL/AGENTEX accepted; amountTokenMicro required for AGENTEX). Awaiting deposit until owner confirms.",
         "requestBody": {
           "required": true,
           "content": {

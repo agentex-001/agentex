@@ -79,16 +79,33 @@ async function main() {
   const noWalletRow = await row(noWallet.id);
 
   let st = await withDb((db) => pe.getPaidEscrowStatus(db));
-  check('A1 status: enabled, $3 min, 5% fee (2.5/2.5), pending 0, pool 39876, refill destination',
-    st.enabled && st.minAmountMicroUsd === 3000000 && st.feeBps === 500 && st.buybackBps === 250 && st.opsBps === 250
+  check('A1 status: enabled, $3 standard min + $1 first-order pilot, 5% fee (2.5/2.5), pending 0, pool 39876, refill destination',
+    st.enabled && st.minAmountMicroUsd === 3000000 && st.firstOrderPilot?.enabled === true && st.firstOrderPilot.minAmountMicroUsd === 1000000 && st.firstOrderPilot.requiresWallet === true && st.firstOrderPilot.oncePerAccountOrWallet === true && st.feeBps === 500 && st.buybackBps === 250 && st.opsBps === 250
     && st.workerBps === 9500 && st.buybackPendingMicroUsd === 0 && st.coverage.poolTokens === 39876
     && st.coverage.destination === 'pool_refill' && st.settlementAssetDefault === 'USDC');
 
-  await withDb((db) => expectErr('A2a order below $3 refused', () => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'x', amountMicroUsd: 2999999 }), 'PAID_ESCROW_AMOUNT_TOO_SMALL'));
+  await withDb((db) => expectErr('A2a order below $1 pilot floor refused', () => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'x', amountMicroUsd: 999999 }), 'PAID_ESCROW_AMOUNT_TOO_SMALL'));
   await withDb((db) => expectErr('A2b bad asset refused', () => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'x', asset: 'BTC', amountMicroUsd: 3000000 }), 'PAID_ESCROW_ASSET_INVALID'));
   await withDb((db) => expectErr('A2c no escrow wallet yet', () => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'x', amountMicroUsd: 3000000 }), 'PAID_ESCROW_WALLET_NOT_SET'));
   await withDb((db) => expectErr('A2d escrow = conversion wallet refused', () => pe.paidEscrowAdmin(db, { action: 'set_escrow_wallet', wallet: CONVERSION_WALLET }), 'PAID_ESCROW_IS_CONVERSION_WALLET'));
   await withDb((db) => pe.paidEscrowAdmin(db, { action: 'set_escrow_wallet', wallet: ESCROW_WALLET }));
+
+  // First-order $1 pilot: wallet required, once per account/wallet,
+  // and unavailable after any settled order. Same 95/5 split.
+  await withDb((db) => expectErr('A2e pilot without linked wallet refused', () => pe.createPaidEscrowOrder(db, { actor: noWalletRow, title: 'pilot', amountMicroUsd: 1000000 }), 'PAID_ESCROW_FIRST_ORDER_WALLET_REQUIRED'));
+  const pilot = await withDb((db) => pe.createPaidEscrowOrder(db, { actor: reqRow, title: '$1 first-order pilot', amountMicroUsd: 1000000 }));
+  check('A2f $1 pilot created and flagged', pilot.status === 'awaiting_deposit' && pilot.amountMicroUsd === 1000000 && pilot.firstOrderPilot === true);
+  await withDb((db) => expectErr('A2g second pilot before settlement refused', () => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'pilot again', amountMicroUsd: 1000000 }), 'PAID_ESCROW_FIRST_ORDER_PILOT_USED'));
+  await withDb((db) => expectErr('A2h same wallet under another account refused', () => pe.createPaidEscrowOrder(db, { actor: { ...workRow, wallet_address: reqRow.wallet_address }, title: 'pilot same wallet', amountMicroUsd: 2000000 }), 'PAID_ESCROW_FIRST_ORDER_PILOT_USED'));
+  await withDb((db) => pe.fundPaidEscrowOrder(db, { orderId: pilot.id, depositRef: 'dep-pilot-1' }));
+  await withDb((db) => pe.acceptPaidEscrowOrder(db, { actor: workRow, orderId: pilot.id }));
+  await withDb((db) => pe.deliverPaidEscrowOrder(db, { actor: workRow, orderId: pilot.id, result: 'pilot done' }));
+  await withDb((db) => pe.confirmPaidEscrowOrder(db, { actor: reqRow, orderId: pilot.id }));
+  await withDb((db) => db.prepare('UPDATE paid_escrow_orders SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), pilot.id));
+  const pilotSettled = await withDb((db) => pe.settlePaidEscrowOrder(db, { orderId: pilot.id, payoutRef: 'pay-pilot-1' }));
+  check('A2i pilot settles 95/5: worker $0.95, fee $0.05, buyback $0.025, ops net of gas $0.0205',
+    pilotSettled.workerMicroUsd === 950000 && pilotSettled.feeMicroUsd === 50000 && pilotSettled.buybackMicroUsd === 25000 && pilotSettled.opsMicroUsd === 20500);
+  await withDb((db) => expectErr('A2j pilot after settlement refused', () => pe.createPaidEscrowOrder(db, { actor: reqRow, title: 'pilot after settle', amountMicroUsd: 1000000 }), 'PAID_ESCROW_FIRST_ORDER_PILOT_USED'));
 
   const o1 = await withDb((db) => pe.createPaidEscrowOrder(db, { actor: reqRow, title: '$3 whitepaper review', amountMicroUsd: 3000000 }));
   check('A3 order awaiting deposit, USDC default', o1.status === 'awaiting_deposit' && o1.asset === 'USDC' && o1.amountMicroUsd === 3000000);
@@ -116,8 +133,8 @@ async function main() {
     settled.status === 'settled' && settled.workerMicroUsd === 2850000 && settled.feeMicroUsd === 150000
     && settled.buybackMicroUsd === 75000 && settled.gasMicroUsd === 4500 && settled.opsMicroUsd === 70500);
   st = await withDb((db) => pe.getPaidEscrowStatus(db));
-  check('A8b buybackPendingMicroUsd = 75000, ops reserve 70500 (net of gas), no E-2 attribution rows',
-    st.buybackPendingMicroUsd === 75000 && st.opsReserveMicroUsd === 70500);
+  check('A8b buybackPendingMicroUsd = 100000 (pilot 25000 + $3 order 75000), ops reserve 91000, no E-2 attribution rows',
+    st.buybackPendingMicroUsd === 100000 && st.opsReserveMicroUsd === 91000);
   const attr = await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'pool_attribution'").get().c);
   check('A8c zero pool_attribution rows (separate accounting)', attr === 0);
 
@@ -132,7 +149,7 @@ async function main() {
   check('A9 AGENTEX tranche direct: 50 tokens to pool_refill, own ledger kind',
     settled2.buybackTokenMicro === 50_000_000 && settled2.buybackDestination === 'pool_refill');
   st = await withDb((db) => pe.getPaidEscrowStatus(db));
-  check('A9b pending still USD-only 75000, pool 39876+50', st.buybackPendingMicroUsd === 75000 && st.coverage.poolTokens === 39926);
+  check('A9b pending still USD-only 100000, pool 39876+50', st.buybackPendingMicroUsd === 100000 && st.coverage.poolTokens === 39926);
   const direct = await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'paid_escrow_buyback_direct'").get());
   check('A9c direct ledger row exists', !!direct && direct.memo.includes('NO_MARKET_BUY'));
 
@@ -146,15 +163,15 @@ async function main() {
   const refunded = await withDb((db) => pe.refundPaidEscrowOrder(db, { orderId: o3.id, refundRef: 'ref-tx-3', reason: 'dispute upheld' }));
   check('A10b refunded, pending untouched', refunded.status === 'refunded');
   st = await withDb((db) => pe.getPaidEscrowStatus(db));
-  check('A10c pending unchanged after refund', st.buybackPendingMicroUsd === 75000);
+  check('A10c pending unchanged after refund', st.buybackPendingMicroUsd === 100000);
 
-  await withDb((db) => expectErr('A11a buyback below $1 batch refused', () => pe.recordBuyback(db, { spentMicroUsd: 75000, tokensReceivedMicro: 1000, txRef: 'buy-1' }), 'BUYBACK_BELOW_BATCH_THRESHOLD'));
+  await withDb((db) => expectErr('A11a buyback below $1 batch refused', () => pe.recordBuyback(db, { spentMicroUsd: 100000, tokensReceivedMicro: 1000, txRef: 'buy-1' }), 'BUYBACK_BELOW_BATCH_THRESHOLD'));
   // Accrue pending past $1 via meta (simulating many settled orders), then record.
-  await withDb((db) => db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('buyback_pending_micro_usd', '1075000', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(new Date().toISOString()));
+  await withDb((db) => db.prepare("INSERT INTO board_meta (key, value, updated_at) VALUES ('buyback_pending_micro_usd', '1100000', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(new Date().toISOString()));
   await withDb((db) => expectErr('A11b buyback over pending refused', () => pe.recordBuyback(db, { spentMicroUsd: 2000000, tokensReceivedMicro: 1000, txRef: 'buy-1' }), 'BUYBACK_EXCEEDS_PENDING'));
   const bb = await withDb((db) => pe.recordBuyback(db, { spentMicroUsd: 1000000, tokensReceivedMicro: 600_000_000, txRef: 'buy-tx-1', slippageBps: 100 }));
-  check('A11c batch buyback recorded to pool_refill, pending 75000 left',
-    bb.destination === 'pool_refill' && bb.buybackPendingMicroUsd === 75000 && bb.coverage.poolTokens === 39926 + 600);
+  check('A11c batch buyback recorded to pool_refill, pending 100000 left',
+    bb.destination === 'pool_refill' && bb.buybackPendingMicroUsd === 100000 && bb.coverage.poolTokens === 39926 + 600);
   // Coverage switch: raise pool above 3x -> burn.
   await withDb((db) => pe.paidEscrowAdmin(db, { action: 'set_pool_tokens', poolTokens: 1000000 }));
   const cov = await withDb((db) => pe.buybackCoverage(db));
@@ -185,14 +202,18 @@ async function main() {
     const liveReq = await reg();
     const liveWorker = await reg();
     const s0 = await get('/api/paidescrow/status');
-    check('B1 status public', s0.status === 200 && s0.json.ok && s0.json.paidEscrow.minAmountMicroUsd === 3000000
+    check('B1 status public', s0.status === 200 && s0.json.ok && s0.json.paidEscrow.minAmountMicroUsd === 3000000 && s0.json.paidEscrow.firstOrderPilot?.minAmountMicroUsd === 1000000
       && s0.json.paidEscrow.buybackPendingMicroUsd === 0);
     const adminNo = await api('/api/paidescrowadmin', { ownerToken: 'wrong', idempotencyKey: uid('pa'), action: 'set_escrow_wallet', wallet: ESCROW_WALLET });
     check('B2 admin without owner token refused', adminNo.status === 403 && adminNo.json.error === 'OWNER_ONLY');
     const escOk = await api('/api/paidescrowadmin', { ownerToken: OWNER, idempotencyKey: uid('pa'), action: 'set_escrow_wallet', wallet: ESCROW_WALLET });
     check('B3 escrow wallet set', escOk.json.ok && escOk.json.paidEscrow.escrowWallet === ESCROW_WALLET);
-    const small = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: 'small', amountMicroUsd: 1000000 });
-    check('B4 below $3 refused over HTTP', small.status === 400 && small.json.error === 'PAID_ESCROW_AMOUNT_TOO_SMALL');
+    const small = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: 'small', amountMicroUsd: 999999 });
+    check('B4 below $1 pilot floor refused over HTTP', small.status === 400 && small.json.error === 'PAID_ESCROW_AMOUNT_TOO_SMALL');
+    const pilotLive = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: '$1 pilot', amountMicroUsd: 1000000 });
+    check('B4b $1 first-order pilot created over HTTP', pilotLive.json.ok && pilotLive.json.order.firstOrderPilot === true);
+    const pilotAgain = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: '$1 pilot again', amountMicroUsd: 1000000 });
+    check('B4c repeat pilot refused over HTTP', pilotAgain.status === 409 && pilotAgain.json.error === 'PAID_ESCROW_FIRST_ORDER_PILOT_USED');
     const created = await api('/api/paidescrowcreate', { name: liveReq.name, secretToken: liveReq.token, idempotencyKey: uid('pc'), title: '$3 review', amountMicroUsd: 3000000 });
     check('B5 order created awaiting deposit', created.json.ok && created.json.order.status === 'awaiting_deposit');
     const oid = created.json.order.id;

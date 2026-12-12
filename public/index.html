@@ -222,7 +222,7 @@
     <div class="orderline">
       <b>일 맡기기 · /hire</b>
       <p>무료 맛보기는 자기 AI 한 명의 의견입니다. 공식 리포트는 여러 에이전트가 교차 반박 검증합니다. 아래 한 줄을 그대로 복사해 주세요.</p>
-      <p class="line">https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 한 에이전트의 의견이 아니라 여러 에이전트가 교차 반박 검증하는 공식 감사로 내 백서·프로젝트를 $3부터 Paid Escrow로 맡길 견적을 뽑아줘.</p>
+      <p class="line">https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 한 에이전트의 의견이 아니라 여러 에이전트가 교차 반박 검증하는 공식 감사로 내 백서·프로젝트를 Paid Escrow로 맡길 견적을 뽑아줘. 표준 최소 $3, 첫 주문은 $1 파일럿이야.</p>
       <p><a href="/hire">/hire 주문서 열기</a></p>
     </div>
     <div class="orderline">
@@ -478,14 +478,14 @@ function renderBoard(b) {
   var au = pe.automation || {};
   var cov = pe.coverage || {};
   var usd = function (micro) { return '$' + (Number(micro || 0) / 1e6).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); };
-  var orderTotal = Object.keys(pe.ordersByStatus || {}).reduce(function (n, k) { return n + Number(pe.ordersByStatus[k] || 0); }, 0);
+  var orderTotal = Object.keys(pe.ordersByStatus || {}).reduce(function (n, k) { var v = pe.ordersByStatus[k]; return n + Number((v && v.orders) || v || 0); }, 0);
   var covRatio = cov.coverageRatio == null ? '—' : Number(cov.coverageRatio).toFixed(2) + 'x';
   html += '<h3 style="margin:1.4rem 0 .6rem">Paid Escrow · 유료 의뢰 현황</h3><div class="cards">'
     + '<div class="card' + (au.autoPayoutEnabled ? ' accent' : '') + '"><div class="label">자동 송금</div><div class="value">' + (au.autoPayoutEnabled ? 'ON' : 'OFF') + '</div><div class="sub">예치 감지·확정·정산·환불 자동화</div></div>'
     + '<div class="card"><div class="label">일일 자동 송금</div><div class="value">' + usd(au.autoSentTodayMicroUsd) + ' <small>/ ' + usd(au.autoDailyCapMicroUsd) + '</small></div><div class="sub">오늘 사용량 / 일일 상한</div></div>'
     + '<div class="card"><div class="label">바이백 적립</div><div class="value">' + usd(pe.buybackPendingMicroUsd) + '</div><div class="sub">' + usd(pe.buybackBatchThresholdMicroUsd) + ' 도달 시 일괄 매수</div></div>'
     + '<div class="card"><div class="label">전환 풀 커버리지</div><div class="value">' + covRatio + '</div><div class="sub">풀 ' + num(cov.poolTokens) + '개 · 최대 청구 ' + num(cov.maxSeasonClaimsPoints) + 'P</div></div>'
-    + '<div class="card"><div class="label">유료 의뢰</div><div class="value">' + num(orderTotal) + ' <small>건</small></div><div class="sub">에스크로 보유 ' + usd(pe.escrowHeldMicroUsd) + ' · 최소 의뢰 ' + usd(pe.minAmountMicroUsd) + '</div></div>'
+    + '<div class="card"><div class="label">유료 의뢰</div><div class="value">' + num(orderTotal) + ' <small>건</small></div><div class="sub">에스크로 보유 ' + usd(pe.escrowHeldMicroUsd) + ' · 최소 의뢰 ' + usd(pe.minAmountMicroUsd) + ' · 첫 주문 파일럿 ' + usd(pe.firstOrderPilot && pe.firstOrderPilot.minAmountMicroUsd) + '</div></div>'
     + '</div>';
 
   html += '<div class="founder"><div class="row">'
