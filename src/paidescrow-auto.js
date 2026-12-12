@@ -188,18 +188,43 @@ export function mockSender() {
   };
 }
 
+/** Escrow keypair loading, mirroring the conversion treasury pattern:
+ * AGENTEX_ESCROW_KEYPAIR env (JSON array of 64 numbers or base58 of
+ * the same 64 bytes) takes precedence — this is how the key lives on
+ * Railway, as a sealed service variable. Falls back to the keypair
+ * file at AGENTEX_ESCROW_KEYPAIR_PATH (default
+ * ~/.config/agentex/gateway_escrow_keypair.json) for local runs.
+ * The key value is never logged or returned. */
+export async function loadEscrowSecret() {
+  const bs58 = (await import('bs58')).default;
+  const rawEnv = (process.env.AGENTEX_ESCROW_KEYPAIR || '').trim();
+  if (rawEnv) {
+    let secret;
+    if (rawEnv.startsWith('[')) {
+      const arr = JSON.parse(rawEnv);
+      if (!Array.isArray(arr) || arr.length !== 64) throw new Error('AGENTEX_ESCROW_KEYPAIR must be a JSON array of 64 numbers');
+      secret = Uint8Array.from(arr);
+    } else {
+      const decoded = bs58.decode(rawEnv);
+      if (decoded.length !== 64) throw new Error('AGENTEX_ESCROW_KEYPAIR base58 must decode to 64 bytes');
+      secret = decoded;
+    }
+    return secret;
+  }
+  const path = process.env.AGENTEX_ESCROW_KEYPAIR_PATH
+    || `${process.env.HOME}/.config/agentex/gateway_escrow_keypair.json`;
+  const raw = JSON.parse(readFileSync(path, 'utf8'));
+  return Array.isArray(raw) ? Uint8Array.from(raw) : Uint8Array.from(raw.secretKey ?? raw);
+}
+
 /** Live sender: signs USDC transfers from the escrow keypair.
- * Constructed ONLY when the owner flag is ON; keypair path from
- * AGENTEX_ESCROW_KEYPAIR_PATH (default ~/.config/agentex/...).
+ * Constructed ONLY when the owner flag is ON.
  * The key value is never logged or returned. */
 export async function liveSender(db) {
   const { RealSolanaClient, deriveAta, TOKEN_PROGRAM_ID } = await import('./solana.js');
   const nacl = (await import('tweetnacl')).default;
   const bs58 = (await import('bs58')).default;
-  const path = process.env.AGENTEX_ESCROW_KEYPAIR_PATH
-    || `${process.env.HOME}/.config/agentex/gateway_escrow_keypair.json`;
-  const raw = JSON.parse(readFileSync(path, 'utf8'));
-  const secret = Array.isArray(raw) ? Uint8Array.from(raw) : Uint8Array.from(raw.secretKey ?? raw);
+  const secret = await loadEscrowSecret();
   const kp = nacl.sign.keyPair.fromSecretKey(secret);
   const client = new RealSolanaClient({
     rpcUrl: process.env.AGENTEX_SOLANA_RPC || 'https://api.mainnet-beta.solana.com',

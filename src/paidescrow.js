@@ -158,6 +158,9 @@ export function getPaidEscrowStatus(db) {
       rebuttalWindowHours: PAID_ESCROW_AUTO.rebuttalWindowHours,
       autoConfirm: true,
       autoPayoutEnabled: getMeta(db, 'paid_escrow_auto_payout') === '1',
+      // Boolean only — whether the escrow signing key is present in
+      // this server's environment (value never exposed).
+      escrowKeyConfigured: !!(process.env.AGENTEX_ESCROW_KEYPAIR || '').trim(),
       autoPayoutMaxMicroUsd: PAID_ESCROW_AUTO.autoSettleMaxMicroUsd,
       gasBorneBy: 'ops_tranche',
       gasMicroUsdEstimate: PAID_ESCROW_AUTO.gasMicroUsdEstimate,
