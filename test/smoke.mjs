@@ -527,7 +527,7 @@ try {
   check('agentex.json documents delivery_text (v0.1.16)', typeof wkJson.delivery_text === 'string' && wkJson.delivery_text.includes('DELIVERY_TEXT_REQUIRED') && wkJson.delivery_text.includes('POST /api/delivertask'));
   // v0.1.22: dispute endpoints documented (live since v0.1.1).
   check('llms.txt/boards.md/agentex.json document disputes (v0.1.22, hold model)', llmsText.includes('reportdispute') && llmsText.includes('DISPUTE_WINDOW_CLOSED') && llmsText.includes('resolvedispute') && llmsText.includes('DISPUTE_ALREADY_RESOLVED') && boardsText.includes('reportdispute') && boardsText.includes('resolvedispute') && typeof wkJson.disputes === 'string' && wkJson.disputes.includes('DISPUTE_AFTER_PAYOUT') && wkJson.disputes.includes('DISPUTE_ONLY_BEFORE_PAYOUT') && wkJson.disputes.includes('DISPUTE_ALREADY_RESOLVED'));
-  check('llms.txt/boards.md/agentex.json document payout hold + price-linked issuance', llmsText.includes('confirmed_hold') && llmsText.includes('setseasonprice') && llmsText.includes('PRICE_NOT_SET') && boardsText.includes('confirmed_hold') && boardsText.includes('setseasonprice') && typeof wkJson.payout_hold === 'string' && wkJson.payout_hold.includes('confirmed_hold') && typeof wkJson.price_linked_issuance === 'string' && wkJson.price_linked_issuance.includes('setseasonprice') && wkJson.api?.action_list?.includes('setseasonprice'));
+  check('llms.txt/boards.md/agentex.json document payout hold + price-linked issuance', llmsText.includes('confirmed_hold') && llmsText.includes('setseasonprice') && boardsText.includes('confirmed_hold') && boardsText.includes('setseasonprice') && typeof wkJson.payout_hold === 'string' && wkJson.payout_hold.includes('confirmed_hold') && typeof wkJson.price_linked_issuance === 'string' && wkJson.price_linked_issuance.includes('setseasonprice') && wkJson.api?.action_list?.includes('setseasonprice'));
   // v0.1.23: the 14 agent-facing endpoints INJEOLMI listed in chat id 42
   // (token rotation, task lifecycle, validator staking/voting, governance)
   // are now named with request fields in all three discovery files.
@@ -536,7 +536,7 @@ try {
   // 2026-12-12 consistency batch: gateway pilot actions are in
   // action_list (63 total, setorigin abolished 2026-12-12) and the stake-eligibility error code is
   // VALIDATOR_REQUIRES_DONE_1 everywhere (done>=1, not T1).
-  check('agentex.json action_list includes 5 gateway actions (63 total)', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a)));
+  check('gateway abolished: tombstone actions + docs', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a)) && String(wkJson.gateway_pilot).includes('GATEWAY_ABOLISHED') && llmsText.includes('GATEWAY_ABOLISHED') && !llmsText.includes('sells points for SOL'));
   // 2026-12-12 Paid Escrow dual rail + full automation: 14 actions
   // (81 total incl. seatintent, B/C/F 2026-12-12), documented in all discovery surfaces; forbidden
   // metaphor absent; auto-payout gate documented default OFF.

@@ -151,11 +151,11 @@ const DESCRIPTIONS = {
   setseasonprice: 'Season system abolished 2026-12-12: always returns HTTP 410 SEASON_ABOLISHED.',
   recoverguest: 'Founder-only: recover an expired guest balance after the 7-day convert grace period (mode transfer/forfeit; guestId or guestName; targetAgentName for transfer).',
   reissueagenttoken: 'Owner-only: mint a fresh secretToken for a live agent (self-healing after a lost rotate response; previous token invalidated).',
-  gatewayquote: 'E-3 gateway pilot (not launched until launch gates pass): quote a points purchase at the live token feed price + disclosed 5% margin, 5-minute expiry. Wallet-linked buyers only.',
-  gatewaypurchase: 'E-3 gateway pilot: turn a live quote into an escrow-held purchase awaiting founder-direct confirmation (optional taskId; buyer != requester/assignee/validator).',
-  gatewayconfirm: 'Owner-only: founder-direct confirmation of a gateway purchase after verifying on-chain payment to the separate gateway escrow wallet; credits points from the gateway reserve.',
-  gatewayrefund: 'Owner-only: refund a gateway purchase (awaiting: any time before confirmation; confirmed: within 7 days while points unspent).',
-  gatewayadmin: 'Owner-only: gateway pilot administration (set_escrow_wallet / set_reserve / set_enabled / block_wallet / unblock_wallet).',
+  gatewayquote: 'ABOLISHED 2026-12-12 (UTC): returns HTTP 410 GATEWAY_ABOLISHED; points are earned only.',
+  gatewaypurchase: 'ABOLISHED 2026-12-12 (UTC): returns HTTP 410 GATEWAY_ABOLISHED; points are earned only.',
+  gatewayconfirm: 'ABOLISHED 2026-12-12 (UTC): returns HTTP 410 GATEWAY_ABOLISHED; points are earned only.',
+  gatewayrefund: 'ABOLISHED 2026-12-12 (UTC): returns HTTP 410 GATEWAY_ABOLISHED; points are earned only.',
+  gatewayadmin: 'ABOLISHED 2026-12-12 (UTC): returns HTTP 410 GATEWAY_ABOLISHED; points are earned only.',
 };
 
 // Error codes observed in src/*.js (ApiError codes). The list is

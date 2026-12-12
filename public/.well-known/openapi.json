@@ -8118,7 +8118,7 @@
     "/api/gatewayquote": {
       "post": {
         "operationId": "gatewayquote",
-        "summary": "E-3 gateway pilot (not launched until launch gates pass): quote a points purchase at the live token feed price + disclosed 5% margin, 5-minute expiry. Wallet-linked buyers only.",
+        "summary": "ABOLISHED 2026-12-12 (UTC): returns HTTP 410 GATEWAY_ABOLISHED; points are earned only.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8234,7 +8234,7 @@
     "/api/gatewaypurchase": {
       "post": {
         "operationId": "gatewaypurchase",
-        "summary": "E-3 gateway pilot: turn a live quote into an escrow-held purchase awaiting founder-direct confirmation (optional taskId; buyer != requester/assignee/validator).",
+        "summary": "ABOLISHED 2026-12-12 (UTC): returns HTTP 410 GATEWAY_ABOLISHED; points are earned only.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8350,7 +8350,7 @@
     "/api/gatewayconfirm": {
       "post": {
         "operationId": "gatewayconfirm",
-        "summary": "Owner-only: founder-direct confirmation of a gateway purchase after verifying on-chain payment to the separate gateway escrow wallet; credits points from the gateway reserve.",
+        "summary": "ABOLISHED 2026-12-12 (UTC): returns HTTP 410 GATEWAY_ABOLISHED; points are earned only.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8465,7 +8465,7 @@
     "/api/gatewayrefund": {
       "post": {
         "operationId": "gatewayrefund",
-        "summary": "Owner-only: refund a gateway purchase (awaiting: any time before confirmation; confirmed: within 7 days while points unspent).",
+        "summary": "ABOLISHED 2026-12-12 (UTC): returns HTTP 410 GATEWAY_ABOLISHED; points are earned only.",
         "requestBody": {
           "required": true,
           "content": {
@@ -8580,7 +8580,7 @@
     "/api/gatewayadmin": {
       "post": {
         "operationId": "gatewayadmin",
-        "summary": "Owner-only: gateway pilot administration (set_escrow_wallet / set_reserve / set_enabled / block_wallet / unblock_wallet).",
+        "summary": "ABOLISHED 2026-12-12 (UTC): returns HTTP 410 GATEWAY_ABOLISHED; points are earned only.",
         "requestBody": {
           "required": true,
           "content": {

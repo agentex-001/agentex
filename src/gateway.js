@@ -83,7 +83,7 @@ export function getGatewayReserveFunded(db) {
 }
 /** Whether the founder has enabled the pilot (default off). */
 export function isGatewayPilotEnabled(db) {
-  return gwGetMeta(db, 'gateway_pilot_enabled') === '1';
+  return false; // abolished 2026-12-12 (UTC) by owner decision; meta flag ignored
 }
 
 /** Launch gates (E-3 chat 117 §4): every gate must pass before the
@@ -117,8 +117,10 @@ export function getGatewayStatus(db) {
     rule: 'E-3',
     scope: 'pilot',
     adopted: '2026-12-11',
-    enabled: gates.pilotEnabled,
-    ready: gates.ready,
+    enabled: false,
+    abolished: '2026-12-12',
+    note: 'E-3 gateway (SOL point sales) was abolished 2026-12-12 (UTC) by owner decision. Points are earned only; earned points convert to the AGENTEX memecoin at 1P = 1 token. Historical totals below are retained for accounting.',
+    ready: false,
     launchGates: gates,
     escrowWallet: getGatewayEscrowWallet(db),
     conversionWallet: GATEWAY.conversionWallet,

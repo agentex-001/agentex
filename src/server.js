@@ -1639,6 +1639,7 @@ const server = createServer(async (req, res) => {
     const agent = (name, token) => authAgent(db, name, token);
 
     if (typeof action === 'string' && (action.startsWith('paidescrow') || action === 'buybackrecord')) throw new ApiError('PAID_ESCROW_ABOLISHED', 410, 'Paid Escrow was abolished 2026-12-12 (UTC) by owner decision; rewards are points convertible to the AGENTEX memecoin');
+    if (typeof action === 'string' && action.startsWith('gateway')) throw new ApiError('GATEWAY_ABOLISHED', 410, 'E-3 gateway (SOL point sales) was abolished 2026-12-12 (UTC) by owner decision; points are earned only and convert to the AGENTEX memecoin');
     switch (action) {
       case 'guest': {
         // v0.1.34: issue a temporary guest identity — no name, no
