@@ -46,8 +46,9 @@ async function main() {
     && st.automation.autoDailyCapMicroUsd === 30000000 && st.automation.autoDailyCapBaseMicroUsd === 500000000
     && st.automation.autoPayoutMaxMicroUsd === 30000000 && st.automation.autoPayoutMaxBaseMicroUsd === 100000000
     && st.ratification.awaitingDepositCapMicroUsd === 90000000);
-  check('R2 former freeze superseded by abolition + lockup unenforced',
-    !!st.ratification.economicFreeze.startedAt && /superseded/.test(st.ratification.economicFreeze.frozenUntil)
+  check('R2 freeze ends at 2 independent validators + lockup unenforced',
+    !!st.ratification.economicFreeze.startedAt && st.ratification.economicFreeze.frozenUntil === 'independent_validators>=2'
+    && st.ratification.economicFreeze.endsWhenIndependentValidators === 2 && st.ratification.economicFreeze.active === true
     && st.ratification.vestingLockup.status === 'unenforced' && st.ratification.vestingLockup.deadline === '2027-02-11'
     && st.ratification.vestingLockup.contractTestBy === '2027-01-11');
   check('R3 commission rule exposed (5P, 50P/referrer/month, treasury COMMISSION)',

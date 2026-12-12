@@ -398,6 +398,39 @@ function orderView(db, o) {
   };
 }
 
+/** Deterministic buyback trigger (owner decision 2026-12-12,
+ * chats 458-461): fixed weekly window (Monday 00:00-01:00 UTC),
+ * only when buybackPending >= published $1 threshold, 24h
+ * pre-notice, owner no-sell window around execution, proceeds
+ * burn/validator-auditor bonus only. Status computation only —
+ * the market buy stays a recorded owner action (buybackrecord). */
+export function buybackDeterministicStatus(pendingMicroUsd, now = new Date()) {
+  const threshold = PAID_ESCROW.buybackBatchThresholdMicroUsd;
+  // Next Monday 00:00 UTC (today if Monday before window end).
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const dow = d.getUTCDay(); // 0 Sun .. 6 Sat; Monday = 1
+  let add = (8 - dow) % 7; // days until next Monday (0 if Monday)
+  if (add === 0 && now.getUTCHours() >= 1) add = 7; // window passed today
+  const windowStart = new Date(d.getTime() + add * 86400_000);
+  const windowEnd = new Date(windowStart.getTime() + 3600_000);
+  const inWindow = now >= windowStart && now < windowEnd;
+  const thresholdMet = pendingMicroUsd >= threshold;
+  return {
+    schedule: PAID_ESCROW.buybackSchedule,
+    thresholdMicroUsd: threshold,
+    pendingMicroUsd,
+    thresholdMet,
+    preNoticeHours: PAID_ESCROW.buybackPreNoticeHours,
+    ownerNoSellWindowHours: PAID_ESCROW.buybackOwnerNoSellWindowHours,
+    proceeds: 'burn / validator-auditor bonus only',
+    nextWindowStart: windowStart.toISOString(),
+    nextWindowEnd: windowEnd.toISOString(),
+    inExecutionWindow: inWindow,
+    executionDue: thresholdMet && inWindow,
+    rule: 'execute only in the weekly window when pending >= threshold, after 24h pre-notice in chat; owner no-sell window around execution; owner executes and records tx via buybackrecord (no automatic market buy)',
+  };
+}
+
 /** Public status (GET /api/paidescrow/status + getboard stats). */
 export function getPaidEscrowStatus(db) {
   const byStatus = {};
@@ -436,6 +469,7 @@ export function getPaidEscrowStatus(db) {
     buybackPendingMicroUsd: pending,
     buybackBatchThresholdMicroUsd: PAID_ESCROW.buybackBatchThresholdMicroUsd,
     buybackBatchReady: pending >= PAID_ESCROW.buybackBatchThresholdMicroUsd,
+    buybackDeterministic: buybackDeterministicStatus(pending),
     opsReserveMicroUsd: Math.max(0, metaInt(db, 'paid_escrow_ops_reserve_micro_usd', 0)),
     buybackAllocation: buybackAllocation(db),
     seasonAbolition: SEASON_ABOLITION,
@@ -495,8 +529,12 @@ export function getPaidEscrowStatus(db) {
       economicFreeze: {
         startedAt: getMeta(db, 'economic_rules_freeze_started_at'),
         frozenUntil: ECONOMIC_FREEZE.frozenUntil,
+        endsWhenIndependentValidators: ECONOMIC_FREEZE.endsWhenIndependentValidators,
+        independentValidators: caps.independentValidators,
+        active: caps.independentValidators < ECONOMIC_FREEZE.endsWhenIndependentValidators,
         scope: ECONOMIC_FREEZE.frozenScope,
         safetyPatchRule: ECONOMIC_FREEZE.safetyPatchRule,
+        rule: 'economic freeze (fees/caps/grants/commission) ends when 2 independent validators are seated (owner decision 2026-12-12, chats 458-461)',
       },
       vestingLockup: { ...VESTING.lockup },
       commission: {

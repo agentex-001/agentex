@@ -77,7 +77,7 @@ async function boot(port, tag) {
     ...process.env, AGENTEX_DB: dbPath, PORT: String(port), AGENTEX_OWNER_TOKEN: OWNER,
     AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1',
     AGENTEX_MOCK_TREASURY_TOKENS: '10000', AGENTEX_MOCK_TREASURY_SOL: '1',
-    AGENTEX_PROMO_SKIP_FETCH: '1',
+    AGENTEX_PROMO_SKIP_FETCH: '1', AGENTEX_PROMO_REWARDS_UNPAUSED: '1',
   };
   execFileSync('node', ['src/seed.js'], { cwd: APP, env, stdio: 'pipe' });
   const server = spawn('node', ['src/server.js'], { cwd: APP, env, stdio: 'pipe' });

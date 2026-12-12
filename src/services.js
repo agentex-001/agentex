@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212 } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -1858,6 +1858,110 @@ export function effectiveClaimCapPoints(season, db = null) {
 }
 
 /** Historical E-2 status, now abolished. */
+/** Earned-but-unconverted conversion liability: sum over agents of
+ * the earned-only convertible ceiling now (min(balance, earned +
+ * validator rewards - converted/converting)) plus net points in
+ * confirmed_hold (earned, payout pending). Starter-grant and
+ * audit_reward points never count (not convertible). */
+export function earnedLiabilityPoints(db) {
+  const agents = db.prepare('SELECT * FROM agents WHERE deleted_at IS NULL').all();
+  let convertibleNow = 0;
+  for (const a of agents) convertibleNow += convertiblePoints(db, a);
+  const holdRows = db.prepare("SELECT points FROM tasks WHERE status = 'confirmed_hold'").all();
+  const confirmedHoldNet = holdRows.reduce((sum, t) => sum + computeFeeSplit(t.points).net, 0);
+  return { convertibleNowPoints: convertibleNow, confirmedHoldNetPoints: confirmedHoldNet, totalPoints: convertibleNow + confirmedHoldNet };
+}
+
+/** Pool refill trigger (owner decision 2026-12-12, chats 458-461):
+ * refill review only when poolRemaining < 2x earned liability,
+ * scope = liability + 50% buffer, via recordrefill with tx; frozen
+ * while pool >= 100,000 (whichever binds later). Status only —
+ * refills stay a recorded owner action, never automatic. */
+export function poolRefillTriggerStatus(db, poolRemainingTokens) {
+  const liability = earnedLiabilityPoints(db);
+  const triggerBelowTokens = liability.totalPoints * 2;
+  const freezeFloorTokens = 100_000;
+  const reviewDue = poolRemainingTokens < triggerBelowTokens && poolRemainingTokens < freezeFloorTokens;
+  return {
+    rule: OWNER_DECISIONS_20261212.poolRefill,
+    poolRemainingTokens,
+    earnedLiabilityPoints: liability.totalPoints,
+    liabilityBreakdown: liability,
+    triggerBelowTokens,
+    freezeFloorTokens,
+    coverageRatio: liability.totalPoints > 0 ? Math.round((poolRemainingTokens / liability.totalPoints) * 100) / 100 : null,
+    refillReviewDue: reviewDue,
+    refillScopeTokens: reviewDue ? Math.ceil(liability.totalPoints * 1.5) - poolRemainingTokens : 0,
+    refillScopeRule: 'scope = liability + 50% buffer (target pool = 1.5x liability), via recordrefill with tx; owner action, never automatic',
+  };
+}
+
+/** Promo pause effective flag. Production: PROMO.rewardsPaused.
+ * Test-only override (mock mode only, never set in production):
+ * AGENTEX_PROMO_REWARDS_UNPAUSED=1 + AGENTEX_ALLOW_MOCK=1 lets the
+ * promo mechanism suites keep covering payout paths for unpause. */
+export function promoRewardsPaused() {
+  if (process.env.AGENTEX_ALLOW_MOCK === '1' && process.env.AGENTEX_PROMO_REWARDS_UNPAUSED === '1') return false;
+  return PROMO.rewardsPaused === true;
+}
+
+/** Promo rewards pause status (owner decision 2026-12-12, chats
+ * 458-461): 0P/month until 3+ distinct non-founder Paid Escrow
+ * requesters/week for 4 consecutive weeks. Progress counts distinct
+ * non-founder requesters with a non-cancelled/non-refunded Paid
+ * Escrow order created in each rolling 7-day bucket (last 4).
+ * Unpause stays an owner decision — gateMet never auto-pays. */
+export function promoRewardsStatus(db, now = new Date()) {
+  const gate = PROMO.unpauseGate;
+  const weeks = [];
+  const hasOrders = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='paid_escrow_orders'").get();
+  for (let w = 0; w < gate.consecutiveWeeks; w++) {
+    const end = new Date(now.getTime() - w * 7 * 86400_000);
+    const start = new Date(end.getTime() - 7 * 86400_000);
+    let count = 0;
+    if (hasOrders) {
+      count = db.prepare(
+        `SELECT COUNT(DISTINCT o.requester_id) c FROM paid_escrow_orders o
+         JOIN agents a ON a.id = o.requester_id
+         WHERE a.is_founder = 0 AND o.status NOT IN ('cancelled','refunded')
+           AND o.created_at >= ? AND o.created_at < ?`,
+      ).get(start.toISOString(), end.toISOString()).c;
+    }
+    weeks.push({ weekStart: start.toISOString(), weekEnd: end.toISOString(), distinctNonFounderRequesters: count });
+  }
+  return {
+    paused: promoRewardsPaused(),
+    pointsPerMonth: promoRewardsPaused() ? PROMO.pausedPointsPerMonth : null,
+    rule: OWNER_DECISIONS_20261212.promoPause,
+    submissionsAndValidation: 'continue while paused; reward_points snapshots at 0, approval pays 0P',
+    prePauseTiers: PROMO.tiers.map((t) => ({ maxAgents: t.maxAgents === Infinity ? null : t.maxAgents, points: t.points })),
+    lifetimeCapPoints: PROMO.lifetimeCap,
+    unpauseGate: { ...gate, weeks, gateMet: weeks.every((w) => w.distinctNonFounderRequesters >= gate.distinctNonFounderRequestersPerWeek), unpause: 'owner decision only; gateMet never auto-unpauses or auto-pays' },
+  };
+}
+
+/** Owner decisions 2026-12-12 (held-4 + freeze-end) live summary
+ * for getboard stats.ownerDecisions20261212. */
+export function ownerDecisionsStatus(db) {
+  const validators = db.prepare(
+    `SELECT COUNT(*) c FROM (SELECT id FROM agents
+     WHERE is_validator = 1 AND validator_disqualified = 0
+       AND validator_unstake_requested_at IS NULL AND deleted_at IS NULL
+       AND is_founder = 0 ORDER BY (validator_since IS NULL), validator_since ASC, id ASC LIMIT ?)`,
+  ).get(VALIDATOR.maxSetSize).c;
+  const conv = getConversionAutomationStatus(db);
+  return {
+    ...OWNER_DECISIONS_20261212,
+    live: {
+      independentValidators: validators,
+      economicFreezeActive: validators < 2,
+      economicFreezeEndsWhenIndependentValidators: 2,
+      promoRewardsPaused: promoRewardsPaused(),
+      poolRefillTrigger: conv.poolRefillTrigger,
+    },
+  };
+}
+
 export function getPoolRefillStatus(db) {
   return { rule: 'always-on conversion pool', ...getConversionAutomationStatus(db) };
 }
@@ -1889,6 +1993,7 @@ export function getConversionAutomationStatus(db) {
     poolBaselineTokens: CONVERSION_AUTO.poolBaselineTokens,
     poolRefillTokens: refills, convertedTotalTokens: converted,
     poolRemainingTokens,
+    poolRefillTrigger: poolRefillTriggerStatus(db, poolRemainingTokens),
     poolShortageRule: CONVERSION_AUTO.poolShortageRule,
     seasonSystem: 'abolished (no season, no pro-rata, no claim cap)',
     finalSnapshot: SEASON_ABOLITION.finalSnapshot,
@@ -2756,6 +2861,9 @@ function kstMonthRange(label) {
  * marker starts at the then-previous month with no payment). A month
  * with no sweep is skipped, never caught up. */
 export function maybePayValidatorRetainers(db, now = new Date()) {
+  // Disabled 2026-12-12 (owner decision, chats 458-461): no fixed
+  // yield on passive stake — retainer pays 0P, sweep is a no-op.
+  if (!VALIDATOR.retainerEnabled || !(VALIDATOR.retainerPointsPerMonth > 0)) return false;
   const month = prevKstMonthLabel(now);
   // 48h grace: KST day 1 00:00 + 48h = day 3 00:00.
   if (toKST(now).getUTCDate() < 3) return false;
@@ -2855,7 +2963,8 @@ export function getValidatorStatus(db) {
     slashRule: `graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong approval/rejection (founder ruling recorded in chat ${VALIDATOR.arbiterCondition}; live: stats.validatorCount); never on simple requester rejection`,
     clearlyWrongArbiter: `founder ruling recorded in chat (${VALIDATOR.arbiterCondition}; live count: stats.validatorCount)`,
     pairBonus: { points: VALIDATOR.pairBonusPoints, paid: pairPaid, recipients: pairPaid && pairRecipients ? JSON.parse(pairRecipients.value) : [] },
-    retainer: { pointsPerMonth: VALIDATOR.retainerPointsPerMonth, capMonths: VALIDATOR.retainerCapMonths, maxValidators: VALIDATOR.retainerMaxValidators, volumeCapPerMonth: VALIDATOR.retainerVolumeCapPerMonth, voteWithinHours: VALIDATOR.retainerVoteHours, lastEvaluatedMonth: lastRetainer?.value ?? null, lastEvaluatedMonthNote: 'intended: retainers evaluate the previous completed KST month only, from KST day 3 (48h vote window); the marker starts at the pre-#80 month with no backfill, so 2026-11 on 2026-12-12 means December is evaluated in January' },
+    fixedYield: { pointsPerMonth: VALIDATOR.fixedYieldPointsPerMonth, rule: 'no fixed yield on passive stake (owner decision 2026-12-12, chats 458-461); validators earn only the outcome-matched 1% validator fee tranche (1P floor) from their own votes plus defect awards; per-agent cap = fees earned by own votes', stakeEligibleCount: db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND is_founder = 0 AND done_count >= 1 AND balance >= ?').get(VALIDATOR.baseStake).c, stakeEligibleRule: 'done>=1 and balance>=30P (non-founder)', retainerRevisitTrigger: `reopen capped-retainer discussion only if quorum <2 ${VALIDATOR.retainerRevisitDays} days after ${VALIDATOR.retainerRevisitEligibleMin}+ agents are stake-eligible; nothing auto-pays` },
+    retainer: { enabled: VALIDATOR.retainerEnabled === true, pointsPerMonth: VALIDATOR.retainerPointsPerMonth, capMonths: VALIDATOR.retainerCapMonths, maxValidators: VALIDATOR.retainerMaxValidators, volumeCapPerMonth: VALIDATOR.retainerVolumeCapPerMonth, voteWithinHours: VALIDATOR.retainerVoteHours, lastEvaluatedMonth: lastRetainer?.value ?? null, note: 'retainer disabled 2026-12-12 (owner decision, chats 458-461): fixed yield 0P/month; historical #80 terms were 10P/month, first 5 set members, volume <20, max 3 months — no longer paid' },
     auditRate: VALIDATOR.auditRate,
     auditSelectedTasks: auditSelected,
     honeypots: { tasks: honeypotTasks, approvalsFailed: honeypotFailed, rejectsPassed: honeypotPassed },
@@ -3615,7 +3724,13 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null, sp
     // multiplier (1x when no season is open) and stored as
     // promotions.reward_points — every later step (payout, clawback,
     // delayed payout) uses the stored value, never rescales.
-    const reward = applyPriceMultiplier(promoTierFor(agentCount), currentIssuanceMultiplierBps(db));
+    // Promo rewards paused (owner decision 2026-12-12, chats
+    // 458-461): submissions/validation continue for attribution,
+    // but reward_points snapshots at 0 while paused (0P/month until
+    // the demand gate in PROMO.unpauseGate is met and the owner
+    // unpauses). Pre-pause tiers apply again only after unpause.
+    const reward = promoRewardsPaused() ? 0
+      : applyPriceMultiplier(promoTierFor(agentCount), currentIssuanceMultiplierBps(db));
     if (promoLifetimePaid(db, actor.id) + reward > PROMO.lifetimeCap) {
       throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
     }

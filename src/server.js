@@ -426,6 +426,11 @@ function boardView(limit = 50, offset = 0) {
       // Receivable-backed queued posting (owner-approved 2026-12-12):
       // caps, queued/activated/auto-cancelled counts, 7-day falsifier.
       receivableQueue: svc.receivableQueueStatus(db),
+      // Owner decisions 2026-12-12 (held-4 + freeze-end, chats
+      // 458-461): promo pause 0P + demand gate, no-retroactive
+      // list, pool refill trigger, freeze end at 2 validators.
+      promoRewards: svc.promoRewardsStatus(db),
+      ownerDecisions20261212: svc.ownerDecisionsStatus(db),
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
       grantPoolTotal: grantPool.total,

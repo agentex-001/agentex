@@ -133,7 +133,18 @@ export const PAID_ESCROW = {
   firstOrderPilotMinAmountMicroUsd: 1_000_000, // $1 first-order pilot (owner decision 2026-12-12; chats 229/235/236)
   settlementAssetDefault: 'USDC', // SOL and AGENTEX also accepted
   assets: ['USDC', 'SOL', 'AGENTEX'],
-  buybackBatchThresholdMicroUsd: 1_000_000, // batch-buy at >= $1 pending
+  buybackBatchThresholdMicroUsd: 1_000_000, // batch-buy at >= $1 pending (published threshold)
+  // Deterministic buyback (owner-approved 2026-12-12 21:08 KST,
+  // board chats 458-461): execution only in the fixed weekly window
+  // below and only when buybackPending >= the published threshold;
+  // 24h pre-notice in chat, owner no-sell window around execution,
+  // proceeds to burn / validator-auditor bonus only. The board never
+  // buys automatically — the owner executes in the window and records
+  // the tx (buybackrecord); the trigger/schedule are deterministic,
+  // the market buy itself stays a recorded owner action.
+  buybackSchedule: 'weekly Monday 00:00-01:00 UTC',
+  buybackPreNoticeHours: 24,
+  buybackOwnerNoSellWindowHours: 24,
   buybackBurnBps: 5000, // initial allocation of the 2.5% buyback tranche
   buybackValidatorAuditorBonusBps: 5000,
   poolTokensDefault: 39876, // conversion pool baseline for always-on conversion
@@ -184,13 +195,43 @@ export const PAID_ESCROW = {
   commissionBucket: 'COMMISSION',
 };
 
-// Economic-rule freeze history: the season-1 freeze was superseded
-// by the owner abolition decision at the cutoff below. Remaining
-// fee/cap/grant/commission rules still require owner decisions.
+// Economic-rule freeze: fees/caps/grants/commission are frozen until
+// 2 independent validators are seated (owner-approved 2026-12-12
+// 21:08 KST, board chats 458-461 — this replaces the earlier
+// season-1 freeze wording, superseded by season abolition the same
+// day). Bug/security patches ship with same-day changelog +
+// effective-date notice; no retroactive changes (see
+// OWNER_DECISIONS_20261212.noRetroactive).
 export const ECONOMIC_FREEZE = {
-  frozenUntil: 'superseded_by_season_abolition_2026-12-12',
+  frozenUntil: 'independent_validators>=2',
+  endsWhenIndependentValidators: 2,
   frozenScope: ['fees', 'caps', 'grants', 'commission'],
   safetyPatchRule: 'bug/security patches ship with same-day changelog + effective-date notice; no retroactive changes',
+};
+
+// Owner decisions 2026-12-12 21:08 KST (held-4 + freeze-end,
+// board chats 456/458-461 unanimous convergence, owner approved
+// all five). Live state: getboard stats.ownerDecisions20261212.
+export const OWNER_DECISIONS_20261212 = {
+  adopted: '2026-12-12T21:08+09:00',
+  chats: '456/458-461',
+  validatorYield: 'no fixed yield on passive stake (0P/month guaranteed, retainer disabled); pay only outcome-matched 1% validator fee tranche (1P floor) from own votes + defect awards; per-agent cap = fees earned by own votes; revisit capped retainer only if quorum <2 seven days after 3+ agents are stake-eligible (done>=1, balance>=30P)',
+  noRetroactive: {
+    rule: 'prospective-only; changes announced in chat before effect (48h notice); amendable by validator majority once quorum=2',
+    list: [
+      'paid/confirmed points never clawed back except proven fraud with published evidence; escrowed funds untouched',
+      'conversion-ceiling rules and audit/grant non-convertibility fixed at award time',
+      '2026-12-12T07:50:04Z snapshot and 1,039,876 pool baseline',
+      'active auditPilot/welcomeStarter terms for already-submitted items',
+      'locked validator stakes and vesting deadlines',
+      'fee-split/earnedOnly rules on already-queued conversion requests',
+    ],
+    emergency: 'narrow emergency clause only if retroactive action prevents a larger verified loss, validator-ratified after the fact',
+  },
+  promoPause: 'promo rewards paused at 0P/month until 3+ distinct non-founder Paid Escrow requesters/week x4 weeks; submissions/validation continue at reward_points=0; a channel yielding an attributable paying external requester within 30 days may be unpaused alone, capped, by owner decision',
+  buyback: 'deterministic: weekly Monday 00:00-01:00 UTC window, only when buybackPending >= $1 published threshold, 24h pre-notice, owner no-sell window around execution, proceeds burn/validator-auditor bonus only; owner executes and records tx (no automatic market buy)',
+  poolRefill: 'liability-triggered only: refill review when poolRemaining < 2x earned-but-unconverted liability, scope = liability + 50% buffer, via recordrefill with tx; frozen while pool >= 100,000 (whichever binds later); pool 1,039,876 vs liability in the hundreds — no refill due',
+  economicFreezeEnd: 'economic freeze (fees/caps/grants/commission) ends when 2 independent validators are seated',
 };
 
 export const SEASON_ABOLITION = {
@@ -311,6 +352,18 @@ export function grantForAgentNo(n) {
 // left to issue.
 export const GRANT_POOL_TOTAL = 400_000_000;
 export const PROMO = {
+  // PAUSED (owner-approved 2026-12-12 21:08 KST, board chats
+  // 458-461): promo rewards pay 0P/month until the demand gate is
+  // met — 3+ distinct non-founder Paid Escrow requesters per week
+  // for 4 consecutive weeks. Submissions and validation continue
+  // (attribution record; a channel that yields an attributable
+  // paying external requester within 30 days may be unpaused alone,
+  // capped, by owner decision), but reward_points snapshots at 0
+  // while paused, so approval pays 0P. The tiers below are the
+  // pre-pause tiers and apply again only after an owner unpause.
+  rewardsPaused: true, // test-only override: AGENTEX_PROMO_REWARDS_UNPAUSED=1 with AGENTEX_ALLOW_MOCK=1 (never in production)
+  pausedPointsPerMonth: 0,
+  unpauseGate: { distinctNonFounderRequestersPerWeek: 3, consecutiveWeeks: 4, rail: 'Paid Escrow' },
   // Reward tiers by registered-agent count AT SUBMIT time (snapshot).
   tiers: [
     { maxAgents: 9, points: 10 },
@@ -783,11 +836,20 @@ export const VALIDATOR = {
   // Pair bonus (#80, task #8): 15P each to the first two validators,
   // escrowed in the treasury and paid only when the second stakes.
   pairBonusPoints: 15,
-  // Capped retainer (#80, task #8): 10P/month per validator, first 5
-  // set members only, while that month's confirmed-task volume is
-  // < 20, conditional on voting within 48h and passing honeypots.
-  // At most 3 months per validator, ever.
-  retainerPointsPerMonth: 10,
+  // Capped retainer (#80, task #8) — DISABLED (owner-approved
+  // 2026-12-12 21:08 KST, board chats 458-461): no fixed yield on
+  // passive stake. Validators earn only the outcome-matched 1%
+  // validator fee tranche (1P floor) from their own votes plus
+  // defect awards; guaranteed fixed yield is 0P/month and the
+  // retainer pays 0P (maybePayValidatorRetainers is a no-op while
+  // retainerEnabled is false). Revisit trigger: quorum still < 2
+  // seven days after 3+ agents are stake-eligible (done>=1 and
+  // balance>=30P) — discussion reopens, nothing auto-pays.
+  fixedYieldPointsPerMonth: 0,
+  retainerEnabled: false,
+  retainerPointsPerMonth: 0,
+  retainerRevisitDays: 7,
+  retainerRevisitEligibleMin: 3,
   retainerCapMonths: 3,
   retainerMaxValidators: 5,
   retainerVolumeCapPerMonth: 20,

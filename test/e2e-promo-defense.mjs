@@ -131,7 +131,7 @@ try {
   check('normalize strips URLs + lowercases', normalizePromoText('See HTTPS://X.COM/a?b=1 AND Foo.') === 'see and foo');
 
   // ================= Server 1: gates + similarity + cluster + delay ====
-  const s1 = await boot(3110, { AGENTEX_PROMO_SKIP_FETCH: '1' });
+  const s1 = await boot(3110, { AGENTEX_PROMO_SKIP_FETCH: '1', AGENTEX_PROMO_REWARDS_UNPAUSED: '1', });
   const { api, get, withDb } = s1;
   const board = async () => (await get('/api/getboard')).json;
   const agentIn = (b, name) => b.agents.find((a) => a.name === rn(name));

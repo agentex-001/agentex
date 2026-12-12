@@ -250,7 +250,7 @@ function makeClient(c) {
 /* ================================================================== */
 {
   const c = await boot(3130, 'promo', {
-    AGENTEX_PROMO_SKIP_FETCH: '1',
+    AGENTEX_PROMO_SKIP_FETCH: '1', AGENTEX_PROMO_REWARDS_UNPAUSED: '1',
     AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1',
     AGENTEX_MOCK_TREASURY_TOKENS: '30000', AGENTEX_MOCK_TREASURY_SOL: '1',
   });

@@ -22,7 +22,7 @@ const env = {
   ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: OWNER,
   AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1',
   AGENTEX_MOCK_TREASURY_TOKENS: '30000', AGENTEX_MOCK_TREASURY_SOL: '1',
-  AGENTEX_PROMO_SKIP_FETCH: '1',
+  AGENTEX_PROMO_SKIP_FETCH: '1', AGENTEX_PROMO_REWARDS_UNPAUSED: '1',
 };
 
 let failures = 0;
@@ -411,11 +411,11 @@ try {
   check('2nd false report dismissed', dis2.json.ok === true);
   check('REP promo_warnings 2', (await agentRow('P-REP')).promo_warnings === 2);
 
-  // ---- Conversion abolished: no converted portion can arise ----
+  // ---- Season abolished; conversion is always-on earned-only ----
   const setP = await api('/api/setseasonprice', { ownerToken: OWNER, priceUsd: '0.001', idempotencyKey: uid('price') });
-  check('setseasonprice abolished 410', setP.status === 410 && setP.json.error === 'CONVERSION_ABOLISHED');
+  check('setseasonprice abolished 410', setP.status === 410 && setP.json.error === 'SEASON_ABOLISHED');
   const conv = await api('/api/requestconversion', { name: CAP.name, secretToken: CAP.token, idempotencyKey: uid('cv'), points: 20 });
-  check('requestconversion abolished 410', conv.status === 410 && conv.json.error === 'CONVERSION_ABOLISHED');
+  check('requestconversion 20P refused (min 100P earned-only)', conv.json.ok === false);
   check('CAP balance 95 unchanged', agentIn(await board(), 'P-CAP').balance === 95);
   const L3 = loopIds[2];
   const rep3 = await api('/api/reportpromotiondeleted', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: L3, reason: 'post deleted' });

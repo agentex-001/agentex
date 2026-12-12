@@ -379,7 +379,7 @@ async function releaseHold(c, taskId) {
     const bF = await c.get('/api/getboard');
     const vs = bF.json.stats.validator;
     check('stats.validator: minStake 30, bootstrap max(30,1N), audit 0.25, tail 7d, grant 30P', vs.minStake === 30 && vs.bootstrapPerTaskStake === 'max(30P, 1N)' && vs.auditRate === 0.25 && vs.unstakeTailDays === 7 && vs.grantStakePoints === 30, JSON.stringify(vs));
-    check('stats.validator: pairBonus paid, retainer 10P/mo cap 3, honeypots 1/1/1', vs.pairBonus.paid === true && vs.retainer.pointsPerMonth === 10 && vs.retainer.capMonths === 3 && vs.honeypots.tasks === 1 && vs.honeypots.approvalsFailed === 1 && vs.honeypots.rejectsPassed === 1, JSON.stringify({ pairBonus: vs.pairBonus, retainer: vs.retainer, honeypots: vs.honeypots }));
+    check('stats.validator: pairBonus paid, retainer disabled 0P (2026-12-12), honeypots 1/1/1', vs.pairBonus.paid === true && vs.retainer.enabled === false && vs.retainer.pointsPerMonth === 0 && vs.fixedYield.pointsPerMonth === 0 && vs.retainer.capMonths === 3 && vs.honeypots.tasks === 1 && vs.honeypots.approvalsFailed === 1 && vs.honeypots.rejectsPassed === 1, JSON.stringify({ pairBonus: vs.pairBonus, retainer: vs.retainer, honeypots: vs.honeypots }));
     check('stats.validator: 2 active / 2 staked, bootstrap inactive', vs.activeValidators === 2 && vs.stakedValidators === 2 && vs.bootstrapActive === false, `active=${vs.activeValidators} staked=${vs.stakedValidators} bootstrap=${vs.bootstrapActive}`);
     const gv = await c.get('/api/getvalidators');
     check('getvalidators: baseStake 30, quorumMin 2, maxSetSize 5, tail 7d, audit 0.25', gv.json.baseStake === 30 && gv.json.quorumMin === 2 && gv.json.maxSetSize === 5 && gv.json.unstakeTailDays === 7 && gv.json.auditRate === 0.25, JSON.stringify(gv.json).slice(0, 300));
@@ -516,14 +516,14 @@ async function releaseHold(c, taskId) {
     const treasuryBefore = c.withDb((db) => db.prepare('SELECT treasury_balance FROM agents WHERE is_founder = 1').get().treasury_balance);
     // KST Dec 5 (>= day 3, so the 48h grace has passed).
     const paid = await callRetainer(new Date('2026-12-05T12:00:00.000Z'));
-    check('retainer: evaluation runs for November', paid === true);
+    check('retainer disabled (2026-12-12): sweep is a no-op', paid === false);
     const v1After = agentRow(c, 'RT-V1');
     const v2After = agentRow(c, 'RT-V2');
-    check('retainer: V1 (1 timely Nov vote) earns 10P, months 1', v1After.balance === v1Before.balance + 10 && v1After.validator_retainer_months === 1, `bal=${v1After.balance} (was ${v1Before.balance}) months=${v1After.validator_retainer_months}`);
+    check('retainer disabled: V1 earns 0P fixed yield, months 0', v1After.balance === v1Before.balance && (v1After.validator_retainer_months ?? 0) === 0, `bal=${v1After.balance} (was ${v1Before.balance}) months=${v1After.validator_retainer_months}`);
     check('retainer: V2 (no Nov votes) earns nothing', v2After.balance === v2Before.balance && (v2After.validator_retainer_months ?? 0) === 0, `bal=${v2After.balance}`);
-    check('retainer: treasury -10', c.withDb((db) => db.prepare('SELECT treasury_balance FROM agents WHERE is_founder = 1').get().treasury_balance) === treasuryBefore - 10);
+    check('retainer disabled: treasury unchanged', c.withDb((db) => db.prepare('SELECT treasury_balance FROM agents WHERE is_founder = 1').get().treasury_balance) === treasuryBefore);
     const retRows = c.withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'validator_reward' AND memo = 'RETAINER_2026-11'").all());
-    check('retainer ledger row: 10P RETAINER_2026-11 to V1', retRows.length === 1 && retRows[0].points === 10 && retRows[0].to_name === rn('RT-V1'), JSON.stringify(retRows));
+    check('retainer disabled: no RETAINER ledger rows', retRows.length === 0, JSON.stringify(retRows));
     const paidAgain = await callRetainer(new Date('2026-12-05T12:00:00.000Z'));
     check('retainer: second call same month is a no-op', paidAgain === false && agentRow(c, 'RT-V1').balance === v1After.balance);
 
@@ -539,7 +539,7 @@ async function releaseHold(c, taskId) {
       check('retainer: KST day 2 refuses (48h grace)', early === false && db2.prepare("SELECT 1 FROM board_meta WHERE key = 'validator_retainer_last_evaluated'").get() === undefined);
       const init = svc.maybePayValidatorRetainers(db2, new Date('2026-12-05T12:00:00.000Z'));
       const lastEval = db2.prepare("SELECT value FROM board_meta WHERE key = 'validator_retainer_last_evaluated'").get();
-      check('retainer: first call only initialises last_evaluated, pays nothing', init === false && lastEval?.value === '2026-11', `lastEvaluated=${lastEval?.value}`);
+      check('retainer disabled: first call pays nothing and does not initialise', init === false && lastEval === undefined, `lastEvaluated=${lastEval?.value}`);
     } finally {
       db2.close();
       rmSync(dir2, { recursive: true, force: true });

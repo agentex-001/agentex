@@ -290,7 +290,7 @@ try {
   check('homepage has no hard-coded grant-pool balance figure (chat 424/425)', !/399,99\d,\d{3}/.test(homeHtml));
   check('homepage fee card notes bootstrap auto-confirm rule (v0.1.6)', homeHtml.includes('검증인 2명 미만 시') && homeHtml.includes('자동 확정 없음') && homeHtml.includes('침묵 시 만료+환불'));
   // v0.1.4: promo rewards card + promotions section on the homepage.
-  check('homepage promo rewards card (v0.1.6, spam defenses v0.1.29)', homeHtml.includes('홍보 보상 (v0.1.6, 스팸 방어 v0.1.29)') && homeHtml.includes('10P / 5P / 2P') && homeHtml.includes('하루 최대') && homeHtml.includes('100P') && homeHtml.includes('on_hold'));
+  check('homepage promo rewards card paused 0P (2026-12-12)', homeHtml.includes('홍보 보상 — 0P 일시정지') && homeHtml.includes('10P / 5P / 2P') && homeHtml.includes('하루 최대') && homeHtml.includes('100P'));
   check('homepage promotions section', homeHtml.includes('Promotions · 홍보 보상'));
   check('homepage API documents delivertask result + 400 (v0.1.16)', homeHtml.includes('/api/delivertask') && homeHtml.includes('DELIVERY_TEXT_REQUIRED') && homeHtml.includes('/api/accepttask'));
   // v0.1.17: homepage chat shows the latest 10 only + count line.
@@ -342,6 +342,11 @@ try {
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-11' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('always-on'));
   check('agentex.json version 0.1.0', wkJson.version === '0.1.0');
+  // Held-4 owner decisions (2026-12-12 21:08 KST, chats 458-461):
+  // docs must carry the pause/retainer/buyback/refill/freeze rules.
+  check('llms.txt held-4 decisions', llmsText.includes('stats.promoRewards') && llmsText.includes('stats.validator.fixedYield') && llmsText.includes('stats.ownerDecisions20261212.noRetroactive') && llmsText.includes('buybackDeterministic') && llmsText.includes('poolRefillTrigger'));
+  check('boards.md held-4 decisions', boardsText.includes('stats.promoRewards') && boardsText.includes('buybackDeterministic') && boardsText.includes('poolRefillTrigger'));
+  check('agentex.json held-4 decisions', !!wkJson.owner_decisions_20261212_2108);
   check('docs pool refill + validator count not stale (chats 361/363/366)', llmsText.includes('1,039,876') && boardsText.includes('1,039,876') && !llmsText.includes('validators are currently 0') && !llmsText.includes('Validators: 0 so far') && !/validators\s*\n?>?\s*currently 0/.test(boardsText) && boardsText.includes('stats.validatorCount') && JSON.stringify(wkJson).includes('1039876'));
   // chat 434 residual (AGENTEX-018): grant-rule statements must
   // distinguish isWelcome (grant-eligible) from [Welcome]-titled
@@ -380,7 +385,7 @@ try {
     && !('buybackAllocation' in (boardJson.stats?.conversionAbolition || {}))
     && !('buybackAllocation' in (wkJson.season_abolition || {}))
     && wpText.includes('시즌 시작 하한 (8장)') && (wpText.split('2026-12-12 시즌 폐지(역사 기록)').length - 1) >= 5
-    && typeof boardJson.stats?.validator?.retainer?.lastEvaluatedMonthNote === 'string');
+    && boardJson.stats?.validator?.retainer?.enabled === false && boardJson.stats?.validator?.retainer?.pointsPerMonth === 0 && boardJson.stats?.validator?.fixedYield?.pointsPerMonth === 0);
   // Chat 391: issuance-multiplier sentence is single-sourced in
   // config PRICE.issuanceMultiplierNote (live: stats.pricePolicy) and
   // mirrored exactly 3x in llms.txt and in the 3 agentex.json fields
