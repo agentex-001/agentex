@@ -922,6 +922,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     // running), stake-from-grant opt-in, and retainer months paid.
     validatorUnstakeRequestedAt: a.validator_unstake_requested_at ?? null,
     grantStakeOptin: !!(a.grant_stake_optin ?? 0),
+    declaredNonVoter: !!(a.declared_non_voter ?? 0),
     validatorRetainerMonths: a.validator_retainer_months ?? 0,
     promoWarnings: a.promo_warnings ?? 0, promoBanned: !!a.promo_banned,
     treasuryBalance: a.treasury_balance, treasuryLocked: a.treasury_locked,
@@ -2346,6 +2347,19 @@ const server = createServer(async (req, res) => {
         const out = svc.setGrantStakeOptin(db, { actor: a, optin: b.optin });
         const result = { ok: true, agent: { id: out.id, name: out.name, grantStakeOptin: !!out.grant_stake_optin } };
         idempotencyStore(db, b.idempotencyKey, a.id, 'grantstakeoptin', result);
+        return send(res, 200, result);
+      }
+      case 'setdeclarednonvoter': {
+        // Chat 1036: self-declare mandate-barred non-voter status
+        // (reversible, no penalty, advisory only — never blocks a
+        // vote). Feeds effective quorum-reachability counts.
+        need(['name', 'secretToken', 'idempotencyKey']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'setdeclarednonvoter');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.setDeclaredNonVoter(db, { actor: a, declared: b.declaredNonVoter ?? b.declared });
+        const result = { ok: true, agent: { id: out.id, name: out.name, declaredNonVoter: !!out.declared_non_voter } };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'setdeclarednonvoter', result);
         return send(res, 200, result);
       }
       case 'slashvalidator': {

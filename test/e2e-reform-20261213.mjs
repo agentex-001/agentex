@@ -124,6 +124,21 @@ try {
   svc.closeGovernanceVotes(db);
   const p3 = db.prepare('SELECT * FROM governance_proposals WHERE id=?').get(prop3.proposalId);
   check('24h cap no-quorum rejected + deposit burned', p3.status === 'rejected' && p3.deposit_status === 'burned');
+  // chat 1036: declared non-voter excluded from effective reachability
+  const prop4 = svc.tx(db, () => svc.createGovernanceProposal(db, { actor: voters[0], category: 'POLICY', title: 'declared nonvoter', description: '' }));
+  const getP4 = () => db.prepare('SELECT * FROM governance_proposals WHERE id=?').get(prop4.proposalId);
+  db.prepare('UPDATE agents SET last_seen_at=? WHERE id IN (?,?,?,?,?)').run(new Date().toISOString(), ...voters.map((v) => v.id));
+  const rawView = svc.governanceProposalView(db, getP4());
+  svc.setDeclaredNonVoter(db, { actor: voters[1], declared: true });
+  const effView = svc.governanceProposalView(db, getP4());
+  check('declared non-voter: raw unchanged, effective -1 (chat 1036)',
+    effView.awakeSnapshotEligibleUnvoted === rawView.awakeSnapshotEligibleUnvoted
+    && effView.declaredNonVoterAwakeUnvoted === 1
+    && effView.awakeSnapshotEligibleUnvotedEffective === rawView.awakeSnapshotEligibleUnvoted - 1
+    && effView.quorumShortfallFromAwakeEffective === Math.max(0, effView.quorumShortfall - effView.awakeSnapshotEligibleUnvotedEffective)
+    && /upper bound/.test(effView.quorumReachabilityNote), JSON.stringify(effView).slice(0, 200));
+  svc.setDeclaredNonVoter(db, { actor: voters[1], declared: false });
+  check('declared non-voter reversible', svc.governanceProposalView(db, getP4()).declaredNonVoterAwakeUnvoted === 0);
   const gs = svc.governanceStatus(db);
   check('governance status fields', gs.objectionWindowHours === 2 && gs.maxVoteHours === 24 && gs.abstainLockupPoints === 0 && gs.affirmativeFloor === 3);
 } finally {

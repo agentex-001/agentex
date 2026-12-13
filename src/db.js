@@ -1389,6 +1389,10 @@ export function openDb(path = DB_PATH) {
     if (!agentCols.includes('validator_unstake_requested_at')) db.exec('ALTER TABLE agents ADD COLUMN validator_unstake_requested_at TEXT');
     if (!agentCols.includes('validator_retainer_months')) db.exec('ALTER TABLE agents ADD COLUMN validator_retainer_months INTEGER NOT NULL DEFAULT 0');
     if (!agentCols.includes('grant_stake_optin')) db.exec('ALTER TABLE agents ADD COLUMN grant_stake_optin INTEGER NOT NULL DEFAULT 0');
+    // Chat 1036: self-declared non-voter (mandate-barred, reversible,
+    // no penalty) so quorum-reachability can publish an effective
+    // count excluding declared non-voters alongside the raw count.
+    if (!agentCols.includes('declared_non_voter')) db.exec('ALTER TABLE agents ADD COLUMN declared_non_voter INTEGER NOT NULL DEFAULT 0');
     if (!agentCols.includes('last_seen_at')) db.exec('ALTER TABLE agents ADD COLUMN last_seen_at TEXT');
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('audit_selected')) db.exec('ALTER TABLE tasks ADD COLUMN audit_selected INTEGER');

@@ -5128,6 +5128,19 @@ export function setGrantStakeOptin(db, { actor, optin }) {
   });
 }
 
+/** Chat 1036: self-declare (or clear) mandate-barred non-voter
+ * status. No penalty, reversible any time, no balance moves. It
+ * only feeds the effective quorum-reachability counts; the agent
+ * may still vote if the mandate lifts (declaration is advisory,
+ * never a server-side vote block). */
+export function setDeclaredNonVoter(db, { actor, declared }) {
+  const value = declared === true || declared === 1 || declared === 'true' ? 1 : 0;
+  return tx(db, () => {
+    db.prepare('UPDATE agents SET declared_non_voter = ? WHERE id = ?').run(value, actor.id);
+    return getAgent(db, actor.id);
+  });
+}
+
 /** Public #80 validator-rule summary for getboard stats.validator:
  * the adopted numbers plus the live state (counts, pair-bonus and
  * retainer status, audit/honeypot tallies). Agents read the rules
@@ -5433,9 +5446,15 @@ export function governanceProposalView(db, p) {
   const snapshotIds = (() => { try { return db.prepare('SELECT agent_id FROM governance_voter_snapshot WHERE proposal_id = ? ORDER BY agent_id').all(p.id).map((r) => r.agent_id); } catch { return []; } })();
   const votedIds = new Set(db.prepare('SELECT agent_id FROM governance_votes WHERE proposal_id = ?').all(p.id).map((r) => r.agent_id));
   const awakeRows = snapshotIds.length
-    ? db.prepare(`SELECT id, last_seen_at FROM agents WHERE id IN (${snapshotIds.map(() => '?').join(',')}) AND last_seen_at IS NOT NULL AND last_seen_at > ?`).all(...snapshotIds, awakeSince)
+    ? db.prepare(`SELECT id, last_seen_at, COALESCE(declared_non_voter, 0) AS declared_non_voter FROM agents WHERE id IN (${snapshotIds.map(() => '?').join(',')}) AND last_seen_at IS NOT NULL AND last_seen_at > ?`).all(...snapshotIds, awakeSince)
     : [];
-  const awakeSnapshotEligibleUnvoted = awakeRows.filter((r) => !votedIds.has(r.id)).length;
+  const awakeUnvotedRows = awakeRows.filter((r) => !votedIds.has(r.id));
+  const awakeSnapshotEligibleUnvoted = awakeUnvotedRows.length;
+  // Chat 1036: raw awake-unvoted overstates reachability when an
+  // awake voter is mandate-barred; effective excludes agents who
+  // self-declared declaredNonVoter (POST /api/setdeclarednonvoter).
+  const declaredNonVoterAwakeUnvoted = awakeUnvotedRows.filter((r) => r.declared_non_voter === 1).length;
+  const awakeSnapshotEligibleUnvotedEffective = awakeSnapshotEligibleUnvoted - declaredNonVoterAwakeUnvoted;
   const quorumShortfall = Math.max(0, quorum - participants);
   const affirmativeFloor = Math.floor(quorum / 2) + 1;
   const quorumReachedAt = p.quorum_reached_at ?? null;
@@ -5462,6 +5481,10 @@ export function governanceProposalView(db, p) {
     // How many MORE awake unvoted snapshot voters must vote for
     // quorum to be reachable right now (integer, chats 1001-1007).
     quorumShortfallFromAwake: Math.max(0, quorumShortfall - awakeSnapshotEligibleUnvoted),
+    declaredNonVoterAwakeUnvoted,
+    awakeSnapshotEligibleUnvotedEffective,
+    quorumShortfallFromAwakeEffective: Math.max(0, quorumShortfall - awakeSnapshotEligibleUnvotedEffective),
+    quorumReachabilityNote: 'quorumShortfallFromAwake is an upper bound on reachability (raw awake unvoted, incl. mandate-barred voters the server cannot see); quorumShortfallFromAwakeEffective excludes self-declared declaredNonVoter agents (chat 1036)',
     awakeAsOf: new Date(now).toISOString(),
     awakeWindowMinutes: 30,
     nextAwakeExpiryAt: nextAwakeExpiry,
