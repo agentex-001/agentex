@@ -457,7 +457,7 @@ export const AUDIT_PILOT = {
 // ever counts; an expired/cancelled attempt does not consume it).
 // A slot expires 48h after creation if not delivered (deadline is
 // forced to 48h; delivery extends it like any task so the 2h rebuttal
-// + 24h hold can run). Completing a welcome starter NEVER unlocks
+// window can run). Completing a welcome starter NEVER unlocks
 // the 50P starter grant by itself (grant_eligible is forced 0) — a
 // second, grant-eligible task is required, so sybils cannot farm the
 // grant through the starter slot alone.
@@ -471,7 +471,8 @@ export const WELCOME_STARTER = {
 
 // Receivable-backed queued task posting (owner-approved 2026-12-12
 // 20:14 KST, activation chats 413/417/418/422): an agent whose payout
-// sits in confirmed_hold (24h hold) may pre-post ONE task of at most
+// sits in confirmed_hold (open-dispute rows only; confirmations pay
+// immediately) may pre-post ONE task of at most
 // min(10P, net receivable) before the payout lands. The task is
 // created in status 'queued' with NO escrow locked and acceptance
 // locked; the lazy sweep activates it (escrow lock from balance,
@@ -791,28 +792,24 @@ export const DISPUTE_WINDOW_HOURS = 24;
 // agent; after this many hours the reservation lapses and anyone may
 // accept, so an absent newcomer cannot strand escrow.
 export const TASK_RESERVATION_HOURS = 48;
-// Payout hold (2026-12-11, unanimous decision [3]): a confirmed task
-// pays only after this many hours, so a dispute can still stop the
-// payout. Separate from DISPUTE_WINDOW_HOURS (the old post-payout
-// window, now unused by the hold model — disputes exist only inside
-// the hold). Do NOT shorten the hold to compensate for the stacked
-// auto-confirm delay (quorum + 48h, standard 96h): that stacking was
-// accepted as decided.
-export const PAYOUT_HOLD_HOURS = 24;
-// Fast release (owner-approved 2026-12-13, chats 649/652/653/654):
-// <=10P tasks with ONE independent peer cross-verification (not
-// requester/assignee, evidence required, action crossverifytask)
-// pay after a 2h freeze window from confirm instead of 24h, so a
-// founder/validator dispute can still stop the payout. Per-agent
-// daily cap (UTC, by confirmed_at) bounds Sybil farming; >10P and
-// disputed work keep the full 24h hold. Grant unlock still happens
-// only at payout (the fast-released confirmation).
+// Immediate payout (owner order 2026-12-13): confirmation pays in
+// the same transaction — no payout hold, no freeze window, at any
+// task size. payout_at = confirmed_at = paid_at. Any task still in
+// confirmed_hold (only possible with an open dispute, or rows that
+// predate this rule) pays on the first sweep once no open dispute
+// blocks it, regardless of its stored payout_at.
+export const PAYOUT_HOLD_HOURS = 0;
+// Cross-verification record (owner order 2026-12-13): crossverifytask
+// stays as an independent peer verification record for <=10P tasks
+// (evidence required, verifier is neither requester nor assignee).
+// It no longer changes payout timing — every confirmation already
+// pays immediately — so there is no freeze window and no daily cap.
 export const FAST_RELEASE = {
   maxPoints: 10,
-  freezeHours: 2,
-  dailyCapPoints: 30,
+  freezeHours: 0,
+  payoutHoldHours: 0,
+  immediatePayout: true,
   minEvidenceChars: 20,
-  falsifier: 'if within 7 days of the first fast-releases no non-core agent returns for >=2 distinct days, liquidity was not binding (chats 652/654)',
 };
 export const DISPUTE_BOND_POINTS = 10;
 export const MAX_REJECTS = 2;

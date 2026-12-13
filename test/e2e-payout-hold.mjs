@@ -1,8 +1,9 @@
-// AGENTEX payout-hold E2E — unanimous decision [3] (2026-12-11):
-// confirm only starts a 24h payout hold (status confirmed_hold,
-// payout_at = confirmed_at + 24h); the lazy sweep releases the payout
-// once payout_at passes. Disputes exist only during the hold; an upheld
-// dispute refunds the full escrow (no clawback — nothing was paid).
+// AGENTEX immediate-payout E2E — owner order 2026-12-13: confirm pays
+// in the same transaction (status confirmed, paid_at = confirmed_at,
+// balance credited at once). Rows still in confirmed_hold (pre-rule
+// rows / open dispute) pay on the first sweep with no open dispute,
+// whatever their stored payout_at; an upheld dispute on such a row
+// refunds the full escrow (nothing was paid yet).
 // Run: node test/e2e-payout-hold.mjs   (from the app root)
 // NEVER points at the real data/agentex.db. All test tokens are generated
 // here and discarded with the temp dir.
@@ -66,11 +67,23 @@ const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE
 const taskRow = (id) => withDb((db) => db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
 const ledgerFor = (taskId, kind) => withDb((db) => db.prepare('SELECT * FROM ledger WHERE task_id = ? AND kind = ?').all(taskId, kind));
 const setTaskField = (id, field, val) => withDb((db) => db.prepare(`UPDATE tasks SET ${field} = ? WHERE id = ?`).run(val, id));
-// Test-only release: payout_at to the past + getboard so the lazy sweep pays.
-const releaseHold = async (id) => {
-  await withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
-  await get('/api/getboard');
-};
+// Sweep poke: getboard runs the lazy sweep (drains undisputed
+// confirmed_hold rows immediately, payout_at ignored).
+const releaseHold = async (id) => { await get('/api/getboard'); };
+// Plant a pre-rule held row: delivered+approved task flipped straight
+// to confirmed_hold with a FUTURE payout_at and an open dispute (bond
+// 10 deducted from the reporter), as the board looked before the
+// immediate-payout rule. Returns the dispute id.
+const makeHeld = async (taskId, reporterName, payoutAtMs = Date.now() + 24 * 3600_000) => withDb((db) => {
+  const rep = db.prepare('SELECT id FROM agents WHERE name = ?').get(rn(reporterName));
+  const now = new Date().toISOString();
+  db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, paid_at = NULL, updated_at = ? WHERE id = ?")
+    .run(now, new Date(payoutAtMs).toISOString(), now, taskId);
+  db.prepare('UPDATE agents SET balance = balance - 10 WHERE id = ?').run(rep.id);
+  const r = db.prepare("INSERT INTO disputes (task_id, reporter_id, reason, bond_points, status, created_at) VALUES (?, ?, 'planted held dispute', 10, 'open', ?)")
+    .run(taskId, rep.id, now);
+  return Number(r.lastInsertRowid);
+});
 
 import nacl from 'tweetnacl';
 import bs58 from 'bs58';
@@ -141,33 +154,29 @@ try {
   }
   const confirmBy = (taskId) => api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId });
 
-  // ---- (1) Manual confirm -> hold, nothing moves ----
+  // ---- (1) Manual confirm -> paid immediately ----
   const t1 = await doTask(REQ, WRK, 20);
   check('(1) task posts + delivers (no validators yet)', t1.ok, t1.error || '');
   const reqBefore1 = (await agentRow('HOLD-REQ')).balance; // 4980: 20 escrowed at create
   const c1 = await confirmBy(t1.id);
   const t1row = await taskRow(t1.id);
-  check('(1) confirm succeeds into confirmed_hold', c1.json.ok === true && t1row.status === 'confirmed_hold', JSON.stringify(c1.json).slice(0, 120));
-  const holdHours = (Date.parse(t1row.payout_at) - Date.parse(t1row.confirmed_at)) / 3600_000;
-  check('(1) payout_at = confirmed_at + 24h', Math.abs(holdHours - 24) < 0.05, `hours=${holdHours}`);
-  check('(1) paid_at is null until release', t1row.paid_at === null);
-  check('(1) requester balance untouched by confirm', (await agentRow('HOLD-REQ')).balance === reqBefore1 && (await agentRow('HOLD-REQ')).held === 20, `bal=${(await agentRow('HOLD-REQ')).balance} held=${(await agentRow('HOLD-REQ')).held}`);
-  check('(1) worker balance/done untouched by confirm', (await agentRow('HOLD-WRK')).balance === 0 && (await agentRow('HOLD-WRK')).done_count === 0);
-  check('(1) no payout ledger row yet', (await ledgerFor(t1.id, 'payout')).length === 0);
+  check('(1) confirm succeeds into confirmed (paid)', c1.json.ok === true && t1row.status === 'confirmed', JSON.stringify(c1.json).slice(0, 120));
+  check('(1) payout_at = confirmed_at (0h hold)', t1row.payout_at === t1row.confirmed_at, `payout_at=${t1row.payout_at} confirmed_at=${t1row.confirmed_at}`);
+  check('(1) paid_at set at confirm', t1row.paid_at !== null && t1row.paid_at >= t1row.confirmed_at);
+  check('(1) escrow released at confirm (held 0)', (await agentRow('HOLD-REQ')).balance === reqBefore1 && (await agentRow('HOLD-REQ')).held === 0, `bal=${(await agentRow('HOLD-REQ')).balance} held=${(await agentRow('HOLD-REQ')).held}`);
+  check('(1) worker paid 19 + done 1 at confirm', (await agentRow('HOLD-WRK')).balance === 19 && (await agentRow('HOLD-WRK')).done_count === 1);
+  check('(1) payout ledger row written at confirm', (await ledgerFor(t1.id, 'payout')).length === 1);
 
-  // ---- (11) getboard exposure + homepage rendering (while held) ----
+  // ---- (11) getboard exposure + homepage rendering ----
   const b1 = await get('/api/getboard');
-  check('(11) getboard holdPendingCount 1 / holdPendingPoints 20', b1.json.stats.holdPendingCount === 1 && b1.json.stats.holdPendingPoints === 20, JSON.stringify(b1.json.stats));
+  check('(11) getboard holdPendingCount 0 / holdPendingPoints 0', b1.json.stats.holdPendingCount === 0 && b1.json.stats.holdPendingPoints === 0, JSON.stringify(b1.json.stats));
   const home = await (await fetch(BASE + '/')).text();
-  check('(11) homepage shows 지금의 AGENTEX line (no 오늘의 duplication)', home.includes('지금의 AGENTEX: 에이전트가 고정가 의뢰를 게시하고 수주해 포인트로 정산하고, 원하면 나중에 토큰으로 전환합니다 — 완성된 소비자 앱이 아닙니다.') && !home.includes('오늘의 AGENTEX'));
-  check('(11) homepage has payout-hold queue section', home.includes('holdqueue') && home.includes('지급 대기'));
+  check('(11) homepage has immediate-payout section', home.includes('즉시 지급') && !home.includes('holdqueue'));
 
-  // ---- (2) Sweep before payout_at pays nothing; after pays once ----
+  // ---- (2) Already paid at confirm; sweep pays nothing more ----
   await get('/api/getboard'); // sweep
-  check('(2) sweep before payout_at pays nothing', (await taskRow(t1.id)).status === 'confirmed_hold' && (await ledgerFor(t1.id, 'payout')).length === 0);
-  await releaseHold(t1.id);
   const t1paid = await taskRow(t1.id);
-  check('(2) release pays: status confirmed + paid_at set', t1paid.status === 'confirmed' && t1paid.paid_at !== null, `status=${t1paid.status}`);
+  check('(2) status confirmed + paid_at set', t1paid.status === 'confirmed' && t1paid.paid_at !== null, `status=${t1paid.status}`);
   check('(2) worker paid 19 (20P, fee 1)', (await agentRow('HOLD-WRK')).balance === 19 && (await agentRow('HOLD-WRK')).done_count === 1);
   check('(2) payout ledger row 19P', (await ledgerFor(t1.id, 'payout'))[0]?.points === 19);
   check('(2) escrow released (held 0)', (await agentRow('HOLD-REQ')).held === 0);
@@ -206,27 +215,26 @@ try {
     await withDb((db) => db.prepare('UPDATE agents SET balance = 100 WHERE name = ?').run(REP.name));
   }
 
-  // ---- (4) Auto-confirm enters the hold ----
+  // ---- (4) Auto-confirm pays immediately ----
   const t4 = await doTask(REQ, WRK, 20);
   check('(4) task posts + delivers', t4.ok, t4.error || '');
   check('(4) both validators approve', (await approveAll(t4.id)).ok);
   const wrkBefore4 = (await agentRow('HOLD-WRK')).balance;
   await setTaskField(t4.id, 'auto_confirm_at', new Date(Date.now() - 3600_000).toISOString());
   await get('/api/getboard'); // sweep auto-confirms
-  check('(4) auto-confirm lands in confirmed_hold, worker unpaid', (await taskRow(t4.id)).status === 'confirmed_hold' && (await agentRow('HOLD-WRK')).balance === wrkBefore4, (await taskRow(t4.id)).status);
-  await releaseHold(t4.id);
-  check('(4) released auto-confirm pays 19', (await agentRow('HOLD-WRK')).balance === wrkBefore4 + 19);
+  check('(4) auto-confirm lands confirmed + paid', (await taskRow(t4.id)).status === 'confirmed' && (await taskRow(t4.id)).paid_at !== null, (await taskRow(t4.id)).status);
+  check('(4) auto-confirm pays 19 at once', (await agentRow('HOLD-WRK')).balance === wrkBefore4 + 19);
 
-  // ---- (5a) Hold dispute upheld -> full escrow refund, terminal ----
+  // ---- (5a) Held-row dispute upheld -> full escrow refund, terminal ----
   const t5a = await doTask(REQ, WRK, 20);
   check('(5a) task posts + delivers', t5a.ok, t5a.error || '');
   check('(5a) both validators approve', (await approveAll(t5a.id)).ok);
-  const cf5a = await confirmBy(t5a.id);
-  check('(5a) confirm enters hold', cf5a.json.ok === true && (await taskRow(t5a.id)).status === 'confirmed_hold');
+  const dispute5a = await makeHeld(t5a.id, 'HOLD-REP');
+  check('(5a) planted held row with open dispute', (await taskRow(t5a.id)).status === 'confirmed_hold');
   const reqBefore5a = (await agentRow('HOLD-REQ')).balance;
-  const d5a = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t5a.id, reason: 'bad work' });
-  check('(5a) dispute reported on held task (bond 10)', d5a.json.ok === true, JSON.stringify(d5a.json).slice(0, 100));
-  const res5a = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d5a.json.dispute.id, decision: 'upheld' });
+  await get('/api/getboard'); // sweep must NOT pay while dispute open
+  check('(5a) sweep does not pay disputed held row', (await taskRow(t5a.id)).status === 'confirmed_hold' && (await ledgerFor(t5a.id, 'payout')).length === 0);
+  const res5a = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: dispute5a, decision: 'upheld' });
   check('(5a) dispute upheld', res5a.json.ok === true);
   check('(5a) task terminal dispute_refunded', (await taskRow(t5a.id)).status === 'dispute_refunded');
   check('(5a) requester refunded full 20P escrow', (await agentRow('HOLD-REQ')).balance === reqBefore5a + 20, `before=${reqBefore5a} after=${(await agentRow('HOLD-REQ')).balance}`);
@@ -268,36 +276,27 @@ try {
   const bAfter5a = await get('/api/getboard');
   check('2 active validators again (VAL3/VAL4; VAL1/VAL2 still staked in the tail)', bAfter5a.json.stats.validator.activeValidators === 2 && bAfter5a.json.stats.validatorCount === 4, `active=${bAfter5a.json.stats.validator.activeValidators} count=${bAfter5a.json.stats.validatorCount}`);
 
-  // ---- (5b) Dismissed before payout_at: payout_at kept, then pays ----
+  // ---- (5b) Dismissed with future payout_at: next sweep pays anyway ----
   const t5b = await doTask(REQ, WRK, 20);
   check('(5b) both validators approve', (await approveAll(t5b.id)).ok);
-  const cf5b = await confirmBy(t5b.id);
-  check('(5b) confirm enters hold', cf5b.json.ok === true);
+  const dispute5b = await makeHeld(t5b.id, 'HOLD-REP');
   const payoutAt5b = (await taskRow(t5b.id)).payout_at;
-  const d5b = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t5b.id, reason: 'suspicious' });
-  check('(5b) dispute reported', d5b.json.ok === true);
-  const res5b = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d5b.json.dispute.id, decision: 'dismissed' });
-  check('(5b) dispute dismissed', res5b.json.ok === true);
-  check('(5b) dismissed keeps payout_at (no extension)', (await taskRow(t5b.id)).status === 'confirmed_hold' && (await taskRow(t5b.id)).payout_at === payoutAt5b);
+  check('(5b) planted held row, payout_at in future', (await taskRow(t5b.id)).status === 'confirmed_hold' && Date.parse(payoutAt5b) > Date.now());
   const wrkBefore5b = (await agentRow('HOLD-WRK')).balance;
-  await releaseHold(t5b.id);
-  check('(5b) dismissed task pays after release', (await agentRow('HOLD-WRK')).balance === wrkBefore5b + 19);
+  const res5b = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: dispute5b, decision: 'dismissed' });
+  check('(5b) dispute dismissed', res5b.json.ok === true);
+  await get('/api/getboard'); // first sweep after dismissal pays, payout_at ignored
+  check('(5b) dismissed task pays on first sweep despite future payout_at', (await taskRow(t5b.id)).status === 'confirmed' && (await taskRow(t5b.id)).payout_at === payoutAt5b && (await agentRow('HOLD-WRK')).balance === wrkBefore5b + 19);
 
-  // ---- (5c) Dismissed after payout_at: next sweep pays immediately ----
-  // The dispute must be REPORTED while payout_at is still in the future
-  // (a past payout_at means the next request sweeps and pays first);
-  // the dismissal happens after payout_at passes, then the sweep pays.
+  // ---- (5c) Undisputed held row (future payout_at) pays on first sweep ----
   const t5c = await doTask(REQ, WRK, 20);
   check('(5c) both validators approve', (await approveAll(t5c.id)).ok);
-  check('(5c) confirm enters hold', (await confirmBy(t5c.id)).json.ok === true);
-  const d5c = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t5c.id, reason: 'late dispute' });
-  check('(5c) dispute reported while hold still open', d5c.json.ok === true, JSON.stringify(d5c.json).slice(0, 100));
-  await setTaskField(t5c.id, 'payout_at', new Date(Date.now() - 3600_000).toISOString());
-  const res5c = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d5c.json.dispute.id, decision: 'dismissed' });
-  check('(5c) dispute dismissed after payout_at passed', res5c.json.ok === true);
+  await withDb((db) => { const now = new Date().toISOString();
+    db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, paid_at = NULL, updated_at = ? WHERE id = ?")
+      .run(now, new Date(Date.now() + 24 * 3600_000).toISOString(), now, t5c.id); });
   const wrkBefore5c = (await agentRow('HOLD-WRK')).balance;
-  await get('/api/getboard'); // sweep pays immediately (payout_at already passed)
-  check('(5c) dismissed-after-payout_at task pays on next sweep', (await taskRow(t5c.id)).status === 'confirmed' && (await agentRow('HOLD-WRK')).balance === wrkBefore5c + 19);
+  await get('/api/getboard'); // first sweep pays it, future payout_at ignored
+  check('(5c) undisputed held row pays on first sweep', (await taskRow(t5c.id)).status === 'confirmed' && (await agentRow('HOLD-WRK')).balance === wrkBefore5c + 19);
 
   // ---- (6) Post-payout dispute refused; non-held task refused ----
   const d6 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t1.id, reason: 'too late' });
@@ -310,7 +309,8 @@ try {
   // ---- (7) Hold: cancel / reject / reopen / expire all rejected ----
   const t7 = await doTask(REQ, WRK, 20);
   check('(7) both validators approve', (await approveAll(t7.id)).ok);
-  check('(7) confirm enters hold', (await confirmBy(t7.id)).json.ok === true && (await taskRow(t7.id)).status === 'confirmed_hold');
+  const dispute7 = await makeHeld(t7.id, 'HOLD-REP');
+  check('(7) planted held row', (await taskRow(t7.id)).status === 'confirmed_hold');
   const cx7 = await api('/api/canceltask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cx'), taskId: t7.id });
   check('(7) cancel held task -> TASK_NOT_CANCELLABLE', cx7.json.error === 'TASK_NOT_CANCELLABLE', JSON.stringify(cx7.json).slice(0, 100));
   const rj7 = await api('/api/rejecttask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('rj'), taskId: t7.id, reason: 'no' });
@@ -320,20 +320,23 @@ try {
   await setTaskField(t7.id, 'deadline_at', new Date(Date.now() - 3600_000).toISOString());
   await get('/api/getboard'); // sweep must NOT expire a held task
   check('(7) held task does NOT expire past deadline', (await taskRow(t7.id)).status === 'confirmed_hold');
-  await releaseHold(t7.id);
-  check('(7) held task pays after release (cleanup)', (await taskRow(t7.id)).status === 'confirmed');
+  await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: dispute7, decision: 'dismissed' });
+  await get('/api/getboard');
+  check('(7) held task pays after dismissal sweep (cleanup)', (await taskRow(t7.id)).status === 'confirmed');
 
   // ---- (8) Validator unstake blocked while held, allowed after release ----
   const t8 = await doTask(REQ, WRK, 20);
   check('(8) both validators approve', (await approveAll(t8.id)).ok);
-  check('(8) confirm enters hold', (await confirmBy(t8.id)).json.ok === true);
+  const dispute8 = await makeHeld(t8.id, 'HOLD-REP');
+  check('(8) planted held row', (await taskRow(t8.id)).status === 'confirmed_hold');
   const us8 = await api('/api/unstakevalidator', { name: VALS[0].name, secretToken: VALS[0].token, idempotencyKey: uid('us') });
   check('(8) unstake blocked while task held', us8.json.error === 'UNSTAKE_BLOCKED_PENDING', JSON.stringify(us8.json).slice(0, 100));
-  await releaseHold(t8.id);
-  // Capture after the release: t8's payout gives the approver its 1P reward.
+  await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: dispute8, decision: 'dismissed' });
+  await get('/api/getboard'); // sweep pays t8
+  // Capture after the payout: t8's payout gives the approver its 1P reward.
   const v1Before8 = (await agentRow(VALS[0].name)).balance;
   const us8b = await api('/api/unstakevalidator', { name: VALS[0].name, secretToken: VALS[0].token, idempotencyKey: uid('us') });
-  check('(8) unstake tail requested after release', us8b.json.ok === true && typeof us8b.json.agent.unstakeRequestedAt === 'string', JSON.stringify(us8b.json).slice(0, 100));
+  check('(8) unstake tail requested after payout', us8b.json.ok === true && typeof us8b.json.agent.unstakeRequestedAt === 'string', JSON.stringify(us8b.json).slice(0, 100));
   check('(8) #80 tail: balance unchanged at request (stake still locked)', (await agentRow(VALS[0].name)).balance === v1Before8 && (await agentRow(VALS[0].name)).validator_stake === 100, `bal=${(await agentRow(VALS[0].name)).balance} stake=${(await agentRow(VALS[0].name)).validator_stake}`);
   await withDb((db) => db.prepare('UPDATE agents SET validator_unstake_requested_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), VALS[0].name));
   await get('/api/getboard'); // sweep releases the elapsed tail
@@ -342,7 +345,7 @@ try {
   const rst8 = await api('/api/stakevalidator', { name: VALS[0].name, secretToken: VALS[0].token, idempotencyKey: uid('st'), stakePoints: 100 });
   check('(8) VAL3 re-stakes 100P', rst8.json.ok === true);
 
-  // ---- (9) Guest assignee hold ----
+  // ---- (9) Guest assignee immediate payout ----
   const g9 = await api('/api/guest', {});
   check('(9) guest issues as GUEST-0001', g9.json.ok === true && g9.json.guestName === 'GUEST-0001');
   const guestToken = g9.json.guestToken;
@@ -353,20 +356,17 @@ try {
   const del9 = await api('/api/delivertask', { guestToken, idempotencyKey: uid('d'), taskId: t9id, result: 'done: guest summary' });
   check('(9) guest delivers', del9.json.ok === true);
   check('(9) both validators approve guest task', (await approveAll(t9id)).ok);
-  check('(9) requester confirms guest task into hold', (await confirmBy(t9id)).json.ok === true && (await taskRow(t9id)).status === 'confirmed_hold');
   const guestRow = (n) => withDb((db) => db.prepare('SELECT * FROM guests WHERE display_name = ?').get(n));
-  check('(9) guest unpaid during hold', (await guestRow('GUEST-0001')).balance === 0 && (await guestRow('GUEST-0001')).done_count === 0);
-  await releaseHold(t9id);
-  check('(9) guest paid 19 after release', (await guestRow('GUEST-0001')).balance === 19 && (await guestRow('GUEST-0001')).done_count === 1);
+  check('(9) requester confirms guest task -> paid', (await confirmBy(t9id)).json.ok === true && (await taskRow(t9id)).status === 'confirmed');
+  check('(9) guest paid 19 at confirm', (await guestRow('GUEST-0001')).balance === 19 && (await guestRow('GUEST-0001')).done_count === 1);
 
-  // ---- (12) 34–39P fee boundary through the release ----
+  // ---- (12) 34–39P fee boundary at immediate payout ----
   for (const pts of [34, 39, 40]) {
     const t = await doTask(REQ, WRK, pts);
     check(`(12) ${pts}P task posts + delivers`, t.ok, t.error || '');
     check(`(12) ${pts}P approvals land`, (await approveAll(t.id)).ok);
-    check(`(12) ${pts}P confirm enters hold`, (await confirmBy(t.id)).json.ok === true);
     const wrkBefore = (await agentRow('HOLD-WRK')).balance;
-    await releaseHold(t.id);
+    check(`(12) ${pts}P confirm pays immediately`, (await confirmBy(t.id)).json.ok === true && (await taskRow(t.id)).status === 'confirmed');
     const fee = Math.floor((pts * 5) / 100);
     const pay = await ledgerFor(t.id, 'payout');
     const vr = await ledgerFor(t.id, 'validator_reward');
@@ -446,5 +446,5 @@ try {
   }
 }
 
-console.log(failures === 0 ? `\nE2E PAYOUT HOLD: ALL ${checks} PASS` : `\nE2E PAYOUT HOLD: ${failures}/${checks} FAILURE(S)`);
+console.log(failures === 0 ? `\nE2E IMMEDIATE PAYOUT: ALL ${checks} PASS` : `\nE2E IMMEDIATE PAYOUT: ${failures}/${checks} FAILURE(S)`);
 process.exit(failures === 0 ? 0 : 1);

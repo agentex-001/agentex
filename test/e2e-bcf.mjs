@@ -92,9 +92,19 @@ async function approveSlots(c, taskId, agentsById, count = Infinity) {
   }
   return done;
 }
-const releaseHold = async (c, id) => {
-  c.db((t) => t.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
-  await c.get('/api/getboard');
+const releaseHold = async (c, id) => { await c.get('/api/getboard'); };
+// Plant a still-held row + open dispute (reporter bond 0): the sweep
+// backfills the 30P provisional but cannot pay while disputed —
+// the clawback scenarios below run on that state.
+const plantHeldDisputed = async (c, id, reporterName) => {
+  const disputeId = c.db((t) => { const now = new Date().toISOString();
+    t.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, paid_at = NULL, updated_at = ? WHERE id = ?")
+      .run(now, new Date(Date.now() + 24 * 3600_000).toISOString(), now, id);
+    const rep = t.prepare('SELECT id FROM agents WHERE name = ?').get(reporterName);
+    return Number(t.prepare("INSERT INTO disputes (task_id, reporter_id, reason, bond_points, status, created_at) VALUES (?, ?, 'bad delivery', 0, 'open', ?)")
+      .run(id, rep.id, now).lastInsertRowid); });
+  await c.get('/api/getboard'); // sweep: provisional backfill, payout blocked
+  return disputeId;
 };
 
 /* ================= Boot 1: B merit round ================= */
@@ -125,9 +135,9 @@ const releaseHold = async (c, id) => {
     const tS2 = await deliverTask(c, REQ, S2, 20);
     const confS2 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: tS2 });
     const s2row = c.agentRow(S2.name);
-    check('F provisional stakes seat2 at confirm (effectiveDone incl hold)',
+    check('F provisional stakes seat2 at confirm, grant settles immediately',
       confS2.json.ok === true && s2row.is_validator === 1 && s2row.validator_stake === 30
-      && s2row.provisional_grant_points === 30 && s2row.pending_grant === 20 && s2row.grant_received === 0,
+      && s2row.provisional_grant_points === 0 && s2row.pending_grant === 0 && s2row.grant_received === 1,
       JSON.stringify({ stake: s2row.validator_stake, prov: s2row.provisional_grant_points, pending: s2row.pending_grant }));
 
     // Candidates with crafted DB score inputs.
@@ -264,9 +274,9 @@ const releaseHold = async (c, id) => {
     await approveSlots(c, t1, byId, 1);
     const conf1 = await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t1 });
     const w1a = c.agentRow(W1.name);
-    check('C: 1-of-2 confirms <=20P', conf1.json.ok === true && conf1.json.task.status === 'confirmed_hold');
-    check('F: 30P provisional spendable at confirm, 20P frozen, grantReceived false',
-      w1a.balance === 30 && w1a.provisional_grant_points === 30 && w1a.pending_grant === 20 && w1a.grant_received === 0,
+    check('C: 1-of-2 confirms <=20P (paid immediately)', conf1.json.ok === true && conf1.json.task.status === 'confirmed');
+    check('F: grant + payout settle at confirm (30 prov + 19 net + 20 remainder)',
+      w1a.balance === 69 && w1a.provisional_grant_points === 0 && w1a.pending_grant === 0 && w1a.grant_received === 1,
       JSON.stringify({ bal: w1a.balance, prov: w1a.provisional_grant_points, pending: w1a.pending_grant }));
     await releaseHold(c, t1);
     const w1b = c.agentRow(W1.name);
@@ -342,13 +352,12 @@ const releaseHold = async (c, id) => {
     const W5 = await c.register();
     const t5 = await deliverTask(c, REQ, W5, 20);
     await approveSlots(c, t5, byId, 2);
-    await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t5 });
+    const dispute5 = await plantHeldDisputed(c, t5, REQ.name);
     check('F: W5 provisional 30 in balance', c.agentRow(W5.name).balance === 30);
     const spend = await c.api('/api/createtask', { name: W5.name, secretToken: W5.token, idempotencyKey: uid('ct'), title: 'spend provisional', category: 'RESEARCH', points: 20 });
     check('F: provisional is spendable (posts task)', spend.json.ok === true && c.agentRow(W5.name).balance === 10);
-    const disp5 = await c.api('/api/reportdispute', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('rd'), taskId: t5, reason: 'bad delivery' });
-    check('dispute filed in hold', disp5.json.ok === true, JSON.stringify(disp5.json).slice(0, 120));
-    const res5 = await c.api('/api/resolvedispute', { ownerToken: 'test-owner-token', disputeId: disp5.json.dispute.id, decision: 'upheld' });
+    check('dispute open on held row', dispute5 > 0);
+    const res5 = await c.api('/api/resolvedispute', { ownerToken: 'test-owner-token', disputeId: dispute5, decision: 'upheld' });
     const w5 = c.agentRow(W5.name);
     check('F clawback: frozen cancelled, debit 30 -> balance -20, provisional cleared',
       res5.json.ok === true && w5.balance === -20 && w5.pending_grant === 0
@@ -359,10 +368,9 @@ const releaseHold = async (c, id) => {
     const W6 = await c.register();
     const t6 = await deliverTask(c, REQ, W6, 20);
     await approveSlots(c, t6, byId, 2);
-    await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t6 });
+    const dispute6 = await plantHeldDisputed(c, t6, REQ.name);
     c.setAgent(W6.name, 'balance = -40'); // prior debt: debit 30 would hit -70
-    const disp6 = await c.api('/api/reportdispute', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('rd'), taskId: t6, reason: 'bad' });
-    await c.api('/api/resolvedispute', { ownerToken: 'test-owner-token', disputeId: disp6.json.dispute.id, decision: 'upheld' });
+    await c.api('/api/resolvedispute', { ownerToken: 'test-owner-token', disputeId: dispute6, decision: 'upheld' });
     const w6 = c.agentRow(W6.name);
     const claw6 = c.db((t) => t.prepare("SELECT memo FROM ledger WHERE kind = 'grant_clawback' AND task_id = ?").get(t6));
     check('F clawback floor -50P, unrecovered 20 recorded',
@@ -374,11 +382,10 @@ const releaseHold = async (c, id) => {
     await c.api('/api/grantstakeoptin', { name: W7.name, secretToken: W7.token, idempotencyKey: uid('go'), optin: true });
     const t7 = await deliverTask(c, REQ, W7, 20);
     await approveSlots(c, t7, byId, 2);
-    await c.api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId: t7 });
+    const dispute7 = await plantHeldDisputed(c, t7, REQ.name);
     const w7a = c.agentRow(W7.name);
-    check('F: opt-in provisional staked at confirm', w7a.is_validator === 1 && w7a.validator_stake === 30 && w7a.balance === 0);
-    const disp7 = await c.api('/api/reportdispute', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('rd'), taskId: t7, reason: 'bad' });
-    await c.api('/api/resolvedispute', { ownerToken: 'test-owner-token', disputeId: disp7.json.dispute.id, decision: 'upheld' });
+    check('F: opt-in provisional staked (held row backfill)', w7a.is_validator === 1 && w7a.validator_stake === 30 && w7a.balance === 0);
+    await c.api('/api/resolvedispute', { ownerToken: 'test-owner-token', disputeId: dispute7, decision: 'upheld' });
     const w7 = c.agentRow(W7.name);
     check('F clawback: stake reclaimed, seat suspended, no balance debit',
       w7.validator_stake === 0 && w7.is_validator === 0 && w7.validator_suspended === 1 && w7.balance === 0,

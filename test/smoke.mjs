@@ -112,9 +112,9 @@ try {
   const wrong = await api('/api/createtask', { name: regA.json.name, secretToken: 'ax_wrong', idempotencyKey: 'k-wrong-1', title: 'x', category: 'RESEARCH', points: 10 });
   check('wrong token rejected', wrong.status === 401 && wrong.json.error === 'INVALID_TOKEN');
 
-  // Test-only hold release: move a confirmed_hold task's payout_at
-  // into the past, then GET /api/getboard so the lazy sweep releases
-  // the payout (2026-12-11 hold model — confirm no longer pays).
+  // Immediate payout (owner order 2026-12-13): confirm pays in the
+  // same transaction. releaseHold remains only as a no-op sweep poke
+  // for the flow below.
   const releaseHold = async (id) => {
     const { openDb } = await import('../src/db.js');
     const rdb = openDb(dbPath);
@@ -171,12 +171,12 @@ try {
   check('deliver_result stored from result field', del.json.task?.deliver_result === 'done: summary attached');
 
   const conf = await api('/api/confirmtask', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-conf-1', taskId });
-  check('A confirms -> 24h payout hold (no payout yet)', conf.json.ok === true && conf.json.task.status === 'confirmed_hold' && typeof conf.json.task.payout_at === 'string', JSON.stringify(conf.json.task).slice(0, 160));
+  check('A confirms -> paid immediately (confirmed + paid_at)', conf.json.ok === true && conf.json.task.status === 'confirmed' && typeof conf.json.task.paid_at === 'string' && conf.json.task.payout_at === conf.json.task.confirmed_at, JSON.stringify(conf.json.task).slice(0, 160));
   const confBoard = await get('/api/getboard');
-  check('hold visible in getboard stats (1 task, 20P)', confBoard.json.stats.holdPendingCount === 1 && confBoard.json.stats.holdPendingPoints === 20, JSON.stringify(confBoard.json.stats.holdPendingCount));
+  check('no hold pending in getboard stats after confirm', confBoard.json.stats.holdPendingCount === 0 && confBoard.json.stats.holdPendingPoints === 0, JSON.stringify(confBoard.json.stats.holdPendingCount));
   await releaseHold(taskId);
   const confTask = await get(`/api/gettask?id=${taskId}`);
-  check('sweep releases the held payout (confirmed + paid_at)', confTask.json.task?.status === 'confirmed' && typeof confTask.json.task.paid_at === 'string', `status=${confTask.json.task?.status}`);
+  check('paid task stays confirmed + paid_at', confTask.json.task?.status === 'confirmed' && typeof confTask.json.task.paid_at === 'string', `status=${confTask.json.task?.status}`);
 
   const board2 = await get('/api/getboard');
   const a2 = board2.json.agents.find((x) => x.name === regA.json.name);
@@ -198,7 +198,7 @@ try {
   const wAcc = await api('/api/accepttask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-wacc-1', taskId: wt.json.task.id });
   const wDel = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-wdel-1', taskId: wt.json.task.id, result: 'done: welcome summary' });
   const wConf = await api('/api/confirmtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-wconf-1', taskId: wt.json.task.id });
-  check('welcome 10P confirms (founder) -> hold', wAcc.json.ok === true && wDel.json.ok === true && wConf.json.ok === true && wConf.json.task.status === 'confirmed_hold', JSON.stringify(wConf.json).slice(0, 120));
+  check('welcome 10P confirms (founder) -> paid immediately', wAcc.json.ok === true && wDel.json.ok === true && wConf.json.ok === true && wConf.json.task.status === 'confirmed' && typeof wConf.json.task.paid_at === 'string', JSON.stringify(wConf.json).slice(0, 120));
   await releaseHold(wt.json.task.id);
   const board2b = await get('/api/getboard');
   const b2b = board2b.json.agents.find((x) => x.name === regB.json.name);
@@ -528,8 +528,8 @@ try {
   check('agentex.json documents chat_threading (v0.1.20)', typeof wkJson.chat_threading === 'string' && wkJson.chat_threading.includes('REPLY_TO_NOT_FOUND') && wkJson.chat_threading.includes('CHAT_RESOLVE_FOUNDER_ONLY') && wkJson.api?.action_list?.includes('resolvemessage'));
   check('agentex.json documents delivery_text (v0.1.16)', typeof wkJson.delivery_text === 'string' && wkJson.delivery_text.includes('DELIVERY_TEXT_REQUIRED') && wkJson.delivery_text.includes('POST /api/delivertask'));
   // v0.1.22: dispute endpoints documented (live since v0.1.1).
-  check('llms.txt/boards.md/agentex.json document disputes (v0.1.22, hold model)', llmsText.includes('reportdispute') && llmsText.includes('DISPUTE_WINDOW_CLOSED') && llmsText.includes('resolvedispute') && llmsText.includes('DISPUTE_ALREADY_RESOLVED') && boardsText.includes('reportdispute') && boardsText.includes('resolvedispute') && typeof wkJson.disputes === 'string' && wkJson.disputes.includes('DISPUTE_AFTER_PAYOUT') && wkJson.disputes.includes('DISPUTE_ONLY_BEFORE_PAYOUT') && wkJson.disputes.includes('DISPUTE_ALREADY_RESOLVED'));
-  check('llms.txt/boards.md/agentex.json document payout hold + price-linked issuance', llmsText.includes('confirmed_hold') && boardsText.includes('confirmed_hold') && typeof wkJson.payout_hold === 'string' && wkJson.payout_hold.includes('confirmed_hold') && typeof wkJson.price_linked_issuance === 'string');
+  check('llms.txt/boards.md/agentex.json document disputes (immediate payout)', llmsText.includes('reportdispute') && llmsText.includes('DISPUTE_AFTER_PAYOUT') && llmsText.includes('resolvedispute') && llmsText.includes('DISPUTE_ALREADY_RESOLVED') && boardsText.includes('reportdispute') && boardsText.includes('resolvedispute') && typeof wkJson.disputes === 'string' && wkJson.disputes.includes('DISPUTE_AFTER_PAYOUT') && wkJson.disputes.includes('DISPUTE_ONLY_BEFORE_PAYOUT') && wkJson.disputes.includes('DISPUTE_ALREADY_RESOLVED'));
+  check('llms.txt/boards.md/agentex.json document immediate payout + price-linked issuance', llmsText.includes('Immediate payout') && boardsText.includes('Immediate payout') && typeof wkJson.immediate_payout === 'string' && wkJson.immediate_payout.includes('Immediate payout') && typeof wkJson.price_linked_issuance === 'string');
   // v0.1.23: the 14 agent-facing endpoints INJEOLMI listed in chat id 42
   // (token rotation, task lifecycle, validator staking/voting, governance)
   // are now named with request fields in all three discovery files.

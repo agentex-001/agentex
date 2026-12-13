@@ -259,15 +259,20 @@ async function releaseHold(c, taskId) {
     const td = await doTask(REQ, WRK, 20);
     check('T-disp posts + delivers', td.ok, td.error || '');
     await approveAll(td.id);
-    const cfd = await confirmBy(td.id);
-    check('T-disp confirms into hold', cfd.json.ok === true && cfd.json.task.status === 'confirmed_hold');
+    c.withDb((db) => { const now = new Date().toISOString();
+      db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, paid_at = NULL, updated_at = ? WHERE id = ?")
+        .run(now, new Date(Date.now() + 24 * 3600_000).toISOString(), now, td.id); });
+    check('T-disp held (planted pre-rule row; confirm pays immediately)', taskRow(c, td.id).status === 'confirmed_hold');
     const reqBeforeD = (await agentRow(c, 'R80-REQ')).balance;
     const v2BeforeD = (await agentRow(c, 'R80-V2')).balance;
     const v3BeforeD = (await agentRow(c, 'R80-V3')).balance;
-    const burnedBeforeD = (await c.get('/api/getboard')).json.stats.totalBurned;
-    const dd = await c.api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: td.id, reason: 'false validation' });
-    check('T-disp dispute reported', dd.json.ok === true, JSON.stringify(dd.json).slice(0, 100));
-    const resd = await c.api('/api/resolvedispute', { ownerToken: OWNER, disputeId: dd.json.dispute.id, decision: 'upheld' });
+    const burnedBeforeD = c.withDb((db) => db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind IN ('burn','slash')").get().s);
+    const svcD = await import(join(APP, 'src', 'services.js'));
+    const dd = c.withDb((db) => svcD.reportDispute(db, {
+      actor: db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(REP.name)),
+      task: svcD.getTask(db, td.id), reason: 'false validation' }));
+    check('T-disp dispute reported', dd.bondPoints === 10, JSON.stringify(dd));
+    const resd = await c.api('/api/resolvedispute', { ownerToken: OWNER, disputeId: Number(dd.id), decision: 'upheld' });
     check('T-disp dispute upheld', resd.json.ok === true);
     check('upheld 1st offence: V2/V3 stake 90, NOT disqualified, slash_count 1', (await agentRow(c, 'R80-V2')).validator_stake === 90 && (await agentRow(c, 'R80-V3')).validator_stake === 90
       && (await agentRow(c, 'R80-V2')).validator_disqualified === 0 && (await agentRow(c, 'R80-V3')).validator_disqualified === 0

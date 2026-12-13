@@ -100,7 +100,7 @@ try {
     check('deliver ok', del.json.ok, JSON.stringify(del.json));
     const cfKey = uid('cf');
     const conf = await api('/api/confirmtask', { name: F.name, secretToken: F.token, idempotencyKey: cfKey, taskId: t1.json.task.id, walletSignature: sign(`AGENTEX_CONFIRM_TASK\nname=AGENTEX-001\npoints=5\ntask_id=${t1.json.task.id}\nfunding=treasury\nnonce=${cfKey}`) });
-    check('confirm -> hold', conf.json.ok && conf.json.task.status === 'confirmed_hold', JSON.stringify(conf.json));
+    check('confirm -> paid immediately', conf.json.ok && conf.json.task.status === 'confirmed', JSON.stringify(conf.json));
     // Fast-forward payout hold in DB, then sweep via getboard.
     const { openDb } = await import(join(APP, 'src', 'db.js'));
     const db = openDb(dbPath);

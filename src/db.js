@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   receivable_queued INTEGER NOT NULL DEFAULT 0, -- 2026-12-12 owner-approved: pre-posted against a confirmed_hold receivable (status 'queued', no escrow locked, acceptance locked until payout lands; see RECEIVABLE_QUEUE)
   confirmed_at TEXT,
   founder_fallback INTEGER NOT NULL DEFAULT 0, -- C (chats 540-544/547): 1 when confirmed via the <=20P founder fallback instead of the requester
-  fast_release INTEGER NOT NULL DEFAULT 0, -- 2026-12-13 owner-approved: 1 when the <=10P fast-release shortened the payout hold to the 2h freeze window
+  fast_release INTEGER NOT NULL DEFAULT 0, -- legacy flag, always 0 since immediate payout (owner order 2026-12-13)
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -673,7 +673,7 @@ CREATE TABLE IF NOT EXISTS paid_escrow_orders (
   deliver_result TEXT,
   delivered_at TEXT,
   confirmed_at TEXT,
-  payout_at TEXT, -- confirmed_at + 24h hold
+  payout_at TEXT, -- = confirmed_at (immediate payout); legacy held rows may carry a future value, ignored by the sweep
   settled_at TEXT,
   payout_ref TEXT, -- on-chain payout reference, recorded by owner at settlement
   worker_micro_usd INTEGER, -- 95% fixed at settlement

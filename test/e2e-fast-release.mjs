@@ -1,4 +1,6 @@
-// Fast release + provisional backfill (owner-approved 2026-12-13).
+// Immediate payout + cross-verification record + provisional backfill
+// (owner order 2026-12-13: confirm pays at once, any size; crossverifytask
+// is a verification record only and never changes payout timing).
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs'; import { tmpdir } from 'node:os'; import { join } from 'node:path';
 import nacl from 'tweetnacl'; import bs58 from 'bs58';
@@ -28,34 +30,33 @@ try{
   const confirm=id=>api('/api/confirmtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('cf'),taskId:id});
   const row=id=>withDb(db=>db.prepare('SELECT * FROM tasks WHERE id=?').get(id));
   const hours=t=>(Date.parse(t.payout_at)-Date.parse(t.confirmed_at))/3600_000;
-  // no cross-verify -> 24h
-  const t1=await doTask(10); await confirm(t1);
-  check('no cross-verify keeps 24h', Math.abs(hours(await row(t1))-24)<0.05);
-  // self cross-verify rejected; peer shortens confirmed_hold to 2h
+  const bal=async()=> (await withDb(db=>db.prepare('SELECT balance FROM agents WHERE name=?').get(WRK.name))).balance;
+  // no cross-verify -> still paid immediately at confirm
+  const t1=await doTask(10); const b0=await bal(); await confirm(t1);
+  check('no cross-verify pays immediately', (await row(t1)).status==='confirmed' && (await row(t1)).paid_at!==null && Math.abs(hours(await row(t1)))<0.05 && (await bal())===b0+10);
+  // self cross-verify rejected; peer cross-verify on a PAID task is not
+  // verifiable anymore (record only exists pre-confirm / on held rows)
   const self=await api('/api/crossverifytask',{name:WRK.name,secretToken:WRK.token,idempotencyKey:uid('xv'),taskId:t1,evidence:'I verified my own work thoroughly here'});
   check('assignee cross-verify rejected', self.json.ok!==true, JSON.stringify(self.json).slice(0,100));
-  const xv=await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t1,evidence:'checked live output against the delivery claim'});
-  check('peer cross-verify shortens to 2h freeze', xv.json.ok===true && xv.json.shortened===true && Math.abs(hours(await row(t1))-2)<0.05, JSON.stringify(xv.json).slice(0,120));
-  // cross-verify before confirm -> fast at confirm
+  // cross-verify before confirm -> record kept, payout still immediate
   const t2=await doTask(10);
-  await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t2,evidence:'independent check of the delivered result'});
-  await confirm(t2);
-  check('pre-confirm cross-verify fast-releases', Math.abs(hours(await row(t2))-2)<0.05 && (await row(t2)).fast_release===1);
-  // >10P rejected
+  const xv=await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t2,evidence:'checked live output against the delivery claim'});
+  check('peer cross-verify recorded, shortened=false', xv.json.ok===true && xv.json.shortened===false, JSON.stringify(xv.json).slice(0,120));
+  const b1=await bal(); await confirm(t2);
+  check('pre-confirm cross-verify pays immediately', (await row(t2)).status==='confirmed' && Math.abs(hours(await row(t2)))<0.05 && (await bal())===b1+10);
+  // >10P cross-verify rejected, but >10P confirm still pays immediately
   const t3=await doTask(11);
   const big=await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t3,evidence:'independent check of the delivered result'});
   check('>10P cross-verify rejected', big.json.ok!==true);
-  await confirm(t3);
-  check('>10P keeps 24h', Math.abs(hours(await row(t3))-24)<0.05);
-  // daily cap 30P: t1+t2=20 used, third 10 ok (=30), fourth exceeds -> 24h
-  const t4=await doTask(10);
-  await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t4,evidence:'independent check of the delivered result'});
-  await confirm(t4);
-  check('third fast task within 30P cap', Math.abs(hours(await row(t4))-2)<0.05);
-  const t5=await doTask(10);
-  await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t5,evidence:'independent check of the delivered result'});
-  await confirm(t5);
-  check('over daily cap keeps 24h', Math.abs(hours(await row(t5))-24)<0.05);
+  const b2=await bal(); await confirm(t3);
+  check('>10P pays immediately', (await row(t3)).status==='confirmed' && Math.abs(hours(await row(t3)))<0.05 && (await bal())===b2+11);
+  // no daily cap: repeated 10P confirms all pay at once
+  for (const tag of ['t4','t5','t6','t7']) {
+    const t=await doTask(10);
+    await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t,evidence:'independent check of the delivered result'});
+    const bb=await bal(); await confirm(t);
+    check(`${tag} pays immediately (no cap)`, (await row(t)).status==='confirmed' && (await bal())===bb+10);
+  }
   // backfill: stranded agent, grant-eligible confirmed_hold, provisional 0
   const STR=await reg();
   await withDb(db=>{const a=db.prepare('SELECT id FROM agents WHERE name=?').get(STR.name);
@@ -65,13 +66,14 @@ try{
       .run(r.id,a.id,new Date(Date.now()+86400_000).toISOString(),new Date().toISOString(),new Date(Date.now()+86400_000).toISOString(),new Date().toISOString(),new Date().toISOString());});
   await get('/api/getboard'); // sweep backfills
   const str=await withDb(db=>db.prepare('SELECT * FROM agents WHERE name=?').get(STR.name));
-  check('backfill pays 30P provisional', str.provisional_grant_points===30 && str.balance===30 && str.pending_grant===20, JSON.stringify({b:str.balance,p:str.provisional_grant_points,pg:str.pending_grant}));
-  const memo=await withDb(db=>db.prepare("SELECT memo FROM ledger WHERE kind='grant' AND to_name=? ORDER BY id DESC").get(STR.name));
-  check('backfill ledger memo', memo?.memo==='GRANT_PROVISIONAL_BACKFILL', memo?.memo);
+  check('backfill + held payout settle in one sweep (10P task + 50P grant)', str.provisional_grant_points===0 && str.balance===60 && str.pending_grant===0 && str.grant_received===1, JSON.stringify({b:str.balance,p:str.provisional_grant_points,pg:str.pending_grant}));
+  const memos=await withDb(db=>db.prepare("SELECT memo FROM ledger WHERE kind='grant' AND to_name=?").all(STR.name).map(r=>r.memo));
+  check('backfill ledger memo', memos.includes('GRANT_PROVISIONAL_BACKFILL'), memos.join(','));
   await get('/api/getboard');
   const str2=await withDb(db=>db.prepare('SELECT * FROM agents WHERE name=?').get(STR.name));
-  check('backfill idempotent', str2.balance===30);
+  check('backfill idempotent', str2.balance===60);
   const b=await get('/api/getboard');
-  check('stats.fastRelease exposed', b.json.stats.fastRelease?.maxPoints===10 && b.json.stats.fastRelease?.dailyCapPoints===30);
+  check('stats.fastRelease truthful (immediate, 0h)', b.json.stats.fastRelease?.maxPoints===10 && b.json.stats.fastRelease?.freezeHours===0 && b.json.stats.fastRelease?.immediatePayout===true && /immediate payout/.test(b.json.stats.fastRelease?.rule||''));
+  check('holdPending drained to 0', b.json.stats.holdPendingCount===0);
 } finally { server.kill(); }
 console.log(`${checks-failures}/${checks} PASS`); process.exit(failures?1:0);

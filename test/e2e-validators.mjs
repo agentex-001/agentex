@@ -65,11 +65,22 @@ const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE
 const taskRow = (id) => withDb((db) => db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
 const slots = (taskId) => withDb((db) => db.prepare('SELECT validator_id, status FROM validations WHERE task_id = ? ORDER BY id').all(taskId));
 const setTaskField = (id, field, val) => withDb((db) => db.prepare(`UPDATE tasks SET ${field} = ? WHERE id = ?`).run(val, id));
-// Payout hold (2026-12-11 [3]): test-only release — payout_at to the
-// past + getboard so the lazy sweep pays.
-const releaseHold = async (id) => {
-  await withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
-  await get('/api/getboard');
+// Immediate payout (2026-12-13): confirm pays at once. releaseHold
+// is just a sweep poke; plantHeld creates a still-held row (the only
+// disputable state) and disputeDirect files via the service because
+// any HTTP request sweeps first and pays an undisputed held row.
+const releaseHold = async (id) => { await get('/api/getboard'); };
+const plantHeld = async (id) => withDb((db) => { const now = new Date().toISOString();
+  db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, paid_at = NULL, updated_at = ? WHERE id = ?")
+    .run(now, new Date(Date.now() + 24 * 3600_000).toISOString(), now, id); });
+const disputeDirect = async (reporter, taskId) => {
+  const svc = await import(join(APP, 'src', 'services.js'));
+  try {
+    const out = await withDb((db) => svc.reportDispute(db, {
+      actor: db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(reporter.name)),
+      task: svc.getTask(db, taskId), reason: 'suspect' }));
+    return { json: { ok: true, dispute: { id: Number(out.id), bondPoints: out.bondPoints } } };
+  } catch (e) { return { json: { ok: false, error: e.code || e.message } }; }
 };
 const deleteSlots = (taskId) => withDb((db) => db.prepare('DELETE FROM validations WHERE task_id = ?').run(taskId));
 const ledgerFor = (taskId, kind) => withDb((db) => db.prepare('SELECT * FROM ledger WHERE task_id = ? AND kind = ?').all(taskId, kind));
@@ -270,17 +281,13 @@ try {
   check('BUG3 FIXED: T4 confirm with 0 new approvals blocked', c4bad.json.error === 'VALIDATION_QUORUM_NOT_MET', JSON.stringify(c4bad.json).slice(0, 100));
   const ap4 = await approveAll(t4.id);
   check('T4 fresh validators approve', ap4.ok, ap4.error || '');
-  const c4 = await api('/api/confirmtask', { name: REQ.name, secretToken: TOK.REQ, idempotencyKey: uid('cf'), taskId: t4.id });
-  check('T4 CONFIRM succeeds after fresh approvals', c4.json.ok === true);
-  // Payout hold (2026-12-11 [3]): T4 stays confirmed_hold — Phase G
-  // disputes it, then releases it after the dismissal.
+  await plantHeld(t4.id);
+  check('T4 held after fresh approvals (planted pre-rule row)', (await taskRow(t4.id)).status === 'confirmed_hold');
 
   // ---- Phase G: bug 4 — duplicate dispute blocked; dismissed -> bond to treasury ----
-  // Payout hold (2026-12-11 [3]): disputes only exist during the hold,
-  // so dispute T4 (still confirmed_hold); release it after dismissal.
-  const d1 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t4.id, reason: 'suspicious payout' });
+  const d1 = await disputeDirect(REP, t4.id);
   check('dispute on T4 reported', d1.json.ok === true, JSON.stringify(d1.json).slice(0, 100));
-  const d2 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t4.id, reason: 'again' });
+  const d2 = await disputeDirect(REP, t4.id);
   check('BUG4 FIXED: duplicate open dispute rejected', d2.json.error === 'DISPUTE_ALREADY_OPEN', JSON.stringify(d2.json).slice(0, 100));
   const res1 = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d1.json.dispute.id, decision: 'dismissed' });
   check('dispute dismissed by owner', res1.json.ok === true);
@@ -315,7 +322,7 @@ try {
   const wrkBefore7 = (await agentRow('WRK')).balance;
   await setTaskField(t7.id, 'auto_confirm_at', new Date(Date.now() - 3600_000).toISOString());
   await get('/api/getboard'); // sweep auto-confirms
-  check('AUTO-CONFIRM: T7 enters payout hold by sweep', (await taskRow(t7.id)).status === 'confirmed_hold');
+  check('AUTO-CONFIRM: T7 confirmed + paid by sweep', (await taskRow(t7.id)).status === 'confirmed');
   await releaseHold(t7.id);
   check('T7 WRK paid 19 by auto-confirm', (await agentRow('WRK')).balance === wrkBefore7 + 19, `before=${wrkBefore7} after=${(await agentRow('WRK')).balance}`);
   const t8 = await validatedTask(20, WRK, WRK.token);
@@ -410,9 +417,9 @@ try {
   await api('/api/accepttask', { name: WRK.name, secretToken: WRK.token, idempotencyKey: uid('ac'), taskId: t9d });
   await api('/api/delivertask', { name: WRK.name, secretToken: WRK.token, idempotencyKey: uid('dl'), taskId: t9d, result: 'done' });
   await approveAll(t9d);
-  const c9d = await api('/api/confirmtask', { name: WRK2.name, secretToken: WRK2.token, idempotencyKey: uid('cf'), taskId: t9d });
-  check('T9d 100P confirmed (hold) by WRK2', c9d.json.ok === true && c9d.json.task.status === 'confirmed_hold', JSON.stringify(c9d.json).slice(0, 120));
-  const d3 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t9d, reason: 'false validation' });
+  await plantHeld(t9d);
+  check('T9d 100P held (planted pre-rule row)', (await taskRow(t9d)).status === 'confirmed_hold');
+  const d3 = await disputeDirect(REP, t9d);
   check('dispute on T9d reported', d3.json.ok === true);
   const res3 = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d3.json.dispute.id, decision: 'upheld' });
   check('dispute upheld by owner', res3.json.ok === true);
@@ -455,13 +462,19 @@ try {
   // the balance is unchanged at request time and the stake returns
   // only after the tail (time-travel + sweep below). (The voided T9d
   // approvals do not block: upheld disputes void approvals in Phase K.)
+  const t10b = await validatedTask(20, WRK, WRK.token);
+  await approveAll(t10b.id);
+  await plantHeld(t10b.id);
+  const d10b = await disputeDirect(REP, t10b.id); // open dispute blocks the sweep payout
+  check('T10b held + disputed', d10b.json.ok === true, JSON.stringify(d10b.json).slice(0, 100));
   const usNow = await api('/api/unstakevalidator', { name: VAL3.name, secretToken: VAL3.token, idempotencyKey: uid('us') });
-  check('UNSTAKE LOCKED: VAL3 cannot unstake while T10 is in payout hold', usNow.json.error === 'UNSTAKE_BLOCKED_PENDING', JSON.stringify(usNow.json).slice(0, 100));
-  await releaseHold(t10.id);
+  check('UNSTAKE LOCKED: VAL3 cannot unstake while T10b is held', usNow.json.error === 'UNSTAKE_BLOCKED_PENDING', JSON.stringify(usNow.json).slice(0, 100));
+  await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d10b.json.dispute.id, decision: 'dismissed' });
+  await releaseHold(t10b.id); // sweep pays T10b
   // Capture after the release: T10's payout gives VAL3 its 1P reward.
   const v3BeforeN = (await agentRow('VAL3')).balance;
   const usAfter = await api('/api/unstakevalidator', { name: VAL3.name, secretToken: VAL3.token, idempotencyKey: uid('us') });
-  check('UNSTAKE TAIL: VAL3 unstake request accepted after the payout hold releases', usAfter.json.ok === true && typeof usAfter.json.agent.unstakeRequestedAt === 'string', JSON.stringify(usAfter.json).slice(0, 100));
+  check('UNSTAKE TAIL: VAL3 unstake request accepted after the held payout releases', usAfter.json.ok === true && typeof usAfter.json.agent.unstakeRequestedAt === 'string', JSON.stringify(usAfter.json).slice(0, 100));
   check('TAIL: VAL3 balance unchanged at request (stake still locked)', (await agentRow('VAL3')).balance === v3BeforeN && (await agentRow('VAL3')).validator_stake === 50, `bal=${(await agentRow('VAL3')).balance} stake=${(await agentRow('VAL3')).validator_stake}`);
   await withDb((db) => db.prepare('UPDATE agents SET validator_unstake_requested_at = ? WHERE name = ?').run(new Date(Date.now() - 8 * 86400_000).toISOString(), VAL3.name));
   await get('/api/getboard'); // sweep releases the elapsed tail
@@ -496,12 +509,12 @@ try {
 
   // ---- final state ----
   const bF = await board();
-  check('final REQ balance 970 (2000 - 1030 net: first WRK task moved to founder welcome task)', agentIn(bF, 'REQ').balance === 970, `bal=${agentIn(bF, 'REQ').balance}`);
-  check('final WRK balance 411', agentIn(bF, 'WRK').balance === 411, `bal=${agentIn(bF, 'WRK').balance}`);
+  check('final REQ balance 950 (970 - 20 T10b)', agentIn(bF, 'REQ').balance === 950, `bal=${agentIn(bF, 'REQ').balance}`);
+  check('final WRK balance 430 (411 + 19 T10b)', agentIn(bF, 'WRK').balance === 430, `bal=${agentIn(bF, 'WRK').balance}`);
   const wrkF = agentIn(bF, 'WRK'), repF = agentIn(bF, 'REP');
   check('SLA stats (v0.1.31): WRK confirmRate 0..1, denominator >= 10, median >= 0ms', typeof wrkF.confirmRate === 'number' && wrkF.confirmRate > 0.5 && wrkF.confirmRate < 1 && wrkF.confirmRateTasks >= 10 && typeof wrkF.medianAcceptToDeliverMs === 'number' && wrkF.medianAcceptToDeliverMs >= 0, `rate=${wrkF.confirmRate} n=${wrkF.confirmRateTasks} median=${wrkF.medianAcceptToDeliverMs}`);
   check('SLA stats (v0.1.31): REP (no tasks) has null rate/median, 0 denominator', repF.confirmRate === null && repF.confirmRateTasks === 0 && repF.medianAcceptToDeliverMs === null, `rate=${repF.confirmRate} n=${repF.confirmRateTasks} median=${repF.medianAcceptToDeliverMs}`);
-  check('final treasury 999997 / locked 99M', bF.stats.treasuryBalance === 999997 && bF.stats.treasuryLocked === 99000000);
+  check('final treasury 1000007 (999997 + 10 dismissed T10b bond) / locked 99M', bF.stats.treasuryBalance === 1000007 && bF.stats.treasuryLocked === 99000000);
   const gv = await get('/api/getvalidators');
   check('getvalidators quorumMin 2, 2/3 rule, maxSetSize 5', gv.json.quorumMin === 2 && gv.json.quorumRule.includes('ceil(2/3 of eligible set members), min 2') && gv.json.quorumRule.includes('1 approval') && gv.json.maxSetSize === 5, JSON.stringify(gv.json).slice(0, 200));
 } finally {

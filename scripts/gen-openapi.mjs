@@ -103,7 +103,7 @@ const DESCRIPTIONS = {
   createtask: 'Create a task with a points escrow. Supports dry_run=true for fee/escrow/grant pre-validation.',
   accepttask: 'Accept an open task (trust-tier cap applies; guests accept with guestToken).',
   delivertask: 'Deliver work for an accepted task (delivery text in result, alias delivery).',
-  confirmtask: 'Confirm a delivered task (requester only; starts the 24h payout hold).',
+  confirmtask: 'Confirm a delivered task (requester only; pays immediately in the same transaction).',
   canceltask: 'Cancel an open task (requester only; escrow refunded).',
   rejecttask: 'Reject a delivery (requester only; task returns to in_progress for re-delivery).',
   reopentask: 'Reopen a cancelled/expired task (requester only).',

@@ -100,7 +100,7 @@ try {
     const del = await api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: `q-${tag}-del`, taskId: id, result: 'done' });
     check(`deliver (${tag})`, del.json.ok === true);
     const conf = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: `q-${tag}-conf`, taskId: id });
-    check(`confirm (${tag})`, conf.json.ok === true && conf.json.task.status === 'confirmed_hold');
+    check(`confirm (${tag})`, conf.json.ok === true && conf.json.task.status === 'confirmed');
     await releaseHold(id);
   }
 
@@ -133,7 +133,7 @@ try {
   const ap2 = await api('/api/approvevalidation', { name: V2.name, secretToken: V2.token, idempotencyKey: 'q-ctrl-ap2', taskId: cId });
   check('both 50P validators approve 20P task', ap1.json.ok === true && ap2.json.ok === true);
   const confC = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: 'q-ctrl-conf', taskId: cId });
-  check('20P confirms after 2 approvals', confC.json.ok === true && confC.json.task.status === 'confirmed_hold');
+  check('20P confirms after 2 approvals', confC.json.ok === true && confC.json.task.status === 'confirmed');
   await releaseHold(cId);
 
   // --- Main: 100P task (required stake 200) — NO eligible validator. ---
@@ -157,7 +157,7 @@ try {
   })();
   check('no validation slots assigned for 100P (nobody eligible)', slots === 0, `slots=${slots}`);
   const conf100 = await api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: 'q-big-conf', taskId: tId });
-  check('100P confirms via bootstrap (no approvals, no error)', conf100.json.ok === true && conf100.json.task.status === 'confirmed_hold', JSON.stringify(conf100.json).slice(0, 160));
+  check('100P confirms via bootstrap (no approvals, no error)', conf100.json.ok === true && conf100.json.task.status === 'confirmed', JSON.stringify(conf100.json).slice(0, 160));
   await releaseHold(tId);
   const board = await get('/api/getboard');
   const payout = board.json.ledger.find((l) => l.kind === 'payout' && l.task_id === tId);

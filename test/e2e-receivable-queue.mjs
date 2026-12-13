@@ -1,5 +1,7 @@
 // Receivable-backed queued posting E2E (owner-approved 2026-12-12
-// 20:14 KST): confirmed_hold receivable -> pre-post 1 task up to
+// 20:14 KST): still-held confirmed_hold receivable (confirmations
+// pay immediately since 2026-12-13, so held rows are planted with
+// an open dispute) -> pre-post 1 task up to
 // min(10P, net receivable), acceptance locked while queued, escrow
 // locks + acceptance opens when payout lands, auto-cancel on
 // clawback (upheld dispute). Temp DB only.
@@ -72,9 +74,18 @@ try {
       const t = await founderTask(points);
       await api('/api/accepttask', { name: who.name, secretToken: who.token, idempotencyKey: uid('ac'), taskId: t.id });
       await api('/api/delivertask', { name: who.name, secretToken: who.token, idempotencyKey: uid('dl'), taskId: t.id, result: 'done, evidence attached' });
-      const key = uid('cf');
-      const conf = await api('/api/confirmtask', { name: F.name, secretToken: F.token, idempotencyKey: key, taskId: t.id, walletSignature: sign(`AGENTEX_CONFIRM_TASK\nname=AGENTEX-001\npoints=${points}\ntask_id=${t.id}\nfunding=treasury\nnonce=${key}`) });
-      return { task: t, conf };
+      // Plant a still-held row + open dispute (founder reporter, 0P
+      // bond): the dispute blocks the sweep from paying it, which is
+      // the only way a receivable exists under immediate payout.
+      const db = openDb(dbPath);
+      const now = new Date().toISOString();
+      db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, paid_at = NULL, updated_at = ? WHERE id = ?")
+        .run(now, new Date(Date.now() + 24 * 3600_000).toISOString(), now, t.id);
+      const founder = db.prepare('SELECT id FROM agents WHERE is_founder = 1').get();
+      const dr = db.prepare("INSERT INTO disputes (task_id, reporter_id, reason, bond_points, status, created_at) VALUES (?, ?, 'planted', 0, 'open', ?)")
+        .run(t.id, founder.id, now);
+      db.close();
+      return { task: t, disputeId: Number(dr.lastInsertRowid), conf: { json: { ok: true, task: { status: 'confirmed_hold' } } } };
     };
     const queuePost = (who, points, extra = {}) => api('/api/createtask', {
       name: who.name, secretToken: who.token, idempotencyKey: uid('rq'),
@@ -126,12 +137,9 @@ try {
     const second = await queuePost(A, 1);
     check('second queued refused (one at a time)', second.json.error === 'RECEIVABLE_QUEUE_ONE_AT_A_TIME', JSON.stringify(second.json));
 
-    // Payout lands -> sweep activates: escrow locks, acceptance opens.
-    {
-      const db = openDb(dbPath);
-      db.prepare("UPDATE tasks SET payout_at = ? WHERE id = ?").run(new Date(Date.now() - 1000).toISOString(), hold1.task.id);
-      db.close();
-    }
+    // Dispute dismissed -> next sweep pays (future payout_at ignored)
+    // and activates: escrow locks, acceptance opens.
+    await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: hold1.disputeId, decision: 'dismissed' });
     const q1After = await taskRow(q1.json.task.id);
     check('activated to open after payout', q1After.status === 'open' && q1After.acceptanceLocked === false, JSON.stringify(q1After));
     const rowA2 = await agentRow(A.name);
@@ -144,9 +152,8 @@ try {
     const hold2 = await completeToHold(C, 8);
     const q2 = await queuePost(C, 8);
     check('C queued 8P', q2.json.ok && q2.json.task.status === 'queued', JSON.stringify(q2.json));
-    const disp = await api('/api/reportdispute', { name: F.name, secretToken: F.token, idempotencyKey: uid('dp'), taskId: hold2.task.id, reason: 'delivery does not match evidence' });
-    check('dispute filed', disp.json.ok, JSON.stringify(disp.json));
-    const disputeId = disp.json.dispute?.id ?? disp.json.disputeId;
+    check('dispute open on held row', hold2.disputeId > 0);
+    const disputeId = hold2.disputeId;
     const res = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId, decision: 'upheld' });
     check('dispute upheld', res.json.ok, JSON.stringify(res.json));
     const q2After = await taskRow(q2.json.task.id);

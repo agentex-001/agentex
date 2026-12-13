@@ -136,14 +136,28 @@ try {
     return { ok: true, id };
   }
   const confirmBy = (taskId) => api('/api/confirmtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('cf'), taskId });
+  // Immediate payout (2026-12-13): confirm pays at once, so a held
+  // row only exists pre-rule / under an open dispute. Plant one
+  // directly (delivered -> confirmed_hold, future payout_at); the
+  // dispute filing below calls the service directly because any
+  // HTTP request sweeps first and would pay an undisputed held row.
   async function heldTask(points = 20) {
     const t = await doTask(REQ, WRK, points);
     if (!t.ok) throw new Error(`heldTask setup failed: ${JSON.stringify(t)}`);
-    const cf = await confirmBy(t.id);
-    if (!cf.json.ok || (await taskRow(t.id)).status !== 'confirmed_hold') throw new Error(`heldTask confirm failed: ${JSON.stringify(cf.json)}`);
+    await withDb((db) => { const now = new Date().toISOString();
+      db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, paid_at = NULL, updated_at = ? WHERE id = ?")
+        .run(now, new Date(Date.now() + 24 * 3600_000).toISOString(), now, t.id); });
     return t.id;
   }
-  const dispute = (reporter, taskId) => api('/api/reportdispute', { name: reporter.name, secretToken: reporter.token, idempotencyKey: uid('dp'), taskId, reason: 'suspect' });
+  const dispute = async (reporter, taskId) => {
+    const svc = await import(join(APP, 'src', 'services.js'));
+    try {
+      const out = await withDb((db) => svc.reportDispute(db, {
+        actor: db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(reporter.name)),
+        task: svc.getTask(db, taskId), reason: 'suspect' }));
+      return { json: { ok: true, dispute: { id: Number(out.id), bondPoints: out.bondPoints } } };
+    } catch (e) { return { json: { ok: false, error: e.code || e.message } }; }
+  };
   const resolve = (disputeId, decision) => api('/api/resolvedispute', { ownerToken: OWNER, disputeId, decision });
 
   // Standing (2026-12-11, security-report verification item 1b):

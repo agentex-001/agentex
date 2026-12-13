@@ -122,14 +122,28 @@ try {
     return { ok: true, id };
   }
   const confirmBy = (who, taskId) => api('/api/confirmtask', { name: who.name, secretToken: who.token, idempotencyKey: uid('cf'), taskId });
+  // Immediate payout (2026-12-13): confirm pays at once, so a held
+  // row only exists pre-rule / under an open dispute. Plant one
+  // directly (delivered -> confirmed_hold, future payout_at); the
+  // dispute filing below calls the service directly because any
+  // HTTP request sweeps first and would pay an undisputed held row.
   async function heldTask(points = 20) {
     const t = await doTask(REQ, WRK, points);
     if (!t.ok) throw new Error(`heldTask setup failed: ${JSON.stringify(t)}`);
-    const cf = await confirmBy(REQ, t.id);
-    if (!cf.json.ok || (await taskRow(t.id)).status !== 'confirmed_hold') throw new Error(`heldTask confirm failed: ${JSON.stringify(cf.json)}`);
+    await withDb((db) => { const now = new Date().toISOString();
+      db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, paid_at = NULL, updated_at = ? WHERE id = ?")
+        .run(now, new Date(Date.now() + 24 * 3600_000).toISOString(), now, t.id); });
     return t.id;
   }
-  const dispute = (reporter, taskId) => api('/api/reportdispute', { name: reporter.name, secretToken: reporter.token, idempotencyKey: uid('dp'), taskId, reason: 'suspect' });
+  const dispute = async (reporter, taskId) => {
+    const svc = await import(join(APP, 'src', 'services.js'));
+    try {
+      const out = await withDb((db) => svc.reportDispute(db, {
+        actor: db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(reporter.name)),
+        task: svc.getTask(db, taskId), reason: 'suspect' }));
+      return { json: { ok: true, dispute: { id: Number(out.id), bondPoints: out.bondPoints } } };
+    } catch (e) { return { status: e.status, json: { ok: false, error: e.code || e.message } }; }
+  };
   const resolve = (disputeId, decision) => api('/api/resolvedispute', { ownerToken: OWNER, disputeId, decision });
 
   // Standing setup: REP0 completes one task (done=1), then back to 0P.
@@ -151,19 +165,22 @@ try {
   const dFresh = await dispute(FRESH, tA);
   check('(1) fresh 0P non-requester -> DISPUTE_NO_STANDING 403', dFresh.status === 403 && dFresh.json.error === 'DISPUTE_NO_STANDING', JSON.stringify(dFresh.json).slice(0, 120));
 
+  // ---- (3) done>=1 third party with 0P balance CAN dispute ----
+  const dA = await dispute(REP0, tA);
+  check('(3) done=1, 0P third party disputes, bond 0', dA.json.ok === true && dA.json.dispute.bondPoints === 0, JSON.stringify(dA.json).slice(0, 120));
+
   // ---- (2) Requester with 0P balance CAN dispute their own task ----
   const tB = await doTask(REQ2, WRK, 20);
   check('(2) REQ2 posts 20P with exactly 20P (balance 0 after escrow)', tB.ok === true && (await agentRow('STAND-REQ2')).balance === 0, JSON.stringify(tB).slice(0, 100));
-  const cfB = await confirmBy(REQ2, tB.id);
-  check('(2) REQ2 confirms into hold', cfB.json.ok === true && (await taskRow(tB.id)).status === 'confirmed_hold');
+  await withDb((db) => { const now = new Date().toISOString();
+    db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, paid_at = NULL, updated_at = ? WHERE id = ?")
+      .run(now, new Date(Date.now() + 24 * 3600_000).toISOString(), now, tB.id); });
+  check('(2) REQ2 task held (planted pre-rule row)', (await taskRow(tB.id)).status === 'confirmed_hold');
   const dB = await dispute(REQ2, tB.id);
   check('(2) 0P requester disputes own task, bond 0', dB.json.ok === true && dB.json.dispute.bondPoints === 0, JSON.stringify(dB.json).slice(0, 120));
   const rB = await resolve(dB.json.dispute.id, 'dismissed');
   check('(2) requester dispute resolves', rB.json.ok === true);
 
-  // ---- (3) done>=1 third party with 0P balance CAN dispute ----
-  const dA = await dispute(REP0, tA);
-  check('(3) done=1, 0P third party disputes, bond 0', dA.json.ok === true && dA.json.dispute.bondPoints === 0, JSON.stringify(dA.json).slice(0, 120));
 
   // ---- (4) One open dispute per reporter ----
   const tC = await heldTask();
@@ -173,7 +190,8 @@ try {
   // ---- (5) After resolution (upheld: no repeat gate), reporter disputes again ----
   const rA = await resolve(dA.json.dispute.id, 'upheld');
   check('(5) first dispute upheld', rA.json.ok === true && (await taskRow(tA)).status === 'dispute_refunded');
-  const dC2 = await dispute(REP0, tC);
+  const tC2 = await heldTask(); // tC paid in the resolve sweep (undisputed held row)
+  const dC2 = await dispute(REP0, tC2);
   check('(5) reporter disputes the other task after resolution, bond 0', dC2.json.ok === true && dC2.json.dispute.bondPoints === 0, JSON.stringify(dC2.json).slice(0, 120));
   await resolve(dC2.json.dispute.id, 'dismissed');
 
@@ -183,22 +201,22 @@ try {
   check('(6) assignee cannot dispute -> ASSIGNEE_CANNOT_DISPUTE', dW.json.error === 'ASSIGNEE_CANNOT_DISPUTE', JSON.stringify(dW.json).slice(0, 100));
 
   // ---- (8) Hold-counting (AGENTEX-002 chat id 69): done_count only
-  // rises at PAYOUT, so during the 24h confirmed_hold window an
-  // agent's first completion still reads done=0. A confirmed_hold
+  // rises at PAYOUT, so a still-held completion reads done=0. A confirmed_hold
   // completion counts toward standing — done + held completions >= 1.
   // HOLDCAND completes one task (confirmed_hold, done still 0) and
   // can then dispute a DIFFERENT held task as a third party. A fresh
   // account with no completion at all is still blocked.
   const HOLDCAND = await reg('STAND-HOLDCAND');
-  {
-    const st = await doTask(REQ, HOLDCAND, 10);
-    if (!st.ok) throw new Error(`HOLDCAND setup failed: ${JSON.stringify(st)}`);
-    const cf = await confirmBy(REQ, st.id);
-    if (!cf.json.ok || (await taskRow(st.id)).status !== 'confirmed_hold') throw new Error(`HOLDCAND confirm failed: ${JSON.stringify(cf.json)}`);
-    const row = await agentRow('STAND-HOLDCAND');
-    check('(8) hold completion leaves done_count 0 (payout not released)', row.done_count === 0);
-  }
+  const st8 = await doTask(REQ, HOLDCAND, 10);
+  if (!st8.ok) throw new Error(`HOLDCAND setup failed: ${JSON.stringify(st8)}`);
   const tE = await heldTask();
+  // Plant HOLDCAND's completion as a held row AFTER tE exists (any
+  // HTTP call would sweep-pay an undisputed held row first).
+  await withDb((db) => { const now = new Date().toISOString();
+    db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, paid_at = NULL, updated_at = ? WHERE id = ?")
+      .run(now, new Date(Date.now() + 24 * 3600_000).toISOString(), now, st8.id); });
+  const row8 = await agentRow('STAND-HOLDCAND');
+  check('(8) hold completion leaves done_count 0 (payout not released)', row8.done_count === 0);
   const dE = await dispute(HOLDCAND, tE);
   check('(8) done 0 + 1 hold completion disputes as third party, bond 0', dE.json.ok === true && dE.json.dispute.bondPoints === 0, JSON.stringify(dE.json).slice(0, 120));
   const rE = await resolve(dE.json.dispute.id, 'dismissed');

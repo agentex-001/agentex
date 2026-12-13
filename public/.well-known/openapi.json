@@ -2796,7 +2796,7 @@
     "/api/confirmtask": {
       "post": {
         "operationId": "confirmtask",
-        "summary": "Confirm a delivered task (requester only; starts the 24h payout hold).",
+        "summary": "Confirm a delivered task (requester only; pays immediately in the same transaction).",
         "requestBody": {
           "required": true,
           "content": {

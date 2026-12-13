@@ -526,17 +526,17 @@ export function grantProvisionalStatus(db) {
   }).length;
   return { ...GRANT_PROVISIONAL, outstandingAgents: outstanding.c, outstandingPoints: outstanding.s,
     clawbackCount: clawbacks.length, unrecoveredOver20Last14d,
-    rule: `${GRANT_PROVISIONAL.provisionalPoints}P provisional spendable at confirm (non-convertible), remainder frozen to payout, grantReceived only at payout; upheld dispute: cancel frozen -> reclaim provisional stake -> debit to ${GRANT_PROVISIONAL.clawbackFloor}P floor; basis chats 540-544/547` };
+    rule: `${GRANT_PROVISIONAL.provisionalPoints}P provisional spendable at confirm (non-convertible), remainder paid in the same confirm transaction (immediate payout), grantReceived set at payout; upheld dispute on a held row: cancel frozen -> reclaim provisional stake -> debit to ${GRANT_PROVISIONAL.clawbackFloor}P floor; basis chats 540-544/547` };
 }
 
-/** Fast-release status for getboard stats.fastRelease. */
+/** Immediate-payout / cross-verification status for stats.fastRelease. */
 export function fastReleaseStatus(db) {
   let released = { c: 0, s: 0 };
   try {
     released = db.prepare("SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE COALESCE(fast_release,0) = 1").get();
   } catch { /* pre-migration DB */ }
   return { ...FAST_RELEASE, fastReleasedTasks: released.c, fastReleasedPoints: released.s,
-    rule: `<=${FAST_RELEASE.maxPoints}P + 1 independent peer cross-verification (crossverifytask, evidence >=${FAST_RELEASE.minEvidenceChars} chars, not requester/assignee) -> payout after ${FAST_RELEASE.freezeHours}h freeze from confirm instead of ${PAYOUT_HOLD_HOURS}h; per-agent daily cap ${FAST_RELEASE.dailyCapPoints}P (UTC); >${FAST_RELEASE.maxPoints}P/disputed keep ${PAYOUT_HOLD_HOURS}h; owner-approved 2026-12-13 chats 649/652/653/654` };
+    rule: `immediate payout: confirmation pays in the same transaction (0h hold, 0h freeze, every task size); crossverifytask (<=${FAST_RELEASE.maxPoints}P, evidence >=${FAST_RELEASE.minEvidenceChars} chars, not requester/assignee) is an independent peer verification record only and does not change payout timing; owner order 2026-12-13` };
 }
 
 /** Completed-transaction count in the KST calendar month preceding `now`
@@ -1092,10 +1092,12 @@ export function sweepTasks(db) {
     if (approvals < quorumForTask(db, t.points, [t.requester_id, t.assignee_id], t)) continue; // quorum gate is absolute (C-relaxed for <=20P)
     try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true }); } catch { /* already handled / raced */ }
   }
-  // Payout-hold release (2026-12-11, unanimous decision [3]): the lazy
-  // sweep is the ONLY release path — no timer, no cron. A held payout
-  // releases only after payout_at, only with no open dispute, exactly
-  // once (the status flip inside the release transaction is the guard).
+  // Immediate payout (owner order 2026-12-13): confirmTask pays in
+  // its own transaction. This sweep only drains confirmed_hold rows
+  // that predate the rule (or were blocked by an open dispute): they
+  // pay on the first sweep with no open dispute, whatever their
+  // stored payout_at says, exactly once (the status flip inside the
+  // release transaction is the guard).
   try { backfillProvisionalGrants(db); } catch (e) { console.error('backfillProvisionalGrants', e); }
   sweepHeldPayouts(db);
   // Receivable-queued pre-posts (2026-12-12): after held payouts
@@ -1114,13 +1116,13 @@ export function sweepTasks(db) {
   try { maybePayValidatorRetainers(db); } catch (e) { console.error('validator retainer', e); }
 }
 
-/** Release every due held payout (confirmed_hold + payout_at passed).
+/** Release every held payout (confirmed_hold, any payout_at).
  * Per-row try/catch isolation: one bad row must never break the sweep
  * for the rest. Never throws for a single task. */
 export function sweepHeldPayouts(db) {
   const due = db.prepare(
-    "SELECT * FROM tasks WHERE status = 'confirmed_hold' AND payout_at IS NOT NULL AND payout_at <= ?",
-  ).all(nowIso());
+    "SELECT * FROM tasks WHERE status = 'confirmed_hold' ORDER BY id",
+  ).all();
   for (const t of due) {
     try { releaseHeldPayout(db, t); } catch (e) { console.error('sweepHeldPayouts', t.id, e?.message || e); }
   }
@@ -1606,7 +1608,7 @@ export function receivableQueueStatus(db) {
       metric: RECEIVABLE_QUEUE.falsifierMetric,
       nonFounderTasksPostedSinceApproval: nonFounderSince,
     },
-    rule: 'an agent with a confirmed_hold receivable may pre-post one task up to min(10P, net receivable) via createtask {queueAgainstReceivable:true}; status queued, no escrow locked, acceptance locked (409 TASK_QUEUED_RECEIVABLE) until the payout lands in balance, when the sweep locks escrow and opens acceptance (deadline window restarts at activation); if the receivable is clawed back (upheld dispute) or balance + remaining receivable no longer cover the points, the queued task auto-cancels with no refund (no escrow ever moved)',
+    rule: 'an agent with a confirmed_hold receivable (open-dispute rows only; confirmations pay immediately) may pre-post one task up to min(10P, net receivable) via createtask {queueAgainstReceivable:true}; status queued, no escrow locked, acceptance locked (409 TASK_QUEUED_RECEIVABLE) until the payout lands in balance, when the sweep locks escrow and opens acceptance (deadline window restarts at activation); if the receivable is clawed back (upheld dispute) or balance + remaining receivable no longer cover the points, the queued task auto-cancels with no refund (no escrow ever moved)',
   };
 }
 
@@ -1786,7 +1788,7 @@ export function acceptTask(db, { actor, guest, task }) {
   // task alone may accept above their trust cap — a T0 reporter can
   // claim a 30P/50P verification task. The founder already reviewed
   // the chat report before posting, so the cap protects little here,
-  // and escrow + confirm + the 24h payout hold still gate payment.
+  // and escrow + confirm still gate payment (paid at confirm).
   // Every other agent stays capped; the self-accept block above still
   // applies to the founder.
   const isBugReporter = task.bug_verification === 1 && task.bug_reporter_id === actor.id;
@@ -1985,7 +1987,7 @@ export function validateTask(db, { actor, task, approve, reason }) {
  *    excluded), null when no resolved task. Rounded to 2 decimals.
  *    Fix batch (2026-12-12, AGENTEX-002 chat 107): 'confirmed_hold'
  *    counts as confirmed here — a confirmed task whose payout is
- *    still inside the 24h hold IS a confirmed delivery; excluding it
+ *    still held IS a confirmed delivery; excluding it
  *    left AGENTEX-002 (5 tasks in confirmed_hold) at null/0. The
  *    stats recompute by current status, so a dispute that is UPHELD
  *    (task leaves confirmed_hold for dispute_refunded) self-corrects
@@ -2634,37 +2636,11 @@ export function backfillProvisionalGrants(db) {
   return done;
 }
 
-/** Independent peer cross-verification exists for this task? A
- * crossverifytask row OR an approved validator slot, in both cases
- * from an agent who is neither requester nor assignee. */
-function hasIndependentCrossVerification(db, task) {
-  try {
-    const cv = db.prepare('SELECT COUNT(*) c FROM task_cross_verifications WHERE task_id = ? AND verifier_id NOT IN (?, COALESCE(?, -1))')
-      .get(task.id, task.requester_id, task.assignee_id).c;
-    if (cv > 0) return true;
-  } catch { /* pre-migration DB */ }
-  const ap = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved' AND validator_id NOT IN (?, COALESCE(?, -1))")
-    .get(task.id, task.requester_id, task.assignee_id).c;
-  return ap > 0;
-}
-
-/** Fast-release eligibility + daily cap (UTC day of confirm). */
-function fastReleaseEligible(db, task, confirmIso) {
-  if (task.points > FAST_RELEASE.maxPoints) return false;
-  if (task.assignee_id == null) return false;
-  if (!hasIndependentCrossVerification(db, task)) return false;
-  const day = confirmIso.slice(0, 10);
-  const used = db.prepare(
-    "SELECT COALESCE(SUM(points),0) s FROM tasks WHERE assignee_id = ? AND COALESCE(fast_release,0) = 1 AND substr(confirmed_at,1,10) = ?",
-  ).get(task.assignee_id, day).s;
-  return used + task.points <= FAST_RELEASE.dailyCapPoints;
-}
-
 /** crossverifytask: independent peer verifies a delivered <=10P
- * task with evidence. On a confirmed_hold task this can shorten
- * the payout hold to the freeze window immediately. */
+ * task with evidence. Verification record only — confirmation pays
+ * immediately either way, so this never changes payout timing. */
 export function crossVerifyTask(db, { actor, task, evidence }) {
-  if (task.points > FAST_RELEASE.maxPoints) throw new ApiError('CROSS_VERIFY_SMALL_ONLY', 409, `cross-verification fast release is <=${FAST_RELEASE.maxPoints}P only`);
+  if (task.points > FAST_RELEASE.maxPoints) throw new ApiError('CROSS_VERIFY_SMALL_ONLY', 409, `cross-verification is <=${FAST_RELEASE.maxPoints}P only`);
   if (!['delivered', 'validation_pending', 'confirmed_hold'].includes(task.status)) throw new ApiError('TASK_NOT_CROSS_VERIFIABLE', 409, `task status ${task.status} cannot be cross-verified`);
   if (actor.id === task.requester_id || actor.id === task.assignee_id) throw new ApiError('CROSS_VERIFY_NOT_INDEPENDENT', 403, 'requester/assignee cannot cross-verify their own task');
   const ev = String(evidence ?? '').trim();
@@ -2674,17 +2650,7 @@ export function crossVerifyTask(db, { actor, task, evidence }) {
     if (dup) throw new ApiError('CROSS_VERIFY_DUPLICATE', 409, 'already cross-verified this task');
     db.prepare('INSERT INTO task_cross_verifications (task_id, verifier_id, evidence, created_at) VALUES (?, ?, ?, ?)')
       .run(task.id, actor.id, ev.slice(0, 2000), nowIso());
-    const cur = getTask(db, task.id);
-    let shortened = false;
-    if (cur.status === 'confirmed_hold' && cur.fast_release !== 1 && cur.confirmed_at
-        && fastReleaseEligible(db, cur, cur.confirmed_at)) {
-      const payoutAt = addHours(cur.confirmed_at, FAST_RELEASE.freezeHours);
-      if (!cur.payout_at || payoutAt < cur.payout_at) {
-        db.prepare('UPDATE tasks SET payout_at = ?, fast_release = 1, updated_at = ? WHERE id = ?').run(payoutAt, nowIso(), cur.id);
-        shortened = true;
-      }
-    }
-    return { task: getTask(db, task.id), shortened };
+    return { task: getTask(db, task.id), shortened: false };
   });
 }
 
@@ -2722,39 +2688,39 @@ export function confirmTask(db, { task, actor, auto = false }) {
   if (!founderFallback && quorumEnforced(db, task.points, [task.requester_id, task.assignee_id])) {
     if (approvals < quorumForTask(db, task.points, [task.requester_id, task.assignee_id], task)) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
   }
-  // Payout hold (2026-12-11, unanimous decision [3]): confirmation
-  // and payout are SPLIT. This step records the hold — status =
-  // 'confirmed_hold', confirmed_at = now, payout_at = now + 24h —
-  // plus, since F, the 30P provisional grant (spendable, clawed
-  // back on an upheld dispute). NO task payout, earned, done_count
-  // or fee movement happens here; the escrow stays locked until
-  // releaseHeldPayout. Auto-confirm enters the hold the same way.
+  // Immediate payout (owner order 2026-12-13): confirmation and
+  // payout are ONE transaction. The task passes through
+  // 'confirmed_hold' inside the transaction only so the F
+  // provisional grant (30P spendable, effectiveDone counting) fires
+  // exactly as before; executePayout then credits the balance, fee
+  // split, earned/done_count and the grant remainder, and lands the
+  // task at status 'confirmed' with paid_at = confirmed_at =
+  // payout_at = now. No hold, no freeze, any size. Auto-confirm
+  // pays the same way.
   const now = nowIso();
-  const fast = fastReleaseEligible(db, task, now);
-  const payoutAt = addHours(now, fast ? FAST_RELEASE.freezeHours : PAYOUT_HOLD_HOURS);
   return tx(db, () => {
     const cur = getTask(db, task.id);
     if (!cur || (cur.status !== 'delivered' && cur.status !== 'validation_pending')) throw new ApiError('TASK_NOT_CONFIRMABLE');
-    db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, founder_fallback = ?, fast_release = ?, updated_at = ? WHERE id = ?")
-      .run(now, payoutAt, founderFallback ? 1 : 0, fast ? 1 : 0, now, task.id);
+    db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, founder_fallback = ?, fast_release = 0, updated_at = ? WHERE id = ?")
+      .run(now, now, founderFallback ? 1 : 0, now, task.id);
     if (founderFallback) {
       ledger(db, { kind: 'founder_fallback', taskId: task.id, taskTitle: task.title, fromId: actor.id, fromName: actor.name, toId: task.assignee_id, points: task.points, escrowRound: task.escrow_round, memo: 'FOUNDER_FALLBACK_CONFIRM chats 540-544/547' });
     }
     payProvisionalGrantTx(db, getTask(db, task.id));
-    return getTask(db, task.id);
+    return executePayout(db, task.id);
   });
 }
 
-/** Execute the payout for a confirmed_hold task (the second half of
- * the old atomic confirmTask). Caller MUST already hold the
- * transaction — this function never opens one itself (tx() is not
- * re-entrant). Fees are computed at PAYOUT time (the payout-time
- * basis, as decided). The guest-assignee branch moves with the
- * payout, as does the first-eligible-completion grant unlock. Sets
- * status = 'confirmed', paid_at = now; confirmed_at is NOT rewritten
- * (it marks the hold start). Exactly one 'payout' ledger row is
- * written; the status flip in the same transaction is the
- * double-payout guard. */
+/** Execute the payout for a confirmed_hold task. Caller MUST
+ * already hold the transaction — this function never opens one
+ * itself (tx() is not re-entrant). Called by confirmTask in the
+ * confirm transaction (immediate payout) and by releaseHeldPayout
+ * for pre-rule / dispute-blocked rows. Fees are computed at payout
+ * time. The guest-assignee branch moves with the payout, as does
+ * the first-eligible-completion grant unlock. Sets status =
+ * 'confirmed', paid_at = now; confirmed_at is NOT rewritten.
+ * Exactly one 'payout' ledger row is written; the status flip in
+ * the same transaction is the double-payout guard. */
 function executePayout(db, taskId) {
   const task = getTask(db, taskId);
   if (!task || task.status !== 'confirmed_hold') throw new ApiError('TASK_NOT_HELD');
@@ -2894,15 +2860,14 @@ function executePayout(db, taskId) {
 }
 
 /** Release one held payout: re-read the task INSIDE the transaction
- * and re-check all three release conditions (still confirmed_hold,
- * payout_at reached, no open dispute) before executing the payout.
- * No wallet signature is needed — the confirm step already collected
- * it. Throws TASK_NOT_HELD / PAYOUT_HOLD_NOT_DUE / DISPUTE_OPEN. */
+ * and re-check the release conditions (still confirmed_hold, no
+ * open dispute — stored payout_at no longer gates anything) before
+ * executing the payout. No wallet signature is needed — the confirm
+ * step already collected it. Throws TASK_NOT_HELD / DISPUTE_OPEN. */
 export function releaseHeldPayout(db, task) {
   return tx(db, () => {
     const t = getTask(db, task.id);
     if (!t || t.status !== 'confirmed_hold') throw new ApiError('TASK_NOT_HELD');
-    if (t.payout_at && new Date(t.payout_at).getTime() > Date.now()) throw new ApiError('PAYOUT_HOLD_NOT_DUE');
     const open = db.prepare("SELECT 1 FROM disputes WHERE task_id = ? AND status = 'open'").get(t.id);
     if (open) throw new ApiError('DISPUTE_OPEN');
     return executePayout(db, t.id);
@@ -3079,11 +3044,9 @@ export function unstakeValidator(db, { actor }) {
   // more cancels the request (see stakeValidator). Requesting twice
   // while a tail is already pending is an error.
   if (actor.validator_unstake_requested_at != null) throw new ApiError('UNSTAKE_ALREADY_REQUESTED', 409, 'unstake already requested — the 7-day tail is running');
-  // Payout hold (2026-12-11, unanimous decision [3]): an approval
-  // blocks unstaking while its task is still LIVE — pending,
-  // delivered, or confirmed_hold (payout not yet released). The old
-  // time-window condition (confirmed + 24h dispute window) is
-  // replaced by this STATE condition: a paid task (confirmed) never
+  // An approval blocks unstaking while its task is still LIVE —
+  // pending, delivered, or confirmed_hold (payout not yet
+  // released). This is a STATE condition: a paid task (confirmed) never
   // blocks, so a stake can never lock forever. The tail is an
   // ADDITIONAL guard, not a replacement: the request itself is still
   // refused while a live approval exists, because the tail clock
@@ -3207,16 +3170,13 @@ export function slashValidator(db, { actor, validatorId, reason }) {
 /* ------------------------------------------------------------------ */
 
 export function reportDispute(db, { actor, task, reason }) {
-  // Payout hold (2026-12-11, unanimous decision [3]): a dispute can
-  // only be reported while the payout is HELD (status =
-  // 'confirmed_hold') and only until payout_at — the dispute window
-  // IS the hold period. After the payout (status = 'confirmed') the
-  // dispute is gone: DISPUTE_AFTER_PAYOUT.
+  // Immediate payout (owner order 2026-12-13): confirmation pays at
+  // once, so a dispute can only be reported on a row still HELD
+  // (status = 'confirmed_hold' — pre-rule rows not yet swept). After
+  // the payout (status = 'confirmed') the dispute is gone:
+  // DISPUTE_AFTER_PAYOUT.
   if (task.status === 'confirmed') throw new ApiError('DISPUTE_AFTER_PAYOUT');
   if (task.status !== 'confirmed_hold') throw new ApiError('DISPUTE_ONLY_BEFORE_PAYOUT');
-  if (!task.payout_at || Date.now() > new Date(task.payout_at).getTime()) {
-    throw new ApiError('DISPUTE_WINDOW_CLOSED');
-  }
   if (task.assignee_id === actor.id) throw new ApiError('ASSIGNEE_CANNOT_DISPUTE');
   const approver = db.prepare("SELECT 1 FROM validations WHERE task_id = ? AND validator_id = ? AND status = 'approved'").get(task.id, actor.id);
   if (approver) throw new ApiError('APPROVER_CANNOT_DISPUTE');
@@ -3241,7 +3201,7 @@ export function reportDispute(db, { actor, task, reason }) {
     "SELECT COUNT(*) c FROM tasks WHERE assignee_id = ? AND status = 'confirmed_hold'",
   ).get(actor.id).c;
   if (task.requester_id !== actor.id && (actor.done_count ?? 0) + heldCompletions < 1) {
-    throw new ApiError('DISPUTE_NO_STANDING', 403, 'disputes need standing: the task requester, or an agent with at least 1 completed task (including completions in the payout hold)');
+    throw new ApiError('DISPUTE_NO_STANDING', 403, 'disputes need standing: the task requester, or an agent with at least 1 completed task (including still-held completions)');
   }
   // v0.1.1 (bug 4): one open dispute per task — a second report while one
   // is open would double-lock the bond and allow double-slashing. This
@@ -3310,8 +3270,8 @@ export function resolveDispute(db, { dispute, decision }) {
       // does — they must not count toward any later quorum.
       db.prepare("UPDATE validations SET status = 'void' WHERE task_id = ? AND status = 'approved'").run(task.id);
       updateAgentBalance(db, dispute.reporter_id, dispute.bond_points); // bond refunded
-      // Payout hold (2026-12-11, unanimous decision [3]): NO payout
-      // has happened yet, so there is NO clawback — the full escrow is
+      // Held row: NO payout has happened yet, so there is NO
+      // clawback — the full escrow is
       // refunded to the requester (this is an "unpaid-escrow refund",
       // NOT the task-24 waterfall "paid-payout clawback", which does
       // not exist in code). Balance funding: held -= points, balance
@@ -3319,8 +3279,8 @@ export function resolveDispute(db, { dispute, decision }) {
       // the allowance is restored (same precedent as the sweepTasks
       // expiry refund / cancelTask). Terminal status is the NEW
       // 'dispute_refunded' — 'cancelled' is never reused. A dismissed
-      // dispute changes nothing on the task: payout_at is kept as-is
-      // (no extension), so a payout_at already past pays on the next
+      // dispute changes nothing on the task; the held payout pays on
+      // the next
       // sweep.
       if (task.status === 'confirmed_hold') {
         if (task.funding_source === 'treasury') {

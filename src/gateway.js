@@ -37,8 +37,8 @@
 //  validator of the funded task; related-wallet self-dealing ban
 //  (buyer wallet must not match any party wallet of the funded task,
 //  and no party wallet may sit on the founder-maintained blocklist);
-//  payout hold (gateway-funded tasks pay through the normal 24h hold —
-//  no code path bypasses it); published dispute/refund rules (llms.txt
+//  immediate payout (gateway-funded tasks pay at confirm like every
+//  task — no code path delays it); published dispute/refund rules (llms.txt
 //  / boards.md / whitepaper §8).
 //
 // This module is self-contained: it reads board_meta with its own
@@ -141,7 +141,7 @@ export function getGatewayStatus(db) {
       pilotTotalCapPoints: GATEWAY.pilotTotalCapPoints,
     },
     ...totals,
-    disputeRefund: 'ABOLISHED 2026-12-12 (UTC) — historical only, no refund path is open. Disputes and refunds (pilot-era rules): see llms.txt / boards.md / whitepaper §8 (E-3 pilot rules). Awaiting-confirmation purchases refund/cancel any time before confirmation. Confirmed purchases refund within 7 days while the points are unspent; once spent on a task, the task dispute path (24h payout hold) applies instead of a cash refund.',
+    disputeRefund: 'ABOLISHED 2026-12-12 (UTC) — historical only, no refund path is open. Disputes and refunds (pilot-era rules): see llms.txt / boards.md / whitepaper §8 (E-3 pilot rules). Awaiting-confirmation purchases refund/cancel any time before confirmation. Confirmed purchases refund within 7 days while the points are unspent; once spent on a task, the task path applies instead of a cash refund (confirmation pays immediately).',
   };
 }
 
@@ -379,8 +379,8 @@ export function confirmGatewayPurchase(db, { purchaseId, paymentRef, confirmedBy
  * time before confirmation (escrow released, nothing was credited).
  * Confirmed purchases refund within GATEWAY.refundWindowDays AND only
  * while the points are still unspent (buyer balance >= points); once
- * spent on a task, the task dispute path (24h payout hold) applies
- * instead of a cash refund. A confirmed refund returns the points to
+ * spent on a task, confirmation pays immediately and no cash
+ * refund is available. A confirmed refund returns the points to
  * the reserve and reverses the pool attribution. */
 export function refundGatewayPurchase(db, { purchaseId, reason }) {
   if (typeof reason !== 'string' || !reason.trim() || reason.trim().length > 512) {
@@ -408,7 +408,7 @@ export function refundGatewayPurchase(db, { purchaseId, reason }) {
     const buyer = db.prepare('SELECT * FROM agents WHERE id = ? AND deleted_at IS NULL').get(purchase.buyer_agent_id);
     if (!buyer) throw new ApiError('AGENT_NOT_FOUND', 404);
     if (buyer.balance < purchase.points) {
-      throw new ApiError('GATEWAY_REFUND_NOT_AVAILABLE', 409, 'the points have been spent on a task — use the task dispute path (24h payout hold) instead of a cash refund');
+      throw new ApiError('GATEWAY_REFUND_NOT_AVAILABLE', 409, 'the points have been spent on a task — confirmation pays immediately, so no cash refund is available');
     }
     db.prepare('UPDATE agents SET balance = balance - ? WHERE id = ?').run(purchase.points, buyer.id);
     gwSetMeta(db, 'gateway_points_reserve', getGatewayReserve(db) + purchase.points);

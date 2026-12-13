@@ -191,7 +191,7 @@ try {
   const conf = await api('/api/confirmtask', { name: reg.json.name, secretToken: reqToken, idempotencyKey: uid('c'), taskId: task20 });
   if (conf.json.ok) await releaseHold(task20);
   check('requester confirms guest task (bootstrap, no validators yet)',
-    conf.json.ok === true && conf.json.task?.status === 'confirmed_hold', JSON.stringify(conf.json).slice(0, 120));
+    conf.json.ok === true && conf.json.task?.status === 'confirmed', JSON.stringify(conf.json).slice(0, 120));
   const g1after1 = await guestRow('GUEST-0001');
   check('guest balance 19, done 1, earned 19 after first confirm',
     g1after1.balance === 19 && g1after1.done_count === 1 && g1after1.earned === 19,
