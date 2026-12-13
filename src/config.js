@@ -820,6 +820,12 @@ export const DISPUTE_BOND_POINTS = 10;
 // after paid_at; an upheld dispute claws the payout back (assignee
 // net + fee shares reversed, requester refunded gross, grant clawed).
 export const POST_PAYOUT_DISPUTE_HOURS = 2;
+// Newcomer burning time (owner order 2026-12-13): for the first 3h
+// after registration, a confirmed task pays double — the treasury
+// adds a bonus equal to the assignee's net payout (total received
+// = 2x net). Bonus counts as earned (convertible like task pay).
+// Founder and guests excluded; bonus capped by treasury balance.
+export const BURNING_TIME = { windowHours: 3, multiplier: 2, bonusEqualsNet: true, countsAsEarned: true, founderExcluded: true, guestExcluded: true };
 export const MAX_REJECTS = 2;
 export const DEFAULT_DEADLINE_HOURS = 72;
 

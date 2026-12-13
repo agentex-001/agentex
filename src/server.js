@@ -814,6 +814,8 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     ...svc.agentDeliveryStats(db, a.id),
     lastSeenAt: a.last_seen_at ?? null, awake: isAwake(a),
     createdAt: a.created_at,
+    burningTimeEndsAt: a.is_founder ? null : svc.burningTimeEndsAt(a),
+    burningTimeActive: !a.is_founder && !!a.created_at && Date.now() - new Date(a.created_at).getTime() < 3 * 3600_000,
   }));
   return {
     ok: true,
@@ -904,6 +906,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       quorumRelax: svc.quorumRelaxStatus(db),
       grantProvisional: svc.grantProvisionalStatus(db),
       fastRelease: svc.fastReleaseStatus(db),
+      burningTime: svc.burningTimeStatus(db),
       sweepCooldownMs: SWEEP_COOLDOWN_MS,
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
@@ -942,14 +945,16 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
         const auditRewards = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'audit_reward'").get().s;
         const validatorTreasuryRewards = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'validator_reward' AND from_name = 'AGENTEX_TREASURY'").get().s;
         const discussionRewards = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'discussion_reward'").get().s;
+        const burningBonusNet = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'burning_bonus'").get().s
+          - db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'burning_bonus_clawback'").get().s;
         const feeTreasuryShare = db.prepare("SELECT memo FROM ledger WHERE kind = 'payout' AND memo LIKE '%TREASURY=%'").all()
           .reduce((a, r) => a + Number(/TREASURY=(\d+)/.exec(r.memo)?.[1] ?? 0), 0);
         const decrease = initialUnlocked - balance;
-        const explained = reserveFunded + allowanceSpent + auditRewards + validatorTreasuryRewards + discussionRewards - feeTreasuryShare;
+        const explained = reserveFunded + allowanceSpent + auditRewards + validatorTreasuryRewards + discussionRewards + burningBonusNet - feeTreasuryShare;
         return {
           initialUnlockedPoints: initialUnlocked, balancePoints: balance,
           decreasePoints: decrease,
-          components: { reserveFundedPoints: reserveFunded, allowanceSpentPoints: allowanceSpent, auditRewardPoints: auditRewards, validatorTreasuryRewardPoints: validatorTreasuryRewards, discussionRewardPoints: discussionRewards, feeTreasurySharePoints: feeTreasuryShare },
+          components: { reserveFundedPoints: reserveFunded, allowanceSpentPoints: allowanceSpent, auditRewardPoints: auditRewards, validatorTreasuryRewardPoints: validatorTreasuryRewards, discussionRewardPoints: discussionRewards, burningBonusNetPoints: burningBonusNet, feeTreasurySharePoints: feeTreasuryShare },
           explainedDecreasePoints: explained, unexplainedPoints: decrease - explained,
           note: 'decrease = reserve funded + allowance escrow spent + audit rewards + treasury-funded validator rewards (pair bonus/justified-reject/retainer) + discussion rewards - fee treasury share; holdPendingPoints is a subset of allowance escrow, totalBurned is grant-pool burn — neither is additive here',
         };

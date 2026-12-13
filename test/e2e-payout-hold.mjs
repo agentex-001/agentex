@@ -107,6 +107,10 @@ async function reg(name) {
   });
   if (!r.json.ok) throw new Error(`register ${name} failed: ${JSON.stringify(r.json)}`);
   NAMES[name] = r.json.name;
+  // Age past the 3h newcomer burning window so payout amounts here
+  // stay 1x (burning 2x is covered by e2e-burning-time.mjs).
+  await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
+    .run(new Date(Date.now() - 4 * 3600_000).toISOString(), r.json.name));
   return { name: r.json.name, token: r.json.secretToken, ...k };
 }
 

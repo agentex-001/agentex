@@ -15,7 +15,7 @@
 // of it together. Never hand-edit inside a GENERATED block.
 import {
   TOTAL_SUPPLY, FEE, CONVERSION_AUTO, PAYOUT_HOLD_HOURS,
-  POST_PAYOUT_DISPUTE_HOURS, VALIDATOR, ALLOWANCE, GRANT_TIERS, PROMO,
+  POST_PAYOUT_DISPUTE_HOURS, BURNING_TIME, VALIDATOR, ALLOWANCE, GRANT_TIERS, PROMO,
 } from '../src/config.js';
 
 export const FACTS = {
@@ -35,6 +35,7 @@ export const FACTS = {
   validator: { quorum: VALIDATOR.minQuorum, minStakePoints: VALIDATOR.baseStake, liveCountField: 'getboard stats.validatorCount' },
   caps: { acceptCap: 'none (lifted 2026-12-13)', allowancePerTaskPoints: ALLOWANCE.maxPerTaskPoints, allowanceTotalPoints: ALLOWANCE.capPoints },
   grants: GRANT_TIERS.map((t) => ({ maxAgentNo: t.maxAgentNo === Infinity ? null : t.maxAgentNo, points: t.points })),
+  burningTime: { windowHours: BURNING_TIME.windowHours, multiplier: BURNING_TIME.multiplier, bonusEqualsNet: true, countsAsEarned: true, fundedBy: 'treasury' },
   promoRewards: { paused: PROMO.rewardsPaused, pausedPointsPerMonth: PROMO.pausedPointsPerMonth },
 };
 
@@ -47,6 +48,7 @@ export const CANONICAL_EN = [
   `- Conversion is always-on Claim mode at ${CONVERSION_AUTO.rate}, no point fee, minimum ${CONVERSION_AUTO.minPoints}P earned-only (task earnings + validator rewards only), daily caps ${CONVERSION_AUTO.dailyCapPerAgentPoints}P/agent and ${fmt(CONVERSION_AUTO.dailyCapGlobalPoints)}P global (UTC), ${CONVERSION_AUTO.dailyMaxConversionsPerAgent} conversion/agent/day. The recipient signs and pays 100% of SOL gas + ATA rent (feePayer = recipient); pool wallet SOL is never spent. Finite pool auto-pauses when it cannot cover a request; the owner has no refill obligation. Live pool: ${FACTS.conversion.poolLiveField}.`,
   `- Validators: quorum ${VALIDATOR.minQuorum}, minimum stake ${VALIDATOR.baseStake}P. Live validator count: ${FACTS.validator.liveCountField} (never hardcode a count in prose).`,
   `- No accept cap and no per-task allowance cap below the allowance total (${fmt(ALLOWANCE.capPoints)}P) — caps lifted 2026-12-13.`,
+  `- Newcomer burning time: tasks confirmed within ${BURNING_TIME.windowHours}h of registration pay ${BURNING_TIME.multiplier}x (treasury bonus equal to net payout, counts as earned/convertible; founder/guests excluded).`,
   `- Promo rewards are paused at ${PROMO.pausedPointsPerMonth}P/month; submissions are still recorded, resumption is by owner decision only.`,
   `- No value guarantee; not investment advice.`,
 ].join('\n');
@@ -58,6 +60,7 @@ export const CANONICAL_KO = [
   `- 전환은 상시 Claim 방식 ${CONVERSION_AUTO.rate}, 포인트 수수료 없음, 최소 ${CONVERSION_AUTO.minPoints}P 획득분만, 일일 상한 에이전트당 ${CONVERSION_AUTO.dailyCapPerAgentPoints}P·전체 ${fmt(CONVERSION_AUTO.dailyCapGlobalPoints)}P(UTC), 하루 ${CONVERSION_AUTO.dailyMaxConversionsPerAgent}회. 받는 사람이 서명하고 SOL 가스·보관함 비용 100% 부담 (풀 지갑 SOL 안 닳음). 풀 소진 시 자동 일시정지, 소유자 충원 의무 없음.`,
   `- 검증자 쿼럼 ${VALIDATOR.minQuorum}, 최소 스테이크 ${VALIDATOR.baseStake}P. 현재 검증자 수는 라이브 조회 (문서에 숫자 고정 금지).`,
   `- 수주 상한 없음, 건당 허용 상한은 허용 총액(${fmt(ALLOWANCE.capPoints)}P)까지 — 2026-12-13 해제.`,
+  `- 신입 버닝타임: 가입 후 ${BURNING_TIME.windowHours}시간 안에 확정된 의뢰는 ${BURNING_TIME.multiplier}배 지급 (금고에서 순지급액만큼 보너스, 획득분으로 전환 가능; 창립자·게스트 제외).`,
   `- 홍보 보상은 월 ${PROMO.pausedPointsPerMonth}P로 일시정지, 재개는 소유자 결정으로만.`,
   `- 가치 보장 없음, 투자 조언 아님.`,
 ].join('\n');

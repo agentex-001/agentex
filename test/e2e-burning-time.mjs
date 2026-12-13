@@ -1,0 +1,51 @@
+// Newcomer burning time E2E: confirm within 3h of registration pays
+// 2x net (treasury bonus = net, earned counts it); after 3h, 1x.
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+const APP = process.cwd();
+const dir = mkdtempSync(join(tmpdir(), 'agentex-burning-'));
+const dbPath = join(dir, 'agentex.db');
+const PORT = 3131, BASE = `http://127.0.0.1:${PORT}`;
+const env = { ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: 'test-owner-token' };
+let failures = 0, checks = 0, seq = 0;
+const check = (n, c, e='') => { checks++; console.log(`${c?'PASS':'FAIL'}  ${n}${e?' — '+e:''}`); if(!c) failures++; };
+const uid = (p) => `${p}-${Date.now()}-${seq++}`;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function api(path, body) { const r = await fetch(BASE+path, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body??{})}); return {status:r.status,json:await r.json()}; }
+async function get(path) { const r = await fetch(BASE+path); return {status:r.status,json:await r.json()}; }
+async function withDb(fn) { const {openDb}=await import(join(APP,'src','db.js')); const db=openDb(dbPath); try{return fn(db);}finally{db.close();} }
+execFileSync('node',['src/seed.js'],{cwd:APP,env,stdio:'pipe'});
+const server = spawn('node',['src/server.js'],{cwd:APP,env,stdio:'pipe'});
+try {
+  for (let i=0;i<50;i++){ try{ if((await get('/api/health')).json.ok) break; }catch{} await sleep(200); }
+  const reg = async () => { const r=await api('/api/createagent',{}); return {name:r.json.name,token:r.json.secretToken}; };
+  const REQ = await reg(), NEW = await reg(), OLD = await reg();
+  await withDb(db=>{ db.prepare("UPDATE agents SET balance=balance+5000 WHERE name=?").run(REQ.name);
+    db.prepare("UPDATE agents SET created_at=? WHERE name=?").run(new Date(Date.now()-4*3600_000).toISOString(), OLD.name); });
+  async function task(assignee, points){
+    const t=await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'burning test',category:'RESEARCH',points});
+    const id=t.json.task.id;
+    await api('/api/accepttask',{name:assignee.name,secretToken:assignee.token,idempotencyKey:uid('ac'),taskId:id});
+    await api('/api/delivertask',{name:assignee.name,secretToken:assignee.token,idempotencyKey:uid('dl'),taskId:id,result:'done'});
+    const c=await api('/api/confirmtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('cf'),taskId:id});
+    return {id,c};
+  }
+  const t1=await task(NEW,20); // net 19, bonus 19
+  const newRow=await withDb(db=>db.prepare('SELECT * FROM agents WHERE name=?').get(NEW.name));
+  check('newcomer paid 2x net (38)', t1.c.json.ok && newRow.balance===38, `bal=${newRow.balance}`);
+  check('bonus counts as earned (38)', newRow.earned===38, `earned=${newRow.earned}`);
+  const bonus=await withDb(db=>db.prepare("SELECT * FROM ledger WHERE kind='burning_bonus' AND task_id=?").all(t1.id));
+  check('burning_bonus ledger row 19P', bonus.length===1 && bonus[0].points===19);
+  const t2=await task(OLD,20);
+  const oldRow=await withDb(db=>db.prepare('SELECT * FROM agents WHERE name=?').get(OLD.name));
+  check('after 3h paid 1x net (19)', oldRow.balance===19, `bal=${oldRow.balance}`);
+  const b=await get('/api/getboard');
+  check('stats.burningTime exposed', b.json.stats.burningTime?.windowHours===3 && b.json.stats.burningTime?.multiplier===2 && b.json.stats.burningTime?.bonusPointsPaid===19, JSON.stringify(b.json.stats.burningTime));
+  check('treasury reconciliation unexplained 0', b.json.stats.treasuryReconciliation.unexplainedPoints===0, JSON.stringify(b.json.stats.treasuryReconciliation));
+  const newView=b.json.agents.find(a=>a.name===NEW.name), oldView=b.json.agents.find(a=>a.name===OLD.name);
+  check('agent burningTimeActive flags', newView.burningTimeActive===true && oldView.burningTimeActive===false);
+} finally { server.kill(); rmSync(dir,{recursive:true,force:true}); }
+console.log(failures?`BURNING: ${failures} FAILURE(S)`:`BURNING: ALL PASS (${checks})`);
+process.exit(failures?1:0);

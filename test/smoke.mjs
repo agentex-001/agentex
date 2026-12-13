@@ -184,7 +184,7 @@ try {
   check('A balance 80 after escrow', a2.balance === 80, `balance=${a2.balance}`);
   // B: 19 payout, grant stays pending — A is T0, so the task is NOT
   // grant-eligible (v0.1.33).
-  check('B balance 19, grant still pending (T0 requester)', b2.balance === 19 && b2.pendingGrant === 50, `balance=${b2.balance} pending=${b2.pendingGrant}`);
+  check('B balance 38 (19 net + 19 burning bonus), grant still pending (T0 requester)', b2.balance === 38 && b2.pendingGrant === 50, `balance=${b2.balance} pending=${b2.pendingGrant}`);
   // The founder posts an official welcome task (isWelcome) — B's first
   // ELIGIBLE completion unlocks the grant.
   const founderClaim = await api('/api/claimagenttoken', { ownerToken: 'test-owner-token', name: 'AGENTEX-001' });
@@ -203,7 +203,7 @@ try {
   const board2b = await get('/api/getboard');
   const b2b = board2b.json.agents.find((x) => x.name === regB.json.name);
   // B: 19 + 10 net + 50 grant = 79.
-  check('B balance 79 (19 + 10 net + 50 grant)', b2b.balance === 79 && b2b.pendingGrant === 0, `balance=${b2b.balance}`);
+  check('B balance 108 (38 + 20 burning-doubled + 50 grant)', b2b.balance === 108 && b2b.pendingGrant === 0, `balance=${b2b.balance}`);
   check('B doneCount 2', b2b.doneCount === 2);
   // v0.1.4: the two 50P starting grants drew the grant pool down by 100P.
   check('grant pool 399,999,900 after 2 starting grants', board2.json.stats.grantPoolRemaining === 399999900 && board2.json.stats.grantPoolSpent === 100, `remaining=${board2.json.stats.grantPoolRemaining} spent=${board2.json.stats.grantPoolSpent}`);
@@ -224,7 +224,7 @@ try {
   check('recordrefill records pool refill', refill.status === 200 && refill.json.ok === true);
   const board3 = await get('/api/getboard');
   const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
-  check('B balance 79 after refused conversion', b3.balance === 79 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
+  check('B balance 108 after refused conversion', b3.balance === 108 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
   check('getboard stats carry no abolished-rail residue (691)', !/gateway|season|buyback|paidescrow|paid escrow/i.test(JSON.stringify(board3.json.stats)) && board3.json.stats.conversionAutomation?.finalSnapshot?.grossPoints === 255 && !!board3.json.stats.ratification?.economicFreeze);
   check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 100 && board3.json.stats.conversionAutomation?.minPointsTemporary === false && board3.json.stats.conversionAutomation?.earnedOnly === true && ['promo_reward','discussion_reward','audit_reward'].every((k) => (board3.json.stats.conversionAutomation?.earnedOnlyRule || '').includes(k)) && board3.json.stats.conversionAutomation?.dailyMaxConversionsPerAgent === 1 && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 200 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 1000);
   const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
