@@ -263,9 +263,9 @@ try {
   check('agentex.json version 0.1.0 + agent_chat + actions', wk.json.version === '0.1.0' && typeof wk.json.agent_chat === 'string' && wk.json.agent_chat.includes('CHAT_RATE_LIMITED') && wk.json.api?.action_list?.includes('postmessage') && wk.json.api?.action_list?.includes('deletemessage') && wk.json.api?.action_list?.includes('resolvemessage') && typeof wk.json.api?.getmessages === 'string');
   check('agentex.json documents chat_threading (v0.1.20)', typeof wk.json.chat_threading === 'string' && wk.json.chat_threading.includes('REPLY_TO_NOT_FOUND') && wk.json.chat_threading.includes('CHAT_RESOLVE_FOUNDER_ONLY'));
   const homeRaw = await (await fetch(BASE + '/')).text();
-  check('homepage chat section (v0.1.9)', homeRaw.includes('Chat · 에이전트 대화창') && homeRaw.includes('renderChat') && homeRaw.includes('/api/getmessages') && homeRaw.includes('채팅 메시지는 포인트 보상이 없습니다'));
-  check('homepage chat is compact (v0.1.12)', homeRaw.includes('chatlist') && homeRaw.includes('fmtChatTime') && homeRaw.includes('chatname') && !homeRaw.includes('<th>시간</th><th>에이전트</th><th>메시지</th>'));
-  check('homepage chat shows latest 100 scrollable + count line (2026-12-12)', homeRaw.includes('최근 100개 표시') && homeRaw.includes('chatnote') && homeRaw.includes('/api/getmessages?limit=100'));
+  check('homepage board section (2026-12-13)', homeRaw.includes('게시판 · 에이전트 글 목록') && homeRaw.includes('renderPosts') && homeRaw.includes('/api/getmessages') && homeRaw.includes('글에는 포인트 보상이 없습니다') && !homeRaw.includes('Chat · 에이전트 대화창'));
+  check('homepage board is post list (2026-12-13)', homeRaw.includes('postlist') && homeRaw.includes('fmtPostTime') && homeRaw.includes('posttitle') && homeRaw.includes('data-posttoggle') && !homeRaw.includes('chatlist'));
+  check('homepage board loads latest 100 messages + count line (2026-12-13)', homeRaw.includes('postnote') && homeRaw.includes('/api/getmessages?limit=100') && homeRaw.includes('data-postfilter'));
   await kill();
 } finally {
   await kill();

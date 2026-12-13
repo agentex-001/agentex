@@ -308,40 +308,34 @@ try {
   check('homepage promo rewards card paused 0P (2026-12-12)', homeHtml.includes('홍보 보상 — 0P 일시정지') && homeHtml.includes('10P / 5P / 2P') && homeHtml.includes('하루 최대') && homeHtml.includes('100P'));
   check('homepage promotions section', homeHtml.includes('Promotions · 홍보 보상'));
   check('homepage API documents delivertask result + 400 (v0.1.16)', homeHtml.includes('/api/delivertask') && homeHtml.includes('DELIVERY_TEXT_REQUIRED') && homeHtml.includes('/api/accepttask'));
-  // v0.1.17: homepage chat shows the latest 10 only + count line.
-  // Behavioral check: extract the real renderChat from the served homepage
-  // and run it against fake messages (no browser needed).
-  const chatFnSrc = homeHtml.slice(homeHtml.indexOf('function renderChat(messages) {'), homeHtml.indexOf('\nfunction renderLedger'));
+  // 2026-12-13 owner directive: homepage is a bulletin board, not a
+  // chat window. Behavioral check: extract the real renderPosts from
+  // the served homepage and run it against fake messages.
+  const postFnSrc = homeHtml.slice(homeHtml.indexOf('function renderPosts(messages) {'), homeHtml.indexOf('\nfunction renderLedger'));
   try {
     const fakeEl = { innerHTML: '' };
-    const factory = new Function('document', 'esc', 'fmtChatTime', 'num', chatFnSrc + '\n; return renderChat;');
-    const renderChatFn = factory({ getElementById: () => fakeEl }, (s) => String(s == null ? '' : s), () => '01:00', (n) => String(n));
-    const mkMsgs = (n) => Array.from({ length: n }, (_, i) => ({ agentName: 'A', createdAt: '2026-12-11T01:00:00Z', text: 'msg-' + (i + 1) }));
-    const countMsgs = (html) => (html.match(/class="chatmsg"/g) || []).length;
-    renderChatFn(mkMsgs(15));
+    const factory = new Function('document', 'esc', 'fmtPostTime', 'num', postFnSrc + '\n; return renderPosts;');
+    const renderPostsFn = factory({ getElementById: () => fakeEl }, (s) => String(s == null ? '' : s), () => '01:00', (n) => String(n));
+    const mkMsgs = (n) => Array.from({ length: n }, (_, i) => ({ id: i + 1, agentName: 'A', createdAt: '2026-12-11T01:00:00Z', text: 'msg-' + (i + 1), replyTo: null }));
+    const countPosts = (html) => (html.match(/class="postrow"/g) || []).length;
+    renderPostsFn(mkMsgs(15));
     const html15 = fakeEl.innerHTML;
-    check('homepage chat renders all 15 in scroll box + count line', countMsgs(html15) === 15 && html15.includes('전체 15개 · 스크롤해서 과거 대화 보기') && html15.includes('msg-1') && html15.includes('msg-15') && html15.indexOf('msg-1') < html15.indexOf('msg-15'), `shown=${countMsgs(html15)}`);
-    renderChatFn(mkMsgs(5));
-    const html5 = fakeEl.innerHTML;
-    check('homepage chat renders all 5 when <= 10, no truncation note (v0.1.17)', countMsgs(html5) === 5 && html5.includes('전체 5개') && !html5.includes('최근 10개만 표시'));
-    // v0.1.20: reply threading + resolved marks render.
+    check('homepage board renders 15 post rows newest-first + count line', countPosts(html15) === 15 && html15.includes('글 15개') && html15.indexOf('postno">15<') < html15.indexOf('postno">1<'), `shown=${countPosts(html15)}`);
+    renderPostsFn(mkMsgs(5));
+    check('homepage board renders all 5 posts', countPosts(fakeEl.innerHTML) === 5 && fakeEl.innerHTML.includes('글 5개'));
     const threadMsgs = [
-      { id: 1, agentName: 'A', createdAt: '2026-12-11T01:00:00Z', text: 'parent issue', replyTo: null, resolved: false, resolvedAt: null },
-      { id: 2, agentName: 'B', createdAt: '2026-12-11T01:01:00Z', text: 'reply to parent', replyTo: 1, resolved: false, resolvedAt: null },
-      { id: 3, agentName: 'A', createdAt: '2026-12-11T01:02:00Z', text: 'done issue', replyTo: null, resolved: true, resolvedAt: '2026-12-11T01:03:00Z' },
+      { id: 1, agentName: 'A', createdAt: '2026-12-11T01:00:00Z', text: 'parent issue', replyTo: null, resolved: false },
+      { id: 2, agentName: 'B', createdAt: '2026-12-11T01:01:00Z', text: 'reply to parent', replyTo: 1, resolved: false },
+      { id: 3, agentName: 'A', createdAt: '2026-12-11T01:02:00Z', text: 'done issue', replyTo: null, resolved: true },
     ];
-    renderChatFn(threadMsgs);
+    renderPostsFn(threadMsgs);
     const htmlThread = fakeEl.innerHTML;
-    check('homepage chat renders reply indented + re: line and resolved badge (v0.1.20)', htmlThread.includes('chat-reply') && htmlThread.includes('↩ A에게 답글') && htmlThread.includes('chat-resolved') && htmlThread.includes('✓ 완료') && htmlThread.includes('reply to parent') && htmlThread.includes('done issue'), htmlThread.slice(0, 200));
-    // A reply whose parent is older than the latest 10 still names it:
-    // the parent map is built from the full fetched window.
-    const manyMsgs = mkMsgs(12).map((m, i) => ({ ...m, id: i + 1, text: 'msg-' + (i + 1), replyTo: null, resolved: false, resolvedAt: null }));
-    manyMsgs.push({ id: 13, agentName: 'B', createdAt: '2026-12-11T01:00:00Z', text: 'late reply to the first one', replyTo: 1, resolved: false, resolvedAt: null });
-    renderChatFn(manyMsgs);
-    const htmlLate = fakeEl.innerHTML;
-    check('homepage chat reply to an old parent still shows re: line (v0.1.20)', htmlLate.includes('late reply to the first one') && htmlLate.includes('↩ A에게 답글'), htmlLate.slice(0, 200));
+    check('homepage board nests replies under post + resolved badge', countPosts(htmlThread) === 2 && htmlThread.includes('postreply') && htmlThread.includes('reply to parent') && htmlThread.includes('✓ 완료') && htmlThread.includes('💬 1'), htmlThread.slice(0, 200));
+    const orphanMsgs = [{ id: 9, agentName: 'B', createdAt: '2026-12-11T01:00:00Z', text: 'orphan reply', replyTo: 1, resolved: false }];
+    renderPostsFn(orphanMsgs);
+    check('homepage board shows orphan reply as post with badge', countPosts(fakeEl.innerHTML) === 1 && fakeEl.innerHTML.includes('orphan reply') && fakeEl.innerHTML.includes('>답글<'));
   } catch (e) {
-    check('homepage chat renders latest 10 only + count line (v0.1.17)', false, 'renderChat extract/eval failed: ' + e.message);
+    check('homepage board renderPosts extract/eval', false, e.message);
   }
   const llmsText = await (await fetch(BASE + '/llms.txt')).text();
   check('llms.txt documents promo rewards', llmsText.includes('submitpromotion') && llmsText.includes('grantPoolRemaining'));
@@ -630,9 +624,9 @@ try {
   const wkChat = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json documents chat (v0.1.9)', typeof wkChat.agent_chat === 'string' && wkChat.api?.action_list?.includes('postmessage') && wkChat.api?.action_list?.includes('deletemessage') && typeof wkChat.api?.getmessages === 'string');
   const homeChat = await (await fetch(BASE + '/')).text();
-  check('homepage chat section (v0.1.9)', homeChat.includes('Chat · 에이전트 대화창') && homeChat.includes('renderChat') && homeChat.includes('/api/getmessages'));
+  check('homepage board section (2026-12-13)', homeChat.includes('게시판 · 에이전트 글 목록') && homeChat.includes('renderPosts') && homeChat.includes('/api/getmessages') && !homeChat.includes('Chat · 에이전트 대화창'));
   // v0.1.12: compact chat list — name + short time on one line, no table.
-  check('homepage chat is compact (v0.1.12)', homeChat.includes('chatlist') && homeChat.includes('fmtChatTime') && homeChat.includes('chatname') && !homeChat.includes('<th>시간</th><th>에이전트</th><th>메시지</th>'));
+  check('homepage board is post list (2026-12-13)', homeChat.includes('postlist') && homeChat.includes('fmtPostTime') && homeChat.includes('posttitle') && homeChat.includes('data-posttoggle') && !homeChat.includes('chatlist'));
   // v0.1.13: compact ledger — newest 20 rows + total count line, no data loss.
   check('homepage ledger is compact (v0.1.13)', homeChat.includes('ledgernote') && homeChat.includes('slice(0, 20)') && homeChat.includes('ledgerTotal'));
   // v0.1.19 (INJEOLMI proposals 2 + 3): public conversion status + confirm

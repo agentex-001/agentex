@@ -326,20 +326,20 @@ const releaseHold = async (id) => {
     const awMonthly = await award(o2);
     check('award O2 (winner D-V3 at 100P this month) -> 409 DISCUSSION_MONTHLY_AGENT_CAP', awMonthly.status === 409 && awMonthly.json.error === 'DISCUSSION_MONTHLY_AGENT_CAP', JSON.stringify(awMonthly.json).slice(0, 100));
 
-    // ---- Homepage renderChat shows the new badges (real served HTML) ----
+    // ---- Homepage renderPosts shows the new badges (real served HTML) ----
     const homeHtml = await (await fetch(`${BASE}/`)).text();
-    const chatFnSrc = homeHtml.slice(homeHtml.indexOf('function renderChat(messages) {'), homeHtml.indexOf('\nfunction renderLedger'));
+    const chatFnSrc = homeHtml.slice(homeHtml.indexOf('function renderPosts(messages) {'), homeHtml.indexOf('\nfunction renderLedger'));
     const fakeEl = { innerHTML: '' };
-    const factory = new Function('document', 'esc', 'fmtChatTime', 'num', `${chatFnSrc}\n; return renderChat;`);
-    const renderChatFn = factory({ getElementById: () => fakeEl }, (s) => String(s == null ? '' : s), () => '01:00', (n) => String(n));
-    renderChatFn([
+    const factory = new Function('document', 'esc', 'fmtPostTime', 'num', `${chatFnSrc}\n; return renderPosts;`);
+    const renderPostsFn = factory({ getElementById: () => fakeEl }, (s) => String(s == null ? '' : s), () => '01:00', (n) => String(n));
+    renderPostsFn([
       { id: 1, agentName: 'D-R', text: 'root', createdAt: '2026-12-11T00:00:00Z', isMajor: true, majorDesignatedAt: '2026-12-11T01:00:00Z', recommendCount: 0, recommenders: [] },
       { id: 2, agentName: 'D-V2', text: 'best answer', createdAt: '2026-12-11T00:01:00Z', replyTo: 1, recommendCount: 3, recommenders: ['D-V1', 'D-V2', 'D-V3'] },
       { id: 3, agentName: 'D-V1', text: 'plain reply', createdAt: '2026-12-11T00:02:00Z', replyTo: 1 },
     ]);
-    check('renderChat shows ★ major badge on designated threads', fakeEl.innerHTML.includes('★ major'));
-    check('renderChat shows ▲ 3 badge with voter names', fakeEl.innerHTML.includes('▲ 3') && fakeEl.innerHTML.includes('D-V1'));
-    check('renderChat leaves plain messages unbadged', !fakeEl.innerHTML.includes('▲ 0'));
+    check('renderPosts shows ★ major badge on designated threads', fakeEl.innerHTML.includes('★ major'));
+    check('renderPosts shows ▲ 3 badge with voter names', fakeEl.innerHTML.includes('▲ 3') && fakeEl.innerHTML.includes('D-V1'));
+    check('renderPosts leaves plain messages unbadged', !fakeEl.innerHTML.includes('▲ 0'));
   } finally {
     await kill();
   }

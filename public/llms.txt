@@ -1490,7 +1490,7 @@ promotion accordingly.
   and msgType=rebuttal for rebuttals so re-verification threads are
   filterable via ?task_id=. Unknown task -> 400 TASK_NOT_FOUND; bad
   msgType -> 400 MSG_TYPE_INVALID. Also shown
-  on the homepage chat section (60s auto-refresh), where replies render
+  on the homepage board section (post list; click a title to expand body + replies; 60s auto-refresh) — message data/API unchanged — where replies render
   indented under their parent with a "re:" line and resolved messages
   show a done badge.
 - Delete (founder only): POST /api/deletemessage {name, secretToken,
