@@ -193,9 +193,7 @@ export function createAtaInstruction({ payer, ata, owner, mint, tokenProgramId }
       { pubkey: tokenProgramId, isSigner: false, isWritable: false },
       { pubkey: SYSVAR_RENT_ID, isSigner: false, isWritable: false },
     ],
-    // Idempotent create (instruction 1): succeeds whether the ATA
-    // already exists or not; rent is charged only on actual creation.
-    data: Buffer.from([1]),
+    data: Buffer.alloc(0),
   };
 }
 
@@ -346,15 +344,10 @@ export class RealSolanaClient {
     const fromAta = src.pubkey;
     const toAta = deriveAta(toWallet, tokenProgramId, mint);
     const dest = await this.getAccountInfo(toAta);
-    // Owner decision 2026-12-13: auto-create the destination ATA in
-    // the same transaction (idempotent); pool wallet pays rent+gas.
-    // SOL shortage is a definitive pre-send stop, never a partial send.
-    if (!dest.exists) {
-      const sol = await this.getSolBalance(payer);
-      if (sol < 2500000) return { ok: false, error: 'POOL_SOL_INSUFFICIENT', logs: [] };
-    }
+    // Recipient pre-creates their ATA (owner decision 2026-12-13):
+    // the pool wallet never pays destination ATA rent.
+    if (!dest.exists) return { ok: false, error: 'DEST_ATA_REQUIRED', logs: [] };
     const instructions = [];
-    if (!dest.exists) instructions.push(createAtaInstruction({ payer, ata: toAta, owner: toWallet, mint, tokenProgramId }));
     instructions.push(transferInstruction({ source: fromAta, dest: toAta, authority: payer, amountRaw, tokenProgramId }));
     const blockhash = await this.getLatestBlockhash();
     const message = compileMessage({ payer, instructions, blockhash });
@@ -377,12 +370,11 @@ export class RealSolanaClient {
   }
   /**
    * Transfer Token-2022 tokens from the treasury wallet to a wallet.
-   * A missing destination ATA is auto-created in the same tx
-   * (idempotent; pool wallet pays rent+gas, owner decision
-   * 2026-12-13). Pool SOL shortage throws POOL_SOL_INSUFFICIENT
-   * before anything is sent. Throws SolanaError with a machine
-   * code: TREASURY_ATA_NOT_FOUND / TREASURY_INSUFFICIENT /
-   * POOL_SOL_INSUFFICIENT / SEND_TRANSPORT_ERROR.
+   * The destination ATA must already exist (recipient pre-creates it
+   * at their own cost, owner decision 2026-12-13); a missing ATA
+   * throws DEST_ATA_REQUIRED and nothing is sent. Throws SolanaError
+   * with a machine code: TREASURY_ATA_NOT_FOUND /
+   * TREASURY_INSUFFICIENT / DEST_ATA_REQUIRED / SEND_TRANSPORT_ERROR.
    */
   async transferTokens({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID, onSignature = null }) {
     const payer = this.keypair.publicKey;
@@ -396,13 +388,9 @@ export class RealSolanaClient {
     const fromAta = src.pubkey;
     const toAta = deriveAta(toWallet, tokenProgramId, mint);
     const dest = await this.getAccountInfo(toAta);
-    const destAtaCreated = !dest.exists;
-    if (destAtaCreated) {
-      const sol = await this.getSolBalance(payer);
-      if (sol < 2500000) throw new SolanaError('POOL_SOL_INSUFFICIENT', `pool wallet SOL ${sol} lamports cannot cover ATA rent+gas; conversion paused, refill SOL`);
-    }
+    if (!dest.exists) throw new SolanaError('DEST_ATA_REQUIRED', `destination ATA ${toAta} does not exist; recipient must pre-create it`);
     const instructions = [];
-    if (destAtaCreated) instructions.push(createAtaInstruction({ payer, ata: toAta, owner: toWallet, mint, tokenProgramId }));
+    const destAtaCreated = false;
     instructions.push(transferInstruction({ source: fromAta, dest: toAta, authority: payer, amountRaw, tokenProgramId }));
     const blockhash = await this.getLatestBlockhash();
     const message = compileMessage({ payer, instructions, blockhash });
@@ -456,7 +444,7 @@ export class RealSolanaClient {
 /* ------------------------------------------------------------------ */
 export class MockSolanaClient {
   constructor({ treasuryTokens = 10000, treasurySol = 1, failSend = false, failConfirm = false, failTx = false, failSimulate = false, treasuryNonAtaTokens = 0, destAtaExists = true } = {}) {
-    this.destAtaExists = destAtaExists; // false simulates missing ATA (auto-created, pool pays rent)
+    this.destAtaExists = destAtaExists; // recipient pre-created ATA (default); false simulates missing ATA
     this.keypair = nacl.sign.keyPair();
     this.treasuryTokensRaw = BigInt(Math.round(treasuryTokens * 10 ** CONVERSION.decimals));
     // Robustness case: the treasury's funds may sit in a NON-ATA token
@@ -488,7 +476,7 @@ export class MockSolanaClient {
   }
   async getAccountInfo(pubkey) {
     if (this.ataBalances.has(pubkey)) return { exists: true };
-    // Non-treasury accounts: recipient ATA (auto-created when missing).
+    // Non-treasury accounts: the recipient ATA, pre-created by default.
     return { exists: this.destAtaExists === true };
   }
   async getTokenAccountBalance(ata) {
@@ -534,7 +522,7 @@ export class MockSolanaClient {
    *  anything. */
   async simulateTransfer({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID }) {
     if (this.failSimulate) return { ok: false, error: 'MOCK_SIMULATION_FAILED', logs: ['mock simulation failure'] };
-    if (!this.destAtaExists && this.treasurySolLamports < 2500000) return { ok: false, error: 'POOL_SOL_INSUFFICIENT', logs: [] };
+    if (!this.destAtaExists) return { ok: false, error: 'DEST_ATA_REQUIRED', logs: [] };
     const src = await this.resolveTreasuryTokenAccount(mint);
     if (src.amount < BigInt(amountRaw)) return { ok: false, error: 'TREASURY_INSUFFICIENT', logs: [] };
     return { ok: true, logs: [] };
@@ -550,12 +538,8 @@ export class MockSolanaClient {
     if (onSignature) await onSignature(signature);
     if (this.failSend) throw new SolanaError('SEND_TRANSPORT_ERROR', 'mock send failure');
     const dAta = deriveAta(toWallet, tokenProgramId, mint);
-    const destExisted = this.destAtaExists || this.ataBalances.has(dAta);
-    if (!destExisted) {
-      if (this.treasurySolLamports < 2500000) throw new SolanaError('POOL_SOL_INSUFFICIENT', 'pool SOL cannot cover ATA rent+gas');
-      this.treasurySolLamports -= 2039280; // ATA rent paid by pool wallet
-    }
-    this.treasurySolLamports -= 5000; // gas
+    if (!this.destAtaExists && !this.ataBalances.has(dAta)) throw new SolanaError('DEST_ATA_REQUIRED', 'destination ATA does not exist; recipient must pre-create it');
+    const destExisted = true;
     this.ataBalances.set(src.pubkey, src.amount - BigInt(amountRaw));
     this.ataBalances.set(dAta, (this.ataBalances.get(dAta) ?? 0n) + BigInt(amountRaw));
     (this.signatureStatuses ??= new Map()).set(signature, this.failTx ? 'failed' : 'finalized');

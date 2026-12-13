@@ -377,7 +377,7 @@ CREATE TABLE IF NOT EXISTS conversions (
   price_multiplier_bps INTEGER,
   price_usd TEXT,
   -- Conversion point fee snapshot per row; 0 since owner decision
-  -- 2026-12-13 (ATA auto-created, pool wallet pays rent+gas, no point fee).
+  -- 2026-12-13 (recipient pre-creates ATA, no point fee).
   fee_points INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_conversions_agent ON conversions(agent_id);

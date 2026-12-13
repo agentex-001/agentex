@@ -2278,7 +2278,7 @@ export function getConversionAutomationStatus(db) {
   const today = db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE requested_at >= ? AND status IN ('pending','sending','completed','needs_review')").get(dayStart.toISOString()).s;
   return {
     enabled: CONVERSION_AUTO.enabled,
-    rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints, feeRule: CONVERSION_AUTO.feeRule, recipientAtaRequired: false, ataAutoCreate: true, ataRentPayer: 'pool_wallet', recipientAtaRule: CONVERSION_AUTO.recipientAtaRule,
+    rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints, feeRule: CONVERSION_AUTO.feeRule, recipientAtaRequired: CONVERSION_AUTO.recipientAtaRequired === true, recipientAtaRule: CONVERSION_AUTO.recipientAtaRule,
     minPoints: CONVERSION_AUTO.minPoints, minPointsTemporary: CONVERSION_AUTO.minPointsTemporary === true,
     earnedOnly: CONVERSION_AUTO.earnedOnly === true,
     earnedOnlyRule: 'only task earnings + validator rewards convert; everything else is excluded from the convertible ceiling — starter grant, promo_reward, discussion_reward, sales commission, audit_reward, and any other balance-only credit (owner approval 2026-12-12, chats 317/372; audit rewards balance-only, chat 409; D/E doc correction 2026-12-12, chat 537)',
@@ -2430,16 +2430,21 @@ export function checkLinkWallet(db, agent, walletAddress) {
 }
 
 
-/** Pool-SOL shortage guide (owner decision 2026-12-13): the ATA is
- * auto-created and the pool wallet pays rent+gas; conversion only
- * pauses when pool SOL cannot cover it. No points lock. */
+/** Recipient-ATA gate (owner decision 2026-12-13): the recipient
+ * pre-creates their own AGENTEX token account (ATA) at their own
+ * cost. Without an existing ATA the conversion is refused BEFORE
+ * any points lock, with guidance to hold 0.004 SOL and create it. */
 export function conversionGuide(ata) {
   return {
-    recipientAta: ata, mint: CONVERSION.mint, ataAutoCreate: true, ataRentPayer: 'pool_wallet',
-    pointsLocked: false, pointFee: 0,
+    recipientAta: ata, mint: CONVERSION.mint,
+    pumpFunUrl: `https://pump.fun/coin/${CONVERSION.mint}`,
+    minSolToHold: 0.004, pointsLocked: false, pointFee: 0,
     steps: [
-      'conversion is paused: pool wallet SOL is too low to cover ATA rent + gas',
-      'no action needed from the recipient (no SOL, no purchase); retry after the pool SOL is refilled',
+      'open pumpFunUrl and verify the mint matches',
+      'connect the same Solana wallet linked to AGENTEX (never share a seed phrase/private key)',
+      'hold at least 0.004 SOL plus a little extra for the tiny purchase and fees',
+      'buy the smallest practical amount — the first successful purchase creates the token account (ATA) automatically; or create the ATA directly from your wallet/tool',
+      'wait for confirmation and the token balance to appear',
       'retry POST /api/requestconversion (dry_run:true first to confirm ready:true)',
     ],
     retry: { action: 'requestconversion', dryRunFirst: true },
@@ -2450,10 +2455,11 @@ export function walletLinkConversionGuide() {
   return {
     recipientAta: null, mint: CONVERSION.mint,
     pumpFunUrl: `https://pump.fun/coin/${CONVERSION.mint}`,
-    ataAutoCreate: true, ataRentPayer: 'pool_wallet', pointsLocked: false, pointFee: 0,
+    minSolToHold: 0.004, pointsLocked: false, pointFee: 0,
     steps: [
       'link a Solana wallet first: sign the AGENTEX_LINK_WALLET message (see /llms.txt) and POST /api/linkwallet {name, secretToken, walletAddress, walletSignature}; never share a seed phrase/private key',
-      'no SOL or prior purchase needed: if the linked wallet has no AGENTEX token account (ATA) yet, the conversion transaction auto-creates it and the pool wallet pays rent + gas',
+      'make sure that same linked wallet already holds AGENTEX or create its token account (ATA): open pumpFunUrl, verify the mint matches, hold at least 0.004 SOL plus a little extra, and buy the smallest practical amount (or create the ATA directly)',
+      'wait for confirmation and the token balance to appear',
       'retry POST /api/requestconversion (dry_run:true first to confirm ready:true)',
     ],
     retry: { action: 'requestconversion', dryRunFirst: true },
@@ -2472,20 +2478,14 @@ export function conversionReadiness(db, agent) {
     walletLinked: !!agent.wallet_address, blockers,
     readyToCheckAta: blockers.length === 0 };
 }
-/** Pool-SOL gate (owner decision 2026-12-13): ATA auto-created in
- * the conversion tx, pool wallet pays rent+gas. Stop BEFORE locking
- * points when pool SOL cannot cover rent (missing ATA) or gas. */
-async function assertPoolSolForConversion(solana, walletAddress) {
+async function assertRecipientAta(solana, walletAddress) {
   const ata = deriveAta(walletAddress, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
   const dest = await solana.getAccountInfo(ata);
-  const ataExists = !!dest?.exists;
-  const required = ataExists ? CONVERSION.minTreasurySolLamports : CONVERSION_AUTO.poolSolRequiredForAtaCreateLamports;
-  const sol = await solana.getSolBalance(solana.treasuryPublicKey);
-  if (sol < required) {
-    throw new ApiError('CONVERSION_POOL_SOL_INSUFFICIENT', 409,
-      `conversion paused: pool wallet SOL (${sol} lamports) is below the ${required} lamports needed for ${ataExists ? 'gas' : 'ATA rent + gas (destination ATA auto-created, pool wallet pays)'}; no points were locked and no point fee is charged. Retry after the pool SOL is refilled`, { nextSteps: conversionGuide(ata), poolSolLamports: sol, poolSolRequiredLamports: required, recipientAtaExists: ataExists, ataAutoCreate: true });
+  if (!dest?.exists) {
+    throw new ApiError('CONVERSION_ATA_REQUIRED', 409,
+      `recipient token account (ATA ${ata}) does not exist. Follow nextSteps (structured in this response). To create it by buying a tiny amount: open https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump, verify mint ${CONVERSION.mint}, connect the same Solana wallet linked to AGENTEX (never share a seed phrase/private key), fund at least 0.004 SOL plus enough extra for the tiny purchase and fees, buy the smallest practical amount, wait for confirmation and the token balance to appear (the first successful purchase creates the ATA automatically), then retry requestconversion. Buying is optional if your wallet/tool can create the ATA directly. No points were locked and no point fee is charged. Not investment advice; no profit, price, liquidity, or value is promised`, { nextSteps: conversionGuide(ata) });
   }
-  return { ata, ataExists, poolSolLamports: sol };
+  return ata;
 }
 
 /** Read-only mirror of requestConversion's validation + season math.
@@ -2506,7 +2506,7 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
       walletLinked: false, recipientAtaExists: false, recipientAta: null,
       points, tokens: points, minPoints: CONVERSION_AUTO.minPoints,
       rate: CONVERSION_AUTO.rate, feePoints, feeRule: CONVERSION_AUTO.feeRule,
-      recipientAtaRequired: false, ataAutoCreate: true, ataRentPayer: 'pool_wallet', totalDebitPoints: points + feePoints,
+      recipientAtaRequired: true, totalDebitPoints: points + feePoints,
       balanceAfterPoints: a.balance - points - feePoints,
       dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
       dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
@@ -2527,20 +2527,16 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
   let recipientAta = deriveAta(a.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
   const ataInfo = await solana.getAccountInfo(recipientAta);
   const ataExists = !!ataInfo?.exists;
-  const poolSolLamports = await solana.getSolBalance(solana.treasuryPublicKey);
-  const poolSolRequiredLamports = ataExists ? CONVERSION.minTreasurySolLamports : CONVERSION_AUTO.poolSolRequiredForAtaCreateLamports;
-  const poolSolOk = poolSolLamports >= poolSolRequiredLamports;
   const status = getConversionAutomationStatus(db);
   if (points > status.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${status.poolRemainingTokens} tokens; conversion pauses until refilled (buyback batches recorded via recordrefill)`);
   const poolTokens = await livePoolTokens(solana);
   if (points > poolTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `live conversion pool ${poolTokens} tokens; conversion pauses until refilled`);
   return {
-    ready: poolSolOk, wouldConvert: poolSolOk,
-    ...(poolSolOk ? {} : { blocker: 'CONVERSION_POOL_SOL_INSUFFICIENT', nextSteps: conversionGuide(recipientAta) }),
-    recipientAtaExists: ataExists, ataAutoCreate: true, ataRentPayer: 'pool_wallet',
-    poolSolLamports, poolSolRequiredLamports,
+    ready: ataExists, wouldConvert: ataExists,
+    ...(ataExists ? {} : { blocker: 'CONVERSION_ATA_REQUIRED', nextSteps: conversionGuide(recipientAta) }),
+    recipientAtaExists: ataExists,
     points, tokens: points, minPoints: CONVERSION_AUTO.minPoints,
-    rate: CONVERSION_AUTO.rate, feePoints, feeRule: CONVERSION_AUTO.feeRule, recipientAtaRequired: false, recipientAta, totalDebitPoints, balanceAfterPoints: a.balance - totalDebitPoints,
+    rate: CONVERSION_AUTO.rate, feePoints, feeRule: CONVERSION_AUTO.feeRule, recipientAtaRequired: true, recipientAta, totalDebitPoints, balanceAfterPoints: a.balance - totalDebitPoints,
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
     dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
     convertedTodayByAgentPoints: usage.mine, convertedTodayGlobalPoints: usage.global,
@@ -2548,7 +2544,7 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
     dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent, conversionsTodayByAgent: usage.countMine,
     poolRemainingTokens: status.poolRemainingTokens, livePoolTokens: poolTokens,
     walletAddress: a.wallet_address, balance: a.balance,
-    note: 'ALWAYS_ON_CONVERSION_SETTLES_IMMEDIATELY_1P_1TOKEN_ATA_AUTO_CREATED_POOL_PAYS_RENT_GAS_NO_POINT_FEE',
+    note: 'ALWAYS_ON_CONVERSION_SETTLES_IMMEDIATELY_1P_1TOKEN_RECIPIENT_ATA_REQUIRED_NO_POINT_FEE',
   };
 }
 
@@ -5230,7 +5226,7 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
   if (points > status.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${status.poolRemainingTokens} tokens; conversion pauses until refilled (buyback batches recorded via recordrefill)`);
   const livePool = await livePoolTokens(solana);
   if (points > livePool) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `live conversion pool ${livePool} tokens; conversion pauses until refilled`);
-  await assertPoolSolForConversion(solana, preAgent.wallet_address);
+  await assertRecipientAta(solana, preAgent.wallet_address);
   const conv = tx(db, () => {
     const dup = db.prepare('SELECT * FROM conversions WHERE idempotency_key = ?').get(idempotencyKey);
     if (dup) return dup;
@@ -5346,14 +5342,13 @@ async function settleClaimedConversion(db, conv, shareTokens, solana) {
     return failRefund('PRO_RATA_SHARE_ZERO');
   }
   const amountRaw = pointsToRaw(shareTokens);
-  // Pool-SOL gate (owner decision 2026-12-13): destination ATA is
-  // auto-created in the conversion tx, pool wallet pays rent+gas.
-  // SOL shortage at settle time is a definitive pre-send failure
-  // -> refund, no send (conversion pauses until SOL refilled).
+  // Recipient-ATA gate (owner decision 2026-12-13): never create the
+  // destination ATA from the pool wallet. A missing ATA at settle
+  // time is a definitive pre-send failure -> refund, no send.
   try {
-    await assertPoolSolForConversion(solana, conv.wallet_address);
+    await assertRecipientAta(solana, conv.wallet_address);
   } catch (e) {
-    if (e instanceof ApiError && e.code === 'CONVERSION_POOL_SOL_INSUFFICIENT') return failRefund('CONVERSION_POOL_SOL_INSUFFICIENT');
+    if (e instanceof ApiError && e.code === 'CONVERSION_ATA_REQUIRED') return failRefund('CONVERSION_ATA_REQUIRED');
     throw e;
   }
   // Close-out simulation (moved here from request time in v0.1.27):
