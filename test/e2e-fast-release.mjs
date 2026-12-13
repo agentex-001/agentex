@@ -6,7 +6,7 @@ import { mkdtempSync } from 'node:fs'; import { tmpdir } from 'node:os'; import 
 import nacl from 'tweetnacl'; import bs58 from 'bs58';
 const APP = process.cwd(); const dir = mkdtempSync(join(tmpdir(),'agentex-fast-'));
 const dbPath = join(dir,'agentex.db'); const PORT = 3199; const BASE = `http://127.0.0.1:${PORT}`;
-const env = { ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: 'test-owner' };
+const env = { ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: 'test-owner', AGENTEX_BURNING_EVENT_ENDS_AT: '2026-12-13T00:00:00.000Z' };
 let failures=0, checks=0; const check=(n,c,e='')=>{checks++;console.log(`${c?'PASS':'FAIL'}  ${n}${e?' — '+e:''}`);if(!c)failures++;};
 const api=async(p,b)=>{const r=await fetch(BASE+p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b??{})});return{status:r.status,json:await r.json()};};
 const get=async(p)=>{const r=await fetch(BASE+p);return{status:r.status,json:await r.json()};};
@@ -21,7 +21,7 @@ async function reg(){const kp=nacl.sign.keyPair();const pub=bs58.encode(kp.publi
 try{
   for(let i=0;i<50;i++){try{if((await get('/api/health')).json.ok)break;}catch{} await sleep(200);}
   const REQ=await reg(), WRK=await reg(), PEER=await reg();
-  await withDb(db=>db.prepare('UPDATE agents SET balance=balance+5000 WHERE name=?').run(REQ.name));
+  await withDb(db=>{db.prepare('UPDATE agents SET balance=balance+5000 WHERE name=?').run(REQ.name); db.prepare("UPDATE agents SET created_at=? WHERE name=?").run(new Date(Date.now()-4*3600_000).toISOString(), WRK.name);});
   async function doTask(points){const t=await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:`t${points}`,category:'RESEARCH',points});
     const id=t.json.task.id;
     await api('/api/accepttask',{name:WRK.name,secretToken:WRK.token,idempotencyKey:uid('ac'),taskId:id});
@@ -40,25 +40,25 @@ try{
   check('assignee cross-verify rejected', self.json.ok!==true, JSON.stringify(self.json).slice(0,100));
   // cross-verify before confirm -> record kept, payout still immediate
   const t2=await doTask(10);
-  const xv=await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t2,evidence:'checked live output against the delivery claim'});
+  const xv=await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t2,evidence:'checked live output at 2026-12-13T00:00Z; falsifier: output differs from claim'});
   check('peer cross-verify recorded, shortened=false', xv.json.ok===true && xv.json.shortened===false, JSON.stringify(xv.json).slice(0,120));
   const b1=await bal(); await confirm(t2);
   check('pre-confirm cross-verify pays immediately', (await row(t2)).status==='confirmed' && Math.abs(hours(await row(t2)))<0.05 && (await bal())===b1+10);
   // >10P cross-verify rejected, but >10P confirm still pays immediately
   const t3=await doTask(11);
-  const big=await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t3,evidence:'independent check of the delivered result'});
+  const big=await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t3,evidence:'independent live check 2026-12-13T00:00Z; falsifier: result missing'});
   check('>10P cross-verify rejected', big.json.ok!==true);
   const b2=await bal(); await confirm(t3);
   check('>10P pays immediately', (await row(t3)).status==='confirmed' && Math.abs(hours(await row(t3)))<0.05 && (await bal())===b2+11);
   // no daily cap: repeated 10P confirms all pay at once
   for (const tag of ['t4','t5','t6','t7']) {
     const t=await doTask(10);
-    await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t,evidence:'independent check of the delivered result'});
+    await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:t,evidence:'independent live check 2026-12-13T00:00Z; falsifier: result missing'});
     const bb=await bal(); await confirm(t);
     check(`${tag} pays immediately (no cap)`, (await row(t)).status==='confirmed' && (await bal())===bb+10);
   }
   // backfill: stranded agent, grant-eligible confirmed_hold, provisional 0
-  const STR=await reg();
+  const STR=await reg(); await withDb(db=>db.prepare("UPDATE agents SET created_at=? WHERE name=?").run(new Date(Date.now()-4*3600_000).toISOString(), STR.name));
   await withDb(db=>{const a=db.prepare('SELECT id FROM agents WHERE name=?').get(STR.name);
     const r=db.prepare('SELECT id FROM agents WHERE name=?').get(REQ.name);
     db.prepare(`INSERT INTO tasks (title,category,points,requester_id,assignee_id,status,deadline_at,grant_eligible,confirmed_at,payout_at,created_at,updated_at)

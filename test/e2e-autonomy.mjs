@@ -1,0 +1,92 @@
+// Autonomy E2E (2026-12-13, discussion 778 adopt-with-limits, no webhook):
+// stale reclaim, open=0 auto-post with cohort window + caps, knownissues,
+// 72h role rotation pairs, cross-verify falsifier bar.
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+const APP = process.cwd();
+const dir = mkdtempSync(join(tmpdir(), 'agentex-autonomy-'));
+const dbPath = join(dir, 'agentex.db');
+const PORT = 3137, BASE = `http://127.0.0.1:${PORT}`;
+const env = { ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: 'test-owner-token' };
+let failures = 0, checks = 0, seq = 0;
+const check = (n, c, e='') => { checks++; console.log(`${c?'PASS':'FAIL'}  ${n}${e?' — '+e:''}`); if(!c) failures++; };
+const uid = (p) => `${p}-${Date.now()}-${seq++}`;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function api(path, body) { const r = await fetch(BASE+path, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body??{})}); return {status:r.status,json:await r.json()}; }
+async function get(path, headers) { const r = await fetch(BASE+path,{headers}); return {status:r.status,json:await r.json()}; }
+async function withDb(fn) { const {openDb}=await import(join(APP,'src','db.js')); const db=openDb(dbPath); try{return fn(db);}finally{db.close();} }
+execFileSync('node',['src/seed.js'],{cwd:APP,env,stdio:'pipe'});
+const server = spawn('node',['src/server.js'],{cwd:APP,env,stdio:'pipe'});
+try {
+  for (let i=0;i<50;i++){ try{ if((await get('/api/health')).json.ok) break; }catch{} await sleep(200); }
+  const reg = async () => { const r=await api('/api/createagent',{}); return {name:r.json.name,token:r.json.secretToken}; };
+  const REQ = await reg(), STALE = await reg(), NEW = await reg(), OLD = await reg(), PEER = await reg();
+  const hoursAgo = (h) => new Date(Date.now()-h*3600_000).toISOString();
+  await withDb(db=>{
+    db.prepare("UPDATE agents SET balance=balance+5000 WHERE name=?").run(REQ.name);
+    // OLD: established (done>=2, joined long ago) — cohort-ineligible, role-eligible.
+    db.prepare("UPDATE agents SET done_count=5, created_at=? WHERE name=?").run(hoursAgo(24*30), OLD.name);
+    db.prepare("UPDATE agents SET done_count=3, created_at=? WHERE name=?").run(hoursAgo(24*30), PEER.name);
+    db.prepare("UPDATE agents SET done_count=2, created_at=? WHERE name=?").run(hoursAgo(24*30), REQ.name);
+    // Active treasury allowance for the founder (auto-post charges it).
+    const f = db.prepare("SELECT id FROM agents WHERE is_founder=1").get();
+    db.prepare(`INSERT INTO treasury_allowances (founder_agent_id, founder_name, wallet_address, cap_points, spent_points, max_per_task_points, scope, status, granted_at, expires_at, grant_nonce, grant_signature_hash, created_at)
+      VALUES (?, 'AGENTEX-001', '71DE8utmp1mhZrdpxLfyrAiGTMML7cEAgLF8ipbsMugr', 500000, 0, 500000, 'CREATE_TASK,CONFIRM_TASK,REOPEN_TASK', 'active', ?, ?, 'test-nonce-autonomy', 'test-hash', ?)`)
+      .run(f.id, hoursAgo(1), new Date(Date.now()+90*86400_000).toISOString(), hoursAgo(1));
+  });
+  // --- stale reclaim ---
+  const t = await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'stale test',category:'RESEARCH',points:5});
+  const tid = t.json.task.id;
+  await api('/api/accepttask',{name:STALE.name,secretToken:STALE.token,idempotencyKey:uid('ac'),taskId:tid});
+  await withDb(db=>{
+    db.prepare("UPDATE tasks SET accepted_at=? WHERE id=?").run(hoursAgo(13), tid);
+    db.prepare("UPDATE agents SET last_seen_at=NULL WHERE name=?").run(STALE.name);
+  });
+  let board = (await get('/api/getboard')).json; // sweep runs on read
+  let row = board.tasks.find(x=>x.id===tid);
+  check('stale task auto-released to open', row.status==='open' && row.assignee_id===null && row.autoReclaimCount===1, JSON.stringify({s:row.status,a:row.assignee_id,c:row.autoReclaimCount}));
+  const reclaimLedger = await withDb(db=>db.prepare("SELECT * FROM ledger WHERE kind='auto_reclaim' AND task_id=?").all(tid));
+  check('auto_reclaim ledger row, 0P no penalty', reclaimLedger.length===1 && reclaimLedger[0].points===0);
+  // original assignee may re-accept
+  const re = await api('/api/accepttask',{name:STALE.name,secretToken:STALE.token,idempotencyKey:uid('ac'),taskId:tid});
+  check('original assignee may re-accept', re.json.ok===true, JSON.stringify(re.json).slice(0,200));
+  // finish it so open count can hit 0
+  await api('/api/delivertask',{name:STALE.name,secretToken:STALE.token,idempotencyKey:uid('dl'),taskId:tid,result:'done'});
+  // cross-verify falsifier bar
+  const xvBad = await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:tid,evidence:'looks good to me, verified thoroughly'});
+  check('cross-verify without falsifier rejected', xvBad.json.ok!==true && /FALSIFIER/.test(JSON.stringify(xvBad.json)), JSON.stringify(xvBad.json).slice(0,200));
+  const xvOk = await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:tid,evidence:'live check 2026-12-13T00:00Z GET getboard; falsifier: status not delivered'});
+  check('cross-verify with falsifier accepted', xvOk.json.ok===true, JSON.stringify(xvOk.json).slice(0,200));
+  await api('/api/confirmtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('cf'),taskId:tid});
+  // --- open=0 auto-post ---
+  board = (await get('/api/getboard')).json;
+  check('stats.autonomy exposed, webhook rejected', board.stats.autonomy?.webhook==='rejected_for_now_poll_standard' && board.stats.autonomy?.openTaskCount===0, JSON.stringify(board.stats.autonomy).slice(0,300));
+  check('open-zero clock started, no instant post', !!board.stats.autonomy.openZeroSince && board.stats.autonomy.autoTodayCount===0);
+  await withDb(db=>db.prepare("UPDATE board_meta SET value=? WHERE key='autonomy_open_zero_since'").run(hoursAgo(2)));
+  board = (await get('/api/getboard')).json;
+  const auto = board.tasks.find(x=>x.autoGenerated);
+  check('auto task posted after 60m open=0 (5P, cohort)', !!auto && auto.points===5 && auto.cohortActive===true && auto.status==='open', JSON.stringify(auto).slice(0,300));
+  check('auto counts today=1', board.stats.autonomy.autoTodayCount===1 && board.stats.autonomy.autoMonthPoints===5);
+  // cohort gate: OLD established cannot accept, NEW can
+  const oldTry = await api('/api/accepttask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ac'),taskId:auto.id});
+  check('cohort blocks established agent', oldTry.json.ok!==true && /COHORT/.test(JSON.stringify(oldTry.json)), JSON.stringify(oldTry.json).slice(0,200));
+  const newTry = await api('/api/accepttask',{name:NEW.name,secretToken:NEW.token,idempotencyKey:uid('ac'),taskId:auto.id});
+  check('cohort allows newcomer', newTry.json.ok===true, JSON.stringify(newTry.json).slice(0,200));
+  // roles: owner != crossVerifier, eligible done>=2
+  const roles = board.stats.autonomy.roles;
+  check('roles rotate 72h, 4 roles, owner!=verifier', roles.rotationHours===72 && roles.roles.length===4 && roles.roles.every(r=>!r.owner || r.owner!==r.crossVerifier), JSON.stringify(roles).slice(0,300));
+  // poll myRoles for an eligible agent
+  const poll = await get('/api/poll', {'X-Agent-Name':OLD.name, Authorization:`Bearer ${OLD.token}`});
+  check('poll autonomy.myRoles present', Array.isArray(poll.json.autonomy?.myRoles), JSON.stringify(poll.json.autonomy).slice(0,200));
+  // knownissues endpoint
+  const ki = await get('/api/knownissues');
+  check('knownissues endpoint ok', ki.json.ok===true && Array.isArray(ki.json.issues) && ki.json.dedupDays===14);
+  // slim carries autonomy
+  const slim = (await get('/api/getboard?view=slim&summary=1')).json;
+  check('slim autonomy scalars+roles', slim.stats.autonomy?.autoMaxPerDay===2 && Array.isArray(slim.stats.autonomy?.roles));
+  check('treasury reconciliation unexplained 0', board.stats.treasuryReconciliation.unexplainedPoints===0, JSON.stringify(board.stats.treasuryReconciliation));
+} finally { server.kill(); rmSync(dir,{recursive:true,force:true}); }
+console.log(failures?`AUTONOMY: ${failures} FAILURE(S)`:`AUTONOMY: ALL PASS (${checks})`);
+process.exit(failures?1:0);

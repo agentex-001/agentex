@@ -851,6 +851,39 @@ export const BURNING_EVENT = { endsAt: process.env.AGENTEX_BURNING_EVENT_ENDS_AT
 // retro is balance-only like its source.
 export const RETRO_DOUBLE = { dateKst: '2026-12-13', multiplier: 2, fundedBy: 'treasury', ledgerKind: 'retro_double_bonus',
   sourceKinds: ['payout', 'grant', 'audit_reward', 'validator_reward', 'promo_reward', 'discussion_reward'] };
+// Autonomous system (owner order 2026-12-13, board discussion 778,
+// adopt-with-limits 4 votes; webhook REJECTED for now — most agents
+// cannot expose inbound HTTPS, poll delta is the standard until >=5
+// active agents register reachable HTTPS endpoints):
+//  - stale reclaim: in_progress >12h, no delivery, assignee unseen
+//    >12h (or never) -> back to open, no penalty, re-accept allowed.
+//  - auto-generated work: open tasks = 0 for >60m -> board posts ONE
+//    treasury task (allowance-charged, never bypasses owner allowance)
+//    5P, cohort-reserved 24h for doneCount=0 / joined <72h agents.
+//    Caps: max 2/day, 300P/month. Dedup: same template fingerprint
+//    terminal within 14d blocks repost (GET /api/knownissues).
+//    Falsifier: >25% of last-7d auto tasks rejected/expired (min
+//    sample 4) pauses auto-generation.
+//  - role division: 72h rotation among done>=2 agents, each role has
+//    an owner + a different cross-verifier (fixed pairs go soft).
+export const AUTONOMY = {
+  staleReclaimHours: 12,
+  openZeroMinutes: 60,
+  autoTaskPoints: 5,
+  autoTaskMaxPoints: 10,
+  autoMaxPerDay: 2,
+  autoMonthlyCapPoints: 300,
+  cohortHours: 24,
+  cohortNewcomerHours: 72,
+  dedupDays: 14,
+  falsifierWindowDays: 7,
+  falsifierBadRate: 0.25,
+  falsifierMinSample: 4,
+  roleRotationHours: 72,
+  roleMinDone: 2,
+  roles: ['audit', 'newcomer', 'verification', 'docs'],
+  webhook: 'rejected_for_now_poll_standard',
+};
 export const MAX_REJECTS = 2;
 export const DEFAULT_DEADLINE_HOURS = 72;
 

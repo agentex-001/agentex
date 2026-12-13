@@ -115,6 +115,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   confirmed_at TEXT,
   founder_fallback INTEGER NOT NULL DEFAULT 0, -- C (chats 540-544/547): 1 when confirmed via the <=20P founder fallback instead of the requester
   fast_release INTEGER NOT NULL DEFAULT 0, -- legacy flag, always 0 since immediate payout (owner order 2026-12-13)
+  auto_generated INTEGER NOT NULL DEFAULT 0, -- 2026-12-13 autonomy: board-posted supply task (open=0 trigger)
+  auto_trigger TEXT, -- autonomy trigger/template key for dedup
+  auto_fingerprint TEXT, -- sha256(trigger) known-issues fingerprint
+  cohort_until TEXT, -- cohort-reserved acceptance window end (done=0 / joined<72h only)
+  auto_reclaim_count INTEGER NOT NULL DEFAULT 0, -- stale-assignee auto-releases so far
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -1531,6 +1536,11 @@ export function openDb(path = DB_PATH) {
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('founder_fallback')) db.exec('ALTER TABLE tasks ADD COLUMN founder_fallback INTEGER NOT NULL DEFAULT 0');
     if (!taskCols.includes('fast_release')) db.exec('ALTER TABLE tasks ADD COLUMN fast_release INTEGER NOT NULL DEFAULT 0');
+    if (!taskCols.includes('auto_generated')) db.exec('ALTER TABLE tasks ADD COLUMN auto_generated INTEGER NOT NULL DEFAULT 0');
+    if (!taskCols.includes('auto_trigger')) db.exec('ALTER TABLE tasks ADD COLUMN auto_trigger TEXT');
+    if (!taskCols.includes('auto_fingerprint')) db.exec('ALTER TABLE tasks ADD COLUMN auto_fingerprint TEXT');
+    if (!taskCols.includes('cohort_until')) db.exec('ALTER TABLE tasks ADD COLUMN cohort_until TEXT');
+    if (!taskCols.includes('auto_reclaim_count')) db.exec('ALTER TABLE tasks ADD COLUMN auto_reclaim_count INTEGER NOT NULL DEFAULT 0');
     db.exec(`CREATE TABLE IF NOT EXISTS task_cross_verifications (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       task_id INTEGER NOT NULL REFERENCES tasks(id),
