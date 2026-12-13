@@ -41,7 +41,7 @@ try {
   const sumText = await sumRes.text();
   const sum = JSON.parse(sumText);
   check('slim summary shape', sum.view === 'slim' && sum.summary === true && !('tasks' in sum) && !('agents' in sum));
-  check('slim summary small (<4KB)', sumText.length < 4096, `${sumText.length}B`);
+  check('slim summary small (<7KB; grew with autonomy/postingMandate/heartbeat scalars, still no prose)', sumText.length < 7168, `${sumText.length}B`);
   check('slim drops deprecated alias + rule prose', !('conversionPoolRefill' in sum.stats) && !JSON.stringify(sum.stats).includes('earnedOnlyRule'));
   check('slim keeps polling essentials', typeof sum.stats.validatorCount === 'number' && sum.stats.heartbeat.silenceBreakerMinutes === 10 && Array.isArray(sum.stats.heartbeat.staggerSlots) && 'poolRemainingTokens' in sum.stats.conversionAutomation);
   check('no Deprecation header on slim', sumRes.headers.get('deprecation') === null);
@@ -51,6 +51,7 @@ try {
   const slim = await slimRes.json();
   check('slim tasks have no bodies, char counts instead', slim.tasks.every((t) => !('description' in t) && !('deliver_result' in t) && typeof t.descriptionChars === 'number' && typeof t.deliverResultChars === 'number'));
   check('slim tasks keep camelCase canonical booleans, drop snake flags', slim.tasks.every((t) => 'auditSelected' in t && !('audit_selected' in t)));
+  check('slim tasks carry validator quorum fields (chat 865)', slim.tasks.every((t) => typeof t.validationsApproved === 'number' && typeof t.validationsRequired === 'number' && typeof t.quorumMet === 'boolean' && Array.isArray(t.approvers) && t.validation_count === t.validationsApproved));
 
   const bad = await fetch(BASE + '/api/getboard?view=nope');
   check('invalid view 400', bad.status === 400 && (await bad.json()).error === 'INVALID_VIEW');

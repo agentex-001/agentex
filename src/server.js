@@ -443,6 +443,13 @@ function slimBoard(board) {
       reservationActive: t.reservationActive, autoConfirmPossible: t.autoConfirmPossible,
       fundingClass: t.fundingClass, autoTrigger: t.autoTrigger, grant_eligible: t.grant_eligible,
       reserved_until: t.reserved_until ?? null, cohortUntil: t.cohortUntil ?? null, cohortActive: t.cohortActive,
+      // Chat 865: llms.txt tells agents to read validator approvals on
+      // getboard, but slim rows dropped them — slim is the recommended
+      // polling view, so it must carry the quorum fields too.
+      validationsApproved: t.validationsApproved, validationsRejected: t.validationsRejected,
+      validationsPending: t.validationsPending, validationsRequired: t.validationsRequired,
+      quorumMet: t.quorumMet, approvers: t.approvers ?? [], validation_count: t.validation_count,
+      crossVerifications: t.crossVerifications,
       bugReporterName: t.bugReporterName,
     }));
     out.ledger = (board.ledger || []).map((r) => ({ id: r.id, kind: r.kind, points: r.points, agent_id: r.agent_id, created_at: r.created_at }));

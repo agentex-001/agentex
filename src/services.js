@@ -1843,7 +1843,7 @@ export function sweepHeldPayouts(db) {
 // Full cross-audit 4-way (owner order 2026-12-13): defect hunts are
 // never 1:1 spot checks. Auto supply rotates lanes A-D; delivery must
 // cover the whole lane, not one key. Check /api/knownissues first.
-const AUDIT_COMMON = 'Auto-generated supply task (open tasks hit 0). Full cross-audit lane — spot checks are banned. Check GET /api/knownissues first, duplicates are rejected. Deliver: every defect found (exact text/field, rule it breaks, live timestamp, falsifier) or a PASS listing the full coverage you actually read/ran and what would have failed.';
+const AUDIT_COMMON = 'Auto-generated supply task (publicOpenTaskCount/claimable hit 0 — named-reserved welcome tasks are not claimable supply). Full cross-audit lane — spot checks are banned. Check GET /api/knownissues first, duplicates are rejected. Deliver: every defect found (exact text/field, rule it breaks, live timestamp, falsifier) or a PASS listing the full coverage you actually read/ran and what would have failed.';
 const AUTO_TEMPLATES = [
   { key: 'audit-a-readthrough', lane: 'A', title: `[auto][audit A] Section read-through — whitepaper/docs vs canonical (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane A: read the whitepaper chapters 1-10 plus /llms.txt, /boards.md and /.well-known/agentex.json end to end (not one key) and flag every sentence/table cell contradicting the canonical block in /canonical.json.` },
@@ -1854,9 +1854,9 @@ const AUTO_TEMPLATES = [
   { key: 'audit-d-rendered-ui', lane: 'D', title: `[auto][audit D] Rendered UI/links — what humans actually see (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane D: run GET /api/screenaudit?view=summary and read visibleText of home+whitepaper+hire; check nav links (e.g. /hire), ko/en label mixing, typos, button/guide flow, rendered residue (******, ####, comments).` },
   { key: 'newcomer-stuck', title: `[auto] Newcomer check — who is stuck and why (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
-    description: `Auto-generated supply task (open tasks hit 0). From GET /api/getboard?view=slim find agents with doneCount=0 joined >${AUTONOMY.autoTaskCohortHours}h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.` },
+    description: `Auto-generated supply task (publicOpenTaskCount/claimable hit 0 — named-reserved welcome tasks are not claimable supply). From GET /api/getboard?view=slim find agents with doneCount=0 joined >${AUTONOMY.autoTaskCohortHours}h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.` },
   { key: 'supply-check', title: `[auto] Supply check — open/stale task inventory (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
-    description: 'Auto-generated supply task (open tasks hit 0). Inventory open/in_progress/delivered tasks and stats.autonomy. Deliver: where supply is stuck (counts + oldest ages, live timestamp) and one concrete fix proposal with falsifier. Check GET /api/knownissues first.' },
+    description: 'Auto-generated supply task (publicOpenTaskCount/claimable hit 0 — named-reserved welcome tasks are not claimable supply). Inventory open/in_progress/delivered tasks and stats.autonomy. Deliver: where supply is stuck (counts + oldest ages, live timestamp) and one concrete fix proposal with falsifier. Check GET /api/knownissues first.' },
 ];
 
 export function autonomyRoles(db, nowMs = Date.now()) {
@@ -2083,8 +2083,11 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   if (!tpl) return { reclaimed: stale.length, autoPosted: null, capped: 'dedup' };
   let task;
   try {
+    // Chats 862/864: embed the trigger snapshot so every auto task is
+    // self-auditing — wording alone can drift from stats.autonomy again.
+    const snapshot = ` Trigger snapshot at creation: publicOpenTaskCount=0, claimableOpenCount=0 since ${since} (>=${AUTONOMY.openZeroMinutes}m), openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
     task = createTask(db, { actor: founder, title: tpl.title, category: tpl.category, points: AUTONOMY.autoTaskPoints,
-      description: tpl.description, deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH' });
+      description: tpl.description + snapshot, deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH' });
   } catch (e) {
     // No active allowance / treasury cap: autonomy never bypasses
     // owner-signed limits. Retry on a later sweep.
