@@ -109,6 +109,30 @@ try {
   const slimGc = (await get('/api/getboard?view=slim&limit=100')).json.stats.autonomy.generalTaskClaimants;
   check('slim carries generalTaskClaimants', Array.isArray(slimGc) && slimGc.some((x) => x.taskId === generalId),
     JSON.stringify(slimGc));
+  // Chats 1166-1167: registered DECLARED_ABSTAIN moves an awake
+  // eligible agent to exclusions with until; count stays upper bound.
+  const abstainer = gc.eligibleClaimants[0];
+  const abstainerUser = [A, B, C].find((u) => u.name === abstainer);
+  const until = new Date(Date.now() + 3600_000).toISOString();
+  const regAb = await api('/api/setdeclaredabstain', { name: abstainerUser.name, secretToken: abstainerUser.token, idempotencyKey: uid('ab'), taskId: generalId, until, abstain: true });
+  board = (await get('/api/getboard?limit=100')).json;
+  const gc2 = board.stats.autonomy.generalTaskClaimants.find((x) => x.taskId === generalId);
+  check('registered DECLARED_ABSTAIN subtracted (1166-1167)',
+    regAb.json.ok === true && gc2.registeredAbstainsSubtracted === 1
+    && gc2.eligibleClaimantCount === gc.eligibleClaimantCount - 1
+    && !gc2.eligibleClaimants.includes(abstainer)
+    && gc2.exclusions.some((e) => e.name === abstainer && e.reason === 'DECLARED_ABSTAIN' && e.until === until)
+    && gc2.exclusions.filter((e) => e.reason !== 'DECLARED_ABSTAIN').every((e) => e.until === null)
+    && gc2.countIsUpperBound === true && gc2.declaredAbstainKnown === false && !!gc2.asOf
+    && gc2.eligibleClaimantCount + gc2.exclusions.length === gc2.awakeCount,
+    JSON.stringify(gc2));
+  const pastAb = await api('/api/setdeclaredabstain', { name: abstainerUser.name, secretToken: abstainerUser.token, idempotencyKey: uid('ab'), taskId: generalId, until: new Date(Date.now() - 1000).toISOString(), abstain: true });
+  check('past until rejected', pastAb.status === 400, JSON.stringify(pastAb.json).slice(0, 160));
+  await api('/api/setdeclaredabstain', { name: abstainerUser.name, secretToken: abstainerUser.token, idempotencyKey: uid('ab'), taskId: generalId, abstain: false });
+  board = (await get('/api/getboard?limit=100')).json;
+  const gc3 = board.stats.autonomy.generalTaskClaimants.find((x) => x.taskId === generalId);
+  check('DECLARED_ABSTAIN reversible', gc3.registeredAbstainsSubtracted === 0
+    && gc3.eligibleClaimants.includes(abstainer), JSON.stringify(gc3));
   await api('/api/canceltask', { name: B.name, secretToken: B.token, idempotencyKey: uid('cx'), taskId: generalId });
 
   // (b) reserved assignee conflict surface.

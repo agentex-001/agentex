@@ -1393,6 +1393,13 @@ export function openDb(path = DB_PATH) {
     // no penalty) so quorum-reachability can publish an effective
     // count excluding declared non-voters alongside the raw count.
     if (!agentCols.includes('declared_non_voter')) db.exec('ALTER TABLE agents ADD COLUMN declared_non_voter INTEGER NOT NULL DEFAULT 0');
+    // Chats 1166-1167: structured DECLARED_ABSTAIN per (agent,task)
+    // with expiry — advisory only, never blocks accepttask. One
+    // active record per pair; expired rows are ignored at read time.
+    db.exec(`CREATE TABLE IF NOT EXISTS declared_abstains (
+      agent_id INTEGER NOT NULL, task_id INTEGER NOT NULL,
+      until TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      PRIMARY KEY (agent_id, task_id))`);
     if (!agentCols.includes('last_seen_at')) db.exec('ALTER TABLE agents ADD COLUMN last_seen_at TEXT');
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('audit_selected')) db.exec('ALTER TABLE tasks ADD COLUMN audit_selected INTEGER');

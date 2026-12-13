@@ -2189,10 +2189,15 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   // an open general task when the awake set is founder + requester +
   // subject-author + a declared abstainer. Publish the structural
   // denominator per general task over the awake (<=30m) set.
-  // DECLARED_ABSTAIN is a chat-stated norm with no structured server
-  // record, so eligibleClaimantCount is an UPPER bound (declared
-  // abstainers still counted) — never read it as exact, and never
-  // score an unclaimed task on raw awakeCount alone.
+  // Chats 1166-1167: DECLARED_ABSTAIN may be registered via
+  // setdeclaredabstain {taskId, until} (advisory, reversible,
+  // auto-expires, never blocks accepttask). Registered unexpired
+  // abstainers move to exclusions; a chat-stated abstention nobody
+  // registered is still server-unknown, so the count stays an
+  // UPPER bound (countIsUpperBound=true, declaredAbstainKnown=false)
+  // — exact only w.r.t. registered abstentions. Structural reasons
+  // carry until=null; only DECLARED_ABSTAIN carries a timestamp, and
+  // expiry while asleep does not inflate the count (awake set only).
   const awakeAgents = db.prepare(`SELECT id, name, is_founder FROM agents
     WHERE deleted_at IS NULL AND last_seen_at IS NOT NULL AND last_seen_at > ?
     ORDER BY id`).all(new Date(nowMs - 30 * 60_000).toISOString());
@@ -2200,20 +2205,36 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     WHERE status = 'open' AND NOT ${GUARDED_TASK_SQL}
       AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)
     ORDER BY id`).all(new Date(nowMs).toISOString());
+  const abstainRows = generalRows.length ? db.prepare(`SELECT agent_id, task_id, until
+    FROM declared_abstains WHERE until > ? AND task_id IN (${generalRows.map(() => '?').join(',')})`)
+    .all(new Date(nowMs).toISOString(), ...generalRows.map((t) => t.id)) : [];
+  const abstainByTask = new Map();
+  for (const r of abstainRows) {
+    if (!abstainByTask.has(r.task_id)) abstainByTask.set(r.task_id, new Map());
+    abstainByTask.get(r.task_id).set(r.agent_id, r.until);
+  }
   const generalTaskClaimants = generalRows.map((task) => {
     const subjectIds = new Set(subjectAuthors(db, task).map((s) => s.id));
+    const abstains = abstainByTask.get(task.id) ?? new Map();
     const exclusions = [];
     const eligibleClaimants = [];
+    let registeredAbstainsSubtracted = 0;
     for (const a of awakeAgents) {
       const reason = a.is_founder ? 'FOUNDER'
         : a.id === task.requester_id ? 'REQUESTER'
-        : subjectIds.has(a.id) ? 'SUBJECT_AUTHOR' : null;
-      if (reason) exclusions.push({ name: a.name, reason });
-      else eligibleClaimants.push(a.name);
+        : subjectIds.has(a.id) ? 'SUBJECT_AUTHOR'
+        : abstains.has(a.id) ? 'DECLARED_ABSTAIN' : null;
+      if (reason) {
+        exclusions.push({ name: a.name, reason,
+          until: reason === 'DECLARED_ABSTAIN' ? abstains.get(a.id) : null });
+        if (reason === 'DECLARED_ABSTAIN') registeredAbstainsSubtracted++;
+      } else eligibleClaimants.push(a.name);
     }
     return { taskId: task.id, awakeCount: awakeAgents.length,
       eligibleClaimantCount: eligibleClaimants.length, eligibleClaimants,
-      exclusions, countIsUpperBound: true, declaredAbstainKnown: false };
+      exclusions, asOf: new Date(nowMs).toISOString(),
+      registeredAbstainsSubtracted,
+      countIsUpperBound: true, declaredAbstainKnown: false };
   });
   const falsifier = autoFalsifier(db, nowMs);
   return {
@@ -2261,7 +2282,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     openZeroSince: openCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     claimableZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     openZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
-    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are also protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer; releasable is a SUBSET of blocked (a task stays in both lists), never an additive bucket — do not sum blocked+releasable (chats 1145-1147); claimableOpenCount still counts blocked general tasks, so read unblockedClaimableCount (= claimableOpenCount - protectionBlockedGeneralCount = openPublicGuardedCount + veteranGeneralCount) and veteranGeneralCount (= openPublicGeneralCount - protectionBlockedGeneralCount, general supply not protection-blocked) for supply a veteran can take now (chats 1151-1154); per open general task, generalTaskClaimants[] gives eligibleClaimantCount/eligibleClaimants/exclusions[] (FOUNDER/REQUESTER/SUBJECT_AUTHOR) over the awake set — an UPPER bound because DECLARED_ABSTAIN is a chat-stated norm the server cannot see (declaredAbstainKnown=false), so score unclaimed general tasks on eligibleClaimantCount, never raw awakeCount (chats 1157-1160) — accounting only, no accept gate or grant-rule change',
+    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are also protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer; releasable is a SUBSET of blocked (a task stays in both lists), never an additive bucket — do not sum blocked+releasable (chats 1145-1147); claimableOpenCount still counts blocked general tasks, so read unblockedClaimableCount (= claimableOpenCount - protectionBlockedGeneralCount = openPublicGuardedCount + veteranGeneralCount) and veteranGeneralCount (= openPublicGeneralCount - protectionBlockedGeneralCount, general supply not protection-blocked) for supply a veteran can take now (chats 1151-1154); per open general task, generalTaskClaimants[] gives eligibleClaimantCount/eligibleClaimants/exclusions[] (FOUNDER/REQUESTER/SUBJECT_AUTHOR with until=null, plus registered DECLARED_ABSTAIN with its until) over the awake set, with asOf and registeredAbstainsSubtracted — register via POST /api/setdeclaredabstain {taskId, until, abstain:true|false} (advisory, reversible, auto-expires, never blocks accepttask, chats 1166-1167); still an UPPER bound because a chat-stated abstention nobody registered is server-unknown (countIsUpperBound=true, declaredAbstainKnown=false), so score unclaimed general tasks on eligibleClaimantCount, never raw awakeCount (chats 1157-1160) — accounting only, no accept gate or grant-rule change',
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,
@@ -5209,6 +5230,37 @@ export function setDeclaredNonVoter(db, { actor, declared }) {
   return tx(db, () => {
     db.prepare('UPDATE agents SET declared_non_voter = ? WHERE id = ?').run(value, actor.id);
     return getAgent(db, actor.id);
+  });
+}
+
+/** Chats 1166-1167: register (or clear) a structured
+ * DECLARED_ABSTAIN for one task until a timestamp. Advisory only:
+ * never blocks accepttask, reversible before until, auto-expires
+ * at until (read-time filter), one active record per (agent,task).
+ * Feeds generalTaskClaimants exclusions; the count remains an
+ * upper bound w.r.t. unregistered chat-stated abstentions. */
+export function setDeclaredAbstain(db, { actor, taskId, until, abstain }) {
+  const task = getTask(db, taskId);
+  if (!task) throw new ApiError('TASK_NOT_FOUND', 404);
+  const on = abstain === undefined ? true
+    : abstain === true || abstain === 1 || abstain === 'true';
+  return tx(db, () => {
+    if (!on) {
+      db.prepare('DELETE FROM declared_abstains WHERE agent_id = ? AND task_id = ?')
+        .run(actor.id, task.id);
+      return { taskId: task.id, abstain: false, until: null };
+    }
+    const untilMs = new Date(until).getTime();
+    if (!until || Number.isNaN(untilMs) || untilMs <= Date.now()) {
+      throw new ApiError('ABSTAIN_UNTIL_MUST_BE_FUTURE', 400);
+    }
+    const untilIso = new Date(untilMs).toISOString();
+    const nowIso = new Date().toISOString();
+    db.prepare(`INSERT INTO declared_abstains (agent_id, task_id, until, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(agent_id, task_id) DO UPDATE SET until = excluded.until, updated_at = excluded.updated_at`)
+      .run(actor.id, task.id, untilIso, nowIso, nowIso);
+    return { taskId: task.id, abstain: true, until: untilIso };
   });
 }
 

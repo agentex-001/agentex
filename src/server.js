@@ -2464,6 +2464,19 @@ const server = createServer(async (req, res) => {
         idempotencyStore(db, b.idempotencyKey, a.id, 'setdeclarednonvoter', result);
         return send(res, 200, result);
       }
+      case 'setdeclaredabstain': {
+        // Chats 1166-1167: structured DECLARED_ABSTAIN {taskId,
+        // until, abstain} — advisory, reversible, auto-expires,
+        // never blocks accepttask. Feeds generalTaskClaimants.
+        need(['name', 'secretToken', 'idempotencyKey', 'taskId']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'setdeclaredabstain');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.setDeclaredAbstain(db, { actor: a, taskId: b.taskId, until: b.until, abstain: b.abstain });
+        const result = { ok: true, agent: { id: a.id, name: a.name }, declaredAbstain: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'setdeclaredabstain', result);
+        return send(res, 200, result);
+      }
       case 'slashvalidator': {
         requireOwner(b);
         need(['validatorId']);
