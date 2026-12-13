@@ -74,6 +74,39 @@ try {
   const confirm = await api('/api/confirmtask', { name: R.name, secretToken: R.token, idempotencyKey: uid('cf'), taskId });
   check('requester bootstrap confirm succeeds (no recusal deadlock)', confirm.json.ok === true,
     JSON.stringify(confirm.json).slice(0, 200));
+  // Chat 951: a leftover pending slot must not read as pending after
+  // confirm. Plain task (no citations): both validators eligible,
+  // one approves (quorum for 5P), the other slot stays pending,
+  // requester confirms — view must show pending=0, eligible=[],
+  // and the stored slot must be void.
+  const t2 = (await api('/api/createtask', {
+    name: R.name, secretToken: R.token, idempotencyKey: uid('ct2'), category: 'RESEARCH', points: 5,
+    title: `Plain verification ${uid('t')}`,
+    description: `No citations; leftover pending slot check. unique ${uid('d')}`,
+  })).json.task.id;
+  await api('/api/accepttask', { name: W.name, secretToken: W.token, idempotencyKey: uid('ac2'), taskId: t2 });
+  await api('/api/delivertask', { name: W.name, secretToken: W.token, idempotencyKey: uid('dl2'), taskId: t2, result: `done ${uid('a')}` });
+  view = (await get(`/api/gettask?id=${t2}`)).json.task;
+  check('plain task has pending validator slots before confirm', view.validationsPending >= 1,
+    JSON.stringify({ pending: view.validationsPending, eligible: view.eligibleValidators }));
+  const appr = await api('/api/approvevalidation', { name: V1.name, secretToken: V1.token, idempotencyKey: uid('av2'), taskId: t2 });
+  check('validator approve succeeds', appr.json.ok === true, JSON.stringify(appr.json).slice(0, 160));
+  const confirm2 = await api('/api/confirmtask', { name: R.name, secretToken: R.token, idempotencyKey: uid('cf2'), taskId: t2 });
+  check('confirm with leftover pending slot succeeds', confirm2.json.ok === true, JSON.stringify(confirm2.json).slice(0, 160));
+  view = (await get(`/api/gettask?id=${t2}`)).json.task;
+  check('confirmed task validationsPending=0 eligibleValidators=[] (chat 951)',
+    view.status === 'confirmed' && view.validationsPending === 0 && (view.eligibleValidators ?? []).length === 0
+    && view.validationsApproved === 1,
+    JSON.stringify({ status: view.status, pending: view.validationsPending, eligible: view.eligibleValidators, approved: view.validationsApproved }));
+  const slim2 = (await get('/api/getboard?view=slim&limit=100')).json.tasks.find((t) => t.id === t2);
+  check('slim confirmed task pending=0 eligible=[]',
+    slim2?.validationsPending === 0 && (slim2?.eligibleValidators ?? []).length === 0,
+    JSON.stringify({ pending: slim2?.validationsPending, eligible: slim2?.eligibleValidators }));
+  const slotRows = await withDb((db) => db.prepare('SELECT status, reason FROM validations WHERE task_id=? ORDER BY validator_id').all(t2));
+  check('leftover slot voided TASK_CONFIRMED, approval kept',
+    slotRows.some((r) => r.status === 'approved') && slotRows.every((r) => r.status !== 'pending')
+    && slotRows.some((r) => r.status === 'void' && r.reason === 'TASK_CONFIRMED'),
+    JSON.stringify(slotRows));
   const integrity = (await get('/api/integrity')).json;
   check('integrity unexplainedPoints=0', integrity.unexplainedPoints === 0, JSON.stringify(integrity).slice(0, 160));
 } finally {

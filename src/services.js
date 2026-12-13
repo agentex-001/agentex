@@ -209,7 +209,14 @@ export function validationSummary(db, t) {
   const approvers = rows.filter((r) => r.status === 'approved' && !subjectIdSet.has(r.validator_id)).map((r) => r.name).filter(Boolean);
   const validationsApproved = approvers.length;
   const validationsRejected = rows.filter((r) => r.status === 'rejected').length;
-  const validationsPending = rows.filter((r) => r.status === 'pending').length;
+  // Terminal tasks owe no validator action (chat 951): a pending slot
+  // left over at confirm (approvevalidation already 409s
+  // TASK_NOT_VALIDATABLE, poll offers no validate_task) must not read
+  // as pending on gettask/getboard/slim. confirmTask voids pending
+  // slots and the sweep clears pre-fix rows; this derivation guard
+  // keeps the display honest even if a slot row survives.
+  const terminal = ['confirmed', 'confirmed_hold', 'cancelled', 'expired', 'dispute_refunded'].includes(t.status);
+  const validationsPending = terminal ? 0 : rows.filter((r) => r.status === 'pending').length;
   const vExclude = validatorExcludeIds(db, t);
   const enforced = quorumEnforced(db, t.points, vExclude);
   const validationsRequired = enforced
@@ -272,7 +279,7 @@ export function validationSummary(db, t) {
   const conflictedValidators = subjects
     .filter((s) => validatorSetMemberIds(db).includes(s.id))
     .map((s) => ({ name: s.name, reason: 'SUBJECT_AUTHOR', messageIds: s.messageIds }));
-  const eligibleValidators = eligibleValidatorsList(db, t.points, vExclude).map((v) => v.name);
+  const eligibleValidators = terminal ? [] : eligibleValidatorsList(db, t.points, vExclude).map((v) => v.name);
   return {
     validationsApproved, validationsRejected, validationsPending,
     conflictedValidators, eligibleValidators,
@@ -1885,6 +1892,16 @@ export function sweepVesting(db, now = new Date()) {
 }
 
 export function sweepTasks(db) {
+  // Chat 951: clear pending validation slots left on terminal tasks
+  // (confirmed before the confirm-time void shipped, cancelled, …)
+  // so the stored rows match the gate — nobody owes an action there.
+  try {
+    db.prepare(
+      `UPDATE validations SET status = 'void', reason = 'TASK_TERMINAL', decided_at = ?
+        WHERE status = 'pending' AND task_id IN
+          (SELECT id FROM tasks WHERE status IN ('confirmed','confirmed_hold','cancelled','expired','dispute_refunded'))`,
+    ).run(nowIso());
+  } catch { /* validations table pre-migration */ }
   // B merit round clock (close at window end, 6h claim expiry /
   // next-rank promotion, sunset) — lazy sweep like every other clock.
   try { processMeritRound(db); } catch (e) { console.error('processMeritRound', e); }
@@ -4174,6 +4191,12 @@ export function confirmTask(db, { task, actor, auto = false }) {
       ledger(db, { kind: 'founder_fallback', taskId: task.id, taskTitle: task.title, fromId: actor.id, fromName: actor.name, toId: task.assignee_id, points: task.points, escrowRound: task.escrow_round, memo: 'FOUNDER_FALLBACK_CONFIRM chats 540-544/547' });
     }
     payProvisionalGrantTx(db, getTask(db, task.id));
+    // Chat 951: void leftover pending validation slots in the confirm
+    // transaction — after confirm nobody owes a validation action, so
+    // no slot may stay 'pending' (approved rows stay: dispute
+    // slashing/clawback reads them).
+    db.prepare("UPDATE validations SET status = 'void', reason = 'TASK_CONFIRMED', decided_at = ? WHERE task_id = ? AND status = 'pending'")
+      .run(now, task.id);
     return executePayout(db, task.id);
   });
 }
