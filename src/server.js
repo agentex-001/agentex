@@ -407,6 +407,7 @@ function slimBoard(board) {
     if (v === null || typeof v === 'number' || typeof v === 'boolean') stats[k] = v;
   }
   for (const k of ['conversionAutomation', 'validator']) stats[k] = slimScalars(st[k]);
+  stats.burningEvent = slimScalars(st.burningTime?.event);
   stats.presence = { awakeCount: st.presence?.awakeCount ?? 0, awakeAgents: st.presence?.awakeAgents ?? [] };
   stats.heartbeat = {
     silenceBreakerMinutes: st.heartbeat?.silenceBreakerMinutes,
