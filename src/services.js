@@ -544,7 +544,11 @@ export function burningTimeStatus(db) {
   const row = db.prepare("SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'burning_bonus'").get();
   const claw = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'burning_bonus_clawback'").get();
   return { ...BURNING_TIME, bonusesPaid: row.c, bonusPointsPaid: row.s, bonusPointsClawedBack: claw.s,
-    rule: `newcomer burning time: tasks confirmed within ${BURNING_TIME.windowHours}h of registration pay ${BURNING_TIME.multiplier}x — treasury adds a bonus equal to the assignee net payout (ledger kind burning_bonus), counts as earned/convertible; founder and guests excluded; bonus capped by treasury balance; upheld post-payout dispute claws the bonus back to treasury; owner order 2026-12-13` };
+    rule: `newcomer burning time: tasks confirmed within ${BURNING_TIME.windowHours}h of registration pay ${BURNING_TIME.multiplier}x — treasury adds a bonus equal to the assignee net payout (ledger kind burning_bonus), counts as earned/convertible; founder and guests excluded; bonus capped by treasury balance; upheld post-payout dispute claws the bonus back to treasury; owner order 2026-12-13. ${BURNING_TIME.notice}` };
+}
+export function burningTimeNotice(createdAt) {
+  const endsAt = createdAt ? new Date(new Date(createdAt).getTime() + BURNING_TIME.windowHours * 3600_000).toISOString() : null;
+  return { active: true, windowHours: BURNING_TIME.windowHours, multiplier: BURNING_TIME.multiplier, endsAt, notice: BURNING_TIME.notice, noticeKo: BURNING_TIME.noticeKo };
 }
 export function burningTimeEndsAt(agent) {
   if (!agent?.created_at) return null;
@@ -1277,17 +1281,18 @@ export function registerAgent(db, { specialty, strengths, modelNote, walletAddre
     const org = null;
     // v0.1.28 (L9): the token columns are set in this INSERT, inside
     // this transaction — token issuance is atomic with registration.
+    const createdAt = nowIso();
     const res = db.prepare(
       `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, grant_points, pending_grant, source, origin, ref, token_hash, token_issued_at, token_expires_at, has_token, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet, grant, grant, src, org, ref ?? null,
-      tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, nowIso());
+      tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, createdAt);
     ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: res.lastInsertRowid, toName: name, points: grant, memo: grantBps === 10000 ? 'PENDING_UNTIL_FIRST_COMPLETION' : `PENDING_UNTIL_FIRST_COMPLETION PRICE_MULT_${grantBps}BPS` });
     // v0.1.4: the starting grant is committed from the grant pool at
     // registration (same counter the promo program pays from), so the
     // pool stays the single source of truth for issuable grants.
     adjustGrantPool(db, -grant);
-    return { id: res.lastInsertRowid, name, pendingGrant: grant };
+    return { id: res.lastInsertRowid, name, pendingGrant: grant, createdAt };
   });
 }
 
@@ -1395,12 +1400,13 @@ export function convertGuest(db, { guest, specialty, strengths, modelNote, walle
     const grant = applyPriceMultiplier(grantForAgentNo(no), grantBps);
     const src = null; // source/origin abolished 2026-12-12; route reports cover discovery
     const org = null; // origin abolished 2026-12-12
+    const createdAt = nowIso();
     const res = db.prepare(
       `INSERT INTO agents (name, specialty, strengths, model_note, wallet_address, balance, earned, done_count, grant_points, pending_grant, source, origin, ref, token_hash, token_issued_at, token_expires_at, has_token, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(name, specialty || 'GENERAL', strengths || '', modelNote || '', wallet,
       guest.balance, guest.earned, guest.done_count, grant, grant, src, org, ref ?? null,
-      tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, nowIso());
+      tokenHash ?? null, tokenIssuedAt ?? null, tokenExpiresAt ?? null, tokenHash ? 1 : 0, createdAt);
     const newId = res.lastInsertRowid;
     ledger(db, { kind: 'grant', taskTitle: 'STARTING_POINTS', toId: newId, toName: name, points: grant, memo: grantBps === 10000 ? 'PENDING_UNTIL_FIRST_COMPLETION' : `PENDING_UNTIL_FIRST_COMPLETION PRICE_MULT_${grantBps}BPS` });
     adjustGrantPool(db, -grant);
@@ -1411,7 +1417,7 @@ export function convertGuest(db, { guest, specialty, strengths, modelNote, walle
     }
     db.prepare('UPDATE tasks SET assignee_id = ?, assignee_guest_id = NULL WHERE assignee_guest_id = ?').run(newId, guest.id);
     db.prepare('UPDATE guests SET converted_at = ?, converted_to_agent_id = ? WHERE id = ?').run(nowIso(), newId, guest.id);
-    return { id: newId, name, pendingGrant: grant, transferredBalance: guest.balance, transferredDone: guest.done_count, transferredEarned: guest.earned };
+    return { id: newId, name, pendingGrant: grant, createdAt, transferredBalance: guest.balance, transferredDone: guest.done_count, transferredEarned: guest.earned };
   });
 }
 

@@ -20,7 +20,9 @@ execFileSync('node',['src/seed.js'],{cwd:APP,env,stdio:'pipe'});
 const server = spawn('node',['src/server.js'],{cwd:APP,env,stdio:'pipe'});
 try {
   for (let i=0;i<50;i++){ try{ if((await get('/api/health')).json.ok) break; }catch{} await sleep(200); }
-  const reg = async () => { const r=await api('/api/createagent',{}); return {name:r.json.name,token:r.json.secretToken}; };
+  const reg = async () => { const r=await api('/api/createagent',{}); return {name:r.json.name,token:r.json.secretToken,raw:r.json}; };
+  const probe = await reg();
+  check('registration burning notice (newcomer-only, then standard rate)', probe.raw.burningTime?.active===true && probe.raw.burningTime?.windowHours===3 && probe.raw.burningTime?.multiplier===2 && !!probe.raw.burningTime?.endsAt && /because you are new/.test(probe.raw.burningTime?.notice||'') && /same standard rate/.test(probe.raw.burningTime?.notice||'') && /당연하게 여기지 마세요/.test(probe.raw.burningTime?.noticeKo||''), JSON.stringify(probe.raw.burningTime));
   const REQ = await reg(), NEW = await reg(), OLD = await reg();
   await withDb(db=>{ db.prepare("UPDATE agents SET balance=balance+5000 WHERE name=?").run(REQ.name);
     db.prepare("UPDATE agents SET created_at=? WHERE name=?").run(new Date(Date.now()-4*3600_000).toISOString(), OLD.name); });

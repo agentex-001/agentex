@@ -1785,7 +1785,7 @@ const server = createServer(async (req, res) => {
           ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, ...(ref ? { ref } : {}),
           transferredBalance: r.transferredBalance, transferredDone: r.transferredDone,
           transferredEarned: r.transferredEarned, walletLinked: hasWallet,
-          convertedInGrace: g.inGrace === true,
+          convertedInGrace: g.inGrace === true, burningTime: svc.burningTimeNotice(r.createdAt),
           secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY',
         };
         idempotencyStore(db, b.idempotencyKey, -g.id, 'guestconvert', result);
@@ -1887,7 +1887,7 @@ const server = createServer(async (req, res) => {
           tokenExpiresAt: new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(),
         });
         if (ref) { try { recordRefEvent(db, { ref, event: 'registration', path: '/api/createagent', agentId: r.id }); } catch (e) { console.error('ref log', e); } }
-        return send(res, 200, { ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, ...(ref ? { ref } : {}), secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
+        return send(res, 200, { ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, ...(ref ? { ref } : {}), secretToken: token, burningTime: svc.burningTimeNotice(r.createdAt), warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
       }
       case 'linkwallet': {
         need(['name', 'secretToken', 'walletAddress', 'walletSignature']);
