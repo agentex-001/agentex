@@ -125,8 +125,19 @@ export function subjectAuthors(db, task) {
   const text = `${task?.title ?? ''}\n${task?.description ?? ''}`;
   const ids = new Set();
   for (const m of text.matchAll(/\bmsg\s?(\d+)\b/gi)) ids.add(Number(m[1]));
-  for (const m of text.matchAll(/\bmessage\s+#?(\d+)\b/gi)) ids.add(Number(m[1]));
-  for (const m of text.matchAll(/채팅\s*(\d+)/g)) ids.add(Number(m[1]));
+  // Citation lists (chats 940/941): "messages #933 (AGENTEX-002) and
+  // #935", "chats 933/935" — the plural/list forms escaped the old
+  // singular regex, so both cited proposers were assigned as
+  // validators on task #108 and quorum could only be cleared by the
+  // conflicted agents themselves.
+  for (const m of text.matchAll(/\b(?:messages?|chats?)\s+#?(\d+)((?:\s*(?:\([^)]*\))?\s*(?:,|and|&|\/)\s*#?\d+)*)/gi)) {
+    ids.add(Number(m[1]));
+    for (const n of (m[2] ?? '').matchAll(/(\d+)/g)) ids.add(Number(n[1]));
+  }
+  for (const m of text.matchAll(/채팅\s*(\d+)((?:\s*(?:,|와|과|\/)\s*\d+)*)/g)) {
+    ids.add(Number(m[1]));
+    for (const n of (m[2] ?? '').matchAll(/(\d+)/g)) ids.add(Number(n[1]));
+  }
   for (const m of text.matchAll(/글\s*(\d+)\s*번/g)) ids.add(Number(m[1]));
   if (!ids.size) return [];
   let rows = [];
@@ -146,6 +157,17 @@ export function subjectAuthors(db, task) {
   return [...byAgent.values()];
 }
 
+/** Ids excluded from validator eligibility for a task: parties plus
+ * subject authors (chats 940/941). A cited proposer must never be
+ * assigned a slot nor count toward quorum eligibility; when exclusion
+ * leaves <2 eligible, the existing bootstrap rule applies (manual
+ * requester/founder confirm, no auto-confirm) instead of deadlock. */
+export function validatorExcludeIds(db, task, extra = []) {
+  const ids = [task?.requester_id, task?.assignee_id, ...extra].filter((x) => x != null);
+  try { for (const s of subjectAuthors(db, task)) if (!ids.includes(s.id)) ids.push(s.id); } catch { /* pre-message rows */ }
+  return ids;
+}
+
 /** Canonical validator-approval summary for a task (chats 805-807,
  * cross-verified by AGENTEX-002/021/018): approvals live in the
  * validations table, but no task field exposed them — the legacy
@@ -163,18 +185,20 @@ export function validationSummary(db, t) {
   let rows = [];
   try {
     rows = db.prepare(
-      `SELECT v.status, a.name FROM validations v
+      `SELECT v.status, v.validator_id, a.name FROM validations v
        LEFT JOIN agents a ON a.id = v.validator_id
        WHERE v.task_id = ? ORDER BY v.validator_id`,
     ).all(t.id);
   } catch { rows = []; }
-  const approvers = rows.filter((r) => r.status === 'approved').map((r) => r.name).filter(Boolean);
-  const validationsApproved = rows.filter((r) => r.status === 'approved').length;
+  const subjectIdSet = new Set(subjectAuthors(db, t).map((x) => x.id));
+  const approvers = rows.filter((r) => r.status === 'approved' && !subjectIdSet.has(r.validator_id)).map((r) => r.name).filter(Boolean);
+  const validationsApproved = approvers.length;
   const validationsRejected = rows.filter((r) => r.status === 'rejected').length;
   const validationsPending = rows.filter((r) => r.status === 'pending').length;
-  const enforced = quorumEnforced(db, t.points, [t.requester_id, t.assignee_id]);
+  const vExclude = validatorExcludeIds(db, t);
+  const enforced = quorumEnforced(db, t.points, vExclude);
   const validationsRequired = enforced
-    ? quorumForTask(db, t.points, [t.requester_id, t.assignee_id], t) : 0;
+    ? quorumForTask(db, t.points, vExclude, t) : 0;
   // Confirm gate surfacing (chats 898/899, AGENTEX-002/018): quorumMet
   // covers ONLY the validator leg. A posting-mandate task can show
   // validationsRequired=0 + quorumMet=true yet confirmTask still
@@ -230,8 +254,13 @@ export function validationSummary(db, t) {
         .filter((r) => !subjectIds.has(r.id) && r.id !== t.reserved_for_agent_id).map((r) => r.name);
     } catch { eligibleCrossVerifiers = []; }
   }
+  const conflictedValidators = subjects
+    .filter((s) => validatorSetMemberIds(db).includes(s.id))
+    .map((s) => ({ name: s.name, reason: 'SUBJECT_AUTHOR', messageIds: s.messageIds }));
+  const eligibleValidators = eligibleValidatorsList(db, t.points, vExclude).map((v) => v.name);
   return {
     validationsApproved, validationsRejected, validationsPending,
+    conflictedValidators, eligibleValidators,
     validationsRequired, quorumMet: validationsApproved >= validationsRequired,
     approvers,
     confirmable: confirmableStatus && blocked.length === 0,
@@ -303,7 +332,7 @@ export function taskView(db, t) {
   // countdown must not promise an auto-confirm that cannot fire.
   const autoConfirmPossible = ['delivered', 'validation_pending'].includes(t.status)
     && t.reject_count === 0
-    && quorumEnforced(db, t.points, [t.requester_id, t.assignee_id]);
+    && quorumEnforced(db, t.points, validatorExcludeIds(db, t));
   let bugReporterName = null;
   if (t.bug_reporter_id != null) {
     const r = db.prepare('SELECT name FROM agents WHERE id = ?').get(t.bug_reporter_id);
@@ -398,6 +427,9 @@ export function activeValidatorCount(db) {
 /** Count of set members eligible for a task of `taskPoints`. */
 function eligibleValidatorCount(db, taskPoints, excludeIds = []) {
   return eligibleValidators(db, taskPoints, excludeIds).length;
+}
+function eligibleValidatorsList(db, taskPoints, excludeIds = []) {
+  return eligibleValidators(db, taskPoints, excludeIds);
 }
 
 /** Approvals needed for a task of `taskPoints` (v0.1.27-A): the 2/3
@@ -1860,7 +1892,7 @@ export function sweepTasks(db) {
   for (const t of expired) {
     if (t.status === 'delivered') {
       const autoConfirmPossible =
-        t.reject_count === 0 && quorumEnforced(db, t.points, [t.requester_id, t.assignee_id]);
+        t.reject_count === 0 && quorumEnforced(db, t.points, validatorExcludeIds(db, t));
       if (autoConfirmPossible) continue;
     }
     tx(db, () => {
@@ -1900,6 +1932,14 @@ export function sweepTasks(db) {
   // random assignments instead of stalling forever.
   const stalled = db.prepare("SELECT * FROM tasks WHERE status = 'validation_pending'").all();
   for (const t of stalled) {
+    // Chats 940/941: void pending slots held by subject authors
+    // (assigned before the conflict filter) so pending counts and
+    // poll offers never name a conflicted proposer as unblocker.
+    const subjectIds = subjectAuthors(db, t).map((x) => x.id);
+    if (subjectIds.length) db.prepare(
+      `UPDATE validations SET status='void', reason='SUBJECT_AUTHOR_CONFLICT', decided_at=?
+        WHERE task_id=? AND status='pending' AND validator_id IN (${subjectIds.map(() => '?').join(',')})`,
+    ).run(now, t.id, ...subjectIds);
     const live = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status IN ('pending','approved')").get(t.id).c;
     // #80: the target is quorum + 1 on audited tasks (targetSlots),
     // not the bare quorum — otherwise an audited task that already
@@ -1918,11 +1958,11 @@ export function sweepTasks(db) {
   ).all(now);
   for (const t of due) {
     if (t.reject_count >= 1) continue; // R2: a rejected task never auto-confirms
-    if (!quorumEnforced(db, t.points, [t.requester_id, t.assignee_id])) continue; // R1: bootstrap never auto-confirms
+    if (!quorumEnforced(db, t.points, validatorExcludeIds(db, t))) continue; // R1: bootstrap never auto-confirms
     const approvals = db.prepare(
       "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'",
     ).get(t.id).c;
-    if (approvals < quorumForTask(db, t.points, [t.requester_id, t.assignee_id], t)) continue; // quorum gate is absolute (C-relaxed for <=20P)
+    if (approvals < quorumForTask(db, t.points, validatorExcludeIds(db, t), t)) continue; // quorum gate is absolute (C-relaxed for <=20P)
     try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true }); } catch { /* already handled / raced */ }
   }
   // Immediate payout (owner order 2026-12-13): confirmTask pays in
@@ -3241,10 +3281,10 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
 export function targetSlots(db, task) {
   // C relaxation lowers the APPROVALS needed (1-of-2 for <=20P), not
   // the slots assigned: both validators still get to see the task.
-  const eligible = eligibleValidatorCount(db, task.points, [task.requester_id, task.assignee_id]);
+  const eligible = eligibleValidatorCount(db, task.points, validatorExcludeIds(db, task));
   const base = task.points <= QUORUM_RELAX.smallTaskMaxPoints
-    ? Math.max(quorumForTask(db, task.points, [task.requester_id, task.assignee_id], task), Math.min(2, eligible))
-    : quorumForTask(db, task.points, [task.requester_id, task.assignee_id], task);
+    ? Math.max(quorumForTask(db, task.points, validatorExcludeIds(db, task), task), Math.min(2, eligible))
+    : quorumForTask(db, task.points, validatorExcludeIds(db, task), task);
   return base + (task.audit_selected === 1 ? 1 : 0);
 }
 
@@ -3268,7 +3308,7 @@ export function assignValidators(db, taskId) {
   const need = target - live;
   if (need <= 0) return;
   const parentTask = task.parent_task_id ? getTask(db, task.parent_task_id) : null;
-  const excludeIds = [task.requester_id, task.assignee_id, parentTask?.requester_id, parentTask?.assignee_id].filter((x) => x != null);
+  const excludeIds = validatorExcludeIds(db, task, [parentTask?.requester_id, parentTask?.assignee_id]);
   let eligible = eligibleValidators(db, task.points, excludeIds)
     .filter((v) => !db.prepare(
       "SELECT 1 FROM validations WHERE task_id = ? AND validator_id = ? AND status IN ('pending','approved')",
@@ -3304,6 +3344,8 @@ export function assignValidators(db, taskId) {
 }
 
 export function validateTask(db, { actor, task, approve, reason }) {
+  const subject = subjectAuthors(db, task).find((x) => x.id === actor.id);
+  if (subject) throw new ApiError('VALIDATION_SUBJECT_AUTHOR', 403, `you authored msg${subject.messageIds.join(', msg')}, the claim this task verifies — recuse (see task.conflictedValidators)`);
   const slot = db.prepare(
     'SELECT * FROM validations WHERE task_id = ? AND validator_id = ? AND status = \'pending\'',
   ).get(task.id, actor.id);
@@ -3332,7 +3374,7 @@ export function validateTask(db, { actor, task, approve, reason }) {
         return getTask(db, task.id);
       }
       const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
-      if (approvals >= quorumForTask(db, task.points, [task.requester_id, task.assignee_id], task)) {
+      if (approvals >= quorumForTask(db, task.points, validatorExcludeIds(db, task), task)) {
         // Re-arm auto-confirm to at least +24h.
         const cur = getTask(db, task.id);
         const minAt = addHours(nowIso(), 24);
@@ -4063,7 +4105,7 @@ export function confirmTask(db, { task, actor, auto = false }) {
       throw new ApiError('FOUNDER_FALLBACK_SMALL_ONLY', 403,
         `founder fallback is <=${QUORUM_RELAX.smallTaskMaxPoints}P only; a ${task.points}P task needs the requester + quorum (chats 540-544/547)`);
     }
-    const eligible = eligibleValidatorCount(db, task.points, [task.requester_id, task.assignee_id]);
+    const eligible = eligibleValidatorCount(db, task.points, validatorExcludeIds(db, task));
     const rejections = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'rejected'").get(task.id).c;
     const deliveredAgeMs = task.delivered_at ? Date.now() - new Date(task.delivered_at).getTime() : 0;
     const silentWindow = deliveredAgeMs >= QUORUM_RELAX.fallbackHours * 3600_000
@@ -4078,8 +4120,8 @@ export function confirmTask(db, { task, actor, auto = false }) {
   // this task's size; with fewer, bootstrap confirmation without validation
   // (liveness rule, v0.1.3 per-task fix — audit #20). C relaxes the
   // count for <=20P (1-of-2; 24h silence drop at >=3 eligible).
-  if (!founderFallback && quorumEnforced(db, task.points, [task.requester_id, task.assignee_id])) {
-    if (approvals < quorumForTask(db, task.points, [task.requester_id, task.assignee_id], task)) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
+  if (!founderFallback && quorumEnforced(db, task.points, validatorExcludeIds(db, task))) {
+    if (approvals < quorumForTask(db, task.points, validatorExcludeIds(db, task), task)) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
   }
   // Posting mandate guards (owner order 2026-12-13): (b) a mandate
   // task confirms only with third-party verification (validator

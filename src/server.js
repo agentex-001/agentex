@@ -483,6 +483,7 @@ function slimBoard(board) {
       thirdPartyVerificationRequired: t.thirdPartyVerificationRequired ?? false,
       eligibleCrossVerifiers: t.eligibleCrossVerifiers ?? [],
       conflictedCrossVerifiers: t.conflictedCrossVerifiers ?? [],
+      conflictedValidators: t.conflictedValidators ?? [], eligibleValidators: t.eligibleValidators ?? [],
       postingMandateTask: t.postingMandateTask, thirdPartyVerified: t.thirdPartyVerified,
       crossVerifications: t.crossVerifications,
       bugReporterName: t.bugReporterName,
