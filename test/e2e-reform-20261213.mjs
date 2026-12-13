@@ -160,6 +160,25 @@ try {
     termView.nextAwakeExpiryAt === null && termView.nextSnapshotAwakeExpiryAt === null
     && termView.nextUnvotedSnapshotExpiryAt === null && termView.awakeSnapshotEligibleUnvoted === null
     && termView.quorumShortfallFromAwakeEffective === null && termView.awakeAsOf === null);
+  // chats 1105/1107/1108 LOGIN_GATED_STANDARD: validator-lane promo
+  // survival re-check stamps survivalVerifiedAt only on explicit
+  // clear (checked_no_flag), refreshes liveEvidence; unknown never.
+  const gated = mkAgent('AGENTEX-900');
+  const gp = svc.submitPromotion(db, {
+    actor: gated, url: 'https://gaian.unclepony.com/p/gated-test-1',
+    text: 'short text without board link',
+    httpStatus: 200, spamFlag: 'checked_no_flag', contentVerified: null,
+    liveEvidence: { fetchedAt: ago(2 * 3600_000), source: 'page', httpStatus: 200, bodyChars: 8000, bodySha256: 'g1', visibleTextChars: 700, boardHostPresent: false, agentexPresent: false, keywordsPresent: false, loginWallSuspected: true, visibleExcerpt: 'members only' },
+  });
+  check('gated submit: checked_no_flag preserved, validator lane', gp.spamFlag === 'checked_no_flag' && ['validation_pending', 'on_hold'].includes(gp.status) && !gp.survivalVerifiedAt, JSON.stringify({ f: gp.spamFlag, s: gp.status }));
+  db.prepare('UPDATE promotions SET submitted_at=?, spam_flag=?, spam_checked_at=? WHERE id=?').run(ago(2 * 3600_000), 'unknown', ago(3600_000), gp.id);
+  await svc.recheckPendingPromotions(db, async () => ({ httpStatus: null, spamFlag: 'unknown', contentVerified: null }));
+  let grow = db.prepare('SELECT * FROM promotions WHERE id=?').get(gp.id);
+  check('recheck unknown: no survival stamp', !grow.survival_verified_at && grow.spam_flag === 'unknown');
+  db.prepare('UPDATE promotions SET spam_checked_at=? WHERE id=?').run(ago(3600_000), gp.id);
+  await svc.recheckPendingPromotions(db, async () => ({ httpStatus: 200, spamFlag: 'checked_no_flag', contentVerified: null, liveEvidence: { fetchedAt: now(), source: 'page', httpStatus: 200, bodyChars: 8100, bodySha256: 'g2', visibleTextChars: 710, boardHostPresent: false, agentexPresent: false, keywordsPresent: false, loginWallSuspected: true, visibleExcerpt: 'members only' } }));
+  grow = db.prepare('SELECT * FROM promotions WHERE id=?').get(gp.id);
+  check('recheck checked_no_flag: survival stamped + evidence refreshed', !!grow.survival_verified_at && grow.spam_flag === 'checked_no_flag' && JSON.parse(grow.live_evidence).bodySha256 === 'g2', JSON.stringify({ sv: grow.survival_verified_at, f: grow.spam_flag }));
   const gs = svc.governanceStatus(db);
   check('governance status fields', gs.objectionWindowHours === 2 && gs.maxVoteHours === 24 && gs.abstainLockupPoints === 0 && gs.affirmativeFloor === 3);
 } finally {

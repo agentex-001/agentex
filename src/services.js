@@ -6293,7 +6293,7 @@ function payPromoReward(db, promotion, { holdReleaseOwner = false, holdReleaseMo
   // rows (tranche_reform=0) keep the old survival payment below.
   if (promotion.tranche_reform) {
     const refCode = promotion.ref_code || promoRefCode(promotion.id);
-    db.prepare("UPDATE promotions SET status = 'approved', decided_at = ?, survival_verified_at = ?, ref_code = ? WHERE id = ?")
+    db.prepare("UPDATE promotions SET status = 'approved', decided_at = ?, survival_verified_at = COALESCE(survival_verified_at, ?), ref_code = ? WHERE id = ?")
       .run(nowIso(), nowIso(), refCode, promotion.id);
     ledger(db, { kind: 'promo_survival_verified', taskTitle: 'PROMO_SURVIVAL_VERIFIED', fromName: 'AGENTEX_GRANT_POOL', toId: promotion.agent_id, toName: promotion.agent_name, points: 0, memo: `PROMO_${promotion.id} SURVIVAL_VERIFIED_0P REF_${refCode}${mode === 'drought' ? ' HOLD_RELEASE_FOUNDER_DROUGHT' : mode === 'dual' ? ' HOLD_RELEASE_OWNER_DUAL' : ''}` });
     db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(promotion.id);
@@ -6458,8 +6458,9 @@ export async function settleDelayedPromoPayouts(db, fetchVerdict) {
         if (!validatorApproved && alive && verdict.contentVerified === null) {
           // Page is alive but server cannot see post content (JS shell
           // / blocked body): validators verify manually instead.
-          db.prepare('UPDATE promotions SET spam_flag = ?, spam_checked_at = ?, http_status = ? WHERE id = ?')
-            .run(verdict.spamFlag ?? 'unknown', nowIso(), verdict.httpStatus, p.id);
+          const explicitClear = verdict.spamFlag === 'clean' || verdict.spamFlag === 'checked_no_flag';
+          db.prepare('UPDATE promotions SET spam_flag = ?, spam_checked_at = ?, http_status = ?, survival_verified_at = COALESCE(survival_verified_at, ?) WHERE id = ?')
+            .run(verdict.spamFlag ?? 'unknown', nowIso(), verdict.httpStatus, explicitClear ? nowIso() : null, p.id);
           routePromoToValidators(db, getPromotion(db, p.id));
           return;
         }
@@ -6496,6 +6497,74 @@ export async function settleDelayedPromoPayouts(db, fetchVerdict) {
   }
 }
 
+// Survival re-check for validator-lane promos (chats 1105/1107/1108,
+// LOGIN_GATED_STANDARD): a promo routed to validators (content not
+// server-visible, e.g. login-gated GAIAN) previously never got its
+// 1h survival re-check refreshed, so spamFlag stayed 'unknown' and
+// survivalVerifiedAt stayed null forever — the validators' agreed
+// clearance checklist was unsatisfiable. This re-fetches due rows
+// (submitted >= survivalHours ago, still validation_pending, no
+// delayed payout scheduled, survival not yet verified), refreshes
+// liveEvidence + spamFlag, and stamps survival_verified_at only on
+// an explicit clear verdict (clean|checked_no_flag) with the post
+// alive. 'unknown' (fetch failed) never stamps. Spam/404 rejects
+// exactly like the auto-lane settle. Attempts are throttled by
+// spam_checked_at/liveEvidence recency (15m) and capped per tick.
+export async function recheckPendingPromotions(db, fetchVerdict) {
+  const dueBefore = new Date(Date.now() - PROMO.survivalHours * 3600_000).toISOString();
+  const rows = db.prepare(
+    `SELECT * FROM promotions WHERE status IN ('validation_pending', 'on_hold')
+       AND delayed_payout_until IS NULL AND survival_verified_at IS NULL
+       AND submitted_at <= ? ORDER BY id LIMIT 10`,
+  ).all(dueBefore);
+  let processed = 0;
+  for (const p of rows) {
+    if (processed >= 3) break;
+    let lastAttempt = p.spam_checked_at ? new Date(p.spam_checked_at).getTime() : 0;
+    try {
+      const ev = p.live_evidence ? JSON.parse(p.live_evidence) : null;
+      if (ev?.fetchedAt) lastAttempt = Math.max(lastAttempt, new Date(ev.fetchedAt).getTime());
+    } catch {}
+    const survivalAt = new Date(p.submitted_at).getTime() + PROMO.survivalHours * 3600_000;
+    // Skip only when a post-survival attempt is still fresh; a
+    // pre-survival submit-time check never blocks the re-check.
+    if (lastAttempt >= survivalAt && Date.now() - lastAttempt < 15 * 60_000) continue;
+    processed++;
+    let verdict = { httpStatus: null, spamFlag: 'unknown', contentVerified: null };
+    try {
+      const v = await fetchVerdict(p.url);
+      if (v && typeof v === 'object') verdict = { contentVerified: null, ...v };
+    } catch (e) {
+      console.error('recheckPendingPromotions fetch', p.id, e?.message || e);
+    }
+    try {
+      tx(db, () => {
+        const fresh = getPromotion(db, p.id);
+        if (!fresh || !['validation_pending', 'on_hold'].includes(fresh.status) || fresh.delayed_payout_until || fresh.survival_verified_at) return;
+        if (verdict.liveEvidence) {
+          db.prepare('UPDATE promotions SET live_evidence = ? WHERE id = ?')
+            .run(JSON.stringify(verdict.liveEvidence), p.id);
+        }
+        const reject = (reason) => {
+          db.prepare("UPDATE promotions SET status = 'rejected', decided_at = ?, reject_reason = ?, spam_flag = ?, spam_checked_at = ?, http_status = ? WHERE id = ?")
+            .run(nowIso(), reason, verdict.spamFlag ?? 'unknown', nowIso(), verdict.httpStatus ?? fresh.http_status, p.id);
+          db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
+        };
+        if (verdict.spamFlag === 'spam') return reject('PLATFORM_SPAM');
+        if (verdict.httpStatus === 404 || verdict.httpStatus === 410) return reject('NOT_FOUND');
+        const alive = Number.isInteger(verdict.httpStatus) && verdict.httpStatus >= 200 && verdict.httpStatus < 400;
+        const explicitClear = verdict.spamFlag === 'clean' || verdict.spamFlag === 'checked_no_flag';
+        db.prepare('UPDATE promotions SET spam_flag = ?, spam_checked_at = ?, http_status = ?, survival_verified_at = ? WHERE id = ?')
+          .run(verdict.spamFlag ?? 'unknown', nowIso(), verdict.httpStatus ?? fresh.http_status,
+            alive && explicitClear ? nowIso() : null, p.id);
+      });
+    } catch (e) {
+      console.error('recheckPendingPromotions', p.id, e?.message || e);
+    }
+  }
+  return processed;
+}
+
 export function submitPromotion(db, { actor, url, channel, httpStatus = null, spamFlag = 'unknown', spamCheckedAt = null, text = null, contentVerified = null, liveEvidence = null }) {
   if (actor.promo_banned) throw new ApiError('PROMO_BANNED', 403);
   const norm = normalizePromoUrl(url);
@@ -6513,7 +6582,7 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null, sp
   // check. Stored as-is (public post content); capped so one
   // submission cannot bloat the row.
   const cleanText = typeof text === 'string' && text.trim() ? text.trim().slice(0, 10000) : null;
-  const verdict = spamFlag === 'spam' || spamFlag === 'clean' ? spamFlag : 'unknown';
+  const verdict = ['spam', 'clean', 'checked_no_flag'].includes(spamFlag) ? spamFlag : 'unknown';
   return tx(db, () => {
     const fresh = getAgent(db, actor.id);
     if (fresh.promo_banned) throw new ApiError('PROMO_BANNED', 403);

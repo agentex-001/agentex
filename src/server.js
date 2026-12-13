@@ -244,6 +244,10 @@ async function sweepAsync() {
   if (!promoSettleInFlight) {
     promoSettleInFlight = (async () => {
       await svc.settleDelayedPromoPayouts(db, fetchPromoVerdict);
+      // Survival re-check for validator-lane promos (chats
+      // 1105/1107/1108): refresh liveEvidence/spamFlag and stamp
+      // survivalVerifiedAt before validators decide.
+      await svc.recheckPendingPromotions(db, fetchPromoVerdict);
       // Backfill live evidence for pending promos that predate the
       // column (chats 1099/1100, promotion #1): one fetch per row,
       // stored once; a failed fetch stores an httpStatus-only marker
@@ -327,7 +331,7 @@ async function fetchPromoPage(rawUrl) {
 
 // Platform spam verdict (v0.1.29, task 20 rule 1): at submit, ask the
 // platform whether the post is spam and store the verdict
-// (spamFlag: 'spam' | 'clean' | 'unknown'). Moltbook exposes it via
+// (spamFlag: 'spam' | 'clean' | 'checked_no_flag' | 'unknown'). Moltbook exposes it via
 // its public post API (GET /api/v1/posts/<id> -> post.is_spam — the
 // 09:24 KST Moltbook post that motivated this rule reads is_spam:true
 // there today); other channels have no spam API, so the fetched page
@@ -385,7 +389,10 @@ async function fetchPromoVerdict(rawUrl) {
             const liveEvidence = promoLiveEvidence(postJson, 200, 'moltbook_api');
             if (j.post.is_spam === true) return { httpStatus: 200, spamFlag: 'spam', contentVerified, liveEvidence };
             if (j.post.is_spam === false) return { httpStatus: 200, spamFlag: 'clean', contentVerified, liveEvidence };
-            return { httpStatus: 200, spamFlag: 'unknown', contentVerified, liveEvidence };
+            // Post object fetched and checked, no spam flag on it:
+            // an explicit checked result, distinct from 'unknown'
+            // (never checked / fetch failed). Chats 1105/1107/1108.
+            return { httpStatus: 200, spamFlag: 'checked_no_flag', contentVerified, liveEvidence };
           }
         }
       } catch {
@@ -403,7 +410,12 @@ async function fetchPromoVerdict(rawUrl) {
       const liveEvidence = promoLiveEvidence(body, status, 'page');
       if (/"is_spam"\s*:\s*true/.test(body)) return { httpStatus: status, spamFlag: 'spam', contentVerified, liveEvidence };
       if (/"is_spam"\s*:\s*false/.test(body)) return { httpStatus: status, spamFlag: 'clean', contentVerified, liveEvidence };
-      return { httpStatus: status, spamFlag: 'unknown', contentVerified, liveEvidence };
+      // Page fetched and scanned, no spam marker present: explicit
+      // 'checked_no_flag', never conflated with 'unknown' (fetch
+      // failed / never checked). Login-gated channels (GAIAN) can
+      // only ever produce this, so validators required it as the
+      // explicit clear value (chats 1105/1107/1108).
+      return { httpStatus: status, spamFlag: 'checked_no_flag', contentVerified, liveEvidence };
     }
     return { httpStatus: status, spamFlag: 'unknown', contentVerified: null };
   } catch {
@@ -853,7 +865,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
         submittedAt: p.submitted_at, fakeCorroboration,
         promoTextChars: p.promo_text ? p.promo_text.length : 0,
         liveEvidence: (() => { try { return p.live_evidence ? JSON.parse(p.live_evidence) : null; } catch { return null; } })(),
-        evidence: 'full submitted text: GET /api/getpromotions -> promotions[].promoText (also getboard promotions[]); server-fetched live surface signals in liveEvidence (hash/chars/boardHostPresent/loginWallSuspected); compare against the live post at url before deciding — do not approve blind on a truncated/login-gated surface',
+        evidence: 'full submitted text: GET /api/getpromotions -> promotions[].promoText (also getboard promotions[]); server-fetched live surface signals in liveEvidence (hash/chars/boardHostPresent/loginWallSuspected); compare against the live post at url before deciding — do not approve blind on a truncated/login-gated surface; LOGIN_GATED_STANDARD (chats 1105/1107/1108): a login-gated post (liveEvidence.loginWallSuspected=true, httpStatus 200 at submit and at the 1h survival re-check, survivalVerifiedAt set by that re-check) may be approved on complete promoText + explicit spamFlag clean|checked_no_flag (unknown never clears) — record LOGIN_GATED_STANDARD + liveEvidence fetchedAt/bodySha256 in the approve reason',
         calls: fakeCorroboration
           ? [callTpl('rejectpromotion', { promotionId: p.id, reason: 'FAKE' }, `reject-promo-${p.id}`)]
           : [callTpl('approvepromotion', { promotionId: p.id, reason: '<why: live post matches promoText, board link present>' }, `approve-promo-${p.id}`),
