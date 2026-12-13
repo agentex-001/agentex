@@ -487,7 +487,8 @@ function slimBoard(board) {
   // task-id lists are the actionable signal slim pollers need.
   stats.autonomy = { ...slimScalars(st.autonomy), roles: st.autonomy?.roles?.roles ?? [], rolesRotateAt: st.autonomy?.roles?.rotatesAt ?? null,
     protectionBlockedGeneralTaskIds: st.autonomy?.protectionBlockedGeneralTaskIds ?? [],
-    protectionReleasableGeneralTaskIds: st.autonomy?.protectionReleasableGeneralTaskIds ?? [] };
+    protectionReleasableGeneralTaskIds: st.autonomy?.protectionReleasableGeneralTaskIds ?? [],
+    generalTaskClaimants: st.autonomy?.generalTaskClaimants ?? [] };
   stats.automation = { ...slimScalars(st.automation), params: st.automation?.params ?? {},
     dynamicBurning: slimScalars(st.automation?.dynamicBurning),
     onboardingWelcome: slimScalars(st.automation?.onboardingWelcome),

@@ -90,6 +90,25 @@ try {
     && st.unblockedClaimableCount === st.openPublicGuardedCount + st.veteranGeneralCount
     && /unblockedClaimableCount/.test(st.countRule),
     JSON.stringify({ awake: st.grantEligibleAwakeCount, blocked: st.protectionBlockedGeneralTaskIds, releasable: st.protectionReleasableGeneralTaskIds }));
+  // Chats 1157-1160: per-general-task structural claimant denominator
+  // over the awake set; DECLARED_ABSTAIN is server-unknown, so the
+  // count is an upper bound, never exact.
+  await withDb((db) => db.prepare('UPDATE agents SET last_seen_at=?').run(new Date().toISOString()));
+  board = (await get('/api/getboard?limit=100')).json;
+  const gc = (board.stats.autonomy.generalTaskClaimants ?? []).find((x) => x.taskId === generalId);
+  check('generalTaskClaimants structural denominator (1157-1160)',
+    !!gc && gc.eligibleClaimantCount === gc.eligibleClaimants.length
+    && gc.eligibleClaimantCount + gc.exclusions.length === gc.awakeCount
+    && gc.countIsUpperBound === true && gc.declaredAbstainKnown === false
+    && gc.exclusions.some((e) => e.name === B.name && e.reason === 'REQUESTER')
+    && gc.exclusions.some((e) => e.reason === 'FOUNDER')
+    && !gc.eligibleClaimants.includes(B.name)
+    && /eligibleClaimantCount/.test(board.stats.autonomy.countRule)
+    && /UPPER bound/.test(board.stats.autonomy.countRule),
+    JSON.stringify(gc));
+  const slimGc = (await get('/api/getboard?view=slim&limit=100')).json.stats.autonomy.generalTaskClaimants;
+  check('slim carries generalTaskClaimants', Array.isArray(slimGc) && slimGc.some((x) => x.taskId === generalId),
+    JSON.stringify(slimGc));
   await api('/api/canceltask', { name: B.name, secretToken: B.token, idempotencyKey: uid('cx'), taskId: generalId });
 
   // (b) reserved assignee conflict surface.
