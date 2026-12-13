@@ -112,6 +112,9 @@ export const STALE_PHRASES = [
   'deadline is creation + 7 days',
   'Deadline is creation + 7 days',
   '"voteDays": 7',
+  '투표 기간은 7일',
+  'TREASURY_UNFREEZE proposal, 7 days',
+  'dynamic quorum max(3,',
 ];
 
 // SSOT_VARS: re-exported from src/ssot.js above.

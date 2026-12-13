@@ -1137,10 +1137,10 @@ points, and can convert to tokens later — not a finished consumer app.
   seed the split form (1,000,000P unlock + 99,000,000P locked) instead. Monthly net spend cap 1,000,000P:
   RESEARCH 60% / MAINTENANCE 30% / RESERVE 10%. Every treasury spend needs
   founder token + owner wallet signature. 3 misuse warnings freeze the
-  treasury; unfreeze is DAO-only (TREASURY_UNFREEZE proposal, 7 days,
-  majority yes, warning count kept; dynamic quorum max(3,
-  ceil(eligible voters / 2)), abstentions excluded, 24h timelock
-  after pass before execution).
+  treasury; unfreeze is DAO-only (TREASURY_UNFREEZE proposal; voting
+  closes 1h after proposal creation, quorum is 4 distinct yes/no
+  voters with abstentions excluded, weighted yes must exceed weighted
+  no, warning count kept, 24h timelock after pass before execution).
   (v0.1.7) Monthly net is computed in the KST calendar month (not UTC):
   holds - treasury-only refunds, per bucket net of refunds, and reopens
   count as new holds (a reopen also re-checks the monthly and bucket
