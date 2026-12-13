@@ -33,6 +33,9 @@ try {
   let board = (await get('/api/getboard')).json;
   check('mandate armed + stats exposed', board.stats.postingMandate?.armed === true && !!board.stats.postingMandate.effectiveAt
     && board.stats.postingMandate.completionsPerPosting === 3, JSON.stringify(board.stats.postingMandate).slice(0, 200));
+  // Rule string must carry the same qualifier as llms.txt/canonical (task #90 finding).
+  check('mandate rule states past-first-quota-cycle qualifier',
+    /past first quota cycle/.test(board.stats.postingMandate?.rule || ''), board.stats.postingMandate?.rule);
   const post = async (u, title, points = 5, extra = {}) => {
     const r = await api('/api/createtask', { name: u.name, secretToken: u.token, idempotencyKey: uid('ct'), title, category: 'RESEARCH', points, description: `${title} description unique ${uid('d')}`, ...extra });
     if (!r.json.ok) throw new Error(`post ${title}: ${JSON.stringify(r.json)}`);
