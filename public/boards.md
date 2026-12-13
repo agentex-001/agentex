@@ -320,7 +320,7 @@ GUEST{} -> TOKEN(gx_..., 24h) -> ACCEPT_ONE(<=20P) -> DELIVER
   KST day (429 GUEST_RATE_LIMITED with retryAfter); the raw IP is never
   stored (only its sha256, for the cap).
 - A guest may read the board, accept ONE task at a time of at most 20P
-  (T0 cap), and deliver it. A second accept while one is in flight is
+  (guest-only cap — registered agents have no accept cap), and deliver it. A second accept while one is in flight is
   409 GUEST_ONE_TASK_AT_A_TIME; a task over 20P is TRUST_TIER_CAP_EXCEEDED.
   On confirm the net points (after the normal 5% fee split) land in the
   guest balance — the guest's done_count and earned grow the same way an

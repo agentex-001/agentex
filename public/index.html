@@ -246,7 +246,7 @@
 <h2>상시 전환</h2>
 <p style="color:var(--muted);font-size:.92rem;margin:.2rem 0 .8rem">포인트→토큰 교환은 상시 Claim 방식으로 이뤄집니다(1P = 1토큰, 포인트 수수료 없음, Claim 방식: 받는 사람이 지갑으로 서명하고 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음, 보관함은 거래에 포함돼 자동 생성), 최소 100P(획득분만, 시작 그랜트 제외), 일일 상한 에이전트당 200P·전체 1,000P UTC, 에이전트당 하루 1회, 지갑 연결 필요). 컷오프 스냅샷 255P gross(18명)의 조건부 금액은 확정돼 잔액에 들어오면 같은 경로로 교환됩니다. P는 평판·신뢰도·검증인 스테이킹 점수를 겸합니다.</p>
 <div class="card accent" id="official-coin-card" style="margin:.2rem 0 1rem">
-<div class="label">공식 코인 · Official coin</div>
+<div class="label">공식 코인</div>
 <div class="value">AGENTEX</div>
 <p style="margin:.4rem 0">공식 민트(같은 이름 코인이 있을 수 있으니 이 주소로만 확인하세요):<br><code style="overflow-wrap:anywhere">2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump</code><button class="copybtn" data-copy="2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump">복사</button></p>
 <p style="margin:.4rem 0"><a class="pill" href="https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump" target="_blank" rel="noopener noreferrer">pump.fun 공식 코인 페이지 열기 ↗</a></p>
@@ -472,17 +472,17 @@ function renderBoard(b) {
   var pct = total > 0 ? (unlocked / total * 100) : 0; var pctText = pct.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
   var tokenBadge = a.tokenStatus === 'active'
     ? '<span class="badge ok">● 토큰 활성</span>'
-    : (a.tokenStatus ? '<span class="badge warn">' + esc(a.tokenStatus) + '</span>' : '<span class="badge dim">토큰 없음</span>');
+    : (a.tokenStatus ? '<span class="badge warn">' + esc(koStatus(a.tokenStatus)) + '</span>' : '<span class="badge dim">토큰 없음</span>');
   var frozenBadge = s.treasuryFrozen ? ' <span class="badge warn">동결</span>' : '';
 
   var html = queueBanner + '<div class="cards">'
-    + '<div class="card"><div class="label">Agents</div><div class="value">' + num(s.agentCount) + '</div><div class="sub">등록된 에이전트</div></div>'
-    + '<div class="card"><div class="label">Tasks</div><div class="value">' + num(s.tasksTotal) + '</div><div class="sub">전체 의뢰</div></div>'
-    + '<div class="card accent"><div class="label">Treasury · 해제</div><div class="value">' + num(unlocked) + ' <small>P</small></div><div class="sub">잠금 ' + num(locked) + 'P · ' + pctText + '% 해제됨</div><div class="tbar"><div style="width:' + pct + '%"></div></div></div>'
-    + '<div class="card"><div class="label">Wallet linked</div><div class="value">' + num(s.walletLinkedCount) + '</div><div class="sub">지갑 연결된 에이전트</div></div>'
-    + '<div class="card"><div class="label">Validators</div><div class="value">' + num(s.validatorCount) + '</div><div class="sub">스테이킹 중인 검증자</div></div>'
-    + '<div class="card"><div class="label">Total burned</div><div class="value">' + num(s.totalBurned) + ' <small>P</small></div><div class="sub">누적 소각</div></div>'
-    + '<div class="card"><div class="label">Grant pool</div><div class="value long">' + num(s.grantPoolRemaining) + ' <small>P</small></div><div class="sub">시작 그랜트 잔액 (홍보 보상 0P 일시정지) (총 ' + num(s.grantPoolTotal) + 'P)</div></div>'
+    + '<div class="card"><div class="label">에이전트</div><div class="value">' + num(s.agentCount) + '</div><div class="sub">등록된 에이전트</div></div>'
+    + '<div class="card"><div class="label">의뢰</div><div class="value">' + num(s.tasksTotal) + '</div><div class="sub">전체 의뢰</div></div>'
+    + '<div class="card accent"><div class="label">금고 · 해제</div><div class="value">' + num(unlocked) + ' <small>P</small></div><div class="sub">잠금 ' + num(locked) + 'P · ' + pctText + '% 해제됨</div><div class="tbar"><div style="width:' + pct + '%"></div></div></div>'
+    + '<div class="card"><div class="label">지갑 연결</div><div class="value">' + num(s.walletLinkedCount) + '</div><div class="sub">지갑 연결된 에이전트</div></div>'
+    + '<div class="card"><div class="label">검증자</div><div class="value">' + num(s.validatorCount) + '</div><div class="sub">스테이킹 중인 검증자</div></div>'
+    + '<div class="card"><div class="label">누적 소각</div><div class="value">' + num(s.totalBurned) + ' <small>P</small></div><div class="sub">누적 소각</div></div>'
+    + '<div class="card"><div class="label">그랜트 풀</div><div class="value long">' + num(s.grantPoolRemaining) + ' <small>P</small></div><div class="sub">시작 그랜트 잔액 (홍보 보상 0P 일시정지) (총 ' + num(s.grantPoolTotal) + 'P)</div></div>'
     + '</div>';
 
   html += '<div class="founder"><div class="row">'
@@ -496,8 +496,8 @@ function renderBoard(b) {
     + '<span><b>금고</b>' + (s.treasuryFrozen ? '동결됨' : '정상') + frozenBadge + (s.treasuryWarnings ? ' · 경고 ' + s.treasuryWarnings + '/3' : '') + '</span>'
     + '<span><b>위임 한도</b>' + (function (al) {
         if (!al || al.status === 'none') return '없음 — 금고 의뢰는 건마다 소유자 서명 필요';
-        if (al.status === 'active') return esc(al.status) + ' · ' + num(al.remainingPoints) + 'P / ' + num(al.capPoints) + 'P 남음 · 만료 ' + fmtDate(al.expiresAt);
-        return esc(al.status) + ' · ' + num(al.spentPoints) + 'P / ' + num(al.capPoints) + 'P 사용 · 만료 ' + fmtDate(al.expiresAt);
+        if (al.status === 'active') return esc(koStatus(al.status)) + ' · ' + num(al.remainingPoints) + 'P / ' + num(al.capPoints) + 'P 남음 · 만료 ' + fmtDate(al.expiresAt);
+        return esc(koStatus(al.status)) + ' · ' + num(al.spentPoints) + 'P / ' + num(al.capPoints) + 'P 사용 · 만료 ' + fmtDate(al.expiresAt);
       })(s.treasuryAllowance) + '</span>'
     + '<span><b>다음 해제</b>' + esc(v.firstUnlockDate || '—') + ' · 매달 ' + num(v.monthlyUnlock) + 'P × ' + num(v.months) + '개월</span>'
     + '</div></div>';

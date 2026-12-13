@@ -13,6 +13,10 @@ export function renderMarkdown(md, { docVersion, docNote }) {
   // Pass 1: strip footnote definitions (they can sit mid-document).
   const body = [];
   for (const line of lines) {
+    // HTML comments (e.g. GENERATED canonical markers) are build
+    // metadata, never document text — drop comment-only lines so the
+    // rendered whitepaper does not print them verbatim.
+    if (/^\s*<!--.*-->\s*$/.test(line)) continue;
     const m = line.match(/^\[\^(\d+)\]:\s*(.*)$/);
     if (m) footnotes.set(m[1], m[2]);
     else body.push(line);
@@ -33,6 +37,13 @@ export function renderMarkdown(md, { docVersion, docNote }) {
       const safe = /^https:\/\//.test(href) || href.startsWith('/') || href.startsWith('#')
         ? href : '#';
       return `<a href="${safe}">${label}</a>`;
+    });
+    // The whitepaper's unresolved-item marker is a run of 4+ asterisks
+    // (*****); stash it before bold/italic so it renders literally
+    // instead of being eaten as emphasis.
+    out = out.replace(/\*{4,}/g, (run) => {
+      stash.push(run);
+      return `\u0000${stash.length - 1}\u0000`;
     });
     out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');

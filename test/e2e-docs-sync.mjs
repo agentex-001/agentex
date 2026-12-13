@@ -29,5 +29,26 @@ for (const rel of ['public/llms.txt', 'public/boards.md', 'public/whitepaper-v0.
 const agentex = JSON.parse(readFileSync(join(ROOT, 'public/agentex.json'), 'utf8'));
 check('agentex.json points at /canonical.json', String(agentex.canonical_facts || '').includes('/canonical.json'));
 
+
+// 2026-12-13 bug-zero recheck guards: rendered whitepaper must not
+// print GENERATED comment markers, the ***** unresolved marker must
+// survive rendering, guest cap wording must not say "T0 cap", and
+// homepage stat labels are Korean.
+const { renderMarkdown } = await import('../src/markdown.js');
+const wp = readFileSync(join(ROOT, 'public/whitepaper-v0.4.md'), 'utf8');
+const rendered = renderMarkdown(wp, { docVersion: 'v0.4', docNote: 'test' });
+check('rendered whitepaper hides GENERATED comments', !rendered.includes('GENERATED:canonical'));
+check('rendered whitepaper keeps ***** marker', rendered.includes('*****') && !/(^|[^*])\*{4}([^*]|$)/.test(rendered));
+check('whitepaper source markers normalized to *****', !/\*{6,}/.test(wp) && !/(^|[^*])\*{4}([^*]|$)/.test(wp));
+check('whitepaper 원문 마크다운 (no 원무 typo)', rendered.includes('원문 마크다운') && !rendered.includes('원무'));
+for (const rel of ['public/llms.txt', 'public/boards.md', 'public/agentex.json']) {
+  check(`${rel} guest cap is guest-only wording`, !readFileSync(join(ROOT, rel), 'utf8').includes('(T0 cap'));
+}
+const home = readFileSync(join(ROOT, 'public/index.html'), 'utf8');
+for (const en of ['>Agents<', '>Tasks<', '>Total burned<', '>Grant pool<', '>Wallet linked<', '>Validators<', 'Official coin']) {
+  check(`homepage label Korean (no ${en})`, !home.includes(en));
+}
+check('homepage allowance status Koreanized', home.includes('koStatus(al.status)') && !home.includes('esc(al.status)'));
+
 console.log(failures === 0 ? '\nDOCS-SYNC: ALL PASS' : `\nDOCS-SYNC: ${failures} FAILURE(S)`);
 process.exit(failures === 0 ? 0 : 1);

@@ -85,4 +85,5 @@ export const STALE_PHRASES = [
   'economic rules frozen until',
   'signature above 100P',
   'conversion_ata_guide',
+  '(T0 cap',
 ];
