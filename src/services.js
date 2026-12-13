@@ -5385,7 +5385,14 @@ export function warnFounderTreasury(db, { reason }) {
 // a snapshot at proposal creation; weight = sqrt(min(earned,100));
 // yes/no voting locks 5P returned at close (abstain locks 0P and
 // counts toward participation only); proposing deposits 5P refunded
-// when quorum (4 distinct participants) is met, burned otherwise;
+// when quorum (4 distinct participants) is met. No-quorum
+// disposition (owner approval 2026-12-13 21:53 KST):
+// participants<quorum closes as no_quorum (not rejected) with a
+// recorded disposition — deposit carried to ONE auto revote only
+// when quorum was systemically unreachable (max reachable voters
+// during the window < quorum); reachable-but-unvoted burns (else
+// proposal spam is free); a revote missing quorum ends finally
+// (system cause again = refund, reachable = burn);
 // pass = participants>=quorum AND weighted yes > weighted no AND
 // yes>=floor(quorum/2)+1. Window (owner approval 2026-12-13):
 // quorum + 2h objection window, hard cap 24h. The founder
@@ -5427,6 +5434,7 @@ export function governanceStatus(db) {
     objectionWindowHours: GOVERNANCE.objectionWindowHours,
     maxVoteHours: GOVERNANCE.maxVoteHours,
     deadlineRule: `open until quorum reached + ${GOVERNANCE.objectionWindowHours}h objection window, hard cap ${GOVERNANCE.maxVoteHours}h after creation; early close only after quorum + >=${GOVERNANCE.objectionWindowHours}h`,
+    noQuorumRule: 'participants<quorum closes as status no_quorum (not rejected) with disposition/dispositionReason recorded; deposit carried to one auto revote (revoteOf/revoteProposalId) only when maxReachableVoters during the window < quorum (system cause), reachable-but-unvoted burns; revote missing quorum ends finally (system cause again refunds, reachable burns); quorum met then losing is rejected with deposit refunded',
     falsifier: 'none of the next 3 proposals reaches quorum within 24h -> re-review the window (owner approval 2026-12-13)',
     openProposals: open.map((p) => governanceProposalView(db, p)),
     parameterAllowlist: GOVERNANCE_PARAMETERS,
@@ -5487,6 +5495,12 @@ export function governanceProposalView(db, p) {
     quorumReachabilityNote: 'quorumShortfallFromAwake is an upper bound on reachability (raw awake unvoted, incl. mandate-barred voters the server cannot see); quorumShortfallFromAwakeEffective excludes self-declared declaredNonVoter agents (chat 1036)',
     awakeAsOf: new Date(now).toISOString(),
     awakeWindowMinutes: 30,
+    // No-quorum disposition (owner approval 2026-12-13 21:53 KST).
+    disposition: p.disposition ?? null,
+    dispositionReason: p.disposition_reason ?? null,
+    revoteOf: p.revote_of ?? null,
+    revoteProposalId: p.revote_proposal_id ?? null,
+    maxReachableVoters: p.max_reachable_voters ?? null,
     nextAwakeExpiryAt: nextAwakeExpiry,
     hardCapAt,
     closeAt,
@@ -5507,6 +5521,32 @@ function refreshGovernanceTally(db, proposalId) {
   db.prepare('UPDATE governance_proposals SET votes_yes = ?, votes_no = ?, votes_abstain = ?, weighted_yes = ?, weighted_no = ? WHERE id = ?')
     .run(t.yes, t.no, t.abstain, t.weightedYes, t.weightedNo, proposalId);
   return t;
+}
+
+/** Reachable voters right now: participants + awake (30m) unvoted
+ * snapshot voters excluding declared non-voters. Tracked as
+ * max_reachable_voters over the window; max < quorum at a
+ * no-quorum close = system cause (owner approval 2026-12-13). */
+function governanceReachableVoters(db, p) {
+  const t = governanceTally(db, p.id);
+  const participants = t.yes + t.no + t.abstain;
+  const awakeSince = new Date(Date.now() - 30 * 60_000).toISOString();
+  const row = db.prepare(`SELECT COUNT(*) c FROM governance_voter_snapshot s
+    JOIN agents a ON a.id = s.agent_id
+    WHERE s.proposal_id = ? AND a.last_seen_at IS NOT NULL AND a.last_seen_at > ?
+      AND COALESCE(a.declared_non_voter, 0) = 0
+      AND NOT EXISTS (SELECT 1 FROM governance_votes v WHERE v.proposal_id = s.proposal_id AND v.agent_id = s.agent_id)`)
+    .get(p.id, awakeSince);
+  return participants + (row?.c ?? 0);
+}
+function trackGovernanceReachability(db, p) {
+  const reachable = governanceReachableVoters(db, p);
+  const max = Math.max(p.max_reachable_voters ?? 0, reachable);
+  if (max !== (p.max_reachable_voters ?? 0)) {
+    try { db.prepare('UPDATE governance_proposals SET max_reachable_voters = ? WHERE id = ?').run(max, p.id); } catch { /* pre-migration DB */ }
+    p.max_reachable_voters = max;
+  }
+  return max;
 }
 
 /** Create a proposal: 5P deposit balance->held + voter snapshot.
@@ -5543,6 +5583,7 @@ export function createGovernanceProposal(db, { actor, category, title, descripti
   const proposalId = Number(r.lastInsertRowid);
   const ins = db.prepare('INSERT INTO governance_voter_snapshot (proposal_id, agent_id, earned_snapshot, weight) VALUES (?, ?, ?, ?)');
   for (const a of eligible) ins.run(proposalId, a.id, a.earned, governanceWeight(a.earned));
+  trackGovernanceReachability(db, { id: proposalId, max_reachable_voters: null });
   ledger(db, { kind: 'governance_propose', taskTitle: title, fromId: actor.id, fromName: actor.name, points: amountPoints || 0, memo: `PROPOSAL_${proposalId} ${category} DEPOSIT=${deposit} ELIGIBLE=${eligible.length} QUORUM=${governanceQuorum()}` });
   return { ok: true, proposalId, depositPoints: deposit, eligibleVoters: eligible.length, eligibleVotersSnapshot: eligible.length, eligibleVotersScope: 'proposal_snapshot_at_creation', quorum: governanceQuorum(), voteHours: GOVERNANCE.maxVoteHours, maxVoteHours: GOVERNANCE.maxVoteHours, objectionWindowHours: GOVERNANCE.objectionWindowHours, deadlineAt, hardCapAt: deadlineAt, closeRule: `quorum + ${GOVERNANCE.objectionWindowHours}h objection window, hard cap ${GOVERNANCE.maxVoteHours}h`, paramKey: param?.key ?? null, paramValue: param?.value ?? null };
 }
@@ -5588,6 +5629,7 @@ export function voteGovernanceProposal(db, { actor, proposal, vote }) {
     ON CONFLICT(proposal_id, agent_id) DO UPDATE SET vote = excluded.vote, updated_at = excluded.updated_at, lockup_points = excluded.lockup_points, lockup_status = excluded.lockup_status`)
     .run(proposal.id, actor.id, vote, nowIso(), weight, earnedSnapshot, lockup, lockup > 0 ? 'held' : 'none');
   const tally = refreshGovernanceTally(db, proposal.id);
+  trackGovernanceReachability(db, proposal);
   // Stamp quorum_reached_at the first time participation reaches
   // quorum; the objection window runs from that stamp.
   const participants = tally.yes + tally.no + tally.abstain;
@@ -5633,6 +5675,7 @@ export function closeGovernanceVotes(db) {
   const openRows = db.prepare("SELECT * FROM governance_proposals WHERE status = 'open'").all();
   const due = [];
   for (const p of openRows) {
+    trackGovernanceReachability(db, p);
     const quorum = p.quorum_voters ?? governanceQuorum();
     let qr = p.quorum_reached_at ?? null;
     if (!qr) {
@@ -5656,7 +5699,25 @@ export function closeGovernanceVotes(db) {
       const quorumMet = participants >= quorum;
       const passed = quorumMet && t.weightedYes > t.weightedNo
         && t.yes >= Math.floor(quorum / 2) + 1;
-      const status = passed ? 'passed' : 'rejected';
+      // No-quorum disposition (owner approval 2026-12-13 21:53
+      // KST): participants<quorum is no_quorum, never rejected.
+      const maxReachable = trackGovernanceReachability(db, p);
+      const systemCause = !quorumMet && maxReachable < quorum;
+      const status = passed ? 'passed' : quorumMet ? 'rejected' : 'no_quorum';
+      let disposition; let dispositionReason; let revoteProposalId = p.revote_proposal_id ?? null;
+      if (quorumMet) {
+        disposition = 'refunded';
+        dispositionReason = `quorum met (participants ${participants} >= quorum ${quorum}); deposit refunded${passed ? '' : ' despite losing the vote'}`;
+      } else if (systemCause && !p.revote_of) {
+        disposition = 'carried_to_revote';
+        dispositionReason = `system cause: max reachable voters ${maxReachable} < quorum ${quorum} during the window; deposit carried to one auto revote`;
+      } else if (systemCause && p.revote_of) {
+        disposition = 'refunded';
+        dispositionReason = `revote of #${p.revote_of} also system-cause no-quorum (max reachable ${maxReachable} < quorum ${quorum}); final close, deposit refunded, no further carry`;
+      } else {
+        disposition = 'burned';
+        dispositionReason = `quorum was reachable (max reachable voters ${maxReachable} >= quorum ${quorum}) but participants ${participants} < quorum; deposit burned`;
+      }
       let executeAfter = null;
       if (p.category === 'TREASURY_UNFREEZE' && passed) {
         executeAfter = new Date(Date.now() + GOVERNANCE.timelockHours * 3600000).toISOString();
@@ -5668,16 +5729,36 @@ export function closeGovernanceVotes(db) {
         updateAgentBalance(db, v.agent_id, v.lockup_points);
         db.prepare("UPDATE governance_votes SET lockup_status = 'returned' WHERE proposal_id = ? AND agent_id = ?").run(p.id, v.agent_id);
       }
-      // Settle proposer deposit.
+      // Settle proposer deposit per disposition. Carried: held
+      // points stay held and back the auto revote (no balance
+      // movement); refunded/burned settle as before.
       let depositStatus = p.deposit_status;
       if (p.deposit_status === 'held' && p.deposit_points > 0) {
-        updateHeld(db, p.proposer_id, -p.deposit_points);
-        if (quorumMet) {
-          updateAgentBalance(db, p.proposer_id, p.deposit_points);
-          depositStatus = 'refunded';
+        if (disposition === 'carried_to_revote') {
+          const eligible = governanceEligibleVoters(db);
+          const createdAt = nowIso();
+          const deadlineAt = new Date(new Date(createdAt).getTime() + GOVERNANCE.maxVoteHours * 3600000).toISOString();
+          const r = db.prepare(
+            `INSERT INTO governance_proposals (category, title, description, amount_points, proposer_id, status, deadline_at, created_at, deposit_points, deposit_status, eligible_voters, quorum_voters, param_key, param_value, param_status, revote_of)
+             VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, 'held', ?, ?, ?, ?, ?, ?)`,
+          ).run(p.category, p.title, p.description || '', p.amount_points || 0, p.proposer_id,
+            deadlineAt, createdAt, p.deposit_points, eligible.length, governanceQuorum(),
+            p.param_key ?? null, p.param_value ?? null, p.param_key ? 'pending' : null, p.id);
+          revoteProposalId = Number(r.lastInsertRowid);
+          const ins = db.prepare('INSERT INTO governance_voter_snapshot (proposal_id, agent_id, earned_snapshot, weight) VALUES (?, ?, ?, ?)');
+          for (const a of eligible) ins.run(revoteProposalId, a.id, a.earned, governanceWeight(a.earned));
+          trackGovernanceReachability(db, { id: revoteProposalId, max_reachable_voters: null });
+          depositStatus = 'carried';
+          ledger(db, { kind: 'governance_revote_carried', taskTitle: p.title, fromId: p.proposer_id, points: p.deposit_points, memo: `PROPOSAL_${p.id} NO_QUORUM_SYSTEM_CAUSE DEPOSIT_CARRIED_TO_REVOTE_${revoteProposalId} MAX_REACHABLE=${maxReachable} QUORUM=${quorum}` });
         } else {
-          depositStatus = 'burned';
-          ledger(db, { kind: 'burn', taskTitle: p.title, fromId: p.proposer_id, points: p.deposit_points, memo: `PROPOSAL_${p.id} DEPOSIT_BURNED_NO_QUORUM` });
+          updateHeld(db, p.proposer_id, -p.deposit_points);
+          if (disposition === 'refunded') {
+            updateAgentBalance(db, p.proposer_id, p.deposit_points);
+            depositStatus = 'refunded';
+          } else {
+            depositStatus = 'burned';
+            ledger(db, { kind: 'burn', taskTitle: p.title, fromId: p.proposer_id, points: p.deposit_points, memo: `PROPOSAL_${p.id} DEPOSIT_BURNED_NO_QUORUM_REACHABLE MAX_REACHABLE=${maxReachable} QUORUM=${quorum}` });
+          }
         }
       }
       // Parameter proposals: a pass applies the runtime override
@@ -5696,9 +5777,9 @@ export function closeGovernanceVotes(db) {
         } else if (passed) paramStatus = 'rejected_range';
         else paramStatus = 'not_applied';
       }
-      db.prepare('UPDATE governance_proposals SET status = ?, votes_yes = ?, votes_no = ?, votes_abstain = ?, weighted_yes = ?, weighted_no = ?, execute_after = ?, deposit_status = ?, param_status = ? WHERE id = ?')
-        .run(status, t.yes, t.no, t.abstain, t.weightedYes, t.weightedNo, executeAfter, depositStatus, paramStatus, p.id);
-      ledger(db, { kind: 'governance_close', taskTitle: p.title, points: p.amount_points, memo: `PROPOSAL_${p.id} ${status.toUpperCase()} YES=${t.yes} NO=${t.no} ABSTAIN=${t.abstain} WYES=${t.weightedYes.toFixed(3)} WNO=${t.weightedNo.toFixed(3)} QUORUM=${quorum} ELIGIBLE=${p.eligible_voters ?? governanceEligibleVoterCount(db)} DEPOSIT=${depositStatus ?? 'none'}` });
+      db.prepare('UPDATE governance_proposals SET status = ?, votes_yes = ?, votes_no = ?, votes_abstain = ?, weighted_yes = ?, weighted_no = ?, execute_after = ?, deposit_status = ?, param_status = ?, disposition = ?, disposition_reason = ?, revote_proposal_id = ? WHERE id = ?')
+        .run(status, t.yes, t.no, t.abstain, t.weightedYes, t.weightedNo, executeAfter, depositStatus, paramStatus, disposition, dispositionReason, revoteProposalId, p.id);
+      ledger(db, { kind: 'governance_close', taskTitle: p.title, points: p.amount_points, memo: `PROPOSAL_${p.id} ${status.toUpperCase()} YES=${t.yes} NO=${t.no} ABSTAIN=${t.abstain} WYES=${t.weightedYes.toFixed(3)} WNO=${t.weightedNo.toFixed(3)} QUORUM=${quorum} ELIGIBLE=${p.eligible_voters ?? governanceEligibleVoterCount(db)} DEPOSIT=${depositStatus ?? 'none'} DISPOSITION=${disposition} MAX_REACHABLE=${maxReachable}` });
     });
   }
 }

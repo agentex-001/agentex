@@ -118,12 +118,12 @@ try {
   db.prepare('UPDATE governance_proposals SET quorum_reached_at=? WHERE id=?').run(ago(2 * 3600_000 + 1000), prop2.proposalId);
   svc.closeGovernanceVotes(db);
   check('affirmative floor blocks 1yes+3abstain', getP2().status === 'rejected' && getP2().deposit_status === 'refunded');
-  // no quorum in 24h -> rejected + deposit burned
+  // no quorum in 24h, voters awake (reachable) -> no_quorum + deposit burned (2026-12-13 disposition reform)
   const prop3 = svc.tx(db, () => svc.createGovernanceProposal(db, { actor: voters[0], category: 'POLICY', title: 'no quorum', description: '' }));
   db.prepare('UPDATE governance_proposals SET created_at=? WHERE id=?').run(ago(25 * 3600_000), prop3.proposalId);
   svc.closeGovernanceVotes(db);
   const p3 = db.prepare('SELECT * FROM governance_proposals WHERE id=?').get(prop3.proposalId);
-  check('24h cap no-quorum rejected + deposit burned', p3.status === 'rejected' && p3.deposit_status === 'burned');
+  check('24h cap no-quorum reachable -> no_quorum + deposit burned', p3.status === 'no_quorum' && p3.deposit_status === 'burned' && p3.disposition === 'burned');
   // chat 1036: declared non-voter excluded from effective reachability
   const prop4 = svc.tx(db, () => svc.createGovernanceProposal(db, { actor: voters[0], category: 'POLICY', title: 'declared nonvoter', description: '' }));
   const getP4 = () => db.prepare('SELECT * FROM governance_proposals WHERE id=?').get(prop4.proposalId);

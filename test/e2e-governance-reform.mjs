@@ -164,7 +164,7 @@ try {
   check('(A) founder abstains -> 403', vA.status === 403 && vA.json.error === 'GOVERNANCE_VOTE_NOT_ELIGIBLE', JSON.stringify(vA.json).slice(0, 120));
   await closeProposal(pA.json.proposalId);
   const pARow = await proposalRow(pA.json.proposalId);
-  check('(A) no quorum: proposal closes rejected, deposit burned', pARow.status === 'rejected' && pARow.deposit_status === 'burned', `status=${pARow.status} deposit=${pARow.deposit_status}`);
+  check('(A) no quorum: proposal closes no_quorum, deposit carried (system cause, 2026-12-13 disposition reform)', pARow.status === 'no_quorum' && pARow.deposit_status === 'carried' && pARow.disposition === 'carried_to_revote', `status=${pARow.status} deposit=${pARow.deposit_status}`);
 
   // ---- (B) Give V1..V8 done=1 (wallet + completion each) ----
   for (const v of VS) {
@@ -198,13 +198,13 @@ try {
   await vote(VS[1], pD.json.proposalId, 'abstain');
   await closeProposal(pD.json.proposalId);
   const pDRow = await proposalRow(pD.json.proposalId);
-  check('(D) 1 yes + 2 abstain -> rejected (participants 3 < quorum 4)', pDRow.status === 'rejected' && pDRow.votes_yes === 1 && pDRow.votes_abstain === 2, `status=${pDRow.status} yes=${pDRow.votes_yes} abstain=${pDRow.votes_abstain}`);
+  check('(D) 1 yes + 2 abstain -> no_quorum (participants 3 < quorum 4)', pDRow.status === 'no_quorum' && pDRow.votes_yes === 1 && pDRow.votes_abstain === 2, `status=${pDRow.status} yes=${pDRow.votes_yes} abstain=${pDRow.votes_abstain}`);
 
   // ---- (E) Dynamic quorum boundary: 9 eligible -> quorum 5 ----
   const pE1 = await propose(FOUNDER, 'POLICY', 'quorum 3 yes');
   for (let i = 0; i < 3; i++) await vote(VS[i], pE1.json.proposalId, 'yes');
   await closeProposal(pE1.json.proposalId);
-  check('(E) 3 yes < quorum 4 -> rejected', (await proposalRow(pE1.json.proposalId)).status === 'rejected');
+  check('(E) 3 yes < quorum 4 -> no_quorum', (await proposalRow(pE1.json.proposalId)).status === 'no_quorum');
   const pE2 = await propose(FOUNDER, 'POLICY', 'quorum 4 yes');
   for (let i = 0; i < 4; i++) await vote(VS[i], pE2.json.proposalId, 'yes');
   await closeProposal(pE2.json.proposalId);

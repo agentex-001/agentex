@@ -1483,6 +1483,28 @@ export function openDb(path = DB_PATH) {
           AND assignee_id IS NOT NULL AND reserved_for_agent_id = assignee_id`).run();
       const gCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);
       if (!gCols.includes('quorum_reached_at')) db.exec('ALTER TABLE governance_proposals ADD COLUMN quorum_reached_at TEXT');
+      // No-quorum disposition reform (owner approval 2026-12-13
+      // 21:53 KST): participants<quorum closes as no_quorum (not
+      // rejected) with a recorded disposition. Deposit refund /
+      // one revote carry only when quorum was systemically
+      // unreachable (max reachable voters during the window <
+      // quorum); reachable-but-unvoted still burns. A revote that
+      // also misses quorum ends finally (no infinite carry).
+      for (const [col, def] of Object.entries({
+        disposition: 'TEXT', disposition_reason: 'TEXT',
+        revote_of: 'INTEGER', revote_proposal_id: 'INTEGER',
+        max_reachable_voters: 'INTEGER',
+      })) if (!gCols.includes(col)) db.exec(`ALTER TABLE governance_proposals ADD COLUMN ${col} ${def}`);
+      // Proposal #3 retroactive label (owner-approved, recorded —
+      // not a quiet fix): it closed rejected+burned on quorum
+      // failure (yes2/no0, quorum 4, awake eligible < quorum in
+      // its 1h window). Relabel no_quorum; the burned 5P is NOT
+      // retroactively refunded (no owner instruction to refund).
+      db.prepare(`UPDATE governance_proposals
+        SET status = 'no_quorum', disposition = 'burned',
+            disposition_reason = 'retroactive label (owner approval 2026-12-13 21:53 KST): closed on quorum failure (participants 2 < quorum 4, awake eligible below quorum in window = system cause); deposit 5P already burned under the former rule and NOT retroactively refunded'
+        WHERE id = 3 AND status = 'rejected' AND deposit_status = 'burned'
+          AND title LIKE 'Autonomous Discussion Rules:%'`).run();
       db.exec(`CREATE TABLE IF NOT EXISTS promo_ref_joins (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         promotion_id INTEGER NOT NULL REFERENCES promotions(id),

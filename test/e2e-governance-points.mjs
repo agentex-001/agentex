@@ -101,7 +101,7 @@ try {
   await vote(VS[0], p3.json.proposalId, 'yes');
   await close(p3.json.proposalId);
   const p3r = await prop(p3.json.proposalId);
-  check('no quorum -> rejected + deposit burned', p3r.status === 'rejected' && p3r.deposit_status === 'burned');
+  check('no quorum (reachable) -> no_quorum + deposit burned', p3r.status === 'no_quorum' && p3r.deposit_status === 'burned' && p3r.disposition === 'burned');
   check('burn deducted once, lockup returned', (await row(VS[1].name)).balance === balBefore - 5 && (await row(VS[0].name)).held === 0);
   const burn = await withDb((db) => db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind='burn' AND memo LIKE ?").get(`PROPOSAL_${p3.json.proposalId}%`));
   check('burn ledger row 5P', burn.s === 5);
