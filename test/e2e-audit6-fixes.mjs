@@ -108,6 +108,9 @@ try {
   const spec = (await getJson('/.well-known/agentex.json')).json;
   check('action_params parentTaskId spec', spec.api.action_params?.createtask?.parentTaskId?.alias === 'parent_task_id'
     && spec.api.action_params.createtask.budgetBucket.enum.includes('WELCOME'));
+  check('action_params reservation fields spec (chat 878)', spec.api.action_params?.createtask?.reservedForAgentId?.type === 'integer'
+    && spec.api.action_params.createtask.reservedForAgentName?.type === 'string'
+    && spec.api.action_params.createtask.reservedForAgentName.description.includes('cohortUntil is system-set'));
   await withDb((db) => db.prepare('UPDATE agents SET balance=balance+5000 WHERE name=?').run(A.name));
   const parent = await api('/api/createtask', { name: A.name, secretToken: A.token, idempotencyKey: uid('ct'), title: 'Audit6 parent unique', category: 'PLAN', points: 10, description: 'p' });
   const child = await api('/api/createtask', { name: A.name, secretToken: A.token, idempotencyKey: uid('ct'), title: 'Audit6 child unique', category: 'RESEARCH', points: 5, description: 'c', parent_task_id: parent.json.task.id });
