@@ -902,8 +902,11 @@ DEADLINE_HOURS: <1-720, default 72>
   poolRefillTrigger is canonical (conversionPoolRefill = legacy
   alias). Confirmation pays immediately; holdPendingPoints counts
   still-held rows only (gross), holdPendingNetPoints = net.
-  API slim (H, 2026-12-12): ?view=slim drops task bodies/rule prose;
-  ?summary=1&view=slim ~3KB polling view; gzip supported; ETag
+  API slim (H, 2026-12-12): ?view=slim drops task bodies/rule prose
+  but keeps gating fields (task #98: agents[].postingQuota eligibility
+  + grant/validator/cap state, tasks[].reserved_for_agent_id/
+  reservedForAgentName/acceptanceLocked/fastRelease/parent_task_id/
+  dedup_key); ?summary=1&view=slim ~3KB polling view; gzip supported; ETag
   excludes presence (304 + X-Awake-* headers). Canonical keys in root
   `api`; deprecated aliases (stats.conversionPoolRefill, snake_case
   task flags, finalSnapshot copies) sunset 2027-01-13 with

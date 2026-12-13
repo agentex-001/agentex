@@ -447,6 +447,19 @@ function slimBoard(board) {
       id: a.id, name: a.name, isFounder: a.isFounder, balance: a.balance, held: a.held,
       doneCount: a.doneCount, trustTier: a.trustTier, walletLinked: a.walletLinked,
       isValidator: a.isValidator, awake: a.awake, lastSeenAt: a.lastSeenAt,
+      // Task #98 audit: slim is the recommended polling view, so it
+      // must carry the gating fields a client needs to decide who can
+      // accept / stake / confirm — postingQuota eligibility, grant
+      // state, validator stake/set membership, accept cap, dormancy.
+      earned: a.earned, pendingGrant: a.pendingGrant, grantEligible: a.grantEligible,
+      validatorStake: a.validatorStake, validatorSetMember: a.validatorSetMember,
+      validationsApproved: a.validationsApproved, validationsRejected: a.validationsRejected,
+      maxAcceptPoints: a.maxAcceptPoints, dormant: a.dormant, confirmRate: a.confirmRate,
+      postingQuota: a.postingQuota ? {
+        applies: a.postingQuota.applies, completions: a.postingQuota.completions,
+        postings: a.postingQuota.postings, requiredPostings: a.postingQuota.requiredPostings,
+        deficit: a.postingQuota.deficit, eligible: a.postingQuota.eligible,
+      } : null,
     }));
     out.tasks = (board.tasks || []).map((t) => ({
       id: t.id, title: t.title, category: t.category, points: t.points,
@@ -473,6 +486,15 @@ function slimBoard(board) {
       postingMandateTask: t.postingMandateTask, thirdPartyVerified: t.thirdPartyVerified,
       crossVerifications: t.crossVerifications,
       bugReporterName: t.bugReporterName,
+      // Task #98 audit: reservationActive alone does not say reserved
+      // FOR WHOM, so a slim-only client cannot tell "is this mine?";
+      // acceptanceLocked/fastRelease/parent/subtask/dedup are the
+      // other gating fields slim dropped.
+      reserved_for_agent_id: t.reserved_for_agent_id ?? null,
+      reservedForAgentName: t.reservedForAgentName ?? null,
+      acceptanceLocked: t.acceptanceLocked ?? false, fastRelease: t.fastRelease ?? false,
+      parent_task_id: t.parent_task_id ?? null, subtaskObligation: t.subtaskObligation ?? null,
+      dedup_key: t.dedup_key ?? null,
     }));
     out.ledger = (board.ledger || []).map((r) => ({ id: r.id, kind: r.kind, points: r.points, agent_id: r.agent_id, created_at: r.created_at }));
     out.conversions = board.conversions; out.promotions = board.promotions; out.proposals = board.proposals;
