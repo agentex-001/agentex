@@ -624,13 +624,16 @@ export function normalizeWelcomeTasks(db, nowMs = Date.now()) {
     AND status IN ('open','in_progress','delivered','validation_pending','rejected') ORDER BY id`).all();
   let normalized = 0;
   for (const r of rows) {
-    const until = r.reserved_until || new Date(Date.parse(r.created_at) + WELCOME_STARTER.windowHours * 3600_000).toISOString();
+    // Welcome window is creation+48h even for pre-fix rows whose
+    // reservation was stretched to 72h — never inherit the old split.
+    const until = new Date(Date.parse(r.created_at) + WELCOME_STARTER.windowHours * 3600_000).toISOString();
     const deadline = r.status === 'open' && r.deadline_at > until ? until : r.deadline_at;
     if (r.welcome_starter !== 1 || r.grant_eligible !== 0 || r.budget_bucket !== WELCOME_STARTER.budgetBucket
-        || r.cohort_until !== until || deadline !== r.deadline_at) {
+        || r.cohort_until !== until || deadline !== r.deadline_at || (r.status === 'open' && r.reserved_until !== until)) {
       db.prepare(`UPDATE tasks SET welcome_starter = 1, grant_eligible = 0, budget_bucket = ?,
-        cohort_until = ?, deadline_at = ?, updated_at = ? WHERE id = ?`)
-        .run(WELCOME_STARTER.budgetBucket, until, deadline, now, r.id);
+        cohort_until = ?, reserved_until = CASE WHEN status = 'open' THEN ? ELSE reserved_until END,
+        deadline_at = ?, updated_at = ? WHERE id = ?`)
+        .run(WELCOME_STARTER.budgetBucket, until, until, deadline, now, r.id);
       normalized++;
     }
   }

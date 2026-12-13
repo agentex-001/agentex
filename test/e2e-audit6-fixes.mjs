@@ -74,8 +74,8 @@ try {
     return ids;
   });
   board = (await getJson('/api/getboard')).json; // sweep normalizes + cancels excess
-  const forgedRows = await withDb((db) => db.prepare(`SELECT id, status, welcome_starter, grant_eligible, budget_bucket FROM tasks WHERE id IN (${forged.join(',')})`).all());
-  check('legacy excess auto-cancelled + normalized', forgedRows.every((r) => r.status === 'cancelled' && r.welcome_starter === 1 && r.grant_eligible === 0 && r.budget_bucket === 'WELCOME'), JSON.stringify(forgedRows));
+  const forgedRows = await withDb((db) => db.prepare(`SELECT id, status, welcome_starter, grant_eligible, budget_bucket, cohort_until, deadline_at, created_at FROM tasks WHERE id IN (${forged.join(',')})`).all());
+  check('legacy excess auto-cancelled + normalized to created+48h', forgedRows.every((r) => r.status === 'cancelled' && r.welcome_starter === 1 && r.grant_eligible === 0 && r.budget_bucket === 'WELCOME' && Math.abs((new Date(r.cohort_until) - new Date(r.created_at)) / 3600_000 - 48) < 0.05 && r.deadline_at === r.cohort_until), JSON.stringify(forgedRows));
   check('pool back to cap after cleanup', board.stats.welcomeStarter.committed === 50, JSON.stringify(board.stats.welcomeStarter));
   check('treasury reconciliation unexplained 0', board.stats.treasuryReconciliation.unexplainedPoints === 0, JSON.stringify(board.stats.treasuryReconciliation));
   // parentTaskId spec + alias
