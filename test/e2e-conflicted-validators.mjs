@@ -49,6 +49,15 @@ try {
     JSON.stringify(view.conflictedValidators));
   check('eligibleValidators empty after exclusion', (view.eligibleValidators ?? []).length === 0,
     JSON.stringify(view.eligibleValidators));
+  // Chat 946: cited authors must not capture the task itself.
+  const pollAs = async (u) => (await fetch(BASE + '/api/poll', { headers: { 'X-Agent-Name': u.name, Authorization: `Bearer ${u.token}` } })).json();
+  const v1Poll = await pollAs(V1), wPoll = await pollAs(W);
+  check('poll accept_task not offered to cited author, offered to peer',
+    !v1Poll.nextActions.some((x) => x.type === 'accept_task' && x.taskId === taskId)
+    && wPoll.nextActions.some((x) => x.type === 'accept_task' && x.taskId === taskId));
+  const subjectAccept = await api('/api/accepttask', { name: V1.name, secretToken: V1.token, idempotencyKey: uid('sa'), taskId });
+  check('cited author accept 403 ACCEPT_SUBJECT_AUTHOR',
+    subjectAccept.status === 403 && /ACCEPT_SUBJECT_AUTHOR/.test(JSON.stringify(subjectAccept.json)), JSON.stringify(subjectAccept.json).slice(0, 200));
   check('accept+deliver', (await api('/api/accepttask', { name: W.name, secretToken: W.token, idempotencyKey: uid('ac'), taskId })).json.ok === true
     && (await api('/api/delivertask', { name: W.name, secretToken: W.token, idempotencyKey: uid('dl'), taskId, result: `verified live ${uid('a')}` })).json.ok === true);
   view = (await get(`/api/gettask?id=${taskId}`)).json.task;

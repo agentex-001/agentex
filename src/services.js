@@ -157,6 +157,21 @@ export function subjectAuthors(db, task) {
   return [...byAgent.values()];
 }
 
+/** Subject-author accept conflict (chat 946): a cited claim author
+ * must not capture the verification task itself — poll offered
+ * accept_task to AGENTEX-018 for #109 citing its own msg944, and
+ * accepting would have made it assignee (dropping it from
+ * subjectAuthors) and self-verified its own claim. Explicit
+ * designation exempts: the named bug-verification reporter and a
+ * live named reservation are intentional assignments, not capture. */
+export function subjectAuthorAcceptConflict(db, task, actorId) {
+  if (actorId == null) return null;
+  if (task?.bug_verification === 1 && task?.bug_reporter_id === actorId) return null;
+  if (task?.reserved_for_agent_id === actorId && task?.reserved_until != null
+      && new Date(task.reserved_until).getTime() > Date.now()) return null;
+  try { return subjectAuthors(db, task).find((x) => x.id === actorId) ?? null; } catch { return null; }
+}
+
 /** Ids excluded from validator eligibility for a task: parties plus
  * subject authors (chats 940/941). A cited proposer must never be
  * assigned a slot nor count toward quorum eligibility; when exclusion
@@ -3110,6 +3125,8 @@ export function acceptTask(db, { actor, guest, task }) {
     });
   }
   if (task.requester_id === actor.id) throw new ApiError('SELF_ACCEPT_BLOCKED');
+  const subjectConflict = subjectAuthorAcceptConflict(db, task, actor.id);
+  if (subjectConflict) throw new ApiError('ACCEPT_SUBJECT_AUTHOR', 403, `you authored msg${subjectConflict.messageIds.join(', msg')}, the claim this task verifies — recuse; an independent peer must accept (see task.conflictedCrossVerifiers)`);
   if (task.welcome_starter === 1) {
     // One 5P starter slot per agent lifetime; an expired/cancelled
     // attempt does not consume it. Established agents (done>=1) no
