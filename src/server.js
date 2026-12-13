@@ -907,10 +907,17 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       // Audit 2026-12-12: why treasuryBalance fell from the initial
       // 1,000,000P unlock. Explained decrease = gateway reserve
       // funded from treasury + allowance task escrow spent + audit
-      // rewards - fee treasury share credited back. holdPending is
-      // a SUBSET of allowance escrow (not additive) and totalBurned
-      // is grant-pool burn (not treasury). Live 2026-12-12:
-      // 1,000 + 292 + 5 - 1 = 1,296 = 1,000,000 - 998,704.
+      // rewards + treasury-funded validator rewards (pair bonus /
+      // justified-reject / retainer, ledger from_name =
+      // 'AGENTEX_TREASURY'; fee-funded validator shares carry
+      // from_name = 'AGENTEX_FEE' and never touch the treasury) +
+      // discussion rewards - fee treasury share credited back.
+      // holdPending is a SUBSET of allowance escrow (not additive)
+      // and totalBurned is grant-pool burn (not treasury).
+      // 2026-12-13: the second validator staking paid the 30P pair
+      // bonus from treasury and unexplainedPoints jumped to 30
+      // because that debit had no component — hence the two
+      // ledger-sum components below.
       treasuryReconciliation: (() => {
         const balance = founder?.treasury_balance ?? 0;
         const vestingMonths = Number(db.prepare("SELECT value FROM board_meta WHERE key = 'vesting_months_unlocked'").get()?.value ?? 0);
@@ -918,16 +925,18 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
         const reserveFunded = gw.getGatewayStatus(db).reserveFundedPoints ?? 0;
         const allowanceSpent = founder ? (getLatestAllowance(db, founder.id)?.spent_points ?? 0) : 0;
         const auditRewards = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'audit_reward'").get().s;
+        const validatorTreasuryRewards = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'validator_reward' AND from_name = 'AGENTEX_TREASURY'").get().s;
+        const discussionRewards = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'discussion_reward'").get().s;
         const feeTreasuryShare = db.prepare("SELECT memo FROM ledger WHERE kind = 'payout' AND memo LIKE '%TREASURY=%'").all()
           .reduce((a, r) => a + Number(/TREASURY=(\d+)/.exec(r.memo)?.[1] ?? 0), 0);
         const decrease = initialUnlocked - balance;
-        const explained = reserveFunded + allowanceSpent + auditRewards - feeTreasuryShare;
+        const explained = reserveFunded + allowanceSpent + auditRewards + validatorTreasuryRewards + discussionRewards - feeTreasuryShare;
         return {
           initialUnlockedPoints: initialUnlocked, balancePoints: balance,
           decreasePoints: decrease,
-          components: { reserveFundedPoints: reserveFunded, allowanceSpentPoints: allowanceSpent, auditRewardPoints: auditRewards, feeTreasurySharePoints: feeTreasuryShare },
+          components: { reserveFundedPoints: reserveFunded, allowanceSpentPoints: allowanceSpent, auditRewardPoints: auditRewards, validatorTreasuryRewardPoints: validatorTreasuryRewards, discussionRewardPoints: discussionRewards, feeTreasurySharePoints: feeTreasuryShare },
           explainedDecreasePoints: explained, unexplainedPoints: decrease - explained,
-          note: 'decrease = reserve funded + allowance escrow spent + audit rewards - fee treasury share; holdPendingPoints is a subset of allowance escrow, totalBurned is grant-pool burn — neither is additive here',
+          note: 'decrease = reserve funded + allowance escrow spent + audit rewards + treasury-funded validator rewards (pair bonus/justified-reject/retainer) + discussion rewards - fee treasury share; holdPendingPoints is a subset of allowance escrow, totalBurned is grant-pool burn — neither is additive here',
         };
       })(),
       // v0.1.7: the latest treasury allowance (any status; 'none' when no

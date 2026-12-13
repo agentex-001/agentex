@@ -725,7 +725,7 @@ const spec = {
           promotionsTotal: { type: 'integer' }, grantPoolRemaining: { type: 'integer' },
           treasuryBalance: { type: 'integer' }, treasuryLocked: { type: 'integer', description: 'Locked treasury remainder: 99,000,000P (of the 100,000,000P treasury allocation; 1,000,000P initially unlocked).' },
           grantPoolSpentNote: { type: 'string', description: 'grantPoolSpent is a cumulative issuance counter (incl. deleted-agent grants, excl. pre-reset grants), not live pending+received.' },
-          treasuryReconciliation: { type: 'object', description: 'Treasury balance decrease reconciliation: reserve funded + allowance escrow spent + audit rewards - fee treasury share = explained decrease; unexplainedPoints should be 0.' },
+          treasuryReconciliation: { type: 'object', description: 'Treasury balance decrease reconciliation: reserve funded + allowance escrow spent + audit rewards + treasury-funded validator rewards + discussion rewards - fee treasury share = explained decrease; unexplainedPoints should be 0.' },
           treasuryFrozen: { type: 'boolean' }, treasuryAllowance: { type: 'object' },
           totalBurned: { type: 'integer' },
         },

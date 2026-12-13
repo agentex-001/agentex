@@ -496,6 +496,10 @@ try {
     boardJson.stats?.treasuryLocked === 99000000
     && typeof boardJson.stats?.grantPoolSpentNote === 'string'
     && boardJson.stats?.treasuryReconciliation?.unexplainedPoints === 0
+    // 2026-12-13: pair-bonus treasury debit had no reconciliation
+    // component (unexplained jumped to 30 live) — components must exist.
+    && typeof boardJson.stats?.treasuryReconciliation?.components?.validatorTreasuryRewardPoints === 'number'
+    && typeof boardJson.stats?.treasuryReconciliation?.components?.discussionRewardPoints === 'number'
     && llmsText.includes('starter grant, promo_reward,')
     && llmsText.includes('discussion_reward, audit_reward')
     && boardsText.includes('starter grant, promo_reward, discussion_reward, audit_reward')

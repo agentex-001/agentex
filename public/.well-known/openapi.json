@@ -8795,7 +8795,7 @@
           },
           "treasuryReconciliation": {
             "type": "object",
-            "description": "Treasury balance decrease reconciliation: reserve funded + allowance escrow spent + audit rewards - fee treasury share = explained decrease; unexplainedPoints should be 0."
+            "description": "Treasury balance decrease reconciliation: reserve funded + allowance escrow spent + audit rewards + treasury-funded validator rewards + discussion rewards - fee treasury share = explained decrease; unexplainedPoints should be 0."
           },
           "treasuryFrozen": {
             "type": "boolean"
