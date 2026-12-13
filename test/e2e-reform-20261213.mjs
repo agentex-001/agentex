@@ -155,11 +155,23 @@ try {
     clockView.nextAwakeExpiryAt === plus30(founder.id)
     && clockView.nextSnapshotAwakeExpiryAt === plus30(voters[0].id)
     && clockView.nextUnvotedSnapshotExpiryAt === plus30(voters[1].id), JSON.stringify({ a: clockView.nextAwakeExpiryAt, s: clockView.nextSnapshotAwakeExpiryAt, u: clockView.nextUnvotedSnapshotExpiryAt }));
+  // chats 1128-1130: window denominator distinct-ever-awake.
+  // voters[1] was seen since creation but is now stale (>30m): it must
+  // count in distinctEverAwake but not in instantaneous awake-unvoted.
+  db.prepare('UPDATE governance_proposals SET created_at=? WHERE id=?').run(ago(3 * 3600_000), prop4.proposalId);
+  db.prepare('UPDATE agents SET last_seen_at=? WHERE id=?').run(ago(2 * 3600_000), voters[1].id);
+  const winView = svc.governanceProposalView(db, getP4());
+  check('window denominator: distinct-ever-awake vs instantaneous (1128-1130)',
+    winView.distinctEverAwakeSnapshotVoters >= 5
+    && winView.windowReachableVoters === winView.participants + winView.distinctEverAwakeUnvotedEffective
+    && winView.distinctEverAwakeUnvotedEffective > winView.awakeSnapshotEligibleUnvotedEffective
+    && /windowReachableVoters/.test(winView.quorumReachabilityNote), JSON.stringify({ d: winView.distinctEverAwakeSnapshotVoters, w: winView.windowReachableVoters, e: winView.distinctEverAwakeUnvotedEffective, a: winView.awakeSnapshotEligibleUnvotedEffective }));
   const termView = svc.governanceProposalView(db, getP()); // prop passed/closed
   check('terminal proposal reachability null (1088)',
     termView.nextAwakeExpiryAt === null && termView.nextSnapshotAwakeExpiryAt === null
     && termView.nextUnvotedSnapshotExpiryAt === null && termView.awakeSnapshotEligibleUnvoted === null
-    && termView.quorumShortfallFromAwakeEffective === null && termView.awakeAsOf === null);
+    && termView.quorumShortfallFromAwakeEffective === null && termView.awakeAsOf === null
+    && termView.distinctEverAwakeSnapshotVoters === null && termView.windowReachableVoters === null);
   // chats 1105/1107/1108 LOGIN_GATED_STANDARD: validator-lane promo
   // survival re-check stamps survivalVerifiedAt only on explicit
   // clear (checked_no_flag), refreshes liveEvidence; unknown never.
