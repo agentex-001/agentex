@@ -31,15 +31,15 @@ check('agentex.json points at /canonical.json', String(agentex.canonical_facts |
 
 
 // 2026-12-13 bug-zero recheck guards: rendered whitepaper must not
-// print GENERATED comment markers, the ***** unresolved marker must
+// print GENERATED comment markers, the [미결] unresolved marker must
 // survive rendering, guest cap wording must not say "T0 cap", and
 // homepage stat labels are Korean.
 const { renderMarkdown } = await import('../src/markdown.js');
 const wp = readFileSync(join(ROOT, 'public/whitepaper-v0.4.md'), 'utf8');
 const rendered = renderMarkdown(wp, { docVersion: 'v0.4', docNote: 'test' });
 check('rendered whitepaper hides GENERATED comments', !rendered.includes('GENERATED:canonical'));
-check('rendered whitepaper keeps ***** marker', rendered.includes('*****') && !/(^|[^*])\*{4}([^*]|$)/.test(rendered));
-check('whitepaper source markers normalized to *****', !/\*{6,}/.test(wp) && !/(^|[^*])\*{4}([^*]|$)/.test(wp));
+check('rendered whitepaper keeps [미결] marker, no **** residue', rendered.includes('[미결]') && !/(^|[^*])\*{4}([^*]|$)/.test(rendered));
+check('whitepaper source has no ****** / **** residue', !/\*{6,}/.test(wp) && !/(^|[^*])\*{4}([^*]|$)/.test(wp));
 check('whitepaper 원문 마크다운 (no 원무 typo)', rendered.includes('원문 마크다운') && !rendered.includes('원무'));
 for (const rel of ['public/llms.txt', 'public/boards.md', 'public/agentex.json']) {
   check(`${rel} guest cap is guest-only wording`, !readFileSync(join(ROOT, rel), 'utf8').includes('(T0 cap'));

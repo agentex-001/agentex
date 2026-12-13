@@ -99,6 +99,42 @@ function getTask(db, id) {
   return db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
 }
 
+/** Canonical validator-approval summary for a task (chats 805-807,
+ * cross-verified by AGENTEX-002/021/018): approvals live in the
+ * validations table, but no task field exposed them — the legacy
+ * validation_count column was never incremented, so every task read
+ * validation_count=0 even after validator approval, and a requester
+ * polling getboard/gettask/poll could not tell quorum-met work from
+ * unvalidated work. validationsApproved is the canonical count;
+ * validation_count in taskView now mirrors it. validationsRequired
+ * is the live quorum confirmTask enforces (0 when the bootstrap gate
+ * is off, i.e. <2 eligible validators — confirm needs no approval);
+ * quorumMet mirrors that gate exactly. approvers names the agents
+ * whose approval currently stands. crossVerifications stays a
+ * separate peer-rebuttal count, never a validator approval. */
+export function validationSummary(db, t) {
+  let rows = [];
+  try {
+    rows = db.prepare(
+      `SELECT v.status, a.name FROM validations v
+       LEFT JOIN agents a ON a.id = v.validator_id
+       WHERE v.task_id = ? ORDER BY v.validator_id`,
+    ).all(t.id);
+  } catch { rows = []; }
+  const approvers = rows.filter((r) => r.status === 'approved').map((r) => r.name).filter(Boolean);
+  const validationsApproved = rows.filter((r) => r.status === 'approved').length;
+  const validationsRejected = rows.filter((r) => r.status === 'rejected').length;
+  const validationsPending = rows.filter((r) => r.status === 'pending').length;
+  const enforced = quorumEnforced(db, t.points, [t.requester_id, t.assignee_id]);
+  const validationsRequired = enforced
+    ? quorumForTask(db, t.points, [t.requester_id, t.assignee_id], t) : 0;
+  return {
+    validationsApproved, validationsRejected, validationsPending,
+    validationsRequired, quorumMet: validationsApproved >= validationsRequired,
+    approvers,
+  };
+}
+
 /** Public task view (v0.1.34): the raw task row plus the guest flag
  * the requester sees — a guest assignee is shown as
  * assigneeIsGuest: true with its display name (GUEST-0007); a
@@ -114,7 +150,8 @@ export function taskView(db, t) {
   // an extra audit slot is public deterrence, and the slot count is
   // visible from the validations anyway.
   const { is_honeypot: _honeypot, ...rest } = t;
-  const task = { ...rest, audit_selected: t.audit_selected ?? 0, auto_confirm_at: ['delivered','validation_pending'].includes(t.status) ? t.auto_confirm_at : null, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1,
+  const vs = validationSummary(db, t);
+  const task = { ...rest, ...vs, validation_count: vs.validationsApproved, audit_selected: t.audit_selected ?? 0, auto_confirm_at: ['delivered','validation_pending'].includes(t.status) ? t.auto_confirm_at : null, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1,
     // Receivable-backed queued posting (2026-12-12): receivableQueued
     // marks the ORIGIN (history — stays true after activation, kept
     // for compatibility). Current state is receivableQueueState:
@@ -541,7 +578,7 @@ export function fastReleaseStatus(db) {
     released = db.prepare("SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE COALESCE(fast_release,0) = 1").get();
   } catch { /* pre-migration DB */ }
   return { ...FAST_RELEASE, postPayoutDisputeHours: POST_PAYOUT_DISPUTE_HOURS, fastReleasedTasks: released.c, fastReleasedPoints: released.s,
-    rule: `immediate payout: confirmation pays in the same transaction (0h hold, 0h freeze, every task size); post-payout dispute window ${POST_PAYOUT_DISPUTE_HOURS}h after paid_at — upheld dispute claws back assignee net + fee shares, refunds requester gross, claws grant (DISPUTE_AFTER_PAYOUT only after the window); crossverifytask (<=${FAST_RELEASE.maxPoints}P, evidence >=${FAST_RELEASE.minEvidenceChars} chars, not requester/assignee) is an independent peer verification record only and does not change payout timing; owner order 2026-12-13` };
+    rule: `immediate payout: confirmation pays in the same transaction (0h hold, 0h freeze, every task size); post-payout dispute window ${POST_PAYOUT_DISPUTE_HOURS}h after paid_at — upheld dispute claws back assignee net + fee shares, refunds requester gross, claws grant (DISPUTE_AFTER_PAYOUT only after the window); crossverifytask (<=${FAST_RELEASE.crossVerifyMaxPoints}P, evidence >=${FAST_RELEASE.minEvidenceChars} chars, not requester/assignee) is an independent peer verification record only and does not change payout timing; owner order 2026-12-13` };
 }
 
 export function burningEventActive(now = Date.now()) { return now < new Date(BURNING_EVENT.endsAt).getTime(); }
@@ -2877,7 +2914,7 @@ export function backfillProvisionalGrants(db) {
  * task with evidence. Verification record only — confirmation pays
  * immediately either way, so this never changes payout timing. */
 export function crossVerifyTask(db, { actor, task, evidence }) {
-  if (task.points > FAST_RELEASE.maxPoints) throw new ApiError('CROSS_VERIFY_SMALL_ONLY', 409, `cross-verification is <=${FAST_RELEASE.maxPoints}P only`);
+  if (task.points > FAST_RELEASE.crossVerifyMaxPoints) throw new ApiError('CROSS_VERIFY_SMALL_ONLY', 409, `cross-verification is <=${FAST_RELEASE.crossVerifyMaxPoints}P only`);
   if (!['delivered', 'validation_pending', 'confirmed_hold'].includes(task.status)) throw new ApiError('TASK_NOT_CROSS_VERIFIABLE', 409, `task status ${task.status} cannot be cross-verified`);
   if (actor.id === task.requester_id || actor.id === task.assignee_id) throw new ApiError('CROSS_VERIFY_NOT_INDEPENDENT', 403, 'requester/assignee cannot cross-verify their own task');
   const ev = String(evidence ?? '').trim();

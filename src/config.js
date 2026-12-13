@@ -808,7 +808,12 @@ export const PAYOUT_HOLD_HOURS = 0;
 // It no longer changes payout timing — every confirmation already
 // pays immediately — so there is no freeze window and no daily cap.
 export const FAST_RELEASE = {
-  maxPoints: 10,
+  // Payout itself has NO size cap (every task size pays immediately);
+  // the 10P figure is only the crossverifytask record limit. The old
+  // bare `maxPoints: 10` field read as a payout cap — renamed.
+  payoutCap: 'none (every task size)',
+  payoutMaxPoints: null,
+  crossVerifyMaxPoints: 10,
   freezeHours: 0,
   payoutHoldHours: 0,
   immediatePayout: true,

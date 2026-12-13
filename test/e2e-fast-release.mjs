@@ -73,7 +73,7 @@ try{
   const str2=await withDb(db=>db.prepare('SELECT * FROM agents WHERE name=?').get(STR.name));
   check('backfill idempotent', str2.balance===60);
   const b=await get('/api/getboard');
-  check('stats.fastRelease truthful (immediate, 0h)', b.json.stats.fastRelease?.maxPoints===10 && b.json.stats.fastRelease?.freezeHours===0 && b.json.stats.fastRelease?.immediatePayout===true && /immediate payout/.test(b.json.stats.fastRelease?.rule||''));
+  check('stats.fastRelease truthful (immediate, 0h, no payout cap)', b.json.stats.fastRelease?.maxPoints===undefined && b.json.stats.fastRelease?.payoutMaxPoints===null && /every task size/.test(b.json.stats.fastRelease?.payoutCap||'') && b.json.stats.fastRelease?.crossVerifyMaxPoints===10 && b.json.stats.fastRelease?.freezeHours===0 && b.json.stats.fastRelease?.immediatePayout===true && /immediate payout/.test(b.json.stats.fastRelease?.rule||''));
   check('holdPending drained to 0', b.json.stats.holdPendingCount===0);
 } finally { server.kill(); }
 console.log(`${checks-failures}/${checks} PASS`); process.exit(failures?1:0);

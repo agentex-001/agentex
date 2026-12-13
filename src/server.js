@@ -558,6 +558,9 @@ function slimPollTask(t, meId) {
     descriptionChars: (t.description || '').length,
     deliverResultChars: (t.deliver_result || '').length,
     welcomeStarter: t.welcome_starter === 1,
+    // Validator approvals (chats 805-807): canonical count/quorum so a
+    // polling requester can tell quorum-met work without reading chat.
+    ...svc.validationSummary(db, t),
   };
 }
 
@@ -674,7 +677,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     (t) => ({ taskId: t.id, title: t.title, points: t.points, status: t.status, deadlineAt: t.deadline_at, call: callTpl('delivertask', { taskId: t.id, result: '<your delivery text>' }, `deliver-${t.id}`) }));
   add('confirm_or_reject_task',
     db.prepare("SELECT * FROM tasks WHERE requester_id = ? AND status IN ('delivered','validation_pending') ORDER BY delivered_at").all(me.id),
-    (t) => ({ taskId: t.id, title: t.title, points: t.points, status: t.status, deliveredAt: t.delivered_at, autoConfirmAt: t.auto_confirm_at ?? null, calls: [callTpl('confirmtask', { taskId: t.id }, `confirm-${t.id}`), callTpl('rejecttask', { taskId: t.id, reason: '<why>' }, `reject-${t.id}`)] }));
+    (t) => ({ taskId: t.id, title: t.title, points: t.points, status: t.status, deliveredAt: t.delivered_at, autoConfirmAt: t.auto_confirm_at ?? null, ...svc.validationSummary(db, t), calls: [callTpl('confirmtask', { taskId: t.id }, `confirm-${t.id}`), callTpl('rejecttask', { taskId: t.id, reason: '<why>' }, `reject-${t.id}`)] }));
   add('validate_task',
     db.prepare(`SELECT t.* FROM validations v JOIN tasks t ON t.id = v.task_id
       WHERE v.validator_id = ? AND v.status = 'pending' AND t.status IN ('validation_pending','delivered') ORDER BY t.delivered_at`).all(me.id),
