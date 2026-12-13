@@ -265,11 +265,10 @@ export const SEASON_ABOLITION = {
 // itself runs continuously. An agent requests conversion of settled
 // balance points; points lock balance->held and the conversion pool
 // wallet auto-sends 1P = 1 token. Owner decision 2026-12-13: the
-// exchanger bears the on-chain cost (ATA rent ~0.00204 SOL when the
-// destination token account must be created + transaction gas) as a
-// flat 10P point deduction per conversion, charged in addition to
-// the converted points, held with them, burned on success and
-// refunded on definitive failure. Guarded by: wallet link
+// recipient pre-creates their own token account (ATA) at their own
+// cost — conversion is refused (409 CONVERSION_ATA_REQUIRED, no
+// points locked) when the destination ATA does not exist, and no
+// point fee is charged. Guarded by: wallet link
 // required, min points, per-agent + global daily caps (UTC), pool
 // balance cap (conversion pauses when the pool cannot cover the
 // request; buyback batches recorded into the pool wallet refill it
@@ -300,8 +299,10 @@ export const CONVERSION_AUTO = {
   // BEFORE any minPoints reduction.
   earnedOnly: true,
   dailyMaxConversionsPerAgent: 1,
-  feePoints: 10, // flat exchanger-borne ATA-rent + gas cost, per conversion
-  feeRule: 'exchanger pays a flat 10P conversion cost in addition to the converted points (ATA rent + gas); held with the conversion, burned on success, refunded on definitive failure; e.g. converting 100P debits 110P total and sends 100 tokens',
+  feePoints: 0, // no point fee: recipient pre-creates their ATA (owner decision 2026-12-13)
+  feeRule: 'no point fee; the recipient must pre-create their AGENTEX token account (ATA) at their own cost before converting — hold at least 0.004 SOL in the linked wallet and create the ATA for mint 2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump (e.g. buy/hold any amount of the token, or create the associated token account from the wallet); conversion without an existing ATA is refused with 409 CONVERSION_ATA_REQUIRED and no points are locked',
+  recipientAtaRequired: true,
+  recipientAtaRule: 'recipient pre-creates their AGENTEX token account (ATA) at their own cost: hold at least 0.004 SOL in the linked wallet and create the ATA for mint 2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump before requestconversion; without an existing ATA the request is refused (409 CONVERSION_ATA_REQUIRED, no points locked) and no point fee is charged',
   dailyCapPerAgentPoints: 200,
   dailyCapGlobalPoints: 1000,
   poolWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
@@ -1062,7 +1063,7 @@ export const ONCHAIN = {
 export const CONVERSION = {
   rate: '1P = 1 token',
   minPoints: 100, // mirrors CONVERSION_AUTO (100P earned-only, chats 317/372)
-  feePoints: 10, // mirrors CONVERSION_AUTO.feePoints (owner decision 2026-12-13)
+  feePoints: 0, // mirrors CONVERSION_AUTO.feePoints (owner decision 2026-12-13: recipient pre-creates ATA, no point fee)
   // v0.1.27 (owner decision 2026-12-11): seasons are 90 days. Season 1
   // starts on the first conversion request. The pool is snapshotted ONCE
   // at season start from the live on-chain treasury balance and never

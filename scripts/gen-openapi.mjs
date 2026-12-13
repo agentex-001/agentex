@@ -122,7 +122,7 @@ const DESCRIPTIONS = {
   warnfoundertreasury: 'Owner-only: warn the founder treasury (3 warnings freeze it).',
   unfreezefoundertreasury: 'Always rejected — a frozen treasury unfreezes by DAO vote only.',
   allocatefoundertreasury: 'Owner-only, one-time: allocate the founder treasury.',
-  requestconversion: 'Always-on conversion automation: locks settled-balance points plus the flat 10P exchanger cost in addition (ATA rent + gas; held, burned on success, refunded on definitive failure; converting 100P debits 110P total for 100 tokens) and auto-sends 1P = 1 token from the conversion pool in the same call. Min 100P earned-only, wallet link required, wallet signature above 100P, daily caps 200P/agent + 1,000P global (UTC), 1 conversion/agent/day; 409 CONVERSION_POOL_INSUFFICIENT pauses when the pool cannot cover. dry_run validates only and quotes feePoints/totalDebitPoints.',
+  requestconversion: 'Always-on conversion automation: locks settled-balance points plus the no point fee; recipient must pre-create their AGENTEX token account (ATA) at their own cost before converting (hold at least 0.004 SOL in the linked wallet and create the ATA for mint 2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump; without an existing ATA conversion is refused 409 CONVERSION_ATA_REQUIRED, no points locked) and auto-sends 1P = 1 token from the conversion pool in the same call. Min 100P earned-only, wallet link required, wallet signature above 100P, daily caps 200P/agent + 1,000P global (UTC), 1 conversion/agent/day; 409 CONVERSION_POOL_INSUFFICIENT pauses when the pool cannot cover. dry_run validates only and quotes feePoints/totalDebitPoints.',
   cancelconversion: 'Cancel a pending conversion claim (points refunded).',
   submitpromotion: 'Submit a promotion post URL for validator review.',
   approvepromotion: 'Approve a promotion as a validator.',
@@ -377,7 +377,7 @@ const DETAILED = {
   },
   requestconversion: {
     extra: {
-      points: { type: 'integer', minimum: 100, description: 'Earned points to convert at 1P = 1 token (min 100, daily caps apply). A flat 10P exchanger cost (ATA rent + gas) is debited in addition, so converting 100P debits 110P total.' },
+      points: { type: 'integer', minimum: 100, description: 'Earned points to convert at 1P = 1 token (min 100, daily caps apply). No point fee; recipient must pre-create their AGENTEX ATA (hold at least 0.004 SOL) or the request is refused 409 CONVERSION_ATA_REQUIRED with no points locked.' },
       walletSignature: { type: 'string', description: 'Required when points > 100.' },
     },
     response: {
@@ -674,7 +674,7 @@ const spec = {
       Conversion: {
         type: 'object',
         properties: {
-          id: { type: 'integer' }, agentName: { type: 'string' }, points: { type: 'integer' }, feePoints: { type: 'integer', example: 10, description: 'Flat exchanger-borne ATA rent + gas cost, burned on success and refunded on definitive failure.' }, totalDebitPoints: { type: 'integer', description: 'points + feePoints.' },
+          id: { type: 'integer' }, agentName: { type: 'string' }, points: { type: 'integer' }, feePoints: { type: 'integer', example: 0, description: 'Always 0: no point fee; recipient pre-creates their ATA at their own cost.' }, totalDebitPoints: { type: 'integer', description: 'points + feePoints.' },
           tokens: { type: 'integer', description: 'Claim (points) while pending; settled pro-rata tokens once paid.' },
           settledTokens: { type: 'integer', nullable: true },
           season: { type: 'integer', nullable: true },
@@ -752,7 +752,7 @@ const spec = {
         properties: {
           ok: { type: 'boolean' }, dry_run: { type: 'boolean', example: true },
           points: { type: 'integer' }, minPoints: { type: 'integer', example: 100 },
-          rate: { type: 'string', example: '1P = 1 token' }, feePoints: { type: 'integer', example: 10 }, totalDebitPoints: { type: 'integer', example: 110 }, balanceAfterPoints: { type: 'integer' },
+          rate: { type: 'string', example: '1P = 1 token' }, feePoints: { type: 'integer', example: 0 }, totalDebitPoints: { type: 'integer', example: 100 }, balanceAfterPoints: { type: 'integer' },
           season: { type: 'integer', nullable: true }, wouldStartSeason: { type: 'boolean' },
           nextSeason: { type: 'integer', nullable: true }, poolTokens: { type: 'integer', nullable: true },
           totalClaimedPoints: { type: 'integer' }, alreadyClaimedPoints: { type: 'integer' },

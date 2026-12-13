@@ -376,8 +376,8 @@ CREATE TABLE IF NOT EXISTS conversions (
   price_band INTEGER,
   price_multiplier_bps INTEGER,
   price_usd TEXT,
-  -- Owner decision 2026-12-13: flat 10P exchanger-borne conversion
-  -- cost (ATA rent + gas), snapshotted per row; 0 on historical rows.
+  -- Conversion point fee snapshot per row; 0 since owner decision
+  -- 2026-12-13 (recipient pre-creates ATA, no point fee).
   fee_points INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_conversions_agent ON conversions(agent_id);

@@ -40,14 +40,14 @@ async function main() {
 
   // happy path: instant settle 1P=1 token at the per-agent daily cap
   const out = await svc.requestConversion(db, { actor: rowA(), points: CAP_A, idempotencyKey: 'ca-1', solana });
-  check('C3 instant completed cap=cap tokens + 10P exchanger cost', out.status === 'completed' && out.settledTokens === CAP_A && out.feePoints === 10 && out.totalDebitPoints === CAP_A + 10 && !!out.txSignature, JSON.stringify(out));
-  check('C4 balance deducted incl. fee (grant remainder), held released', rowA().balance === 40 && rowA().held === 0);
+  check('C3 instant completed cap=cap tokens, no point fee', out.status === 'completed' && out.settledTokens === CAP_A && out.feePoints === 0 && out.totalDebitPoints === CAP_A && !!out.txSignature, JSON.stringify(out));
+  check('C4 balance deducted points only (grant remainder), held released', rowA().balance === 50 && rowA().held === 0);
   const kinds = db.prepare("SELECT kind FROM ledger WHERE kind LIKE 'conversion%' OR kind = 'burn' ORDER BY id").all().map((r) => r.kind);
-  check('C5 public ledger lock+fee lock+complete+fee burn', kinds.includes('conversion_lock') && kinds.includes('conversion_fee_lock') && kinds.includes('conversion_complete') && kinds.includes('burn'), kinds.join(','));
+  check('C5 public ledger lock+complete, no fee rows', kinds.includes('conversion_lock') && !kinds.includes('conversion_fee_lock') && kinds.includes('conversion_complete') && !kinds.includes('burn'), kinds.join(','));
 
   // idempotent replay: same key, no double send/deduct (cooldown exempt)
   const replay = await svc.requestConversion(db, { actor: rowA(), points: CAP_A, idempotencyKey: 'ca-1', solana });
-  check('C6 idempotent replay same conversion, fee charged once', replay.id === out.id && rowA().balance === 40);
+  check('C6 idempotent replay same conversion, charged once', replay.id === out.id && rowA().balance === 50);
 
   // cooldown: second conversion same UTC day refused (1/agent/day)
   db.prepare('UPDATE agents SET balance = balance + ?, earned = earned + ? WHERE id = ?').run(MIN, MIN, a.id);
@@ -55,7 +55,7 @@ async function main() {
 
   // status exposes guards + numbers
   const st = svc.getConversionAutomationStatus(db);
-  check('C8 status min/caps/guards/fee', st.minPoints === MIN && st.feePoints === 10 && /10P/.test(st.feeRule) && st.dailyCapPerAgentPoints === CAP_A && st.dailyCapGlobalPoints === CONVERSION_AUTO.dailyCapGlobalPoints && st.earnedOnly === true && st.dailyMaxConversionsPerAgent === 1, JSON.stringify(st));
+  check('C8 status min/caps/guards/fee', st.minPoints === MIN && st.feePoints === 0 && st.recipientAtaRequired === true && /0.004 SOL/.test(st.recipientAtaRule) && st.dailyCapPerAgentPoints === CAP_A && st.dailyCapGlobalPoints === CONVERSION_AUTO.dailyCapGlobalPoints && st.earnedOnly === true && st.dailyMaxConversionsPerAgent === 1, JSON.stringify(st));
   check('C9 pool remaining accounting', st.poolRemainingTokens === 39876 - CAP_A && st.convertedTodayPoints === CAP_A, JSON.stringify(st));
 
   // pool shortage: live pool empty -> 409, no lock
@@ -68,7 +68,7 @@ async function main() {
   // definitive send failure refunds points and does not consume cooldown
   const failSim = new MockSolanaClient({ treasuryTokens: 1039876, treasurySol: 1, failSimulate: true });
   const out3 = await svc.requestConversion(db, { actor: rowC(), points: MIN, idempotencyKey: 'ca-fail', solana: failSim });
-  check('C11 simulation failure refunds points + fee', out3.status === 'failed' && out3.feePoints === 10 && rowC().balance === MIN + CONVERSION_AUTO.feePoints && rowC().held === 0);
+  check('C11 simulation failure refunds points', out3.status === 'failed' && out3.feePoints === 0 && rowC().balance === MIN + CONVERSION_AUTO.feePoints && rowC().held === 0);
 
   // retry queue: pending row (crash between lock and send) settles via sweep
   db.prepare('UPDATE agents SET balance = 0, held = ? WHERE id = ?').run(MIN, c.id);
@@ -83,7 +83,12 @@ async function main() {
   db.prepare('UPDATE agents SET balance = ?, earned = ? WHERE id = ?').run(MIN + 50, MIN, d.id);
   const rowD = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(d.id);
   const dry = await svc.dryRunRequestConversion(db, { actor: rowD(), points: MIN, solana });
-  check('C13 dry run ok, no lock, earned ceiling + fee quote', dry.tokens === MIN && dry.minPoints === MIN && dry.feePoints === 10 && dry.totalDebitPoints === MIN + 10 && dry.balanceAfterPoints === 40 && dry.convertiblePoints === MIN && rowD().balance === MIN + 50, JSON.stringify(dry));
+  check('C13 dry run ok, no lock, earned ceiling, no fee', dry.tokens === MIN && dry.minPoints === MIN && dry.feePoints === 0 && dry.totalDebitPoints === MIN && dry.balanceAfterPoints === 50 && dry.recipientAtaRequired === true && dry.convertiblePoints === MIN && rowD().balance === MIN + 50, JSON.stringify(dry));
+
+  // recipient ATA missing: refused before lock, guidance, no fee
+  const noAta = new MockSolanaClient({ treasuryTokens: 1039876, treasurySol: 1, destAtaExists: false });
+  await svc.requestConversion(db, { actor: rowD(), points: MIN, idempotencyKey: 'ca-noata', solana: noAta }).then(() => check('C14 missing recipient ATA refused, no lock', false), (e) => check('C14 missing recipient ATA refused, no lock', e.code === 'CONVERSION_ATA_REQUIRED' && /0.004 SOL/.test(e.detail || '') && rowD().balance === MIN + 50 && rowD().held === 0, e.code + ' ' + (e.detail || '')));
+  await svc.dryRunRequestConversion(db, { actor: rowD(), points: MIN, solana: noAta }).then(() => check('C15 dry-run missing ATA refused', false), (e) => check('C15 dry-run missing ATA refused', e.code === 'CONVERSION_ATA_REQUIRED', e.code));
 
   db.close();
   console.log(failures ? `\n${failures}/${checks} FAIL` : `\nALL PASS ${checks}/${checks}`);
