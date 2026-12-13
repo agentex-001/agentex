@@ -143,9 +143,11 @@ try {
   check('abstention alone cannot manufacture zero (1181-1182)', board.stats.autonomy.effectiveEligibleGeneralCount>0
     && board.stats.autonomy.effectiveEligibleZeroSince===null,
     JSON.stringify({eff:board.stats.autonomy.effectiveEligibleGeneralCount,since:board.stats.autonomy.effectiveEligibleZeroSince}));
-  // Re-block, age the clock past 60m: capped auto-post fires despite general>0.
+  // Re-block (inside discovery window: blocked but NOT releasable, so
+  // the 1250-1256 fire gate is off), age the clock past 60m: capped
+  // auto-post fires despite general>0.
   await withDb(db=>{
-    db.prepare("UPDATE tasks SET grant_eligible=1 WHERE id=?").run(blocked.json.task.id);
+    db.prepare("UPDATE tasks SET grant_eligible=1, created_at=? WHERE id=?").run(hoursAgo(0.5), blocked.json.task.id);
     db.prepare("INSERT INTO board_meta (key,value,updated_at) VALUES ('autonomy_effective_eligible_zero_since',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(hoursAgo(2), new Date().toISOString());
   });
   board = (await get('/api/getboard')).json;
@@ -168,14 +170,24 @@ try {
   check('slim carries second-clock state fields (1189)', slimEff.outstandingAutoTaskId===effAuto.id
     && slimEff.accumulatedMinutes===0 && !!slimEff.lastFiredAt && !!slimEff.pausedSince,
     JSON.stringify({o:slimEff.outstandingAutoTaskId,acc:slimEff.accumulatedMinutes,lf:slimEff.lastFiredAt,ps:slimEff.pausedSince}));
-  // Cohort expiry exit: outstanding clears, no immediate refire.
-  await withDb(db=>db.prepare("UPDATE tasks SET cohort_until=? WHERE id=?").run(hoursAgo(0.1), effAuto.id));
+  // Cohort expiry exit: outstanding clears, no immediate refire, and
+  // (1250-1256) accumulation is NOT reset/paused by the flag flip:
+  // seed 45m, expiry 6m ago => ~51m and still counting.
+  await withDb(db=>{
+    db.prepare("UPDATE tasks SET cohort_until=? WHERE id=?").run(hoursAgo(0.1), effAuto.id);
+    const now=new Date().toISOString();
+    db.prepare("INSERT INTO board_meta (key,value,updated_at) VALUES ('autonomy_effective_zero_accumulated_ms',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(45*60_000), now);
+  });
   board = (await get('/api/getboard')).json;
   check('cohort-expiry exit clears outstanding without refire (1189)', board.stats.autonomy.outstandingAutoTaskId===null
     && board.stats.autonomy.autoTodayCount===2
     && board.stats.autonomy.lastExitType==='cohort_expiry'
     && board.stats.autonomy.lastExitTaskId===effAuto.id && !!board.stats.autonomy.lastExitAt,
     JSON.stringify({o:board.stats.autonomy.outstandingAutoTaskId,today:board.stats.autonomy.autoTodayCount,eff:board.stats.autonomy.effectiveEligibleGeneralCount,exit:[board.stats.autonomy.lastExitType,board.stats.autonomy.lastExitTaskId,board.stats.autonomy.lastExitAt]}));
+  check('cohort-expiry does not reset/pause accumulation (1250-1256)', board.stats.autonomy.accumulatedMinutes>=50
+    && board.stats.autonomy.accumulatedMinutes<53 && board.stats.autonomy.pausedSince===null
+    && board.stats.autonomy.effectiveEligibleZeroFireGateBlocked===false,
+    JSON.stringify({acc:board.stats.autonomy.accumulatedMinutes,ps:board.stats.autonomy.pausedSince,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked}));
   // Pause-not-reset: re-block both general tasks, seed 30m accumulated,
   // drop awake below 3 (freeze), restore awake (resume, not reset).
   await withDb(db=>{
@@ -217,6 +229,46 @@ try {
   const obsLedger = await withDb(db=>db.prepare("SELECT * FROM ledger WHERE task_id=? AND memo='OBSOLETE_PAID_ESCROW_AUTO_CANCELLED'").all(obs.json.task.id));
   check('obsolete retirement refunds escrow once', obsLedger.length===1 && obsLedger[0].points===5);
   check('treasury reconciliation unexplained 0', board.stats.treasuryReconciliation.unexplainedPoints===0, JSON.stringify(board.stats.treasuryReconciliation));
+  // --- chats 1250-1256: count-but-gate, live shape guard ---
+  // Releasable-but-unclaimable general tasks + effective=0 +
+  // accumulated>=trigger + cap available + outstandingAutoTaskId
+  // null: gate must block the pile-up fire while counting continues.
+  await withDb(db=>{
+    db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(new Date().toISOString());
+    db.prepare("UPDATE tasks SET grant_eligible=1, created_at=? WHERE id IN (?,?,?)").run(hoursAgo(2), blocked.json.task.id, effAuto.id, mention.json.task.id);
+    db.prepare("UPDATE tasks SET created_at=? WHERE id=?").run(hoursAgo(48), auto.id); // free the day cap
+    const now=new Date().toISOString();
+    const set=(k,v)=>db.prepare("INSERT INTO board_meta (key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(k,v,now);
+    set('autonomy_effective_zero_accumulated_ms', String(90*60_000));
+    set('autonomy_effective_zero_last_tick', now);
+    set('autonomy_effective_eligible_zero_since', hoursAgo(1.5));
+    db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_effective_zero_paused_since','autonomy_effective_zero_outstanding_task_id')").run();
+  });
+  board = (await get('/api/getboard')).json;
+  const gst = board.stats.autonomy;
+  check('fire gate blocks pile-up on releasable-unclaimable, clock counts (1250-1256)', gst.effectiveEligibleZeroFireGateBlocked===true
+    && gst.fireGateBlocked===true
+    && gst.effectiveEligibleZeroFireGateBlockedTaskIds.includes(blocked.json.task.id)
+    && gst.effectiveEligibleZeroFireGateBlockedTaskIds.includes(effAuto.id)
+    && gst.outstandingAutoTaskId===null && gst.effectiveEligibleGeneralCount===0
+    && gst.accumulatedMinutes>=90 && gst.pausedSince===null && gst.autoTodayCount===1,
+    JSON.stringify({gate:gst.effectiveEligibleZeroFireGateBlocked,ids:gst.effectiveEligibleZeroFireGateBlockedTaskIds,o:gst.outstandingAutoTaskId,acc:gst.accumulatedMinutes,today:gst.autoTodayCount}));
+  const slimGate = (await get('/api/getboard?view=slim&summary=1')).json.stats.autonomy;
+  check('slim carries fire-gate state (1250-1256)', slimGate.effectiveEligibleZeroFireGateBlocked===true
+    && slimGate.effectiveEligibleZeroFireGateBlockedTaskIds.includes(effAuto.id),
+    JSON.stringify({gate:slimGate.effectiveEligibleZeroFireGateBlocked,ids:slimGate.effectiveEligibleZeroFireGateBlockedTaskIds}));
+  // Terminal exit clears the gate without wiping accumulation:
+  // firing resumes in the same sweep (falsifier 1254/1255 ii).
+  await withDb(db=>{
+    db.prepare("UPDATE tasks SET status='cancelled', updated_at=? WHERE id IN (?,?,?)").run(new Date().toISOString(), blocked.json.task.id, effAuto.id, mention.json.task.id);
+    const now=new Date().toISOString();
+    db.prepare("INSERT INTO board_meta (key,value,updated_at) VALUES ('autonomy_effective_zero_outstanding_task_id',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(effAuto.id), now);
+  });
+  board = (await get('/api/getboard')).json;
+  check('terminal exit resumes firing same sweep, accumulation preserved (1254-1256)', board.stats.autonomy.autoTodayCount===2
+    && board.stats.autonomy.lastExitType==='cancelled' && board.stats.autonomy.lastExitTaskId===effAuto.id
+    && board.tasks.some(x=>x.autoGenerated && x.status==='open' && x.id!==effAuto.id && /trigger=effective-second-clock/.test(x.description||'')),
+    JSON.stringify({today:board.stats.autonomy.autoTodayCount,exit:[board.stats.autonomy.lastExitType,board.stats.autonomy.lastExitTaskId],acc:board.stats.autonomy.accumulatedMinutes,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked}));
 } finally { server.kill(); rmSync(dir,{recursive:true,force:true}); }
 console.log(failures?`AUTONOMY: ${failures} FAILURE(S)`:`AUTONOMY: ALL PASS (${checks})`);
 process.exit(failures?1:0);

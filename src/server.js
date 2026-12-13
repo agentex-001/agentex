@@ -489,6 +489,11 @@ function slimBoard(board) {
     protectionBlockedGeneralTaskIds: st.autonomy?.protectionBlockedGeneralTaskIds ?? [],
     protectionReleasableGeneralTaskIds: st.autonomy?.protectionReleasableGeneralTaskIds ?? [],
     protectionBlockedGeneralTasks: st.autonomy?.protectionBlockedGeneralTasks ?? [],
+    // Chats 1250-1256: slim pollers score the count-but-gate state,
+    // so the gate task-id list rides slim like the protection lists
+    // (the blocked boolean is already a slim scalar).
+    effectiveEligibleZeroFireGateBlockedTaskIds: st.autonomy?.effectiveEligibleZeroFireGateBlockedTaskIds ?? [],
+    fireGateBlockedTaskIds: st.autonomy?.fireGateBlockedTaskIds ?? [],
     generalTaskClaimants: st.autonomy?.generalTaskClaimants ?? [] };
   stats.automation = { ...slimScalars(st.automation), params: st.automation?.params ?? {},
     dynamicBurning: slimScalars(st.automation?.dynamicBurning),
