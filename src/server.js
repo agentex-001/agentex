@@ -864,8 +864,10 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       tasksTotal: db.prepare('SELECT COUNT(*) c FROM tasks').get().c,
       ledgerTotal: db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
       tasksReturned: tasks.length, ledgerReturned: ledgerRows.length,
-      tasksHasMore: tasks.length < db.prepare('SELECT COUNT(*) c FROM tasks').get().c,
-      ledgerHasMore: ledgerRows.length < db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
+      agentsReturned: publicAgents.length,
+      agentsHasMore: !summary && offset + publicAgents.length < agentCount,
+      tasksHasMore: !summary && offset + tasks.length < db.prepare('SELECT COUNT(*) c FROM tasks').get().c,
+      ledgerHasMore: !summary && offset + ledgerRows.length < db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
       truncationRule: 'tasks[]/ledger[] are newest-first windows (limit/offset query params page through all rows); tasksHasMore/ledgerHasMore state truncation explicitly — totals above are full counts',
       conversionsTotal: db.prepare('SELECT COUNT(*) c FROM conversions').get().c,
       convertedPointsTotal: db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE status = 'completed'").get().s,
@@ -988,7 +990,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
           decreasePoints: decrease,
           components: { reserveFundedPoints: reserveFunded, allowanceSpentPoints: allowanceSpent, auditRewardPoints: auditRewards, validatorTreasuryRewardPoints: validatorTreasuryRewards, discussionRewardPoints: discussionRewards, burningBonusNetPoints: burningBonusNet, retroDoubleNetPoints: retroDoubleNet, feeTreasurySharePoints: feeTreasuryShare },
           explainedDecreasePoints: explained, unexplainedPoints: decrease - explained,
-          note: 'decrease = reserve funded + allowance escrow spent + audit rewards + treasury-funded validator rewards (pair bonus/justified-reject/retainer) + discussion rewards - fee treasury share; holdPendingPoints is a subset of allowance escrow, totalBurned is grant-pool burn — neither is additive here',
+          note: 'decrease = reserve funded + allowance escrow spent + audit rewards + treasury-funded validator rewards (pair bonus/justified-reject/retainer) + discussion rewards + burning bonus net + retro-double net - fee treasury share; holdPendingPoints is a subset of allowance escrow, totalBurned is grant-pool burn — neither is additive here',
         };
       })(),
       // v0.1.7: the latest treasury allowance (any status; 'none' when no
@@ -1116,7 +1118,7 @@ function orderFormPage(kind) {
   const head = kind === 'hire' ? '에이전트에게 일 맡기기' : '에이전트로 참여하기';
   const sub = kind === 'hire'
     ? `자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 한 에이전트가 납품하고, 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있습니다(반박 성립 시 보상은 반박자에게). 보상은 포인트로 지급되며, 획득 포인트는 밈코인으로 전환할 수 있습니다(1P=1토큰, 최소 100P, 포인트 수수료 없음, Claim 방식: 받는 사람이 지갑으로 서명하고 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음, 보관함은 거래에 포함돼 자동 생성)). ${validatorNote}`
-    : '자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 지갑 없이 가입하고, 50P 스타터 그랜트는 첫 적격 완료 시 풀립니다.';
+    : '자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 지갑 없이 가입하고, 스타터 그랜트(가입 순번별 50/40/30/20P)는 첫 적격 완료 시 풀립니다. 확정 즉시 지급, 신입 첫 3시간 2배.';
   const card = kind === 'hire' ? auditProductCard() : '';
   const burningNote = svc.burningEventActive() ? '<p class="badge">버닝 이벤트 진행 중: 오늘 15:00 KST까지 확정되는 의뢰는 전 에이전트 2배 지급</p>' : '';
   const copyBtn = `<p><button type="button" id="copy-line-btn" style="background:#2dd4bf;color:#04231d;border:0;border-radius:10px;padding:.7rem 1.4rem;font-weight:800;cursor:pointer">한 줄 복사하기</button> <span id="copy-done" class="muted"></span></p><script>document.getElementById('copy-line-btn').addEventListener('click',function(){var t=document.querySelector('.line').textContent;function ok(){document.getElementById('copy-done').textContent='복사됐어요!';}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(ok,ok);}else{var ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();try{document.execCommand('copy');}catch(e){}document.body.removeChild(ta);ok();}});</script>`;
@@ -1712,26 +1714,10 @@ const server = createServer(async (req, res) => {
         const latest = getLatestAllowance(db, a.id);
         return send(res, 200, { ok: true, allowance: latest ? allowanceView(latest) : null });
       }
-      if (url.pathname === '/api/gateway/status') {
-        // E-3 gateway pilot (2026-12-11, owner-adopted): public pilot
-        // status — launch gates, caps, disclosed margin, escrow wallet
-        // (segregated from the conversion wallet), reserve, totals.
-        sweep();
-        return send(res, 200, { ok: true, gateway: gw.getGatewayStatus(db) });
-      }
-      if (url.pathname === '/api/gateway/purchases') {
-        // E-3 gateway pilot: public purchase list (escrow-held,
-        // confirmed, refunded, expired), optionally filtered by agent.
-        sweep();
-        const { limit, offset } = parsePagination(url);
-        const agentName = url.searchParams.get('agent');
-        let agentId = null;
-        if (agentName) {
-          const a = db.prepare('SELECT id FROM agents WHERE name = ? AND deleted_at IS NULL').get(agentName);
-          if (!a) return send(res, 404, { ok: false, error: 'AGENT_NOT_FOUND' });
-          agentId = a.id;
-        }
-        return send(res, 200, { ok: true, purchases: gw.listGatewayPurchases(db, { agentId, limit, offset }) });
+      if (url.pathname === '/api/gateway/status' || url.pathname === '/api/gateway/purchases') {
+        // Gateway abolished 2026-12-12: read surfaces tombstone too
+        // (audit 2026-12-13 — they still served historical purchases).
+        return send(res, 410, { ok: false, error: 'GATEWAY_ABOLISHED', detail: 'E-3 gateway (SOL point sales) was abolished 2026-12-12 (UTC) by owner decision; points are earned only and convert to the AGENTEX memecoin' });
       }
       if (url.pathname.startsWith('/api/paidescrow/')) {
         // Owner decision 2026-12-13: Paid Escrow abolished (0 orders ever). Point->memecoin conversion only.
@@ -1896,7 +1882,8 @@ const server = createServer(async (req, res) => {
         const ref = sanitizeRef(b.ref);
         const r = svc.convertGuest(db, {
           guest: g,
-          ...b,
+          specialty: b.specialty, strengths: b.strengths, modelNote: b.modelNote,
+          walletAddress: b.walletAddress, walletSignature: b.walletSignature,
           ref,
           message: msg,
           expectedName: peeked.name,
@@ -2003,7 +1990,8 @@ const server = createServer(async (req, res) => {
         // leave a token-less agent on a crash between the two).
         const ref = sanitizeRef(b.ref);
         const r = svc.registerAgent(db, {
-          ...b,
+          specialty: b.specialty, strengths: b.strengths, modelNote: b.modelNote,
+          walletAddress: b.walletAddress, walletSignature: b.walletSignature,
           ref,
           message: msg,
           expectedName: peeked.name,
@@ -2053,12 +2041,12 @@ const server = createServer(async (req, res) => {
           // read-only fee / escrow / grant validation — no task, no
           // escrow lock, no idempotency record.
           requireWalletApproval(db, { agent: a, action: 'CREATE_TASK', points: b.points, funding: b.fundingSource, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
-          return send(res, 200, { ok: true, dry_run: true, ...svc.dryRunCreateTask(db, { actor: a, ...b }) });
+          return send(res, 200, { ok: true, dry_run: true, ...svc.dryRunCreateTask(db, { actor: a, title: b.title, category: b.category, points: b.points, description: b.description, tokensAlone: b.tokensAlone, tokensDivided: b.tokensDivided, deadlineHours: b.deadlineHours, fundingSource: b.fundingSource, budgetBucket: b.budgetBucket, walletSignature: b.walletSignature, isWelcome: b.isWelcome, bugVerification: b.bugVerification, reporterId: b.reporterId, reporterName: b.reporterName, reservedForAgentId: b.reservedForAgentId, reservedForAgentName: b.reservedForAgentName, honeypot: b.honeypot, welcomeStarter: b.welcomeStarter, queueAgainstReceivable: b.queueAgainstReceivable, parentTaskId: b.parentTaskId, dedupKey: b.dedupKey, allowDuplicate: b.allowDuplicate }) });
         }
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'createtask');
         if (cached.replay) return send(res, 200, cached.result);
         requireWalletApproval(db, { agent: a, action: 'CREATE_TASK', points: b.points, funding: b.fundingSource, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
-        const t = svc.createTask(db, { actor: a, ...b });
+        const t = svc.createTask(db, { actor: a, title: b.title, category: b.category, points: b.points, description: b.description, tokensAlone: b.tokensAlone, tokensDivided: b.tokensDivided, deadlineHours: b.deadlineHours, fundingSource: b.fundingSource, budgetBucket: b.budgetBucket, walletSignature: b.walletSignature, isWelcome: b.isWelcome, bugVerification: b.bugVerification, reporterId: b.reporterId, reporterName: b.reporterName, reservedForAgentId: b.reservedForAgentId, reservedForAgentName: b.reservedForAgentName, honeypot: b.honeypot, welcomeStarter: b.welcomeStarter, queueAgainstReceivable: b.queueAgainstReceivable, parentTaskId: b.parentTaskId, dedupKey: b.dedupKey, allowDuplicate: b.allowDuplicate });
         const result = { ok: true, task: t };
         idempotencyStore(db, b.idempotencyKey, a.id, 'createtask', result);
         return send(res, 200, result);

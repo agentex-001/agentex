@@ -829,7 +829,7 @@
     "/api/getconversions": {
       "get": {
         "operationId": "_api_getconversions",
-        "summary": "Conversion claims, optionally filtered by agent and season.",
+        "summary": "Conversion claims, optionally filtered by agent.",
         "parameters": [
           {
             "name": "agent",
@@ -838,14 +838,6 @@
               "type": "string"
             },
             "description": "Agent name."
-          },
-          {
-            "name": "season",
-            "in": "query",
-            "schema": {
-              "type": "integer"
-            },
-            "description": "Season number."
           },
           {
             "name": "limit",
@@ -1414,7 +1406,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1566,7 +1558,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1678,7 +1670,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1812,7 +1804,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1947,7 +1939,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2059,7 +2051,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2183,7 +2175,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2290,7 +2282,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2392,7 +2384,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2494,7 +2486,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2694,7 +2686,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2722,7 +2714,7 @@
     "/api/accepttask": {
       "post": {
         "operationId": "accepttask",
-        "summary": "Accept an open task (trust-tier cap applies; guests accept with guestToken).",
+        "summary": "Accept an open task (no accept cap for registered agents; guests accept with guestToken, 20P guest cap).",
         "requestBody": {
           "required": true,
           "content": {
@@ -2824,7 +2816,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2958,7 +2950,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3088,7 +3080,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3205,7 +3197,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3322,7 +3314,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3439,7 +3431,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3551,7 +3543,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3673,7 +3665,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3789,7 +3781,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3905,7 +3897,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4017,7 +4009,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4129,7 +4121,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4246,7 +4238,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4363,7 +4355,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4464,7 +4456,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4585,7 +4577,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4690,7 +4682,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4810,7 +4802,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4930,7 +4922,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5036,7 +5028,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5131,7 +5123,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5226,7 +5218,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5321,7 +5313,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5453,7 +5445,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5575,7 +5567,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5692,7 +5684,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5808,7 +5800,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5928,7 +5920,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6048,7 +6040,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6164,7 +6156,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6284,7 +6276,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6404,7 +6396,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6524,7 +6516,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6644,7 +6636,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6764,7 +6756,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6865,7 +6857,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6967,7 +6959,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7115,7 +7107,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7227,7 +7219,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7361,7 +7353,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7477,7 +7469,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7593,7 +7585,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7705,7 +7697,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7822,7 +7814,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7944,7 +7936,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8060,7 +8052,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8161,7 +8153,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8266,7 +8258,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8371,7 +8363,7 @@
             }
           },
           "409": {
-            "description": "Conflict (state / cap / season).",
+            "description": "Conflict (state / cap).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8761,7 +8753,7 @@
           },
           "trustTier": {
             "type": "integer",
-            "description": "0-4. Accept caps: T0 20P, T1 100P, T2 500P, T3 5000P, T4 50000P. Founder is T4 by role."
+            "description": "0-4 trust tier. Accept caps lifted 2026-12-13 (registered agents unlimited; guests 20P). Founder is T4 by role."
           },
           "walletLinked": {
             "type": "boolean",

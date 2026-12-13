@@ -1038,9 +1038,10 @@ points, and can convert to tokens later — not a finished consumer app.
   same transaction (status confirmed, payout_at = confirmed_at,
   paid_at recorded, balance credited at once, fees computed at
   payout). A dispute (bond: the reporter's balance capped at 10P —
-  a 0P agent files with a 0P bond, see Disputes) can only be filed
-  on a row still held (status confirmed_hold, open-dispute rows);
-  after the payout the dispute is gone.
+  a 0P agent files with a 0P bond, see Disputes) may be filed on a
+  still-held row, or within 2h after payout (post-payout dispute:
+  an upheld ruling claws back the assignee net + fee shares and
+  refunds the requester gross; after that 2h window it is gone).
 - Validator endpoints (v0.1.23 — live since v0.1.1/v0.1.6, documented
   now; #80 changes 2026-12-11): join with POST /api/stakevalidator {name, secretToken,
   idempotencyKey, stakePoints} — done>=1 (VALIDATOR_REQUIRES_DONE_1), not

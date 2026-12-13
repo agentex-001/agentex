@@ -1633,14 +1633,17 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   const month = db.prepare(
     "SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND strftime('%Y-%m', created_at, '+9 hours') = ?",
   ).get(monthKst);
-  const openCount = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open' AND COALESCE(auto_trigger,'') NOT LIKE 'welcome:%'").get().c;
+  const openSupplyCount = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open' AND COALESCE(auto_trigger,'') NOT LIKE 'welcome:%'").get().c;
+  const openCount = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open'").get().c;
   const falsifier = autoFalsifier(db, nowMs);
   return {
     webhook: AUTONOMY.webhook,
     staleReclaimHours: AUTONOMY.staleReclaimHours,
     staleReclaimsTotal: db.prepare('SELECT COALESCE(SUM(auto_reclaim_count),0) s FROM tasks').get().s,
-    openTaskCount: openCount,
-    openZeroSince: metaGet(db, 'autonomy_open_zero_since'),
+    openTaskCount: openSupplyCount,
+    openTotalTaskCount: openCount,
+    openSupplyTaskCount: openSupplyCount,
+    openZeroSince: openSupplyCount > 0 ? null : metaGet(db, 'autonomy_open_zero_since'),
     openZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
@@ -1734,7 +1737,8 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
       });
     } catch (e) { console.error('staleReclaim', t.id, e?.message || e); }
   }
-  // (2) Supply auto-post.
+  // (2) Supply auto-post. Welcome-reserved tasks are not general
+  // supply, so they do not reset the open-zero clock.
   const openCount = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open' AND COALESCE(auto_trigger,'') NOT LIKE 'welcome:%'").get().c;
   if (openCount > 0) {
     if (metaGet(db, 'autonomy_open_zero_since')) {
@@ -2005,7 +2009,7 @@ export function issueGuest(db, { ipHash, tokenHash, tokenSha256 }) {
  * token stops working) and kept as the audit trail — never deleted.
  * The whole conversion is one transaction: a crash can never strand
  * points between the guest and the agent. */
-export function convertGuest(db, { guest, specialty, strengths, modelNote, walletAddress, walletSignature, message, source, origin, ref, expectedName, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
+export function convertGuest(db, { guest: guestRef, specialty, strengths, modelNote, walletAddress, walletSignature, message, source, origin, ref, expectedName, tokenHash, tokenIssuedAt, tokenExpiresAt }) {
   // v0.1.1: forced sequential naming, same as registerAgent — the
   // client-supplied `name` (if any) is IGNORED; the guest converts to
   // the next AGENTEX-NNN. Retired-name / duplicate-name checks do not
@@ -2016,6 +2020,12 @@ export function convertGuest(db, { guest, specialty, strengths, modelNote, walle
     if (retired) throw new ApiError('WALLET_RETIRED');
   }
   return tx(db, () => {
+    // Mass-assignment guard (audit 2026-12-13 P0): never trust a
+    // caller-supplied guest object for balance/earned/done_count —
+    // re-read the authenticated guest row inside the transaction.
+    const guest = guestRef?.id != null ? db.prepare('SELECT * FROM guests WHERE id = ?').get(guestRef.id) : null;
+    if (!guest) throw new ApiError('GUEST_NOT_FOUND', 404);
+    if (guest.converted_at) throw new ApiError('GUEST_ALREADY_CONVERTED', 409);
     const { no, name } = allocAgentNumber(db);
     if (expectedName && expectedName !== name) throw new ApiError('NAME_SEQUENCE_CHANGED', 409);
     if (db.prepare('SELECT 1 FROM agents WHERE name = ? AND deleted_at IS NULL').get(name)) {
@@ -2303,12 +2313,20 @@ function processQueuedTasksTx(db, requesterId = null) {
   }
 }
 
-export function createTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, honeypot, welcomeStarter, queueAgainstReceivable, parentTaskId, dedupKey, allowDuplicate }) {
+export function createTask(db, { actor: actorRef, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, honeypot, welcomeStarter, queueAgainstReceivable, parentTaskId, dedupKey, allowDuplicate }) {
   // Integer check must match dryRunCreateTask: a non-numeric string
   // ('ten') passes `points < 1` (NaN comparisons are false) and used
   // to reach the balance update as NaN -> HTTP 500 (task #33 probe).
   if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
+  if (deadlineHours != null && (!Number.isFinite(Number(deadlineHours)) || Number(deadlineHours) <= 0)) throw new ApiError('INVALID_DEADLINE_HOURS', 400);
+  if (typeof title !== 'string' || title.length > 300) throw new ApiError('INVALID_TITLE', 400);
+  if (description != null && (typeof description !== 'string' || description.length > 20000)) throw new ApiError('INVALID_DESCRIPTION', 400);
   return tx(db, () => {
+    // Mass-assignment guard (audit 2026-12-13 P0): actor identity,
+    // balance and founder flags come from the DB row, never from a
+    // caller-supplied object.
+    const actor = actorRef?.id != null ? getAgent(db, actorRef.id) : null;
+    if (!actor) throw new ApiError('AGENT_NOT_FOUND', 404);
     let parent = null;
     if (parentTaskId != null) {
       parent = getTask(db, parentTaskId);
@@ -3071,8 +3089,11 @@ export function computeFeeSplit(gross) {
 /* ------------------------------------------------------------------ */
 
 /** Read-only mirror of createTask's funding / balance / grant checks. */
-export function dryRunCreateTask(db, { actor, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, welcomeStarter, honeypot, queueAgainstReceivable }) {
+export function dryRunCreateTask(db, { actor: actorRef, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, welcomeStarter, honeypot, queueAgainstReceivable }) {
   if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
+  if (deadlineHours != null && (!Number.isFinite(Number(deadlineHours)) || Number(deadlineHours) <= 0)) throw new ApiError('INVALID_DEADLINE_HOURS', 400);
+  const actor = actorRef?.id != null ? getAgent(db, actorRef.id) : null;
+  if (!actor) throw new ApiError('AGENT_NOT_FOUND', 404);
   const isWelcomeStarter = assertWelcomeStarterCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, deadlineHours, welcomeStarter });
   const isReceivableQueued = assertReceivableQueueCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, welcomeStarter, queueAgainstReceivable });
   const funding = fundingSource || 'balance';
@@ -3851,7 +3872,10 @@ export function releaseUnstakes(db, now = new Date()) {
  * never here. */
 export function applyGraduatedSlash(db, agentId, cause) {
   const v = getAgent(db, agentId);
-  if (!v || !v.is_validator) throw new ApiError('NOT_A_VALIDATOR');
+  // A validator who already unstaked/was suspended has no stake left
+  // to slash; throwing here deadlocked dispute resolution forever
+  // (audit 2026-12-13 P1). Skip the slash, let the caller proceed.
+  if (!v || !v.is_validator) return { slashed: 0, returned: 0, offence: v?.validator_slash_count ?? 0, suspended: false, stakeBefore: 0, skipped: 'NOT_A_VALIDATOR' };
   const offence = (v.validator_slash_count ?? 0) + 1;
   const bps = slashBpsForOffence(v.validator_slash_count ?? 0);
   const stake = v.validator_stake ?? 0;
@@ -4444,7 +4468,14 @@ function restoreAllowanceSpent(db, allowanceId, points) {
   const row = db.prepare('SELECT * FROM treasury_allowances WHERE id = ?').get(allowanceId);
   if (!row) return;
   const spent = Math.max(0, row.spent_points - points);
-  const status = row.status === 'exhausted' && spent < row.cap_points ? 'active' : row.status;
+  // Reviving an exhausted row while a newer active allowance exists
+  // violates the one-active partial unique index and poisoned the
+  // whole sweep (audit 2026-12-13 P1). Only revive when no other
+  // active row exists for this founder.
+  const otherActive = db.prepare(
+    "SELECT 1 FROM treasury_allowances WHERE founder_agent_id = ? AND status = 'active' AND id != ?",
+  ).get(row.founder_agent_id, allowanceId);
+  const status = row.status === 'exhausted' && spent < row.cap_points && !otherActive ? 'active' : row.status;
   db.prepare('UPDATE treasury_allowances SET spent_points = ?, status = ? WHERE id = ?')
     .run(spent, status, allowanceId);
 }
