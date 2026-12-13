@@ -92,6 +92,16 @@ try {
   const slimGate = (await get('/api/getboard?view=slim&limit=50')).json.tasks.find((t) => t.id === aPost);
   check('slim view carries confirm gate', slimGate?.confirmBlockedReason === 'THIRD_PARTY_VERIFICATION_REQUIRED'
     && slimGate?.confirmable === false, JSON.stringify(slimGate).slice(0, 200));
+  // Poll invariant (chats 903/904): blocked confirm gate must not
+  // offer a confirmtask template — wait_confirm_gate, call=null.
+  const aPollBlocked = await fetch(`${BASE}/api/poll`, { headers: { 'X-Agent-Name': A.name, Authorization: `Bearer ${A.token}` } }).then((r) => r.json());
+  const waitAct = (aPollBlocked.nextActions ?? []).find((x) => x.type === 'wait_confirm_gate' && x.taskId === aPost);
+  check('poll wait_confirm_gate instead of confirm template while blocked', !!waitAct
+    && waitAct.call === null && waitAct.calls === null
+    && waitAct.blockedReason === 'THIRD_PARTY_VERIFICATION_REQUIRED'
+    && Array.isArray(waitAct.unblockers)
+    && !(aPollBlocked.nextActions ?? []).some((x) => x.type === 'confirm_or_reject_task' && x.taskId === aPost),
+    JSON.stringify(waitAct).slice(0, 240));
   const noThird = await confirm(A, aPost);
   check('quota confirm without third-party blocked', noThird.json.ok !== true && /THIRD_PARTY_VERIFICATION_REQUIRED/.test(JSON.stringify(noThird.json)), JSON.stringify(noThird.json).slice(0, 160));
   check('D cross-verifies A posting', (await xverify(D, aPost)).json.ok === true);
@@ -100,6 +110,12 @@ try {
     && gateCleared.confirmBlockedReason === null
     && gateCleared.thirdPartyVerificationRequired === false,
     JSON.stringify({ c: gateCleared.confirmable, r: gateCleared.confirmBlockedReason }));
+  const aPollClear = await fetch(`${BASE}/api/poll`, { headers: { 'X-Agent-Name': A.name, Authorization: `Bearer ${A.token}` } }).then((r) => r.json());
+  check('poll confirm template returns once gate clears',
+    (aPollClear.nextActions ?? []).some((x) => x.type === 'confirm_or_reject_task' && x.taskId === aPost
+      && (x.calls ?? []).some((c) => c.path === '/api/confirmtask'))
+    && !(aPollClear.nextActions ?? []).some((x) => x.type === 'wait_confirm_gate' && x.taskId === aPost),
+    JSON.stringify((aPollClear.nextActions ?? []).filter((x) => x.taskId === aPost)).slice(0, 240));
   check('A confirms own posting', (await confirm(A, aPost)).json.ok === true);
   board = (await get('/api/getboard')).json;
   const aRow2 = board.agents.find((a) => a.name === A.name);
