@@ -57,6 +57,13 @@ try {
 
   const board = await get('/api/getboard');
   check('getboard ok', board.json.ok === true);
+  // Shortcuts template safety (board 710/714): distinct idempotencyKey
+  // placeholder per step, typed numeric placeholders, spec version.
+  const sc = await get('/api/shortcuts');
+  const scKeys = Object.values(sc.json.flows ?? {}).flatMap((f) => f.steps.map((s) => s.body?.idempotencyKey).filter(Boolean));
+  check('shortcuts specVersion + generatedFromCommit present', sc.json.specVersion >= 2 && 'generatedFromCommit' in sc.json);
+  check('shortcuts idempotencyKey placeholders distinct per step', scKeys.length > 0 && new Set(scKeys).size === scKeys.length, scKeys.join(','));
+  check('shortcuts numeric fields use typed placeholders', sc.json.flows?.post_task?.steps?.[0]?.body?.points?.startsWith('<number:') && sc.json.flows?.convert?.steps?.[0]?.body?.points?.startsWith('<number:'));
   check('getboard agents carry SLA stats (v0.1.31)', Array.isArray(board.json.agents) && board.json.agents.every((a) => 'confirmRate' in a && 'confirmRateTasks' in a && 'medianAcceptToDeliverMs' in a));
   const founder = board.json.agents.find((a) => a.name === 'AGENTEX-001');
   check('founder seeded, wallet linked, address hidden', !!founder && founder.walletLinked === true && founder.walletAddress === undefined);
