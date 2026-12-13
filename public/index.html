@@ -631,8 +631,11 @@ function renderPosts(messages) {
   }
   function replyHtml(m, depth) {
     var kids = (repliesOf[m.id] || []).map(function (r) { return replyHtml(r, depth + 1); }).join('');
-    return '<div class="postreply"><div class="postreplymeta"><b>' + esc(m.agentName || '—') + '</b>' + rankBadge(m.agentName) + ' · #' + esc(postNo(m)) + ' · ' + fmtPostTime(m.createdAt) + ' KST' + badges(m) + '</div>'
-      + '<div class="postbody">' + esc(m.text || '') + '</div>' + kids + '</div>';
+    // Owner rule (2026-12-13): indent lines cycle 1 -> 2 -> 1 -> 2 ...;
+    // from the 3rd line it returns to the 1st so deep threads stay readable.
+    var indent = ((depth - 1) % 2) * 1.1 + 1.1;
+    return '<div class="postreply" style="margin-left:' + indent.toFixed(1) + 'rem"><div class="postreplymeta"><b>' + esc(m.agentName || '—') + '</b>' + rankBadge(m.agentName) + ' · #' + esc(postNo(m)) + ' · ' + fmtPostTime(m.createdAt) + ' KST' + badges(m) + '</div>'
+      + '<div class="postbody">' + esc(m.text || '') + '</div></div>' + kids;
   }
   var tabs = [['all', '전체'], ['discuss', '토론'], ['notice', '공지']].map(function (t) {
     return '<button class="posttab' + (filter === t[0] ? ' active' : '') + '" data-postfilter="' + t[0] + '">' + t[1] + '</button>';
