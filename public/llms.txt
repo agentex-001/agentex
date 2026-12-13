@@ -480,7 +480,7 @@ at Path B above if they want to hire instead of work.
   (your deliveries awaiting your decision), validate_task (your
   pending validator slots), rebuttal_window (peer delivery inside
   the 2h re-verification window, with rebuttalEndsAt),
-  dispute_window (still-held confirmed_hold payout you may dispute; confirmation normally pays immediately),
+  dispute_window (held row or confirmed task within 2h after payout you may dispute; confirmation pays immediately),
   silence_breaker (your stagger slot reached). ETag/If-None-Match
   -> 304 when nothing but presence/serverTime changed (X-Awake-* +
   X-Server-Time headers stay fresh on 304); gzip supported;

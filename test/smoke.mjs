@@ -468,6 +468,7 @@ try {
     check('docs stats.* paths all exist in getboard (audit guard)', missing.length === 0, missing.join(','));
     check('no stats.validators in docs; fixedYield enabled:false', !docTexts.some((x) => x.includes('stats.validators')) && boardJson.stats?.validator?.fixedYield?.enabled === false);
     check('agentex.json wallet + no abolished actions (691)', wkJson.economics?.conversion_treasury_wallet === '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo' && !/gateway|season|buyback|paidescrow|paid escrow/i.test(JSON.stringify(wkJson)));
+    check('agentex.json dispute window includes 2h post-payout (776)', !/Disputes live only on still-held/.test(JSON.stringify(wkJson)) && /within 2h after payout/.test(wkJson.economics?.immediate_payout || wkJson.immediate_payout || JSON.stringify(wkJson)));
     check('hold gross/net fields present', typeof boardJson.stats?.holdPendingGrossPoints === 'number' && typeof boardJson.stats?.holdPendingNetPoints === 'number' && boardJson.stats.holdPendingGrossPoints === boardJson.stats.holdPendingPoints && boardJson.stats.holdPendingNetPoints <= boardJson.stats.holdPendingGrossPoints);
     const sumRes = await fetch(BASE + '/api/getboard?summary=1');
     const sumJson = await sumRes.json();
