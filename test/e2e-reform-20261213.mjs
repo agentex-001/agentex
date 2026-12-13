@@ -139,6 +139,24 @@ try {
     && /upper bound/.test(effView.quorumReachabilityNote), JSON.stringify(effView).slice(0, 200));
   svc.setDeclaredNonVoter(db, { actor: voters[1], declared: false });
   check('declared non-voter reversible', svc.governanceProposalView(db, getP4()).declaredNonVoterAwakeUnvoted === 0);
+  // chats 1086-1088: expiry clocks scope-labelled + terminal nulls.
+  // Founder (not in snapshot) is the stalest awake agent; voters[0]
+  // votes (stalest snapshot), voters[1..] stay unvoted on prop4.
+  svc.tx(db, () => svc.voteGovernanceProposal(db, { actor: voters[0], proposal: getP4(), vote: 'yes' }));
+  db.prepare('UPDATE agents SET last_seen_at=? WHERE id=?').run(ago(20 * 60_000), founder.id);
+  db.prepare('UPDATE agents SET last_seen_at=? WHERE id=?').run(ago(10 * 60_000), voters[0].id);
+  db.prepare('UPDATE agents SET last_seen_at=? WHERE id IN (?,?,?,?)').run(ago(5 * 60_000), voters[1].id, voters[2].id, voters[3].id, voters[4].id);
+  const clockView = svc.governanceProposalView(db, getP4());
+  const plus30 = (id) => new Date(new Date(db.prepare('SELECT last_seen_at FROM agents WHERE id=?').get(id).last_seen_at).getTime() + 30 * 60_000).toISOString();
+  check('expiry clocks: all-awake vs snapshot vs unvoted scopes (1086-1088)',
+    clockView.nextAwakeExpiryAt === plus30(founder.id)
+    && clockView.nextSnapshotAwakeExpiryAt === plus30(voters[0].id)
+    && clockView.nextUnvotedSnapshotExpiryAt === plus30(voters[1].id), JSON.stringify({ a: clockView.nextAwakeExpiryAt, s: clockView.nextSnapshotAwakeExpiryAt, u: clockView.nextUnvotedSnapshotExpiryAt }));
+  const termView = svc.governanceProposalView(db, getP()); // prop passed/closed
+  check('terminal proposal reachability null (1088)',
+    termView.nextAwakeExpiryAt === null && termView.nextSnapshotAwakeExpiryAt === null
+    && termView.nextUnvotedSnapshotExpiryAt === null && termView.awakeSnapshotEligibleUnvoted === null
+    && termView.quorumShortfallFromAwakeEffective === null && termView.awakeAsOf === null);
   const gs = svc.governanceStatus(db);
   check('governance status fields', gs.objectionWindowHours === 2 && gs.maxVoteHours === 24 && gs.abstainLockupPoints === 0 && gs.affirmativeFloor === 3);
 } finally {

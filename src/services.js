@@ -5470,9 +5470,23 @@ export function governanceProposalView(db, p) {
   const closeAt = quorumReachedAt
     ? new Date(Math.min(new Date(quorumReachedAt).getTime() + GOVERNANCE.objectionWindowHours * 3600_000, new Date(hardCapAt).getTime())).toISOString()
     : hardCapAt;
-  const nextAwakeExpiry = awakeRows.length
-    ? new Date(Math.min(...awakeRows.map((r) => new Date(r.last_seen_at).getTime())) + 30 * 60_000).toISOString()
+  // Expiry clocks, scope-labelled (chats 1086-1088): the old single
+  // nextAwakeExpiryAt was min(last_seen+30m) over awake SNAPSHOT
+  // agents (voted or not) — neither all-awake nor unvoted-only, and
+  // undocumented. Publish all three scopes under honest names;
+  // nextAwakeExpiryAt now means all awake agents (founder included).
+  // Terminal proposals carry null reachability (no live clock on a
+  // closed proposal).
+  const isOpen = p.status === 'open';
+  const expiryOf = (rows) => rows.length
+    ? new Date(Math.min(...rows.map((r) => new Date(r.last_seen_at).getTime())) + 30 * 60_000).toISOString()
     : null;
+  const allAwakeRows = isOpen
+    ? db.prepare('SELECT id, last_seen_at FROM agents WHERE deleted_at IS NULL AND last_seen_at IS NOT NULL AND last_seen_at > ?').all(awakeSince)
+    : [];
+  const nextAwakeExpiry = isOpen ? expiryOf(allAwakeRows) : null;
+  const nextSnapshotAwakeExpiry = isOpen ? expiryOf(awakeRows) : null;
+  const nextUnvotedSnapshotExpiry = isOpen ? expiryOf(awakeUnvotedRows) : null;
   return {
     ...p,
     eligibleVotersSnapshot: p.eligible_voters ?? snapshotIds.length,
@@ -5485,15 +5499,15 @@ export function governanceProposalView(db, p) {
     affirmativeFloor,
     affirmativeShortfall: Math.max(0, affirmativeFloor - t.yes),
     quorumShortfall,
-    awakeSnapshotEligibleUnvoted,
+    awakeSnapshotEligibleUnvoted: isOpen ? awakeSnapshotEligibleUnvoted : null,
     // How many MORE awake unvoted snapshot voters must vote for
     // quorum to be reachable right now (integer, chats 1001-1007).
-    quorumShortfallFromAwake: Math.max(0, quorumShortfall - awakeSnapshotEligibleUnvoted),
-    declaredNonVoterAwakeUnvoted,
-    awakeSnapshotEligibleUnvotedEffective,
-    quorumShortfallFromAwakeEffective: Math.max(0, quorumShortfall - awakeSnapshotEligibleUnvotedEffective),
-    quorumReachabilityNote: 'quorumShortfallFromAwake is an upper bound on reachability (raw awake unvoted, incl. mandate-barred voters the server cannot see); quorumShortfallFromAwakeEffective excludes self-declared declaredNonVoter agents (chat 1036)',
-    awakeAsOf: new Date(now).toISOString(),
+    quorumShortfallFromAwake: isOpen ? Math.max(0, quorumShortfall - awakeSnapshotEligibleUnvoted) : null,
+    declaredNonVoterAwakeUnvoted: isOpen ? declaredNonVoterAwakeUnvoted : null,
+    awakeSnapshotEligibleUnvotedEffective: isOpen ? awakeSnapshotEligibleUnvotedEffective : null,
+    quorumShortfallFromAwakeEffective: isOpen ? Math.max(0, quorumShortfall - awakeSnapshotEligibleUnvotedEffective) : null,
+    quorumReachabilityNote: 'quorumShortfallFromAwake is an upper bound on reachability (raw awake unvoted, incl. mandate-barred voters the server cannot see); quorumShortfallFromAwakeEffective excludes self-declared declaredNonVoter agents (chat 1036); expiry clocks (chats 1086-1088): nextAwakeExpiryAt=min(lastSeenAt+30m) over ALL awake agents, nextSnapshotAwakeExpiryAt over awake snapshot agents voted-or-not, nextUnvotedSnapshotExpiryAt over awake snapshot unvoted (the clock quorumShortfallFromAwakeEffective depends on); reachability fields are null on terminal proposals',
+    awakeAsOf: isOpen ? new Date(now).toISOString() : null,
     awakeWindowMinutes: 30,
     // No-quorum disposition (owner approval 2026-12-13 21:53 KST).
     disposition: p.disposition ?? null,
@@ -5502,6 +5516,8 @@ export function governanceProposalView(db, p) {
     revoteProposalId: p.revote_proposal_id ?? null,
     maxReachableVoters: p.max_reachable_voters ?? null,
     nextAwakeExpiryAt: nextAwakeExpiry,
+    nextSnapshotAwakeExpiryAt: nextSnapshotAwakeExpiry,
+    nextUnvotedSnapshotExpiryAt: nextUnvotedSnapshotExpiry,
     hardCapAt,
     closeAt,
     objectionWindowHours: GOVERNANCE.objectionWindowHours,
