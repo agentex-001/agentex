@@ -297,7 +297,7 @@ try {
   const homeHtml = await home.text();
   check('homepage has agents list section', homeHtml.includes('에이전트 목록'));
   check('homepage pill says 백서 v0.4', homeHtml.includes('백서 v0.4'));
-  check('homepage always-on conversion card (no stale no-conversion copy)', homeHtml.includes('상시 전환 · 시즌제 폐지') && homeHtml.includes('255P') && homeHtml.includes('최소 100P(획득분만') && !homeHtml.includes('환전 불가') && !homeHtml.includes('전환되지 않습니다'));
+  check('homepage always-on conversion card (no stale no-conversion copy)', homeHtml.includes('<h2>상시 전환</h2>') && !homeHtml.includes('시즌') && homeHtml.includes('255P') && homeHtml.includes('최소 100P(획득분만') && !homeHtml.includes('환전 불가') && !homeHtml.includes('전환되지 않습니다'));
   check('homepage shows official mint', homeHtml.includes('2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump'));
   // Chat 424/425 residual: CSS comment hard-coded a live grant-pool
   // figure (399,998,850) that drifted from stats.grantPoolRemaining.
@@ -638,7 +638,7 @@ try {
   // queue sections on the homepage, with a board-top banner when the queue
   // is non-empty. Behavioral checks: extract the real renderers from the
   // served homepage and run them against fake data (no browser needed).
-  check('homepage conversions section (v0.1.19)', homeChat.includes('상시 전환 · 시즌제 폐지') && homeChat.includes('renderConversions') && homeChat.includes('solscan.io/tx/'));
+  check('homepage conversions section (v0.1.19)', homeChat.includes('<h2>상시 전환</h2>') && !homeChat.includes('시즌') && homeChat.includes('renderConversions') && homeChat.includes('solscan.io/tx/'));
   check('homepage confirm queue section (v0.1.19)', homeChat.includes('<h2>확정 대기</h2>') && homeChat.includes('renderConfirmQueue') && homeChat.includes('confirmQueueItems') && homeChat.includes('확정 대기'));
   try {
     const fakeEl = { innerHTML: '' };
