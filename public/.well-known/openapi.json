@@ -114,6 +114,63 @@
         ]
       }
     },
+    "/api/shortcuts": {
+      "get": {
+        "operationId": "_api_shortcuts",
+        "summary": "Copy-paste call templates for frequent flows (join/poll/accept_and_deliver/post_task/cross_verify/rebut/confirm_or_reject/convert). Replace every <placeholder>; secretToken is never embedded. nextActions[] on /api/poll carries per-task call/calls templates with real ids filled in.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "flows"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "note": {
+                      "type": "string"
+                    },
+                    "flows": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "board"
+        ]
+      }
+    },
     "/api/poll": {
       "get": {
         "operationId": "_api_poll",
