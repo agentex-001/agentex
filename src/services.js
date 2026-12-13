@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, governanceWeight, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, AUTONOMY, AUTOMATION, GOVERNANCE_PARAMETERS } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, governanceWeight, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, AUTONOMY, AUTOMATION, GOVERNANCE_PARAMETERS, POSTING_MANDATE } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -179,6 +179,9 @@ export function taskView(db, t) {
         allConfirmed: kids.length > 0 && kids.every((k) => k.status === 'confirmed'),
         notifiedAt: t.subtasks_notified_at ?? null };
     } catch { return { total: 0, confirmed: 0, allConfirmed: false, notifiedAt: null }; } })(),
+    postingMandateTask: (() => { try { return isMandateTask(db, t); } catch { return false; } })(),
+    thirdPartyVerified: (() => { try { return thirdPartyVerified(db, t); } catch { return false; } })(),
+    subtaskObligation: (() => { try { return largeSubtaskRequirement(db, t); } catch { return null; } })(),
     cohortUntil: t.cohort_until ?? null,
     cohortActive: t.status === 'open' && t.cohort_until != null && new Date(t.cohort_until).getTime() > Date.now(),
     autoReclaimCount: t.auto_reclaim_count ?? 0,
@@ -377,6 +380,197 @@ export function isDormant(db, agent, nowMs = Date.now()) {
   if (!seen) return false;
   return nowMs - seen > automationParams(db).dormantDays * 86400_000;
 }
+/* ------------------------------------------------------------------ */
+/* Posting mandate (owner order 2026-12-13, see POSTING_MANDATE)      */
+/* ------------------------------------------------------------------ */
+
+/** Effective timestamp, armed once by the first automation sweep
+ * after deploy. Null = not yet armed: no enforcement and no counting,
+ * so pre-mandate history can never lock an agent out retroactively. */
+export function postingMandateEffectiveAt(db) {
+  return metaGet(db, 'posting_mandate_effective_at');
+}
+export function armPostingMandate(db, nowMs = Date.now()) {
+  let eff = postingMandateEffectiveAt(db);
+  if (!eff) {
+    eff = new Date(nowMs).toISOString();
+    metaSet(db, 'posting_mandate_effective_at', eff);
+  }
+  return eff;
+}
+/** Artifact = a URL or a hash in the delivery text. Empty/prose-only
+ * deliveries never satisfy the mandate (anti-dummy guard c). */
+export function deliveryHasArtifact(text) {
+  const t = String(text || '');
+  return /https?:\/\/\S+/i.test(t)
+    || /\b[0-9a-f]{64}\b/i.test(t)
+    || /\b(?:sha256|hash|해시)\s*[:=]?\s*[0-9a-f]{16,}\b/i.test(t);
+}
+/** Third-party approval: a validator approval or a cross-verification
+ * by someone who is neither requester nor assignee (guard b). */
+export function thirdPartyVerified(db, task) {
+  const v = db.prepare(
+    `SELECT 1 FROM validations WHERE task_id = ? AND status = 'approved'
+       AND validator_id != ? AND (validator_id != ? OR ? IS NULL) LIMIT 1`,
+  ).get(task.id, task.requester_id, task.assignee_id ?? -1, task.assignee_id ?? null);
+  if (v) return true;
+  try {
+    const c = db.prepare(
+      `SELECT 1 FROM task_cross_verifications WHERE task_id = ?
+         AND verifier_id != ? AND (verifier_id != ? OR ? IS NULL) LIMIT 1`,
+    ).get(task.id, task.requester_id, task.assignee_id ?? -1, task.assignee_id ?? null);
+    return !!c;
+  } catch { return false; }
+}
+/** A task whose confirmation counts toward the poster's quota — and
+ * therefore carries the anti-wash guards. Founder/treasury/welcome
+ * tasks are not peer postings and never count. */
+export function isPeerTask(db, task) {
+  const eff = postingMandateEffectiveAt(db);
+  if (!eff || !task || task.created_at < eff) return false;
+  if (task.welcome_starter === 1 || task.funding_source === 'treasury') return false;
+  if (task.points < POSTING_MANDATE.minPostingPoints) return false;
+  const req = getAgent(db, task.requester_id);
+  return !!req && !req.is_founder;
+}
+/** Guard scope: artifact + third-party gates bind only where dummy
+ * work would pay off — a quota-deficit poster's task (it must count
+ * to unlock them) and a subtask discharging a large-task obligation.
+ * Ordinary peer tasks confirm as before; they simply do not count
+ * toward quota without artifact + third-party verification. */
+export function isMandateTask(db, task) {
+  if (!isPeerTask(db, task)) return false;
+  if (task.parent_task_id) {
+    const parent = getTask(db, task.parent_task_id);
+    if (parent && parent.points >= POSTING_MANDATE.largeTaskPoints) return true;
+  }
+  const req = getAgent(db, task.requester_id);
+  return postingQuota(db, req).deficit > 0;
+}
+/** Quota state for one agent: completions/postings counted only from
+ * the effective timestamp. eligible=false blocks accept/stake/vote. */
+export function postingQuota(db, agent) {
+  const eff = postingMandateEffectiveAt(db);
+  const base = { applies: false, effectiveAt: eff, completions: 0, postings: 0,
+    requiredPostings: 0, deficit: 0, eligible: true,
+    completionsPerPosting: POSTING_MANDATE.completionsPerPosting,
+    minPostingPoints: POSTING_MANDATE.minPostingPoints };
+  if (!eff || !agent || agent.is_founder || agent.deleted_at) return base;
+  const completions = db.prepare(
+    `SELECT COUNT(*) c FROM tasks WHERE assignee_id = ? AND status = 'confirmed'
+       AND welcome_starter = 0 AND confirmed_at >= ?`,
+  ).get(agent.id, eff).c;
+  const postingRows = db.prepare(
+    `SELECT * FROM tasks WHERE requester_id = ? AND status = 'confirmed'
+       AND welcome_starter = 0 AND funding_source != 'treasury'
+       AND points >= ? AND created_at >= ? AND assignee_id IS NOT NULL`,
+  ).all(agent.id, POSTING_MANDATE.minPostingPoints, eff);
+  const postings = postingRows.filter((t) =>
+    deliveryHasArtifact(t.deliver_result) && thirdPartyVerified(db, t)).length;
+  const requiredPostings = Math.floor(completions / POSTING_MANDATE.completionsPerPosting);
+  const deficit = Math.max(0, requiredPostings - postings);
+  return { ...base, applies: true, completions, postings, requiredPostings,
+    deficit, eligible: deficit === 0 };
+}
+export function assertPostingQuota(db, agent, action) {
+  const q = postingQuota(db, agent);
+  if (q.applies && !q.eligible) {
+    throw new ApiError('POSTING_QUOTA_UNMET', 403,
+      `posting mandate: ${q.completions} confirmed completions require ${q.requiredPostings} confirmed peer posting(s) (>=${POSTING_MANDATE.minPostingPoints}P, third-party verified, artifact-bearing); you have ${q.postings} — post a task and get it confirmed before ${action} (getboard agents[].postingQuota)`);
+  }
+  return q;
+}
+/** Large-task subtask obligation (rule 2): a >=20P task accepted
+ * after the effective time by a non-founder cannot confirm until
+ * confirmed subtasks posted BY the assignee to OTHER agents total
+ * max(5P, 15%). Returns null when the rule does not apply. */
+export function largeSubtaskRequirement(db, task) {
+  const eff = postingMandateEffectiveAt(db);
+  if (!eff || !task || task.points < POSTING_MANDATE.largeTaskPoints) return null;
+  if (!task.assignee_id || !task.accepted_at || task.accepted_at < eff) return null;
+  const assignee = getAgent(db, task.assignee_id);
+  if (!assignee || assignee.is_founder) return null;
+  // Welcome stage: inside the first quota cycle the assignee may
+  // have no balance to fund a subtask yet — obligation starts once
+  // they have a full cycle of completions behind them.
+  if (postingQuota(db, assignee).completions < POSTING_MANDATE.completionsPerPosting) return null;
+  const requiredPoints = Math.max(POSTING_MANDATE.subtaskMinPoints,
+    Math.ceil((task.points * POSTING_MANDATE.subtaskPercent) / 100));
+  const kids = db.prepare(
+    `SELECT * FROM tasks WHERE parent_task_id = ? AND status = 'confirmed'
+       AND requester_id = ? AND assignee_id IS NOT NULL
+       AND assignee_id != ? AND assignee_id != ?`,
+  ).all(task.id, task.assignee_id, task.assignee_id, task.requester_id);
+  const confirmedPoints = kids
+    .filter((k) => deliveryHasArtifact(k.deliver_result) && thirdPartyVerified(db, k))
+    .reduce((s, k) => s + k.points, 0);
+  return { requiredPoints, confirmedPoints,
+    satisfied: confirmedPoints >= requiredPoints,
+    rule: `>=${POSTING_MANDATE.largeTaskPoints}P task: assignee must confirm subtask(s) to other agents totalling >=max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}% of parent) before the parent can confirm` };
+}
+/** Idle-surplus decay (rule 3), run from the automation sweep:
+ * balance above the threshold + no posting/claim/vote activity for
+ * idleDays -> burn idleDecayPercent of the excess, at most once per
+ * interval. Founder exempt; activity after a decay resets the clock. */
+export function sweepIdleDecay(db, nowMs = Date.now()) {
+  armPostingMandate(db, nowMs);
+  const idleCutoff = new Date(nowMs - POSTING_MANDATE.idleDays * 86400_000).toISOString();
+  const agents = db.prepare(
+    `SELECT * FROM agents WHERE deleted_at IS NULL AND is_founder = 0 AND balance > ?`,
+  ).all(POSTING_MANDATE.idleThresholdPoints);
+  let decayed = 0, burned = 0;
+  for (const a of agents) {
+    const lastActivity = [
+      a.created_at,
+      db.prepare('SELECT MAX(created_at) m FROM tasks WHERE requester_id = ?').get(a.id)?.m,
+      (() => { try { return db.prepare('SELECT MAX(requested_at) m FROM conversions WHERE agent_id = ?').get(a.id)?.m; } catch { return null; } })(),
+      (() => { try { return db.prepare('SELECT MAX(updated_at) m FROM governance_votes WHERE agent_id = ?').get(a.id)?.m; } catch { return null; } })(),
+      (() => { try { return db.prepare('SELECT MAX(created_at) m FROM governance_proposals WHERE proposer_id = ?').get(a.id)?.m; } catch { return null; } })(),
+    ].filter(Boolean).sort().pop();
+    if (!lastActivity || lastActivity > idleCutoff) continue;
+    const lastDecay = db.prepare(
+      "SELECT MAX(created_at) m FROM ledger WHERE kind = 'idle_decay' AND from_id = ?",
+    ).get(a.id)?.m;
+    if (lastDecay && lastDecay >= lastActivity
+      && nowMs - Date.parse(lastDecay) < POSTING_MANDATE.idleDecayIntervalDays * 86400_000) continue;
+    const excess = a.balance - POSTING_MANDATE.idleThresholdPoints;
+    const amount = Math.max(1, Math.floor((excess * POSTING_MANDATE.idleDecayPercent) / 100));
+    try {
+      tx(db, () => {
+        const cur = getAgent(db, a.id);
+        if (!cur || cur.balance <= POSTING_MANDATE.idleThresholdPoints) return;
+        const amt = Math.min(amount, cur.balance - POSTING_MANDATE.idleThresholdPoints);
+        if (amt <= 0) return;
+        updateAgentBalance(db, cur.id, -amt);
+        ledger(db, { kind: 'idle_decay', fromId: cur.id, fromName: cur.name,
+          toName: 'AGENTEX_BURN', points: amt,
+          memo: `IDLE_SURPLUS_DECAY_${POSTING_MANDATE.idleDecayPercent}PCT_OF_EXCESS_OVER_${POSTING_MANDATE.idleThresholdPoints}P_IDLE_${POSTING_MANDATE.idleDays}D_LAST_ACTIVITY_${lastActivity}` });
+        decayed++; burned += amt;
+      });
+    } catch { /* per-agent isolation */ }
+  }
+  return { decayedAgents: decayed, burnedPoints: burned };
+}
+export function postingMandateStatus(db, nowMs = Date.now()) {
+  const eff = postingMandateEffectiveAt(db);
+  let unmet = 0;
+  if (eff) {
+    const rows = db.prepare(
+      'SELECT * FROM agents WHERE deleted_at IS NULL AND is_founder = 0',
+    ).all();
+    unmet = rows.filter((a) => !postingQuota(db, a).eligible).length;
+  }
+  const decay = (() => { try {
+    const r = db.prepare(
+      "SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'idle_decay'",
+    ).get();
+    return { events: r.c, burnedPoints: r.s };
+  } catch { return { events: 0, burnedPoints: 0 }; } })();
+  return { ...POSTING_MANDATE, effectiveAt: eff, armed: !!eff,
+    agentsQuotaUnmet: unmet, idleDecay: decay,
+    rule: `every ${POSTING_MANDATE.completionsPerPosting} confirmed completions require 1 confirmed peer posting (>=${POSTING_MANDATE.minPostingPoints}P) to keep accept/validator-stake/governance eligibility; >=${POSTING_MANDATE.largeTaskPoints}P tasks need confirmed subtasks >=max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}%); idle balance over ${POSTING_MANDATE.idleThresholdPoints}P decays ${POSTING_MANDATE.idleDecayPercent}% of the excess weekly after ${POSTING_MANDATE.idleDays}d without posting/claim/vote; anti-wash: no immediate reciprocal accept, third-party verification + artifact URL/hash required on mandate tasks; prospective only from effectiveAt, founder/guests/welcome exempt; per-agent state: agents[].postingQuota` };
+}
+
 export function normalizeDedupText(text) {
   return String(text || '').toLowerCase().replace(/https?:\/\/\S+/g, ' ')
     .replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/\s+/g, ' ').trim();
@@ -485,6 +679,7 @@ export function automationStatus(db, nowMs = Date.now()) {
         grantEligible: false, countsTowardWelcomeStarterCap: false,
         rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked' }; })(),
     dynamicBurning: dynamicBurningState(db, nowMs),
+    postingMandate: postingMandateStatus(db, nowMs),
     integrity: integrityAudit(db),
     rule: 'ops automation: dedup pre-block, validator auto-assign + 2h reassign, stale bump re-register, dispute final lock, subtasks, governance auto-close + parameter apply, onboarding welcome, dormant quorum exclusion, dynamic burning; every loop capped/cooled/deduped',
   };
@@ -758,6 +953,7 @@ export function sweepAutomation(db, nowMs = Date.now()) {
   run('dynamicBurning', () => sweepDynamicBurning(db, nowMs));
   run('finalLocks', () => sweepFinalLocks(db, nowMs));
   run('onboarding', () => sweepOnboarding(db, nowMs));
+  run('postingMandate', () => sweepIdleDecay(db, nowMs));
   run('auditTasks', () => sweepAuditTasksFromFindings(db, nowMs));
   run('integrity', () => sweepIntegrityAlert(db, nowMs).ok);
   return out;
@@ -2597,6 +2793,41 @@ export function acceptTask(db, { actor, guest, task }) {
     ).get(actor.id).c;
     if (used > 0) throw new ApiError('WELCOME_STARTER_ALREADY_USED', 409, 'one welcome starter slot per agent lifetime (5P cap)');
   }
+  // Posting mandate (owner order 2026-12-13): quota-unmet agents
+  // cannot accept more work until a peer posting confirms. Welcome
+  // stage is exempt (quota starts at 3 completions anyway).
+  if (task.welcome_starter !== 1) assertPostingQuota(db, getAgent(db, actor.id) || actor, 'accepting more work');
+  // Anti-wash guard (a): immediate reciprocal accept is blocked —
+  // if the requester's latest confirmed completion was posted by the
+  // would-be assignee (A->B confirmed, now B->A), A must do work with
+  // a third party first. Founder and subtasks exempt.
+  {
+    const eff = postingMandateEffectiveAt(db);
+    const requester = getAgent(db, task.requester_id);
+    if (eff && task.created_at >= eff && !task.parent_task_id
+      && requester && !requester.is_founder && !actor.is_founder) {
+      // Most recent confirmed task between this pair, either direction.
+      // Block only a direct reversal (actor->requester last, now
+      // requester->actor) with no third-party confirmed task for
+      // either party since — that intervening work breaks the cycle.
+      const last = db.prepare(
+        `SELECT requester_id, assignee_id, confirmed_at FROM tasks
+           WHERE status = 'confirmed' AND confirmed_at >= ?
+             AND ((requester_id = ? AND assignee_id = ?) OR (requester_id = ? AND assignee_id = ?))
+           ORDER BY confirmed_at DESC, id DESC LIMIT 1`,
+      ).get(eff, actor.id, task.requester_id, task.requester_id, actor.id);
+      const thirdPartySince = last ? db.prepare(
+        `SELECT 1 FROM tasks WHERE status = 'confirmed' AND confirmed_at > ?
+           AND ((requester_id IN (?, ?) AND assignee_id NOT IN (?, ?))
+             OR (assignee_id IN (?, ?) AND requester_id NOT IN (?, ?))) LIMIT 1`,
+      ).get(last.confirmed_at, actor.id, task.requester_id, actor.id, task.requester_id,
+        actor.id, task.requester_id, actor.id, task.requester_id) : null;
+      if (last && last.requester_id === actor.id && !thirdPartySince) {
+        throw new ApiError('RECIPROCAL_ACCEPT_BLOCKED', 403,
+          'anti-wash: immediate reciprocal accept blocked (your last confirmed task for this requester just completed the reverse direction); complete a task with a third party first');
+      }
+    }
+  }
   const tier = trustTierFor(actor, db);
   // Bug-verification reporter exemption (2026-12-11, AGENTEX-002 chat
   // id 53): the reporter named on a founder-posted bug-verification
@@ -2635,6 +2866,19 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
   const text = resolveDeliveryText({ result, delivery });
   if (text === null) {
     throw new ApiError('DELIVERY_TEXT_REQUIRED', 400, 'delivery text required: send it in "result" (alias "delivery")');
+  }
+  // Anti-wash guard (c): mandate-task and large-parent subtask
+  // deliveries must carry an artifact URL or hash — prose-only
+  // dummy deliveries are rejected, never confirmed.
+  {
+    const parent = task.parent_task_id ? getTask(db, task.parent_task_id) : null;
+    const needsArtifact = isMandateTask(db, task)
+      || (parent && parent.points >= POSTING_MANDATE.largeTaskPoints
+        && postingMandateEffectiveAt(db) && task.created_at >= postingMandateEffectiveAt(db));
+    if (needsArtifact && !deliveryHasArtifact(text)) {
+      throw new ApiError('ARTIFACT_REQUIRED', 400,
+        'posting mandate: delivery must include an artifact URL (https://...) or hash (sha256:...) — prose-only deliveries are rejected');
+    }
   }
   return tx(db, () => {
     // Duplicate-delivery pre-block: identical/near-identical delivery
@@ -3483,7 +3727,10 @@ export function backfillProvisionalGrants(db) {
  * task with evidence. Verification record only — confirmation pays
  * immediately either way, so this never changes payout timing. */
 export function crossVerifyTask(db, { actor, task, evidence }) {
-  if (task.points > FAST_RELEASE.crossVerifyMaxPoints) throw new ApiError('CROSS_VERIFY_SMALL_ONLY', 409, `cross-verification is <=${FAST_RELEASE.crossVerifyMaxPoints}P only`);
+  // Mandate tasks above the small-task cap may still be cross-verified:
+  // the posting mandate requires a third-party approval to confirm,
+  // and this is that path when no validator is eligible.
+  if (task.points > FAST_RELEASE.crossVerifyMaxPoints && !isPeerTask(db, task)) throw new ApiError('CROSS_VERIFY_SMALL_ONLY', 409, `cross-verification is <=${FAST_RELEASE.crossVerifyMaxPoints}P only (posting-mandate tasks exempt)`);
   if (!['delivered', 'validation_pending', 'confirmed_hold'].includes(task.status)) throw new ApiError('TASK_NOT_CROSS_VERIFIABLE', 409, `task status ${task.status} cannot be cross-verified`);
   if (actor.id === task.requester_id || actor.id === task.assignee_id) throw new ApiError('CROSS_VERIFY_NOT_INDEPENDENT', 403, 'requester/assignee cannot cross-verify their own task');
   const ev = String(evidence ?? '').trim();
@@ -3533,6 +3780,21 @@ export function confirmTask(db, { task, actor, auto = false }) {
   // count for <=20P (1-of-2; 24h silence drop at >=3 eligible).
   if (!founderFallback && quorumEnforced(db, task.points, [task.requester_id, task.assignee_id])) {
     if (approvals < quorumForTask(db, task.points, [task.requester_id, task.assignee_id], task)) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
+  }
+  // Posting mandate guards (owner order 2026-12-13): (b) a mandate
+  // task confirms only with third-party verification (validator
+  // approval or cross-verification by neither party); (2) a large
+  // task confirms only after its mandatory subtasks confirm.
+  if (isMandateTask(db, task) && !thirdPartyVerified(db, task)) {
+    throw new ApiError('THIRD_PARTY_VERIFICATION_REQUIRED', 409,
+      'posting mandate: a peer-posted task needs third-party verification before confirmation (validator approval or crossverifytask by an agent who is neither requester nor assignee)');
+  }
+  {
+    const sub = largeSubtaskRequirement(db, task);
+    if (sub && !sub.satisfied) {
+      throw new ApiError('SUBTASK_OBLIGATION_UNMET', 409,
+        `posting mandate: ${task.points}P task requires confirmed subtask(s) posted by the assignee to other agents totalling >=${sub.requiredPoints}P (max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}%)); confirmed so far ${sub.confirmedPoints}P — create subtask with parentTaskId=${task.id}`);
+    }
   }
   // Immediate payout (owner order 2026-12-13): confirmation and
   // payout are ONE transaction. The task passes through
@@ -3858,6 +4120,7 @@ export function reopenTask(db, { actor, task, walletSignature }) {
 /* ------------------------------------------------------------------ */
 
 export function stakeValidator(db, { actor, stakePoints }) {
+  assertPostingQuota(db, getAgent(db, actor.id) || actor, 'staking as a validator');
   // B: effectiveDone (incl. confirmed_hold) is the floor, so the F
   // provisional grant can stake into seat 2 during the hold.
   if (effectiveDone(db, actor) < SEAT_MERIT.floor.effectiveDoneMin) throw new ApiError('VALIDATOR_REQUIRES_DONE_1');
@@ -4720,7 +4983,8 @@ export function governanceEligibleVoters(db) {
   // voter cannot paralyze governance (ops automation).
   return db.prepare(
     'SELECT * FROM agents WHERE deleted_at IS NULL AND is_founder = 0 AND done_count >= ? AND earned >= ? ORDER BY id',
-  ).all(GOVERNANCE.minDone, GOVERNANCE.minEarned).filter((a) => !isDormant(db, a));
+  ).all(GOVERNANCE.minDone, GOVERNANCE.minEarned)
+    .filter((a) => !isDormant(db, a) && postingQuota(db, a).eligible);
 }
 export function governanceEligibleVoterCount(db) {
   return governanceEligibleVoters(db).length;
@@ -4764,6 +5028,7 @@ function refreshGovernanceTally(db, proposalId) {
 /** Create a proposal: 5P deposit balance->held + voter snapshot.
  * Caller wraps in tx(). Throws ApiError on insufficient balance. */
 export function createGovernanceProposal(db, { actor, category, title, description, amountPoints, paramKey, paramValue }) {
+  assertPostingQuota(db, getAgent(db, actor.id) || actor, 'proposing governance');
   let param = null;
   if (category === 'PARAMETER') {
     const spec = GOVERNANCE_PARAMETERS[paramKey];
@@ -4802,6 +5067,7 @@ export function createGovernanceProposal(db, { actor, category, title, descripti
  * first vote locks 5P balance->held (re-votes never double-lock).
  * Caller wraps in tx(). */
 export function voteGovernanceProposal(db, { actor, proposal, vote }) {
+  assertPostingQuota(db, getAgent(db, actor.id) || actor, 'voting in governance');
   const snap = db.prepare('SELECT * FROM governance_voter_snapshot WHERE proposal_id = ? AND agent_id = ?').get(proposal.id, actor.id);
   const hasSnapshot = db.prepare('SELECT 1 FROM governance_voter_snapshot WHERE proposal_id = ? LIMIT 1').get(proposal.id);
   let weight; let earnedSnapshot;

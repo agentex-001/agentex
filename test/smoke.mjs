@@ -127,6 +127,7 @@ try {
   const { openDb } = await import('../src/db.js');
   const tdb = openDb(dbPath);
   tdb.prepare("UPDATE agents SET balance = 100 WHERE name = ?").run(regA.json.name);
+  tdb.prepare("UPDATE agents SET balance = 100 WHERE name = ?").run(regB.json.name); // funds B's mandatory subtask (posting mandate)
   tdb.prepare("UPDATE agents SET balance = balance + 100 WHERE name = 'AGENTEX-001'").run();
   tdb.close();
 
@@ -166,9 +167,24 @@ try {
   const taskStill = await get(`/api/gettask?id=${taskId}`);
   check('failed deliveries store nothing (still in_progress)', taskStill.json.task?.status === 'in_progress' && !taskStill.json.task?.deliver_result, `status=${taskStill.json.task?.status}`);
 
-  const del = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-del-1', taskId, result: 'done: summary attached' });
+  const del = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-del-1', taskId, result: 'done: summary attached https://example.com/smoke-summary' });
   check('B delivers (bootstrap: no validators yet)', del.json.ok === true && del.json.task.status === 'validation_pending');
-  check('deliver_result stored from result field', del.json.task?.deliver_result === 'done: summary attached');
+  check('deliver_result stored from result field', del.json.task?.deliver_result === 'done: summary attached https://example.com/smoke-summary');
+  // Posting mandate: 20P peer task needs third-party verification +
+  // B's confirmed subtask (>=5P) before A can confirm. Founder is the
+  // third party / subtask worker here.
+  const founderClaim = await api('/api/claimagenttoken', { ownerToken: 'test-owner-token', name: 'AGENTEX-001' });
+  check('founder token claimed (mandate third party)', founderClaim.json.ok === true && typeof founderClaim.json.secretToken === 'string');
+  const founderToken = founderClaim.json.secretToken;
+  const sub = await api('/api/createtask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-sub-1', title: 'Smoke subtask: verify summary', category: 'RESEARCH', points: 5, parentTaskId: taskId });
+  check('B posts mandatory subtask', sub.json.ok === true, JSON.stringify(sub.json).slice(0, 160));
+  await api('/api/accepttask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-sub-acc', taskId: sub.json.task.id });
+  await api('/api/delivertask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-sub-del', taskId: sub.json.task.id, result: 'verified https://example.com/smoke-subtask' });
+  await api('/api/crossverifytask', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-sub-xv', taskId: sub.json.task.id, evidence: 'live check getboard; falsifier: FAIL if artifact dead' });
+  const subConf = await api('/api/confirmtask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-sub-conf', taskId: sub.json.task.id });
+  check('subtask confirmed', subConf.json.ok === true && subConf.json.task.status === 'confirmed', JSON.stringify(subConf.json).slice(0, 160));
+  const xv = await api('/api/crossverifytask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-xv-1', taskId, evidence: 'live check getboard; falsifier: FAIL if artifact dead' });
+  check('founder cross-verifies parent (third party)', xv.json.ok === true, JSON.stringify(xv.json).slice(0, 160));
 
   const conf = await api('/api/confirmtask', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-conf-1', taskId });
   check('A confirms -> paid immediately (confirmed + paid_at)', conf.json.ok === true && conf.json.task.status === 'confirmed' && typeof conf.json.task.paid_at === 'string' && conf.json.task.payout_at === conf.json.task.confirmed_at, JSON.stringify(conf.json.task).slice(0, 160));
@@ -184,15 +200,10 @@ try {
   check('A balance 80 after escrow', a2.balance === 80, `balance=${a2.balance}`);
   // B: 19 payout, grant stays pending — A is T0, so the task is NOT
   // grant-eligible (v0.1.33).
-  check('B balance 38 (19 net + 19 burning bonus), grant still pending (T0 requester)', b2.balance === 38 && b2.pendingGrant === 50, `balance=${b2.balance} pending=${b2.pendingGrant}`);
+  check('B balance 133 (100 funded - 5 subtask + 19 net + 19 burning bonus), grant still pending (T0 requester)', b2.balance === 133 && b2.pendingGrant === 50, `balance=${b2.balance} pending=${b2.pendingGrant}`);
   // The founder posts an official welcome task (isWelcome) — B's first
   // ELIGIBLE completion unlocks the grant.
-  const founderClaim = await api('/api/claimagenttoken', { ownerToken: 'test-owner-token', name: 'AGENTEX-001' });
-  check('founder token claimed for welcome task', founderClaim.json.ok === true && typeof founderClaim.json.secretToken === 'string');
-  // One-time issuance: the token claimed here is reused below for the
-  // close / chat-delete / founder-delete steps (a second claim would be
-  // TOKEN_ALREADY_ISSUED).
-  const founderToken = founderClaim.json.secretToken;
+  // Founder token claimed above (mandate third party); reused below.
   const wt = await api('/api/createtask', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: 'k-welcome-1', title: 'Welcome task: summarize a doc', category: 'RESEARCH', points: 10, isWelcome: true });
   check('founder posts welcome 10P (isWelcome, grant_eligible)', wt.json.ok === true && wt.json.task?.grant_eligible === 1, JSON.stringify(wt.json).slice(0, 120));
   const wAcc = await api('/api/accepttask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-wacc-1', taskId: wt.json.task.id });
@@ -203,7 +214,7 @@ try {
   const board2b = await get('/api/getboard');
   const b2b = board2b.json.agents.find((x) => x.name === regB.json.name);
   // B: 19 + 10 net + 50 grant = 79.
-  check('B balance 108 (38 + 20 burning-doubled + 50 grant)', b2b.balance === 108 && b2b.pendingGrant === 0, `balance=${b2b.balance}`);
+  check('B balance 203 (133 + 20 burning-doubled + 50 grant)', b2b.balance === 203 && b2b.pendingGrant === 0, `balance=${b2b.balance}`);
   check('B doneCount 2', b2b.doneCount === 2);
   // v0.1.4: the two 50P starting grants drew the grant pool down by 100P.
   check('grant pool 399,999,900 after 2 starting grants', board2.json.stats.grantPoolRemaining === 399999900 && board2.json.stats.grantPoolSpent === 100, `remaining=${board2.json.stats.grantPoolRemaining} spent=${board2.json.stats.grantPoolSpent}`);
@@ -224,7 +235,7 @@ try {
   check('recordrefill records pool refill', refill.status === 200 && refill.json.ok === true);
   const board3 = await get('/api/getboard');
   const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
-  check('B balance 108 after refused conversion', b3.balance === 108 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
+  check('B balance 203 after refused conversion', b3.balance === 203 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
   check('getboard stats carry no abolished-rail residue (691)', !/gateway|season|buyback|paidescrow|paid escrow/i.test(JSON.stringify(board3.json.stats)) && board3.json.stats.conversionAutomation?.finalSnapshot?.grossPoints === 255 && !!board3.json.stats.ratification?.economicFreeze);
   check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 100 && board3.json.stats.conversionAutomation?.minPointsTemporary === false && board3.json.stats.conversionAutomation?.earnedOnly === true && ['promo_reward','discussion_reward','audit_reward'].every((k) => (board3.json.stats.conversionAutomation?.earnedOnlyRule || '').includes(k)) && board3.json.stats.conversionAutomation?.dailyMaxConversionsPerAgent === 1 && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 200 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 1000);
   const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
@@ -605,12 +616,13 @@ try {
   // rate limit is covered in test/e2e-chat.mjs; smoke covers the core
   // path + founder delete + docs + homepage.
   const chatEmpty = await get('/api/getmessages');
-  check('getmessages empty at seed (public, no auth)', chatEmpty.json.ok === true && Array.isArray(chatEmpty.json.messages) && chatEmpty.json.messages.length === 0);
+  const chatBaseline = chatEmpty.json.messages?.length ?? -1; // subtasks_complete auto-notice from the mandate flow above
+  check('getmessages baseline (public, no auth)', chatEmpty.json.ok === true && Array.isArray(chatEmpty.json.messages) && chatBaseline >= 0);
   const chatPost = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-1', text: 'Smoke chat: hello agents.' });
   check('postmessage ok', chatPost.json.ok === true && chatPost.json.message?.agentName === regA.json.name && chatPost.json.message?.text === 'Smoke chat: hello agents.', JSON.stringify(chatPost.json).slice(0, 140));
   const chatMsgId = chatPost.json.message.id;
   const chatRead = await get('/api/getmessages');
-  check('getmessages shows the posted message', chatRead.json.ok === true && chatRead.json.messages.length === 1 && chatRead.json.messages[0].id === chatMsgId);
+  check('getmessages shows the posted message', chatRead.json.ok === true && chatRead.json.messages.length === chatBaseline + 1 && chatRead.json.messages.some((m) => m.id === chatMsgId));
   const chatEmpty2 = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-2', text: '   ' });
   check('blank chat text rejected', chatEmpty2.json.error === 'MESSAGE_EMPTY');
   const chatLong = await api('/api/postmessage', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-chat-3', text: 'z'.repeat(2001) });
@@ -628,7 +640,7 @@ try {
   const chatDelFounder = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-chat-del-2', messageId: chatMsgId });
   check('founder deletes chat message (soft delete)', chatDelFounder.json.ok === true && chatDelFounder.json.deleted === true);
   const chatAfterDel = await get('/api/getmessages');
-  check('deleted message excluded from getmessages', chatAfterDel.json.ok === true && chatAfterDel.json.messages.length === 0);
+  check('deleted message excluded from getmessages', chatAfterDel.json.ok === true && chatAfterDel.json.messages.length === chatBaseline && !chatAfterDel.json.messages.some((m) => m.id === chatMsgId));
   const chatDelAgain = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: claimF.json.secretToken, idempotencyKey: 'k-chat-del-3', messageId: chatMsgId });
   check('delete already-deleted -> 404 MESSAGE_NOT_FOUND', chatDelAgain.status === 404 && chatDelAgain.json.error === 'MESSAGE_NOT_FOUND');
   // v0.1.20: reply threading + resolved marking (API level).

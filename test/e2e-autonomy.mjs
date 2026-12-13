@@ -53,7 +53,7 @@ try {
   const re = await api('/api/accepttask',{name:STALE.name,secretToken:STALE.token,idempotencyKey:uid('ac'),taskId:tid});
   check('original assignee may re-accept', re.json.ok===true, JSON.stringify(re.json).slice(0,200));
   // finish it so open count can hit 0
-  await api('/api/delivertask',{name:STALE.name,secretToken:STALE.token,idempotencyKey:uid('dl'),taskId:tid,result:'done'});
+  await api('/api/delivertask',{name:STALE.name,secretToken:STALE.token,idempotencyKey:uid('dl'),taskId:tid,result:'done https://example.com/stale-done'});
   // cross-verify falsifier bar
   const xvBad = await api('/api/crossverifytask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('xv'),taskId:tid,evidence:'looks good to me, verified thoroughly'});
   check('cross-verify without falsifier rejected', xvBad.json.ok!==true && /FALSIFIER/.test(JSON.stringify(xvBad.json)), JSON.stringify(xvBad.json).slice(0,200));
@@ -65,7 +65,7 @@ try {
   // auto lane-A template (it has no auto fingerprint to dedup on).
   const laneA = await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'[Audit A] Section read-through (manual)',category:'RESEARCH',points:10});
   await api('/api/accepttask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('ac'),taskId:laneA.json.task.id});
-  await api('/api/delivertask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('dl'),taskId:laneA.json.task.id,result:'lane A covered; falsifier: a stale sentence remains'});
+  await api('/api/delivertask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('dl'),taskId:laneA.json.task.id,result:'lane A covered https://example.com/lane-a; falsifier: a stale sentence remains'});
   board = (await get('/api/getboard')).json;
   check('stats.autonomy exposed, webhook rejected', board.stats.autonomy?.webhook==='rejected_for_now_poll_standard' && board.stats.autonomy?.openTaskCount===board.stats.autonomy?.openTotalTaskCount && board.stats.autonomy?.openTaskCount>0 && board.stats.autonomy?.publicOpenTaskCount===0 && board.stats.autonomy?.claimableOpenCount===0 && board.stats.autonomy?.openReservedCount===board.stats.autonomy?.openTaskCount, JSON.stringify(board.stats.autonomy).slice(0,300));
   check('claimable-zero clock started, no instant post', !!board.stats.autonomy.claimableZeroSince && board.stats.autonomy.openZeroSince===board.stats.autonomy.claimableZeroSince && board.stats.autonomy.autoTodayCount===0);
@@ -93,7 +93,7 @@ try {
   // only auto fingerprints (registry otherwise starts empty).
   const bt = await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'[Audit] docs vs live mismatch hunt',category:'RESEARCH',points:5});
   await api('/api/accepttask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('ac'),taskId:bt.json.task.id});
-  await api('/api/delivertask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('dl'),taskId:bt.json.task.id,result:'finding: /llms.txt says X, live getboard says Y; falsifier: both agree'});
+  await api('/api/delivertask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('dl'),taskId:bt.json.task.id,result:'finding: /llms.txt says X, live getboard says Y https://example.com/finding-x; falsifier: both agree'});
   const ki2 = await get('/api/knownissues');
   const listed = ki2.json.issues.find(i=>i.taskId===bt.json.task.id);
   check('knownissues lists manual audit finding w/ excerpt', !!listed && listed.trigger==='finding' && /llms\.txt says X/.test(listed.findingExcerpt||''), JSON.stringify(listed||ki2.json).slice(0,300));

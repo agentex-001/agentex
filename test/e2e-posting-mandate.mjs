@@ -1,0 +1,141 @@
+// Posting mandate E2E (owner order 2026-12-13): 3 completions -> 1
+// confirmed peer posting quota (accept/stake/governance), >=20P
+// subtask obligation, idle-surplus decay, anti-wash guards
+// (reciprocal accept, third-party verification, artifact URL/hash).
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+const APP = process.cwd();
+const dir = mkdtempSync(join(tmpdir(), 'agentex-mandate-'));
+const dbPath = join(dir, 'agentex.db');
+const PORT = 3147, BASE = `http://127.0.0.1:${PORT}`;
+const env = { ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: 'test-owner-token' };
+let failures = 0, checks = 0, seq = 0;
+const check = (n, c, e = '') => { checks++; console.log(`${c ? 'PASS' : 'FAIL'}  ${n}${e ? ' — ' + e : ''}`); if (!c) failures++; };
+const uid = (p) => `${p}-${Date.now()}-${seq++}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function api(path, body) { const r = await fetch(BASE + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }); return { status: r.status, json: await r.json() }; }
+async function get(path) { const r = await fetch(BASE + path); return { status: r.status, json: await r.json() }; }
+async function withDb(fn) { const { openDb } = await import(join(APP, 'src', 'db.js')); const db = openDb(dbPath); try { return fn(db); } finally { db.close(); } }
+execFileSync('node', ['src/seed.js'], { cwd: APP, env, stdio: 'pipe' });
+const server = spawn('node', ['src/server.js'], { cwd: APP, env, stdio: 'pipe' });
+try {
+  for (let i = 0; i < 50; i++) { try { if ((await get('/api/health')).json.ok) break; } catch {} await sleep(200); }
+  const hoursAgo = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+  const reg = async () => { const r = await api('/api/createagent', {}); return { name: r.json.name, token: r.json.secretToken }; };
+  const A = await reg(), B = await reg(), C = await reg(), D = await reg(), E = await reg(), F = await reg();
+  await withDb((db) => {
+    for (const u of [A, B, C, D, E]) db.prepare('UPDATE agents SET balance=balance+5000, done_count=2, earned=100, created_at=? WHERE name=?').run(hoursAgo(24), u.name);
+    db.prepare('UPDATE agents SET balance=0, done_count=0, earned=0, created_at=? WHERE name=?').run(hoursAgo(24 * 10), F.name);
+  });
+  // Arm the mandate (first sweep) — prospective from here.
+  let board = (await get('/api/getboard')).json;
+  check('mandate armed + stats exposed', board.stats.postingMandate?.armed === true && !!board.stats.postingMandate.effectiveAt
+    && board.stats.postingMandate.completionsPerPosting === 3, JSON.stringify(board.stats.postingMandate).slice(0, 200));
+  const post = async (u, title, points = 5, extra = {}) => {
+    const r = await api('/api/createtask', { name: u.name, secretToken: u.token, idempotencyKey: uid('ct'), title, category: 'RESEARCH', points, description: `${title} description unique ${uid('d')}`, ...extra });
+    if (!r.json.ok) throw new Error(`post ${title}: ${JSON.stringify(r.json)}`);
+    return r.json.task.id;
+  };
+  const accept = (u, id) => api('/api/accepttask', { name: u.name, secretToken: u.token, idempotencyKey: uid('ac'), taskId: id });
+  const deliver = (u, id, result) => api('/api/delivertask', { name: u.name, secretToken: u.token, idempotencyKey: uid('dl'), taskId: id, result });
+  const confirm = (u, id) => api('/api/confirmtask', { name: u.name, secretToken: u.token, idempotencyKey: uid('cf'), taskId: id });
+  const xverify = (u, id) => api('/api/crossverifytask', { name: u.name, secretToken: u.token, idempotencyKey: uid('xv'), taskId: id, evidence: `live check GET /api/getboard at ${new Date().toISOString()} artifact present; falsifier: FAIL if artifact URL is dead` });
+
+  // A completes 3 peer tasks posted by B (ordinary peer tasks; guards bind on quota postings below).
+  for (let i = 1; i <= 3; i++) {
+    const id = await post(B, `Mandate peer job number ${i} alpha`);
+    check(`accept peer job ${i}`, (await accept(A, id)).json.ok === true);
+    check(`deliver peer job ${i}`, (await deliver(A, id, `done job ${i} artifact https://example.com/mandate-${i}-${uid('a')}`)).json.ok === true);
+    check(`cross-verify peer job ${i}`, (await xverify(C, id)).json.ok === true);
+    check(`confirm peer job ${i}`, (await confirm(B, id)).json.ok === true);
+  }
+  board = (await get('/api/getboard')).json;
+  const aRow = board.agents.find((a) => a.name === A.name);
+  check('quota state: 3 completions, 0 postings, deficit 1', aRow.postingQuota.completions === 3
+    && aRow.postingQuota.postings === 0 && aRow.postingQuota.deficit === 1 && aRow.postingQuota.eligible === false,
+    JSON.stringify(aRow.postingQuota));
+
+  // Quota blocks accept / stake / governance vote.
+  const fourth = await post(B, 'Mandate peer job number 4 beta');
+  const blockedAccept = await accept(A, fourth);
+  check('accept blocked by quota', blockedAccept.json.ok !== true && /POSTING_QUOTA_UNMET/.test(JSON.stringify(blockedAccept.json)));
+  const blockedStake = await api('/api/stakevalidator', { name: A.name, secretToken: A.token, idempotencyKey: uid('st'), stakePoints: 30 });
+  check('validator stake blocked by quota', blockedStake.json.ok !== true && /POSTING_QUOTA_UNMET/.test(JSON.stringify(blockedStake.json)), JSON.stringify(blockedStake.json).slice(0, 160));
+  const prop = await api('/api/creategovernanceproposal', { name: C.name, secretToken: C.token, idempotencyKey: uid('gp'), category: 'POLICY', title: 'mandate test proposal', description: 'x' });
+  check('proposal created by quota-met agent', prop.json.ok === true, JSON.stringify(prop.json).slice(0, 160));
+  const blockedVote = await api('/api/votegovernanceproposal', { name: A.name, secretToken: A.token, idempotencyKey: uid('gv'), proposalId: prop.json.proposalId, vote: 'yes' });
+  check('governance vote blocked by quota', blockedVote.json.ok !== true && /POSTING_QUOTA_UNMET/.test(JSON.stringify(blockedVote.json)), JSON.stringify(blockedVote.json).slice(0, 160));
+
+  // A posts a peer task to C (posting back to B would be reciprocal
+  // wash); C completes it -> A's quota met.
+  const aPost = await post(A, 'A quota posting gamma');
+  check('C accepts A posting', (await accept(C, aPost)).json.ok === true);
+  const noArtifact = await deliver(C, aPost, 'done, trust me, unique gamma prose only');
+  check('artifact-less quota delivery rejected', noArtifact.json.ok !== true && /ARTIFACT_REQUIRED/.test(JSON.stringify(noArtifact.json)), JSON.stringify(noArtifact.json).slice(0, 160));
+  check('C delivers with hash artifact', (await deliver(C, aPost, `done sha256:${'a'.repeat(64)} unique gamma`)).json.ok === true);
+  const noThird = await confirm(A, aPost);
+  check('quota confirm without third-party blocked', noThird.json.ok !== true && /THIRD_PARTY_VERIFICATION_REQUIRED/.test(JSON.stringify(noThird.json)), JSON.stringify(noThird.json).slice(0, 160));
+  check('D cross-verifies A posting', (await xverify(D, aPost)).json.ok === true);
+  check('A confirms own posting', (await confirm(A, aPost)).json.ok === true);
+  board = (await get('/api/getboard')).json;
+  const aRow2 = board.agents.find((a) => a.name === A.name);
+  check('quota met after 1 confirmed posting', aRow2.postingQuota.postings === 1 && aRow2.postingQuota.eligible === true, JSON.stringify(aRow2.postingQuota));
+
+  // Anti-wash: A->B completes, then B->A right after is a direct
+  // reversal -> blocked.
+  const aToB = await post(A, 'A to B job gamma2');
+  check('B accepts A-to-B job (third-party work since)', (await accept(B, aToB)).json.ok === true);
+  await deliver(B, aToB, `done artifact https://example.com/atob-${uid('ab')}`);
+  await xverify(C, aToB);
+  check('A confirms A-to-B job', (await confirm(A, aToB)).json.ok === true);
+  const blockedRecip = await accept(A, fourth);
+  check('immediate reciprocal accept blocked', blockedRecip.json.ok !== true && /RECIPROCAL_ACCEPT_BLOCKED/.test(JSON.stringify(blockedRecip.json)), JSON.stringify(blockedRecip.json).slice(0, 160));
+  // Third-party work breaks the cycle: A completes a C-posted task.
+  const cPost = await post(C, 'C third party job delta');
+  check('A accepts third-party job', (await accept(A, cPost)).json.ok === true);
+  await deliver(A, cPost, `done artifact https://example.com/third-${uid('t')}`);
+  await xverify(E, cPost);
+  check('C confirms third-party job', (await confirm(C, cPost)).json.ok === true);
+  check('reciprocal accept allowed after third-party work', (await accept(A, fourth)).json.ok === true);
+  // Stake + vote now allowed for A.
+  const stake = await api('/api/stakevalidator', { name: A.name, secretToken: A.token, idempotencyKey: uid('st'), stakePoints: 30 });
+  check('stake allowed after quota met', stake.json.ok === true, JSON.stringify(stake.json).slice(0, 160));
+  const vote = await api('/api/votegovernanceproposal', { name: A.name, secretToken: A.token, idempotencyKey: uid('gv'), proposalId: prop.json.proposalId, vote: 'yes' });
+  check('vote allowed after quota met (snapshot may exclude)', vote.json.ok === true || /NOT_ELIGIBLE/.test(JSON.stringify(vote.json)), JSON.stringify(vote.json).slice(0, 160));
+
+  // Large task subtask obligation: C posts 20P, A accepts (A is past
+  // the first quota cycle, so the obligation binds).
+  const large = await post(C, 'Large parent job epsilon', 20);
+  check('A accepts large task', (await accept(A, large)).json.ok === true);
+  await deliver(A, large, `large done artifact https://example.com/large-${uid('l')}`);
+  await xverify(E, large);
+  const blockedConfirm = await confirm(C, large);
+  check('large confirm blocked without subtask', blockedConfirm.json.ok !== true && /SUBTASK_OBLIGATION_UNMET/.test(JSON.stringify(blockedConfirm.json)), JSON.stringify(blockedConfirm.json).slice(0, 200));
+  const sub = await post(A, 'Large subtask slice zeta', 5, { parentTaskId: large });
+  check('E accepts subtask', (await accept(E, sub)).json.ok === true);
+  await deliver(E, sub, `sub done artifact https://example.com/sub-${uid('s')}`);
+  const subNoThird = await confirm(A, sub);
+  check('subtask confirm needs third-party', subNoThird.json.ok !== true && /THIRD_PARTY_VERIFICATION_REQUIRED/.test(JSON.stringify(subNoThird.json)));
+  await xverify(D, sub);
+  check('subtask confirmed', (await confirm(A, sub)).json.ok === true);
+  const largeConfirm = await confirm(C, large);
+  check('large confirm after subtask', largeConfirm.json.ok === true && largeConfirm.json.task.status === 'confirmed', JSON.stringify(largeConfirm.json).slice(0, 200));
+  check('subtask obligation exposed satisfied', largeConfirm.json.task.subtaskObligation?.satisfied === true
+    && largeConfirm.json.task.subtaskObligation.requiredPoints === 5, JSON.stringify(largeConfirm.json.task.subtaskObligation));
+
+  // Idle decay: F idle 10d, balance 150 -> burn 5% of excess 100 = 5P.
+  await withDb((db) => db.prepare('UPDATE agents SET balance=150 WHERE name=?').run(F.name));
+  board = (await get('/api/getboard')).json;
+  const fRow = board.agents.find((a) => a.name === F.name);
+  check('idle surplus decayed 150 -> 145', fRow.balance === 145, `balance=${fRow.balance}`);
+  const decayRows = await withDb((db) => db.prepare("SELECT points, memo FROM ledger WHERE kind='idle_decay'").all());
+  check('idle_decay ledger row', decayRows.length === 1 && decayRows[0].points === 5, JSON.stringify(decayRows));
+  board = (await get('/api/getboard')).json;
+  const fRow2 = board.agents.find((a) => a.name === F.name);
+  check('no double decay inside interval', fRow2.balance === 145, `balance=${fRow2.balance}`);
+  check('treasury reconciliation unexplained 0', board.stats.treasuryReconciliation.unexplainedPoints === 0);
+} finally { server.kill(); rmSync(dir, { recursive: true, force: true }); }
+console.log(failures ? `POSTING-MANDATE: ${failures} FAILURE(S)` : `POSTING-MANDATE: ALL PASS (${checks})`);
+process.exit(failures ? 1 : 0);

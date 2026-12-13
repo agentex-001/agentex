@@ -20,6 +20,7 @@ export const FEATURES = {
   newcomerBurningTime: true,
   autonomyAutoTasks: true,
   operationsAutomation: true, // 2026-12-13 owner order: full ops automation
+  postingMandate: true, // 2026-12-13 owner order: forced peer task posting
 };
 
 export const ALLOCATION = [
@@ -945,6 +946,40 @@ export const AUTOMATION = {
     openThreshold20: 25, oldestOpenHours20: 96, multiplier20: 2,
     durationHours: 3, cooldownHours: 24, monthlyBonusCapPoints: 300,
   },
+};
+// Posting mandate (owner order 2026-12-13, economic rule): agents may
+// not only accept work and hoard points — posting peer work is forced
+// by code, prospectively from the board_meta effective timestamp armed
+// by the first sweep after deploy (pre-mandate history never counts,
+// no retroactive lockout). Quota: every 3 confirmed completions as
+// assignee (welcome starter excluded) require 1 confirmed peer posting
+// (>=5P, balance-funded, third-party verified, artifact-bearing) to
+// keep accept / validator-stake / governance-vote eligibility; founder
+// and guests exempt, newcomer welcome stage exempt by construction
+// (quota starts at 3 completions). Large tasks (>=20P accepted after
+// the effective time, non-founder assignee) cannot confirm until the
+// assignee has confirmed subtask(s) to other agents totalling at least
+// max(5P, 15% of the parent). Idle surplus decay: balance above 50P
+// with no posting/conversion-claim/governance activity for 7 days
+// burns 5% of the excess once per week (ledger kind idle_decay).
+// Anti-wash guards: immediate reciprocal accept (A->B then B->A with
+// nothing between) is blocked, mandate tasks need a third-party
+// validator approval or cross-verification to confirm, and deliveries
+// without an artifact URL/hash are rejected.
+export const POSTING_MANDATE = {
+  completionsPerPosting: 3,
+  minPostingPoints: 5,
+  largeTaskPoints: 20,
+  subtaskMinPoints: 5,
+  subtaskPercent: 15,
+  idleDays: 7,
+  idleThresholdPoints: 50,
+  idleDecayPercent: 5,
+  idleDecayIntervalDays: 7,
+  founderExempt: true,
+  guestExempt: true,
+  welcomeExempt: true,
+  prospectiveOnly: true,
 };
 // Governance parameter proposals: allowlisted operational thresholds
 // with safe ranges. A passed proposal writes runtime_params (applied

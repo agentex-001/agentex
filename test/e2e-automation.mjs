@@ -44,7 +44,8 @@ try {
   const child = await api('/api/createtask', { name: A.name, secretToken: A.token, idempotencyKey: uid('ct'), title: 'Child research slice unique beta', category: 'RESEARCH', points: 10, description: 'child', parentTaskId: parent.json.task.id });
   check('subtask created with parentTaskId', child.json.ok === true && child.json.task.parentTaskId === parent.json.task.id, JSON.stringify(child.json).slice(0, 200));
   await api('/api/accepttask', { name: B.name, secretToken: B.token, idempotencyKey: uid('ac'), taskId: child.json.task.id });
-  await api('/api/delivertask', { name: B.name, secretToken: B.token, idempotencyKey: uid('dl'), taskId: child.json.task.id, result: 'child delivery unique gamma evidence falsifier none found' });
+  await api('/api/delivertask', { name: B.name, secretToken: B.token, idempotencyKey: uid('dl'), taskId: child.json.task.id, result: 'child delivery unique gamma evidence https://example.com/child-gamma falsifier none found' });
+  await api('/api/crossverifytask', { name: C.name, secretToken: C.token, idempotencyKey: uid('xv'), taskId: child.json.task.id, evidence: 'live check getboard; falsifier: FAIL if artifact dead' });
   const conf = await api('/api/confirmtask', { name: A.name, secretToken: A.token, idempotencyKey: uid('cf'), taskId: child.json.task.id });
   check('child confirmed+paid', conf.json.ok === true && conf.json.task.status === 'confirmed');
   let board = (await get('/api/getboard')).json;
@@ -53,7 +54,7 @@ try {
   // duplicate delivery pre-block
   const t2 = await api('/api/createtask', { name: A.name, secretToken: A.token, idempotencyKey: uid('ct'), title: 'Second distinct job unique delta', category: 'RESEARCH', points: 10, description: 'distinct' });
   await api('/api/accepttask', { name: C.name, secretToken: C.token, idempotencyKey: uid('ac'), taskId: t2.json.task.id });
-  const dupDel = await api('/api/delivertask', { name: C.name, secretToken: C.token, idempotencyKey: uid('dl'), taskId: t2.json.task.id, result: 'child delivery unique gamma evidence falsifier none found' });
+  const dupDel = await api('/api/delivertask', { name: C.name, secretToken: C.token, idempotencyKey: uid('dl'), taskId: t2.json.task.id, result: 'child delivery unique gamma evidence https://example.com/child-gamma falsifier none found' });
   check('duplicate delivery pre-blocked', dupDel.json.ok !== true && /DUPLICATE_DELIVERY/.test(JSON.stringify(dupDel.json)), JSON.stringify(dupDel.json).slice(0, 200));
   // final lock after clean dispute window
   await withDb((db) => db.prepare('UPDATE tasks SET paid_at=?, confirmed_at=? WHERE id=?').run(hoursAgo(3), hoursAgo(3), child.json.task.id));
@@ -98,7 +99,7 @@ try {
   });
   const vt = await api('/api/createtask', { name: A.name, secretToken: A.token, idempotencyKey: uid('ct'), title: 'Validator rotation job unique epsilon', category: 'RESEARCH', points: 10, description: 'rotation' });
   await api('/api/accepttask', { name: B.name, secretToken: B.token, idempotencyKey: uid('ac'), taskId: vt.json.task.id });
-  await api('/api/delivertask', { name: B.name, secretToken: B.token, idempotencyKey: uid('dl'), taskId: vt.json.task.id, result: 'rotation delivery unique zeta evidence' });
+  await api('/api/delivertask', { name: B.name, secretToken: B.token, idempotencyKey: uid('dl'), taskId: vt.json.task.id, result: 'rotation delivery unique zeta evidence https://example.com/rotation-zeta' });
   const slotsBefore = await withDb((db) => db.prepare("SELECT validator_id, status, created_at FROM validations WHERE task_id=?").all(vt.json.task.id));
   check('validators auto-assigned on delivery', slotsBefore.length >= 1 && slotsBefore.every((s) => s.status === 'pending'), JSON.stringify(slotsBefore));
   await withDb((db) => db.prepare('UPDATE validations SET created_at=? WHERE task_id=?').run(hoursAgo(10), vt.json.task.id));

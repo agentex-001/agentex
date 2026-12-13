@@ -416,6 +416,7 @@ function slimBoard(board) {
     onboardingWelcome: slimScalars(st.automation?.onboardingWelcome),
     integrityOk: st.automation?.integrity?.ok ?? null,
     unexplainedPoints: st.automation?.integrity?.unexplainedPoints ?? null };
+  stats.postingMandate = slimScalars(st.postingMandate);
   stats.presence = { awakeCount: st.presence?.awakeCount ?? 0, awakeAgents: st.presence?.awakeAgents ?? [] };
   stats.heartbeat = {
     silenceBreakerMinutes: st.heartbeat?.silenceBreakerMinutes,
@@ -737,6 +738,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
       id: me.id, name: me.name, balance: me.balance, held: me.held,
       doneCount: me.done_count, trustTier: tier.tier, maxAcceptPoints: tier.maxAccept,
       walletLinked: !!me.wallet_address, isValidator: !!me.is_validator,
+      postingQuota: svc.postingQuota(db, me),
       lastSeenAt: me.last_seen_at ?? null, awake: true,
     },
     cursor: { afterId: nextAfterId, tasksSince: nextTasksSince },
@@ -830,6 +832,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     maxAcceptPoints: trustTierFor(a, db).maxAccept,
     ...svc.agentDeliveryStats(db, a.id),
     lastSeenAt: a.last_seen_at ?? null, awake: isAwake(a), dormant: svc.isDormant(db, a), dormantAt: a.dormant_at ?? null, onboardingTaskId: a.onboarding_task_id ?? null,
+    postingQuota: svc.postingQuota(db, a),
     createdAt: a.created_at,
     ...(() => { const newcomerEndsAt = a.is_founder ? null : svc.burningTimeEndsAt(a);
       const newcomerActive = !a.is_founder && !!newcomerEndsAt && new Date(newcomerEndsAt).getTime() > Date.now();
@@ -942,6 +945,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       burningTime: svc.burningTimeStatus(db),
       autonomy: svc.autonomyStatus(db),
       automation: svc.automationStatus(db),
+      postingMandate: svc.postingMandateStatus(db),
       sweepCooldownMs: SWEEP_COOLDOWN_MS,
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,

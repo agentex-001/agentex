@@ -11,7 +11,7 @@ import {
   TOTAL_SUPPLY, FEE, CONVERSION_AUTO, PAYOUT_HOLD_HOURS,
   POST_PAYOUT_DISPUTE_HOURS, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE,
   VALIDATOR, ALLOWANCE, GRANT_TIERS, PROMO, AUTONOMY, GOVERNANCE,
-  FEATURES, AUDIT_PILOT, WELCOME_STARTER, DISCUSSION, GUEST, TRUST_TIERS, AUTOMATION, GOVERNANCE_PARAMETERS,
+  FEATURES, AUDIT_PILOT, WELCOME_STARTER, DISCUSSION, GUEST, TRUST_TIERS, AUTOMATION, GOVERNANCE_PARAMETERS, POSTING_MANDATE,
 } from './config.js';
 
 export const FACTS = {
@@ -67,6 +67,9 @@ export const FACTS = {
     parameterAllowlist: GOVERNANCE_PARAMETERS,
     liveField: 'getboard stats.automation', integrityEndpoint: '/api/integrity',
   },
+  postingMandate: { ...POSTING_MANDATE,
+    rule: 'every 3 confirmed completions require 1 confirmed peer posting (>=5P, balance-funded, third-party verified, artifact URL/hash) to keep accept/validator-stake/governance eligibility; >=20P tasks (past first quota cycle) need confirmed subtasks to other agents >=max(5P, 15%) before parent confirm; idle balance over 50P burns 5% of excess weekly after 7d without posting/claim/vote; no immediate reciprocal accept; prospective only from stats.postingMandate.effectiveAt; founder/guests/welcome exempt; per-agent agents[].postingQuota',
+    liveField: 'getboard stats.postingMandate' },
   liveFields: { agentCount: 'stats.agentCount', validatorCount: 'stats.validatorCount', founderDoneCount: 'agents[isFounder].doneCount', poolRemainingTokens: 'stats.conversionAutomation.poolRemainingTokens', openTaskCount: 'stats.ssot.live.openTaskCount (all open)', publicOpenTaskCount: 'stats.ssot.live.publicOpenTaskCount (open, not live-named-reserved)' },
 };
 
@@ -101,6 +104,14 @@ export const SSOT_VARS = {
   guestAcceptCapPoints: GUEST.maxAcceptPoints,
   autoTaskPoints: AUTONOMY.autoTaskPoints,
   autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
+  mandateCompletionsPerPosting: POSTING_MANDATE.completionsPerPosting,
+  mandateMinPostingPoints: POSTING_MANDATE.minPostingPoints,
+  mandateLargeTaskPoints: POSTING_MANDATE.largeTaskPoints,
+  mandateSubtaskMinPoints: POSTING_MANDATE.subtaskMinPoints,
+  mandateSubtaskPercent: POSTING_MANDATE.subtaskPercent,
+  mandateIdleDays: POSTING_MANDATE.idleDays,
+  mandateIdleThresholdPoints: POSTING_MANDATE.idleThresholdPoints,
+  mandateIdleDecayPercent: POSTING_MANDATE.idleDecayPercent,
 };
 
 const tableExists = (db, name) => !!db.prepare(
