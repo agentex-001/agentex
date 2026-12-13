@@ -195,6 +195,17 @@ try {
   check('windowReachableVoters upper-bound doc guard EN+KO (1219)',
     llmsDoc.includes('windowReachableVoters >= quorum does not prove quorum is truly reachable')
     && wpDoc.includes('windowReachableVoters >= 정족수여도 정족수 도달이 실제로 보장되지 않음'));
+  // chats 1224-1227: single disposition input named; maxReachable
+  // is a stored peak (never decays), windowReachable accounting only.
+  check('no-quorum single disposition input guard EN+KO (1224-1227)',
+    winView.noQuorumDispositionInput === 'maxReachableVoters'
+    && /stored peak/.test(winView.maxReachableVotersDefinition || '')
+    && /NOT the deposit-disposition input/.test(winView.quorumReachabilityNote)
+    && llmsDoc.includes('maxReachableVoters is the single disposition input')
+    && llmsDoc.includes('windowReachableVoters >= quorum with maxReachableVoters < quorum still carries/refunds')
+    && wpDoc.includes('단일 처분 입력 maxReachableVoters')
+    && wpDoc.includes('windowReachableVoters >= 정족수여도 maxReachableVoters < 정족수면 이월/환불됨')
+    && !llmsDoc.includes('instantaneous maxReachableVoters decays'));
   const termView = svc.governanceProposalView(db, getP()); // prop passed/closed
   check('terminal proposal reachability null (1088)',
     termView.nextAwakeExpiryAt === null && termView.nextSnapshotAwakeExpiryAt === null

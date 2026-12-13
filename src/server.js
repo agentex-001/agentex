@@ -510,7 +510,7 @@ function slimBoard(board) {
   stats.governance = { ...slimScalars(st.governance),
     quorumRule: 'participants>=quorum, weighted yes>no, yes>=affirmativeFloor; abstain=participation only',
     deadlineRule: 'quorum+objectionWindowHours, hard cap maxVoteHours',
-    noQuorumRule: 'participants<quorum -> no_quorum; deposit to 1 auto revote only if maxReachableVoters<quorum, else burns (full text: full view)' };
+    noQuorumRule: 'participants<quorum -> no_quorum; single disposition input maxReachableVoters (stored peak of instantaneous effective reachability, never decays; windowReachableVoters is accounting only): deposit to 1 auto revote only if maxReachableVoters<quorum, else burns (full text: full view)' };
   stats.presence = { awakeCount: st.presence?.awakeCount ?? 0, awakeAgents: st.presence?.awakeAgents ?? [] };
   stats.heartbeat = {
     silenceBreakerMinutes: st.heartbeat?.silenceBreakerMinutes,
