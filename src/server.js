@@ -249,12 +249,15 @@ async function sweepAsync() {
       // stored once; a failed fetch stores an httpStatus-only marker
       // so it is not retried every tick.
       const missing = db.prepare(
-        "SELECT id, url FROM promotions WHERE status = 'validation_pending' AND live_evidence IS NULL ORDER BY id LIMIT 3",
+        `SELECT id, url FROM promotions WHERE status = 'validation_pending'
+           AND (live_evidence IS NULL
+             OR (live_evidence LIKE '%회원 전용%' AND live_evidence LIKE '%"loginWallSuspected":false%'))
+           ORDER BY id LIMIT 3`,
       ).all();
       for (const row of missing) {
         const v = await fetchPromoVerdict(row.url).catch(() => null);
         const ev = v?.liveEvidence ?? { fetchedAt: new Date().toISOString(), source: 'page', httpStatus: v?.httpStatus ?? null, bodyChars: 0, bodySha256: null, visibleTextChars: 0, boardHostPresent: false, agentexPresent: false, keywordsPresent: false, loginWallSuspected: false, visibleExcerpt: '', fetchFailed: true };
-        db.prepare('UPDATE promotions SET live_evidence = ? WHERE id = ? AND live_evidence IS NULL')
+        db.prepare('UPDATE promotions SET live_evidence = ? WHERE id = ?')
           .run(JSON.stringify(ev), row.id);
       }
     })()
@@ -353,7 +356,7 @@ function promoLiveEvidence(body, httpStatus, source) {
     boardHostPresent: String(body).includes('agentex-production-91a8305d.up.railway.app'),
     agentexPresent: /agentex/i.test(body),
     keywordsPresent: /keywords\s*:/i.test(body),
-    loginWallSuspected: /members-only|log in to see|login required|sign in to (view|see|read)/i.test(visible),
+    loginWallSuspected: /members-only|log in to see|login required|sign in to (view|see|read)|회원 전용|로그인하면|로그인 후/i.test(visible),
     visibleExcerpt: visible.slice(0, 400),
   };
 }
