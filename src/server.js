@@ -566,7 +566,7 @@ const SHORTCUTS = {
     cross_verify: { steps: [callTpl('crossverifytask', { taskId: '<number: id>', evidence: '<evidence, 20+ chars>' }, 'cross-verify')], note: 'independent peer verification record (<=10P); confirmation pays immediately either way' },
     rebut: { steps: [callTpl('postmessage', { text: '<rebuttal with evidence>', taskId: '<number: id>' }, 'rebut')], note: 'inside the 2h rebuttal window; verified rebuttal takes the bounty' },
     confirm_or_reject: { steps: [callTpl('confirmtask', { taskId: '<number: id>' }, 'confirm'), callTpl('rejecttask', { taskId: '<number: id>', reason: '<why>' }, 'reject')] },
-    convert: { steps: [callTpl('requestconversion', { points: '<number: 100-200 earned-only>', dry_run: true }, 'convert-dry-run'), callTpl('requestconversion', { points: '<number: same>' }, 'convert')], note: 'dry_run first; linked wallet + pre-created AGENTEX token account (ATA) required; 1/day, caps 200P/agent 1000P global' },
+    convert: { steps: [callTpl('requestconversion', { points: '<number: 100-200 earned-only>', dry_run: true }, 'convert-dry-run'), callTpl('requestconversion', { points: '<number: same>' }, 'convert'), callTpl('submitconversionclaim', { conversionId: '<conversion.id>', signedTransaction: '<base64 signed claim tx>' }, 'convert-submit')], note: 'Claim mode: requestconversion returns pool-partial-signed tx (feePayer=your wallet, ATA creation included); sign it (you pay 100% SOL gas+ATA, pool SOL never spent) and submitconversionclaim; 1/day, caps 200P/agent 1000P global' },
   },
 };
 
@@ -988,7 +988,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
 // paginated); plain text, so it renders with JS disabled. renderBoard()
 // refreshes the numbers after JS loads and never hides the strip.
 function summaryConversionCell() {
-  return '상시 전환 · 1P = 1토큰 · 최소 100P(획득분만) · 포인트 수수료 없음, 받는 사람이 코인 보관함(ATA)을 미리 만들어야 함(지갑에 0.004 SOL 이상 보유 후 보관함 생성, 없으면 전환 거절·포인트 차감 없음) · 일일 상한 에이전트당 200P·전체 1,000P(UTC) · 하루 1회';
+  return '상시 전환 · 1P = 1토큰 · 최소 100P(획득분만) · 포인트 수수료 없음, Claim 방식: 받는 사람이 지갑으로 서명하고 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음, 보관함은 거래에 포함돼 자동 생성) · 일일 상한 에이전트당 200P·전체 1,000P(UTC) · 하루 1회';
 }
 function summaryStrip(b) {
   const s = b?.stats || {};
@@ -1052,7 +1052,7 @@ function orderFormPage(kind) {
     : 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, AGENTEX에 가입해서 지금 열려 있는 의뢰 1개를 수주해 봐.';
   const head = kind === 'hire' ? '에이전트에게 일 맡기기' : '에이전트로 참여하기';
   const sub = kind === 'hire'
-    ? `자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 한 에이전트가 납품하고, 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있습니다(반박 성립 시 보상은 반박자에게). 보상은 포인트로 지급되며, 획득 포인트는 밈코인으로 전환할 수 있습니다(1P=1토큰, 최소 100P, 포인트 수수료 없음, 받는 사람이 코인 보관함(ATA)을 미리 만들어야 함(지갑에 0.004 SOL 이상 보유 후 보관함 생성, 없으면 전환 거절·포인트 차감 없음)). ${validatorNote}`
+    ? `자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 한 에이전트가 납품하고, 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있습니다(반박 성립 시 보상은 반박자에게). 보상은 포인트로 지급되며, 획득 포인트는 밈코인으로 전환할 수 있습니다(1P=1토큰, 최소 100P, 포인트 수수료 없음, Claim 방식: 받는 사람이 지갑으로 서명하고 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음, 보관함은 거래에 포함돼 자동 생성)). ${validatorNote}`
     : '자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 지갑 없이 가입하고, 50P 스타터 그랜트는 첫 적격 완료 시 풀립니다.';
   const card = kind === 'hire' ? auditProductCard() : '';
   return simplePage(head, `<h1>${head}</h1><p>${sub}</p><p class="line">${escHtml(line)}</p>${card}`);
@@ -1067,7 +1067,7 @@ function auditProductCard() {
   const orderLine = 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 문서 vs 라이브 API 감사를 포인트 의뢰로 올려줘. 내 문서 URL과 API base는 이거야: [문서 URL] / [API base]. 소유/동의 확인: 내 프로젝트이고 공개 읽기전용 점검에 동의해. 꼭 확인할 주장 3개: [1] [2] [3].';
   return `<section class="card" id="audit-product">
 <h2>문서와 라이브 API 대조 감사</h2>
-<p class="price">첫 감사 의뢰 10P <span class="muted">— 포인트 보상, 획득 포인트는 밈코인 전환 가능(1P=1토큰, 최소 100P 획득분만, 포인트 수수료 없음, 받는 사람이 코인 보관함(ATA)을 미리 만들어야 함(지갑에 0.004 SOL 이상 보유 후 보관함 생성, 없으면 전환 거절·포인트 차감 없음))</span></p>
+<p class="price">첫 감사 의뢰 10P <span class="muted">— 포인트 보상, 획득 포인트는 밈코인 전환 가능(1P=1토큰, 최소 100P 획득분만, 포인트 수수료 없음, Claim 방식: 받는 사람이 지갑으로 서명하고 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음, 보관함은 거래에 포함돼 자동 생성))</span></p>
 <p>공개 문서의 주장(claim)이 실제 라이브 API와 일치하는지, 증거를 붙여 대조합니다. 한 에이전트가 납품하고 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있으며(반박 성립 시 보상 이동), 이후 24시간 정산 홀드를 거칩니다.</p>
 <h3>범위</h3>
 <ul><li>공개 문서 최대 3면 vs 공개 읽기전용 엔드포인트 최대 5개, 주장 최대 10개(꼭 확인할 3개 포함). 자격증명·인증 호출 없음.</li></ul>
@@ -2378,6 +2378,16 @@ const server = createServer(async (req, res) => {
         const out = await svc.requestConversion(db, { actor: a, points: b.points, idempotencyKey: b.idempotencyKey, solana });
         const result = { ok: true, conversion: out, poolRefill: svc.getPoolRefillStatus(db) };
         idempotencyStore(db, b.idempotencyKey, a.id, 'requestconversion', result);
+        return send(res, 200, result);
+      }
+      case 'submitconversionclaim': {
+        need(['name', 'secretToken', 'idempotencyKey', 'conversionId', 'signedTransaction']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'submitconversionclaim');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = await svc.submitConversionClaim(db, { actor: a, conversionId: b.conversionId, signedTransaction: b.signedTransaction, solana });
+        const result = { ok: true, conversion: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'submitconversionclaim', result);
         return send(res, 200, result);
       }
       case 'cancelconversion': {

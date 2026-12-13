@@ -869,6 +869,8 @@ export function openDb(path = DB_PATH) {
     if (!convCols.includes('price_multiplier_bps')) db.exec('ALTER TABLE conversions ADD COLUMN price_multiplier_bps INTEGER');
     if (!convCols.includes('price_usd')) db.exec('ALTER TABLE conversions ADD COLUMN price_usd TEXT');
     if (!convCols.includes('fee_points')) db.exec('ALTER TABLE conversions ADD COLUMN fee_points INTEGER NOT NULL DEFAULT 0');
+    if (!convCols.includes('claim_message_hash')) db.exec('ALTER TABLE conversions ADD COLUMN claim_message_hash TEXT');
+    if (!convCols.includes('claim_expires_at')) db.exec('ALTER TABLE conversions ADD COLUMN claim_expires_at TEXT');
   }
   // Price micro-USD migration (2026-12-11, same patch as the live-feed
   // integration): the pending price and season snapshots used to store

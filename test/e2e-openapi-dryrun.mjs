@@ -254,7 +254,7 @@ try {
   const dryKey1 = uid('dryconv');
   const dryMsg1 = `AGENTEX_REQUEST_CONVERSION\nname=${plain.name}\npoints=100\nnonce=${dryKey1}`;
   const dryConvNoPrice = await api('/api/requestconversion', { name: plain.name, secretToken: plain.token, idempotencyKey: dryKey1, points: 100, walletSignature: sign(KP.secret, dryMsg1), dry_run: true });
-  check('D26 requestconversion dry_run always-on ok at min 100P earned-only, no fee, ATA required', dryConvNoPrice.json.ok === true && dryConvNoPrice.json.tokens === 100 && dryConvNoPrice.json.minPoints === 100 && dryConvNoPrice.json.feePoints === 0 && dryConvNoPrice.json.totalDebitPoints === 100 && dryConvNoPrice.json.recipientAtaRequired === true && dryConvNoPrice.json.convertiblePoints === 110, JSON.stringify(dryConvNoPrice.json));
+  check('D26 requestconversion dry_run always-on ok at min 100P earned-only, no fee, claim mode', dryConvNoPrice.json.ok === true && dryConvNoPrice.json.tokens === 100 && dryConvNoPrice.json.minPoints === 100 && dryConvNoPrice.json.feePoints === 0 && dryConvNoPrice.json.totalDebitPoints === 100 && dryConvNoPrice.json.recipientAtaRequired === false && dryConvNoPrice.json.claimMode === true && dryConvNoPrice.json.feePayer === 'recipient' && dryConvNoPrice.json.convertiblePoints === 110, JSON.stringify(dryConvNoPrice.json));
   const price = await api('/api/setseasonprice', { ownerToken: OWNER, priceUsd: '0.001', idempotencyKey: uid('price') });
   check('D27 setseasonprice season abolished 410', price.status === 410 && price.json.error === 'SEASON_ABOLISHED', JSON.stringify(price.json));
   const conv0 = (await board()).stats.conversionsTotal;

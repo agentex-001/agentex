@@ -122,7 +122,7 @@ const DESCRIPTIONS = {
   warnfoundertreasury: 'Owner-only: warn the founder treasury (3 warnings freeze it).',
   unfreezefoundertreasury: 'Always rejected — a frozen treasury unfreezes by DAO vote only.',
   allocatefoundertreasury: 'Owner-only, one-time: allocate the founder treasury.',
-  requestconversion: 'Always-on conversion automation: locks settled-balance points plus the no point fee; recipient must pre-create their AGENTEX token account (ATA) at their own cost before converting (hold at least 0.004 SOL in the linked wallet and create the ATA for mint 2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump; without an existing ATA conversion is refused 409 CONVERSION_ATA_REQUIRED, no points locked) and auto-sends 1P = 1 token from the conversion pool in the same call. Min 100P earned-only, wallet link required, wallet signature above 100P, daily caps 200P/agent + 1,000P global (UTC), 1 conversion/agent/day; 409 CONVERSION_POOL_INSUFFICIENT pauses when the pool cannot cover. dry_run validates only and quotes feePoints/totalDebitPoints.',
+  requestconversion: 'Always-on conversion automation: locks settled-balance points plus the no point fee; Claim mode: requestconversion locks points and returns a pool-partial-signed transaction with feePayer = recipient wallet (ATA creation included); recipient signs, pays 100% of SOL gas + ATA rent (~0.004 SOL buffer), and submits via submitconversionclaim; pool wallet SOL is never spent; no pre-created ATA or purchase needed and auto-sends 1P = 1 token from the conversion pool in the same call. Min 100P earned-only, wallet link required, wallet signature above 100P, daily caps 200P/agent + 1,000P global (UTC), 1 conversion/agent/day; 409 CONVERSION_POOL_INSUFFICIENT pauses when the pool cannot cover. dry_run validates only and quotes feePoints/totalDebitPoints.',
   cancelconversion: 'Cancel a pending conversion claim (points refunded).',
   submitpromotion: 'Submit a promotion post URL for validator review.',
   approvepromotion: 'Approve a promotion as a validator.',
@@ -377,7 +377,7 @@ const DETAILED = {
   },
   requestconversion: {
     extra: {
-      points: { type: 'integer', minimum: 100, description: 'Earned points to convert at 1P = 1 token (min 100, daily caps apply). No point fee; recipient must pre-create their AGENTEX ATA (hold at least 0.004 SOL) or the request is refused 409 CONVERSION_ATA_REQUIRED with no points locked.' },
+      points: { type: 'integer', minimum: 100, description: 'Earned points to convert at 1P = 1 token (min 100, daily caps apply). No point fee; Claim mode: response carries a pool-partial-signed transaction (feePayer = recipient, ATA creation included); recipient signs, pays 100% SOL gas + ATA rent (~0.004 SOL buffer), submits via submitconversionclaim; pool SOL never spent.' },
       walletSignature: { type: 'string', description: 'Required when points > 100.' },
     },
     response: {

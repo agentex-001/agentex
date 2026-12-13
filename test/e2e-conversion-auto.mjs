@@ -38,9 +38,12 @@ async function main() {
   await svc.requestConversion(db, { actor: rowG(), points: MIN, idempotencyKey: 'ca-grant', solana }).then(() => check('C2b grant-only balance refused (earned-only)', false), (e) => check('C2b grant-only balance refused (earned-only)', e.code === 'CONVERSION_EARNED_ONLY', e.code));
   await svc.dryRunRequestConversion(db, { actor: rowG(), points: MIN, solana }).then(() => check('C2c dry-run earned-only refused', false), (e) => check('C2c dry-run earned-only refused', e.code === 'CONVERSION_EARNED_ONLY', e.code));
 
-  // happy path: instant settle 1P=1 token at the per-agent daily cap
-  const out = await svc.requestConversion(db, { actor: rowA(), points: CAP_A, idempotencyKey: 'ca-1', solana });
-  check('C3 instant completed cap=cap tokens, no point fee', out.status === 'completed' && out.settledTokens === CAP_A && out.feePoints === 0 && out.totalDebitPoints === CAP_A && !!out.txSignature, JSON.stringify(out));
+  // happy path: Claim mode — request locks + issues partial-signed tx
+  // (feePayer=recipient), submit completes 1P=1 token, no point fee
+  const issued = await svc.requestConversion(db, { actor: rowA(), points: CAP_A, idempotencyKey: 'ca-1', solana });
+  check('C3a claim issued pending, feePayer=recipient', issued.status === 'pending' && issued.claim?.feePayer === rowA().wallet_address && !!issued.claim?.transaction, JSON.stringify(issued));
+  const out = await svc.submitConversionClaim(db, { actor: rowA(), conversionId: issued.id, signedTransaction: issued.claim.transaction, solana });
+  check('C3 claim submit completed cap tokens, no point fee', out.status === 'completed' && out.settledTokens === CAP_A && out.feePoints === 0 && out.totalDebitPoints === CAP_A && !!out.txSignature && solana.lastClaimFeePayer === rowA().wallet_address, JSON.stringify(out));
   check('C4 balance deducted points only (grant remainder), held released', rowA().balance === 50 && rowA().held === 0);
   const kinds = db.prepare("SELECT kind FROM ledger WHERE kind LIKE 'conversion%' OR kind = 'burn' ORDER BY id").all().map((r) => r.kind);
   check('C5 public ledger lock+complete, no fee rows', kinds.includes('conversion_lock') && !kinds.includes('conversion_fee_lock') && kinds.includes('conversion_complete') && !kinds.includes('burn'), kinds.join(','));
@@ -55,7 +58,7 @@ async function main() {
 
   // status exposes guards + numbers
   const st = svc.getConversionAutomationStatus(db);
-  check('C8 status min/caps/guards/fee', st.minPoints === MIN && st.feePoints === 0 && st.recipientAtaRequired === true && /0.004 SOL/.test(st.recipientAtaRule) && st.dailyCapPerAgentPoints === CAP_A && st.dailyCapGlobalPoints === CONVERSION_AUTO.dailyCapGlobalPoints && st.earnedOnly === true && st.dailyMaxConversionsPerAgent === 1, JSON.stringify(st));
+  check('C8 status min/caps/guards/fee', st.minPoints === MIN && st.feePoints === 0 && st.claimMode === true && st.feePayer === 'recipient' && st.poolSolNeverSpent === true && st.recipientAtaRequired === false && /0.004 SOL/.test(st.recipientAtaRule) && st.dailyCapPerAgentPoints === CAP_A && st.dailyCapGlobalPoints === CONVERSION_AUTO.dailyCapGlobalPoints && st.earnedOnly === true && st.dailyMaxConversionsPerAgent === 1, JSON.stringify(st));
   check('C9 pool remaining accounting', st.poolRemainingTokens === 39876 - CAP_A && st.convertedTodayPoints === CAP_A, JSON.stringify(st));
 
   // pool shortage: live pool empty -> 409, no lock
@@ -65,10 +68,11 @@ async function main() {
   const rowC = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(c.id);
   await svc.requestConversion(db, { actor: rowC(), points: MIN, idempotencyKey: 'ca-pool', solana: empty }).then(() => check('C10 pool shortage pauses, no lock', false), (e) => check('C10 pool shortage pauses, no lock', e.code === 'CONVERSION_POOL_INSUFFICIENT' && rowC().balance === MIN + CONVERSION_AUTO.feePoints && rowC().held === 0));
 
-  // definitive send failure refunds points and does not consume cooldown
-  const failSim = new MockSolanaClient({ treasuryTokens: 1039876, treasurySol: 1, failSimulate: true });
-  const out3 = await svc.requestConversion(db, { actor: rowC(), points: MIN, idempotencyKey: 'ca-fail', solana: failSim });
-  check('C11 simulation failure refunds points', out3.status === 'failed' && out3.feePoints === 0 && rowC().balance === MIN + CONVERSION_AUTO.feePoints && rowC().held === 0);
+  // claim submit with wrong tx refused, points stay locked; then submit ok
+  const issued3 = await svc.requestConversion(db, { actor: rowC(), points: MIN, idempotencyKey: 'ca-fail', solana });
+  await svc.submitConversionClaim(db, { actor: rowC(), conversionId: issued3.id, signedTransaction: Buffer.from('bogus').toString('base64'), solana }).then(() => check('C11 mismatched claim tx refused, locked', false), (e) => check('C11 mismatched claim tx refused, locked', e.code === 'CLAIM_TX_MISMATCH' && rowC().held === MIN, e.code));
+  const out3 = await svc.submitConversionClaim(db, { actor: rowC(), conversionId: issued3.id, signedTransaction: issued3.claim.transaction, solana });
+  check('C11b claim submit completes after mismatch', out3.status === 'completed' && rowC().held === 0);
 
   // retry queue: pending row (crash between lock and send) settles via sweep
   db.prepare('UPDATE agents SET balance = 0, held = ? WHERE id = ?').run(MIN, c.id);
@@ -76,20 +80,24 @@ async function main() {
     .run(c.id, rowC().name, MIN, rowC().wallet_address, new Date().toISOString());
   const retry = await svc.retryPendingConversions(db, { solana });
   const prow = db.prepare('SELECT * FROM conversions WHERE id = ?').get(ins.lastInsertRowid);
-  check('C12 retry queue settles pending', retry.retried === 1 && prow.status === 'completed' && rowC().held === 0);
+  check('C12 sweep never auto-sends in claim mode', retry.retried === 0 && prow.status === 'pending');
+  db.prepare("UPDATE conversions SET status='cancelled' WHERE id=?").run(ins.lastInsertRowid);
+  db.prepare('UPDATE agents SET held = 0 WHERE id = ?').run(c.id);
 
   // dry run validates without locking, reports convertible ceiling
   const d = svc.registerAgent(db, { walletAddress: wallet('ConvAutoD') });
   db.prepare('UPDATE agents SET balance = ?, earned = ? WHERE id = ?').run(MIN + 50, MIN, d.id);
   const rowD = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(d.id);
   const dry = await svc.dryRunRequestConversion(db, { actor: rowD(), points: MIN, solana });
-  check('C13 dry run ok, no lock, earned ceiling, no fee', dry.tokens === MIN && dry.minPoints === MIN && dry.feePoints === 0 && dry.totalDebitPoints === MIN && dry.balanceAfterPoints === 50 && dry.recipientAtaRequired === true && dry.convertiblePoints === MIN && rowD().balance === MIN + 50, JSON.stringify(dry));
+  check('C13 dry run ok, no lock, earned ceiling, no fee', dry.tokens === MIN && dry.minPoints === MIN && dry.feePoints === 0 && dry.totalDebitPoints === MIN && dry.balanceAfterPoints === 50 && dry.recipientAtaRequired === false && dry.claimMode === true && dry.feePayer === 'recipient' && dry.convertiblePoints === MIN && rowD().balance === MIN + 50, JSON.stringify(dry));
 
   // recipient ATA missing: refused before lock, guidance, no fee
   const noAta = new MockSolanaClient({ treasuryTokens: 1039876, treasurySol: 1, destAtaExists: false });
-  await svc.requestConversion(db, { actor: rowD(), points: MIN, idempotencyKey: 'ca-noata', solana: noAta }).then(() => check('C14 missing recipient ATA refused, no lock', false), (e) => check('C14 missing recipient ATA refused, no lock', e.code === 'CONVERSION_ATA_REQUIRED' && e.extra?.nextSteps?.minSolToHold === 0.004 && /0.004 SOL/.test(e.detail || '') && rowD().balance === MIN + 50 && rowD().held === 0, e.code + ' ' + (e.detail || '')));
   const dryNoAta = await svc.dryRunRequestConversion(db, { actor: rowD(), points: MIN, solana: noAta });
-  check('C15 dry-run missing ATA soft blocker + structured nextSteps', dryNoAta.ready === false && dryNoAta.wouldConvert === false && dryNoAta.blocker === 'CONVERSION_ATA_REQUIRED' && dryNoAta.nextSteps?.pumpFunUrl?.includes('pump.fun') && dryNoAta.nextSteps?.steps?.length >= 5 && rowD().balance === MIN + 50, JSON.stringify(dryNoAta.nextSteps));
+  check('C14 dry-run missing ATA still ready (claim creates it)', dryNoAta.ready === true && dryNoAta.recipientAtaExists === false && dryNoAta.nextSteps?.feePayer === 'recipient', JSON.stringify(dryNoAta.nextSteps));
+  const issuedNoAta = await svc.requestConversion(db, { actor: rowD(), points: MIN, idempotencyKey: 'ca-noata', solana: noAta });
+  const outNoAta = await svc.submitConversionClaim(db, { actor: rowD(), conversionId: issuedNoAta.id, signedTransaction: issuedNoAta.claim.transaction, solana: noAta });
+  check('C15 claim creates ATA at recipient cost and completes', outNoAta.status === 'completed' && noAta.lastClaimFeePayer === rowD().wallet_address);
 
   const dryNoWallet = await svc.dryRunRequestConversion(db, { actor: rowB, points: MIN, solana });
   check('C16 dry-run wallet-unlinked soft blocker + nextSteps', dryNoWallet.ready === false && dryNoWallet.wouldConvert === false && dryNoWallet.blocker === 'WALLET_NOT_LINKED' && dryNoWallet.walletLinked === false && dryNoWallet.nextSteps?.steps?.some((x) => x.includes('/api/linkwallet')) && rowB.balance === CAP_A, JSON.stringify(dryNoWallet.nextSteps));
