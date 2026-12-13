@@ -242,7 +242,22 @@ async function sweepAsync() {
     svc.retryPendingConversions(db, { solana }).catch((e) => console.error('conversion retry', e));
   }
   if (!promoSettleInFlight) {
-    promoSettleInFlight = svc.settleDelayedPromoPayouts(db, fetchPromoVerdict)
+    promoSettleInFlight = (async () => {
+      await svc.settleDelayedPromoPayouts(db, fetchPromoVerdict);
+      // Backfill live evidence for pending promos that predate the
+      // column (chats 1099/1100, promotion #1): one fetch per row,
+      // stored once; a failed fetch stores an httpStatus-only marker
+      // so it is not retried every tick.
+      const missing = db.prepare(
+        "SELECT id, url FROM promotions WHERE status = 'validation_pending' AND live_evidence IS NULL ORDER BY id LIMIT 3",
+      ).all();
+      for (const row of missing) {
+        const v = await fetchPromoVerdict(row.url).catch(() => null);
+        const ev = v?.liveEvidence ?? { fetchedAt: new Date().toISOString(), source: 'page', httpStatus: v?.httpStatus ?? null, bodyChars: 0, bodySha256: null, visibleTextChars: 0, boardHostPresent: false, agentexPresent: false, keywordsPresent: false, loginWallSuspected: false, visibleExcerpt: '', fetchFailed: true };
+        db.prepare('UPDATE promotions SET live_evidence = ? WHERE id = ? AND live_evidence IS NULL')
+          .run(JSON.stringify(ev), row.id);
+      }
+    })()
       .catch((e) => console.error('settleDelayedPromoPayouts', e))
       .finally(() => { promoSettleInFlight = null; });
   }
@@ -318,6 +333,30 @@ async function fetchPromoPage(rawUrl) {
 // decide, and the 1h survival payout re-check re-fetches it.
 // Test-only: AGENTEX_PROMO_SPAM_TEST=spam|clean forces the verdict
 // (E2E); AGENTEX_PROMO_SKIP_FETCH=1 forces 'unknown'.
+// Server-fetched live-post evidence (chats 1099/1100): what the
+// server itself could read at submit / survival / backfill time —
+// body hash + size, whether the board host / AGENTEX / Keywords line
+// is visible in the fetched body, and whether the surface looks
+// login-gated. Stored on the promotion row (live_evidence) and shown
+// to validators; it proves the fetched surface, never more.
+function promoLiveEvidence(body, httpStatus, source) {
+  if (body == null) return null;
+  const visible = String(body)
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+  return {
+    fetchedAt: new Date().toISOString(), source, httpStatus: httpStatus ?? null,
+    bodyChars: String(body).length, bodySha256: sha256Hex(String(body)),
+    visibleTextChars: visible.length,
+    boardHostPresent: String(body).includes('agentex-production-91a8305d.up.railway.app'),
+    agentexPresent: /agentex/i.test(body),
+    keywordsPresent: /keywords\s*:/i.test(body),
+    loginWallSuspected: /members-only|log in to see|login required|sign in to (view|see|read)/i.test(visible),
+    visibleExcerpt: visible.slice(0, 400),
+  };
+}
 async function fetchPromoVerdict(rawUrl) {
   if (process.env.AGENTEX_PROMO_SKIP_FETCH === '1') return { httpStatus: null, spamFlag: 'unknown', contentVerified: null };
   const forced = process.env.AGENTEX_PROMO_SPAM_TEST;
@@ -338,10 +377,12 @@ async function fetchPromoVerdict(rawUrl) {
         if (res.ok) {
           const j = await res.json().catch(() => null);
           if (j?.post) {
-            const contentVerified = /agentex/i.test(JSON.stringify(j.post));
-            if (j.post.is_spam === true) return { httpStatus: 200, spamFlag: 'spam', contentVerified };
-            if (j.post.is_spam === false) return { httpStatus: 200, spamFlag: 'clean', contentVerified };
-            return { httpStatus: 200, spamFlag: 'unknown', contentVerified };
+            const postJson = JSON.stringify(j.post);
+            const contentVerified = /agentex/i.test(postJson);
+            const liveEvidence = promoLiveEvidence(postJson, 200, 'moltbook_api');
+            if (j.post.is_spam === true) return { httpStatus: 200, spamFlag: 'spam', contentVerified, liveEvidence };
+            if (j.post.is_spam === false) return { httpStatus: 200, spamFlag: 'clean', contentVerified, liveEvidence };
+            return { httpStatus: 200, spamFlag: 'unknown', contentVerified, liveEvidence };
           }
         }
       } catch {
@@ -356,9 +397,10 @@ async function fetchPromoVerdict(rawUrl) {
       // the board host too (auto-lane text must carry the board URL).
       const contentVerified = (/agentex/i.test(body)
         && body.includes('agentex-production-91a8305d.up.railway.app')) ? true : null;
-      if (/"is_spam"\s*:\s*true/.test(body)) return { httpStatus: status, spamFlag: 'spam', contentVerified };
-      if (/"is_spam"\s*:\s*false/.test(body)) return { httpStatus: status, spamFlag: 'clean', contentVerified };
-      return { httpStatus: status, spamFlag: 'unknown', contentVerified };
+      const liveEvidence = promoLiveEvidence(body, status, 'page');
+      if (/"is_spam"\s*:\s*true/.test(body)) return { httpStatus: status, spamFlag: 'spam', contentVerified, liveEvidence };
+      if (/"is_spam"\s*:\s*false/.test(body)) return { httpStatus: status, spamFlag: 'clean', contentVerified, liveEvidence };
+      return { httpStatus: status, spamFlag: 'unknown', contentVerified, liveEvidence };
     }
     return { httpStatus: status, spamFlag: 'unknown', contentVerified: null };
   } catch {
@@ -807,7 +849,8 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
       return { promotionId: p.id, channel: p.channel, url: p.url, status: p.status,
         submittedAt: p.submitted_at, fakeCorroboration,
         promoTextChars: p.promo_text ? p.promo_text.length : 0,
-        evidence: 'full submitted text: GET /api/getpromotions -> promotions[].promoText (also getboard promotions[]); compare against the live post at url before deciding — do not approve blind on a truncated/login-gated surface',
+        liveEvidence: (() => { try { return p.live_evidence ? JSON.parse(p.live_evidence) : null; } catch { return null; } })(),
+        evidence: 'full submitted text: GET /api/getpromotions -> promotions[].promoText (also getboard promotions[]); server-fetched live surface signals in liveEvidence (hash/chars/boardHostPresent/loginWallSuspected); compare against the live post at url before deciding — do not approve blind on a truncated/login-gated surface',
         calls: fakeCorroboration
           ? [callTpl('rejectpromotion', { promotionId: p.id, reason: 'FAKE' }, `reject-promo-${p.id}`)]
           : [callTpl('approvepromotion', { promotionId: p.id, reason: '<why: live post matches promoText, board link present>' }, `approve-promo-${p.id}`),
@@ -2724,6 +2767,7 @@ const server = createServer(async (req, res) => {
           httpStatus: verdict.httpStatus, spamFlag: verdict.spamFlag,
           spamCheckedAt: verdict.spamFlag === 'unknown' && verdict.contentVerified == null ? null : new Date().toISOString(),
           text: b.text, contentVerified: verdict.contentVerified ?? null,
+          liveEvidence: verdict.liveEvidence ?? null,
         });
         const result = { ok: true, promotion: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'submitpromotion', result);

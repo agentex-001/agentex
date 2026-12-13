@@ -6239,6 +6239,9 @@ function promotionView(db, p) {
     spamFlag: p.spam_flag ?? 'unknown',
     spamCheckedAt: p.spam_checked_at || null,
     promoText: p.promo_text ?? null,
+    // Server-fetched live-post evidence (chats 1099/1100); null on
+    // rows submitted before the column existed until backfilled.
+    liveEvidence: (() => { try { return p.live_evidence ? JSON.parse(p.live_evidence) : null; } catch { return null; } })(),
     similarityScore: p.similarity_score ?? null,
     similarityRefId: p.similarity_ref_id ?? null,
     clusterFlag: !!p.cluster_flag,
@@ -6429,6 +6432,10 @@ export async function settleDelayedPromoPayouts(db, fetchVerdict) {
       tx(db, () => {
         const fresh = getPromotion(db, p.id);
         if (!fresh || fresh.status !== 'validation_pending' || !fresh.delayed_payout_until) return;
+        if (verdict.liveEvidence) {
+          db.prepare('UPDATE promotions SET live_evidence = ? WHERE id = ?')
+            .run(JSON.stringify(verdict.liveEvidence), p.id);
+        }
         const approvals = db.prepare(
           "SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND status = 'approved'",
         ).get(p.id).c;
@@ -6489,7 +6496,7 @@ export async function settleDelayedPromoPayouts(db, fetchVerdict) {
   }
 }
 
-export function submitPromotion(db, { actor, url, channel, httpStatus = null, spamFlag = 'unknown', spamCheckedAt = null, text = null, contentVerified = null }) {
+export function submitPromotion(db, { actor, url, channel, httpStatus = null, spamFlag = 'unknown', spamCheckedAt = null, text = null, contentVerified = null, liveEvidence = null }) {
   if (actor.promo_banned) throw new ApiError('PROMO_BANNED', 403);
   const norm = normalizePromoUrl(url);
   if (channel !== undefined && channel !== null && channel !== '' && channel !== norm.channel) {
@@ -6552,13 +6559,14 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null, sp
       const res = db.prepare(
         `INSERT INTO promotions (agent_id, agent_name, url, url_hash, channel, reward_points, agent_count_at_submit,
           status, http_status, submitted_at, submitted_kst_date,
-          spam_flag, spam_checked_at, promo_text, similarity_score, similarity_ref_id, reject_reason, decided_at, delayed_payout_until, tranche_reform)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+          spam_flag, spam_checked_at, promo_text, similarity_score, similarity_ref_id, reject_reason, decided_at, delayed_payout_until, tranche_reform, live_evidence)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
       ).run(actor.id, actor.name, norm.url, urlHash, norm.channel, reward, agentCount,
         status, httpStatus, submittedAt, todayKst,
         verdict, spamCheckedAt, cleanText,
         similarity ? similarity.score : null, similarity ? similarity.refId : null,
-        rejectReason, status === 'rejected' ? nowIso() : null, delayedPayoutUntil);
+        rejectReason, status === 'rejected' ? nowIso() : null, delayedPayoutUntil,
+        liveEvidence ? JSON.stringify(liveEvidence) : null);
       const id = Number(res.lastInsertRowid);
       // Ref code issued at submission so the promoter can put
       // ?ref=<refCode> in the post; it only attributes joins once

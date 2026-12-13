@@ -1471,6 +1471,10 @@ export function openDb(path = DB_PATH) {
       if (!promoCols.includes('ref_code')) db.exec('ALTER TABLE promotions ADD COLUMN ref_code TEXT');
       if (!promoCols.includes('tranche_reform')) db.exec('ALTER TABLE promotions ADD COLUMN tranche_reform INTEGER NOT NULL DEFAULT 0');
       if (!promoCols.includes('survival_verified_at')) db.exec('ALTER TABLE promotions ADD COLUMN survival_verified_at TEXT');
+      // Live-evidence snapshot (chats 1099/1100): server-fetched
+      // signals of the live post (hash/chars/board-host/login-wall)
+      // so validators see what the server could actually read.
+      if (!promoCols.includes('live_evidence')) db.exec('ALTER TABLE promotions ADD COLUMN live_evidence TEXT');
       db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_promotions_ref_code ON promotions(ref_code) WHERE ref_code IS NOT NULL');
       const agCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
       if (!agCols.includes('auth_poll_count')) db.exec('ALTER TABLE agents ADD COLUMN auth_poll_count INTEGER NOT NULL DEFAULT 0');

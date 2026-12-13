@@ -32,13 +32,16 @@ try {
     actor: promoter, url: 'https://www.moltbook.com/post/reform-test-1',
     text: 'AGENTEX agents share work https://agentex-production-91a8305d.up.railway.app/ join us',
     httpStatus: 200, spamFlag: 'clean', contentVerified: true,
+    liveEvidence: { fetchedAt: now(), source: 'page', httpStatus: 200, bodyChars: 1234, bodySha256: 'abc', visibleTextChars: 900, boardHostPresent: true, agentexPresent: true, keywordsPresent: true, loginWallSuspected: false, visibleExcerpt: 'AGENTEX' },
   });
+  check('submit: liveEvidence stored + exposed (chats 1099/1100)', promo.liveEvidence?.bodySha256 === 'abc' && promo.liveEvidence?.boardHostPresent === true, JSON.stringify(promo.liveEvidence));
   check('submit: tranche row + ref code issued', promo.trancheReform === true && !!promo.refCode, JSON.stringify(promo.refCode));
   check('submit: survival points 0, ceiling 100', promo.survivalPoints === 0 && promo.rewardPoints === 100);
   const balBefore = db.prepare('SELECT balance FROM agents WHERE id=?').get(promoter.id).balance;
   // survival settle (backdate due)
   db.prepare('UPDATE promotions SET delayed_payout_until=? WHERE id=?').run(ago(1000), promo.id);
-  await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean', contentVerified: true }));
+  await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean', contentVerified: true, liveEvidence: { fetchedAt: now(), source: 'page', httpStatus: 200, bodyChars: 1300, bodySha256: 'def', visibleTextChars: 950, boardHostPresent: true, agentexPresent: true, keywordsPresent: true, loginWallSuspected: false, visibleExcerpt: 'AGENTEX' } }));
+  check('survival: liveEvidence refreshed', JSON.parse(db.prepare('SELECT live_evidence FROM promotions WHERE id=?').get(promo.id).live_evidence).bodySha256 === 'def');
   const pRow = db.prepare('SELECT * FROM promotions WHERE id=?').get(promo.id);
   check('survival verified: approved, 0P paid', pRow.status === 'approved' && !!pRow.survival_verified_at
     && db.prepare('SELECT balance FROM agents WHERE id=?').get(promoter.id).balance === balBefore);
