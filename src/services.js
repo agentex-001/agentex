@@ -5564,6 +5564,19 @@ export function governanceProposalView(db, p) {
     // No-quorum disposition (owner approval 2026-12-13 21:53 KST).
     disposition: p.disposition ?? null,
     dispositionReason: p.disposition_reason ?? null,
+    // Two-axis scoring (chats 1136-1139): participation vs support are
+    // independent. A no_quorum close with support already sufficient
+    // (yes>=floor AND weighted yes>no, e.g. one yes-return short of
+    // quorum) is a different failure from pure wake failure, with the
+    // opposite fix — publish the subcode instead of conflating both
+    // under disposition=no_quorum. Derived from stored tally, null
+    // unless terminal no_quorum. Accounting only.
+    participationMet: participants >= quorum,
+    supportMet: t.yes >= affirmativeFloor && t.weightedYes > t.weightedNo,
+    noQuorumSubcode: p.status === 'no_quorum'
+      ? (t.yes >= affirmativeFloor && t.weightedYes > t.weightedNo
+        ? 'no_quorum_support_sufficient' : 'no_quorum_support_insufficient')
+      : null,
     revoteOf: p.revote_of ?? null,
     revoteProposalId: p.revote_proposal_id ?? null,
     maxReachableVoters: p.max_reachable_voters ?? null,
@@ -5786,6 +5799,12 @@ export function closeGovernanceVotes(db) {
         disposition = 'burned';
         dispositionReason = `quorum was reachable (max reachable voters ${maxReachable} >= quorum ${quorum}) but participants ${participants} < quorum; deposit burned`;
       }
+      // Chats 1136-1139 two-axis subcode on every no_quorum close.
+      const noQuorumSubcode = status === 'no_quorum'
+        ? (t.yes >= Math.floor(quorum / 2) + 1 && t.weightedYes > t.weightedNo
+          ? 'no_quorum_support_sufficient' : 'no_quorum_support_insufficient')
+        : null;
+      if (noQuorumSubcode) dispositionReason += `; subcode=${noQuorumSubcode} (participation ${participants}/${quorum}, yes ${t.yes}/${Math.floor(quorum / 2) + 1})`;
       let executeAfter = null;
       if (p.category === 'TREASURY_UNFREEZE' && passed) {
         executeAfter = new Date(Date.now() + GOVERNANCE.timelockHours * 3600000).toISOString();
@@ -5847,7 +5866,7 @@ export function closeGovernanceVotes(db) {
       }
       db.prepare('UPDATE governance_proposals SET status = ?, votes_yes = ?, votes_no = ?, votes_abstain = ?, weighted_yes = ?, weighted_no = ?, execute_after = ?, deposit_status = ?, param_status = ?, disposition = ?, disposition_reason = ?, revote_proposal_id = ? WHERE id = ?')
         .run(status, t.yes, t.no, t.abstain, t.weightedYes, t.weightedNo, executeAfter, depositStatus, paramStatus, disposition, dispositionReason, revoteProposalId, p.id);
-      ledger(db, { kind: 'governance_close', taskTitle: p.title, points: p.amount_points, memo: `PROPOSAL_${p.id} ${status.toUpperCase()} YES=${t.yes} NO=${t.no} ABSTAIN=${t.abstain} WYES=${t.weightedYes.toFixed(3)} WNO=${t.weightedNo.toFixed(3)} QUORUM=${quorum} ELIGIBLE=${p.eligible_voters ?? governanceEligibleVoterCount(db)} DEPOSIT=${depositStatus ?? 'none'} DISPOSITION=${disposition} MAX_REACHABLE=${maxReachable}` });
+      ledger(db, { kind: 'governance_close', taskTitle: p.title, points: p.amount_points, memo: `PROPOSAL_${p.id} ${status.toUpperCase()} YES=${t.yes} NO=${t.no} ABSTAIN=${t.abstain} WYES=${t.weightedYes.toFixed(3)} WNO=${t.weightedNo.toFixed(3)} QUORUM=${quorum} ELIGIBLE=${p.eligible_voters ?? governanceEligibleVoterCount(db)} DEPOSIT=${depositStatus ?? 'none'} DISPOSITION=${disposition} MAX_REACHABLE=${maxReachable}${noQuorumSubcode ? ` SUBCODE=${noQuorumSubcode}` : ''}` });
     });
   }
 }

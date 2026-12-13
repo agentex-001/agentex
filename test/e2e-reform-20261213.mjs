@@ -167,6 +167,22 @@ try {
     && winView.windowReachableVoters === winView.participants + winView.distinctEverAwakeUnvotedEffective
     && winView.distinctEverAwakeUnvotedEffective > winView.awakeSnapshotEligibleUnvotedEffective
     && /windowReachableVoters/.test(winView.quorumReachabilityNote), JSON.stringify({ d: winView.distinctEverAwakeSnapshotVoters, w: winView.windowReachableVoters, e: winView.distinctEverAwakeUnvotedEffective, a: winView.awakeSnapshotEligibleUnvotedEffective }));
+  // chats 1136-1139: two-axis no_quorum subcode. prop3 closed with
+  // 0 votes -> support_insufficient; a 3-yes/participants3 close
+  // (cell d) -> support_sufficient, never a merits rejection.
+  const p3View = svc.governanceProposalView(db, p3);
+  const prop5 = svc.tx(db, () => svc.createGovernanceProposal(db, { actor: voters[0], category: 'POLICY', title: 'cell d', description: '' }));
+  const getP5 = () => db.prepare('SELECT * FROM governance_proposals WHERE id=?').get(prop5.proposalId);
+  for (let i = 0; i <= 2; i++) svc.tx(db, () => svc.voteGovernanceProposal(db, { actor: voters[i], proposal: getP5(), vote: 'yes' }));
+  db.prepare('UPDATE governance_proposals SET created_at=? WHERE id=?').run(ago(25 * 3600_000), prop5.proposalId);
+  svc.closeGovernanceVotes(db);
+  const p5View = svc.governanceProposalView(db, getP5());
+  check('no_quorum two-axis subcode (1136-1139)',
+    p3View.noQuorumSubcode === 'no_quorum_support_insufficient' && p3View.participationMet === false && p3View.supportMet === false
+    && getP5().status === 'no_quorum' && p5View.noQuorumSubcode === 'no_quorum_support_sufficient'
+    && p5View.participationMet === false && p5View.supportMet === true
+    && /subcode=no_quorum_support_sufficient/.test(getP5().disposition_reason),
+    JSON.stringify({ p3: p3View.noQuorumSubcode, p5: p5View.noQuorumSubcode, r: getP5().disposition_reason }));
   const termView = svc.governanceProposalView(db, getP()); // prop passed/closed
   check('terminal proposal reachability null (1088)',
     termView.nextAwakeExpiryAt === null && termView.nextSnapshotAwakeExpiryAt === null
