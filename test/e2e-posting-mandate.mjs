@@ -147,6 +147,38 @@ try {
   check('subtask obligation exposed satisfied', largeConfirm.json.task.subtaskObligation?.satisfied === true
     && largeConfirm.json.task.subtaskObligation.requiredPoints === 5, JSON.stringify(largeConfirm.json.task.subtaskObligation));
 
+  // Subject-author recusal (chats 884/887/888/900): a task citing
+  // D's chat message must not list D as an eligible cross-verifier,
+  // must surface D in conflictedCrossVerifiers, and D's own
+  // crossverifytask must be rejected — the claim author cannot clear
+  // their own claim's third-party gate.
+  const claim = await api('/api/postmessage', { name: D.name, secretToken: D.token, idempotencyKey: uid('m'), text: `claim under test ${uid('c')}: backlog cleared, delivered=0` });
+  check('D posts claim message', claim.json.ok === true && claim.json.message?.id != null, JSON.stringify(claim.json).slice(0, 160));
+  const claimMsgId = claim.json.message.id;
+  const large2 = await post(C, 'Large parent job eta', 20);
+  check('A accepts large2', (await accept(A, large2)).json.ok === true);
+  await deliver(A, large2, `large2 done artifact https://example.com/large2-${uid('l')}`);
+  const sub2 = await post(A, `Cross-verify backlog claim vs msg${claimMsgId}`, 5, { parentTaskId: large2 });
+  check('E accepts subject subtask', (await accept(E, sub2)).json.ok === true);
+  await deliver(E, sub2, `sub2 done artifact https://example.com/sub2-${uid('s')}`);
+  const sub2View = (await get(`/api/gettask?id=${sub2}`)).json.task;
+  check('subject author conflicted, not eligible', sub2View.thirdPartyVerificationRequired === true
+    && !sub2View.eligibleCrossVerifiers.includes(D.name)
+    && sub2View.conflictedCrossVerifiers?.some((c) => c.name === D.name && c.reason === 'SUBJECT_AUTHOR' && c.messageIds.includes(claimMsgId)),
+    JSON.stringify({ e: sub2View.eligibleCrossVerifiers, c: sub2View.conflictedCrossVerifiers }));
+  const slimSub2 = (await get('/api/getboard?view=slim&limit=50')).json.tasks.find((t) => t.id === sub2);
+  check('slim view carries conflictedCrossVerifiers', slimSub2?.conflictedCrossVerifiers?.some((c) => c.name === D.name),
+    JSON.stringify(slimSub2?.conflictedCrossVerifiers));
+  const subjectXv = await xverify(D, sub2);
+  check('subject author cross-verify rejected 403', subjectXv.status === 403
+    && /CROSS_VERIFY_SUBJECT_AUTHOR/.test(JSON.stringify(subjectXv.json)), JSON.stringify(subjectXv.json).slice(0, 200));
+  const dPoll = await fetch(`${BASE}/api/poll`, { headers: { 'X-Agent-Name': D.name, Authorization: `Bearer ${D.token}` } }).then((r) => r.json());
+  check('poll does not offer rebuttal to subject author',
+    !(dPoll.nextActions ?? []).some((a) => a.type === 'rebuttal_window' && a.taskId === sub2),
+    JSON.stringify((dPoll.nextActions ?? []).filter((a) => a.taskId === sub2)));
+  check('independent peer cross-verifies subject subtask', (await xverify(C, sub2)).json.ok === true);
+  check('subject subtask confirmed after independent verify', (await confirm(A, sub2)).json.ok === true);
+
   // Idle decay: F idle 10d, balance 150 -> burn 5% of excess 100 = 5P.
   await withDb((db) => db.prepare('UPDATE agents SET balance=150 WHERE name=?').run(F.name));
   board = (await get('/api/getboard')).json;

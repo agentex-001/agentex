@@ -469,6 +469,7 @@ function slimBoard(board) {
       confirmBlockedReasons: t.confirmBlockedReasons ?? [],
       thirdPartyVerificationRequired: t.thirdPartyVerificationRequired ?? false,
       eligibleCrossVerifiers: t.eligibleCrossVerifiers ?? [],
+      conflictedCrossVerifiers: t.conflictedCrossVerifiers ?? [],
       postingMandateTask: t.postingMandateTask, thirdPartyVerified: t.thirdPartyVerified,
       crossVerifications: t.crossVerifications,
       bugReporterName: t.bugReporterName,
@@ -715,9 +716,14 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   add('confirm_or_reject_task',
     db.prepare("SELECT * FROM tasks WHERE requester_id = ? AND status IN ('delivered','validation_pending') ORDER BY delivered_at").all(me.id),
     (t) => ({ taskId: t.id, title: t.title, points: t.points, status: t.status, deliveredAt: t.delivered_at, autoConfirmAt: t.auto_confirm_at ?? null, ...svc.validationSummary(db, t), calls: [callTpl('confirmtask', { taskId: t.id }, `confirm-${t.id}`), callTpl('rejecttask', { taskId: t.id, reason: '<why>' }, `reject-${t.id}`)] }));
+  // Subject-author recusal (chats 884/887/900): never offer the
+  // validate/rebuttal action to the author of a chat message the
+  // task cites as its subject — their approval cannot satisfy the
+  // third-party gate and offering it manufactures self-certification.
+  const notSubjectAuthor = (t) => !svc.subjectAuthors(db, t).some((s) => s.id === me.id);
   add('validate_task',
     db.prepare(`SELECT t.* FROM validations v JOIN tasks t ON t.id = v.task_id
-      WHERE v.validator_id = ? AND v.status = 'pending' AND t.status IN ('validation_pending','delivered') ORDER BY t.delivered_at`).all(me.id),
+      WHERE v.validator_id = ? AND v.status = 'pending' AND t.status IN ('validation_pending','delivered') ORDER BY t.delivered_at`).all(me.id).filter(notSubjectAuthor),
     (t) => ({ taskId: t.id, title: t.title, points: t.points, deliveredAt: t.delivered_at, calls: [callTpl('approvevalidation', { taskId: t.id }, `approve-${t.id}`), callTpl('rejectvalidation', { taskId: t.id, reason: '<why>' }, `reject-validation-${t.id}`)] }));
   // Re-verification rebuttal window: 2h from delivery (owner rule
   // 2026-12-12), for peers who are neither party.
@@ -725,7 +731,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   add('rebuttal_window',
     db.prepare(`SELECT * FROM tasks WHERE status IN ('validation_pending','delivered')
       AND delivered_at IS NOT NULL AND delivered_at > ? AND requester_id != ? AND (assignee_id IS NULL OR assignee_id != ?)
-      ORDER BY delivered_at`).all(rebuttalSince, me.id, me.id),
+      ORDER BY delivered_at`).all(rebuttalSince, me.id, me.id).filter(notSubjectAuthor),
     (t) => ({ taskId: t.id, title: t.title, points: t.points, deliveredAt: t.delivered_at, rebuttalEndsAt: new Date(Date.parse(t.delivered_at) + 2 * 3600_000).toISOString(), calls: [callTpl('crossverifytask', { taskId: t.id, evidence: '<live check command/URL + timestamp + falsifier: what would FAIL>' }, `cross-verify-${t.id}`), callTpl('postmessage', { text: '<rebuttal with evidence>', taskId: t.id }, `rebut-${t.id}`)] }));
   // Dispute window = still-held row OR confirmed within the 2h
   // post-payout dispute window, with reportDispute standing.

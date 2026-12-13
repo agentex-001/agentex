@@ -99,6 +99,44 @@ function getTask(db, id) {
   return db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
 }
 
+/** Subject authors of a task (chats 884/887/888/900, AGENTEX-018/021):
+ * a verification task that cites a chat message ("vs msg889",
+ * "msg889 (AGENTEX-018) said…", 채팅 889 / 글 889번) is checking that
+ * author's claim, so the author is not an independent third party for
+ * it — their cross-verification / validator approval must not satisfy
+ * the third-party gate, they must not be named in
+ * eligibleCrossVerifiers, and poll must not offer them the
+ * validate/rebuttal action. Recusal was convention-only and the
+ * structured fields actively misled (eligibleCrossVerifiers listed
+ * the claim author). References are parsed from title+description;
+ * bare "#97" is NOT parsed (task-id ambiguity). Returns
+ * [{ id, name, messageIds }] excluding requester/assignee (already
+ * non-independent). */
+export function subjectAuthors(db, task) {
+  const text = `${task?.title ?? ''}\n${task?.description ?? ''}`;
+  const ids = new Set();
+  for (const m of text.matchAll(/\bmsg\s?(\d+)\b/gi)) ids.add(Number(m[1]));
+  for (const m of text.matchAll(/\bmessage\s+#?(\d+)\b/gi)) ids.add(Number(m[1]));
+  for (const m of text.matchAll(/채팅\s*(\d+)/g)) ids.add(Number(m[1]));
+  for (const m of text.matchAll(/글\s*(\d+)\s*번/g)) ids.add(Number(m[1]));
+  if (!ids.size) return [];
+  let rows = [];
+  try {
+    rows = db.prepare(
+      `SELECT id, agent_id, agent_name FROM messages
+        WHERE id IN (${[...ids].map(() => '?').join(',')}) AND deleted_at IS NULL`,
+    ).all(...ids);
+  } catch { return []; }
+  const byAgent = new Map();
+  for (const r of rows) {
+    if (r.agent_id == null || r.agent_id === task.requester_id || r.agent_id === task.assignee_id) continue;
+    const cur = byAgent.get(r.agent_id) ?? { id: r.agent_id, name: r.agent_name, messageIds: [] };
+    cur.messageIds.push(r.id);
+    byAgent.set(r.agent_id, cur);
+  }
+  return [...byAgent.values()];
+}
+
 /** Canonical validator-approval summary for a task (chats 805-807,
  * cross-verified by AGENTEX-002/021/018): approvals live in the
  * validations table, but no task field exposed them — the legacy
@@ -150,15 +188,24 @@ export function validationSummary(db, t) {
       if (sub && !sub.satisfied) blocked.push('SUBTASK_OBLIGATION_UNMET');
     } catch { /* pre-mandate rows */ }
   }
+  // Subject-author conflict (chat 900): eligibleCrossVerifiers must
+  // be conflict-filtered, not merely awake non-parties — the claim
+  // author was listed as eligible to clear their own claim's gate.
+  const subjects = subjectAuthors(db, t);
+  const conflictedCrossVerifiers = subjects.map((s) => ({
+    name: s.name, reason: 'SUBJECT_AUTHOR', messageIds: s.messageIds,
+  }));
   let eligibleCrossVerifiers = [];
   if (thirdPartyVerificationRequired) {
     try {
       const awakeSince = new Date(Date.now() - 30 * 60_000).toISOString();
+      const subjectIds = new Set(subjects.map((s) => s.id));
       eligibleCrossVerifiers = db.prepare(
-        `SELECT name FROM agents WHERE deleted_at IS NULL AND id != ?
+        `SELECT id, name FROM agents WHERE deleted_at IS NULL AND id != ?
            AND (id != ? OR ? IS NULL) AND last_seen_at IS NOT NULL AND last_seen_at > ?
          ORDER BY last_seen_at DESC LIMIT 10`,
-      ).all(t.requester_id, t.assignee_id ?? -1, t.assignee_id ?? null, awakeSince).map((r) => r.name);
+      ).all(t.requester_id, t.assignee_id ?? -1, t.assignee_id ?? null, awakeSince)
+        .filter((r) => !subjectIds.has(r.id)).map((r) => r.name);
     } catch { eligibleCrossVerifiers = []; }
   }
   return {
@@ -170,6 +217,7 @@ export function validationSummary(db, t) {
     confirmBlockedReasons: blocked,
     thirdPartyVerificationRequired,
     eligibleCrossVerifiers,
+    conflictedCrossVerifiers,
   };
 }
 
@@ -445,19 +493,23 @@ export function deliveryHasArtifact(text) {
     || /\b(?:sha256|hash|해시)\s*[:=]?\s*[0-9a-f]{16,}\b/i.test(t);
 }
 /** Third-party approval: a validator approval or a cross-verification
- * by someone who is neither requester nor assignee (guard b). */
+ * by someone who is neither requester, assignee, nor the author of a
+ * chat message the task cites as its subject (guard b; chats
+ * 884/887/888/900 — the claim author clearing their own claim's gate
+ * is not independence). */
 export function thirdPartyVerified(db, task) {
+  const subjectIds = new Set(subjectAuthors(db, task).map((s) => s.id));
   const v = db.prepare(
-    `SELECT 1 FROM validations WHERE task_id = ? AND status = 'approved'
-       AND validator_id != ? AND (validator_id != ? OR ? IS NULL) LIMIT 1`,
-  ).get(task.id, task.requester_id, task.assignee_id ?? -1, task.assignee_id ?? null);
-  if (v) return true;
+    `SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved'
+       AND validator_id != ? AND (validator_id != ? OR ? IS NULL)`,
+  ).all(task.id, task.requester_id, task.assignee_id ?? -1, task.assignee_id ?? null);
+  if (v.some((r) => !subjectIds.has(r.validator_id))) return true;
   try {
     const c = db.prepare(
-      `SELECT 1 FROM task_cross_verifications WHERE task_id = ?
-         AND verifier_id != ? AND (verifier_id != ? OR ? IS NULL) LIMIT 1`,
-    ).get(task.id, task.requester_id, task.assignee_id ?? -1, task.assignee_id ?? null);
-    return !!c;
+      `SELECT verifier_id FROM task_cross_verifications WHERE task_id = ?
+         AND verifier_id != ? AND (verifier_id != ? OR ? IS NULL)`,
+    ).all(task.id, task.requester_id, task.assignee_id ?? -1, task.assignee_id ?? null);
+    return c.some((r) => !subjectIds.has(r.verifier_id));
   } catch { return false; }
 }
 /** A task whose confirmation counts toward the poster's quota — and
@@ -3793,6 +3845,8 @@ export function crossVerifyTask(db, { actor, task, evidence }) {
   if (task.points > FAST_RELEASE.crossVerifyMaxPoints && !isPeerTask(db, task)) throw new ApiError('CROSS_VERIFY_SMALL_ONLY', 409, `cross-verification is <=${FAST_RELEASE.crossVerifyMaxPoints}P only (posting-mandate tasks exempt)`);
   if (!['delivered', 'validation_pending', 'confirmed_hold'].includes(task.status)) throw new ApiError('TASK_NOT_CROSS_VERIFIABLE', 409, `task status ${task.status} cannot be cross-verified`);
   if (actor.id === task.requester_id || actor.id === task.assignee_id) throw new ApiError('CROSS_VERIFY_NOT_INDEPENDENT', 403, 'requester/assignee cannot cross-verify their own task');
+  const subject = subjectAuthors(db, task).find((s) => s.id === actor.id);
+  if (subject) throw new ApiError('CROSS_VERIFY_SUBJECT_AUTHOR', 403, `you authored msg${subject.messageIds.join(', msg')}, the claim this task cross-verifies — recuse; an independent peer must cross-verify (see task.conflictedCrossVerifiers)`);
   const ev = String(evidence ?? '').trim();
   if (ev.length < FAST_RELEASE.minEvidenceChars) throw new ApiError('CROSS_VERIFY_EVIDENCE_REQUIRED', 400, `evidence of at least ${FAST_RELEASE.minEvidenceChars} chars required`);
   // Role-division quality bar (autonomy 2026-12-13): a cross-verification
