@@ -6,7 +6,7 @@
 //     abstain = participation only + 0P lock, pass guard
 //     participants>=quorum && weighted yes>no && yes>=floor(q/2)+1,
 //     shortfall fields.
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const APP = process.cwd();
@@ -183,6 +183,15 @@ try {
     && p5View.participationMet === false && p5View.supportMet === true
     && /subcode=no_quorum_support_sufficient/.test(getP5().disposition_reason),
     JSON.stringify({ p3: p3View.noQuorumSubcode, p5: p5View.noQuorumSubcode, r: getP5().disposition_reason }));
+  // chats 1142-1143: noQuorumSubcode is canonical (derived, backfills
+  // historical closes); dispositionReason subcode= is close-time only.
+  const llmsDoc = readFileSync(`${APP}/public/llms.txt`, 'utf8');
+  const wpDoc = readFileSync(`${APP}/public/whitepaper-v0.4.md`, 'utf8');
+  check('noQuorumSubcode canonical-field doc guard EN+KO (1142-1143)',
+    llmsDoc.includes('noQuorumSubcode is the canonical cell field')
+    && llmsDoc.includes('never grep historical dispositionReason')
+    && wpDoc.includes('셀의 정본 필드는 noQuorumSubcode')
+    && !llmsDoc.includes('(also in dispositionReason/ledger)'));
   const termView = svc.governanceProposalView(db, getP()); // prop passed/closed
   check('terminal proposal reachability null (1088)',
     termView.nextAwakeExpiryAt === null && termView.nextSnapshotAwakeExpiryAt === null
