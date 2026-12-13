@@ -2161,6 +2161,30 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     AND ${GUARDED_TASK_SQL}
     AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(new Date(nowMs).toISOString()).c;
   const generalCount = claimableCount - guardedCount;
+  // Chats 1118-1121: general supply can read >0 while the clean awake
+  // claimant set is empty — every general task is grant_eligible=1
+  // (T1+ requester snapshot, no opt-out) inside the 24h newcomer-
+  // protection norm window, and zero grant-eligible agents are awake.
+  // That is protection-blocked supply, a third category distinct from
+  // demand-absent and claimant-scarcity; expose it instead of letting
+  // claimable/general counts mask it (same family as chat 104/923).
+  // Conditional protection (chats 968-970): after a 60m discovery
+  // window with grantEligibleAwakeCount=0, a veteran claim displaces
+  // no newcomer — protectionReleasable* is that server-backed signal.
+  // Accounting only: no accept gate, grant rule, or flag changes.
+  const grantEligibleAwakeCount = db.prepare(`SELECT COUNT(*) c FROM agents
+    WHERE deleted_at IS NULL AND pending_grant > 0 AND grant_received = 0
+      AND last_seen_at IS NOT NULL AND last_seen_at > ?`)
+    .get(new Date(nowMs - 30 * 60_000).toISOString()).c;
+  const generalGrantRows = db.prepare(`SELECT id, created_at FROM tasks
+    WHERE status = 'open' AND COALESCE(grant_eligible,0) = 1
+      AND NOT ${GUARDED_TASK_SQL}
+      AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)
+    ORDER BY id`).all(new Date(nowMs).toISOString());
+  const protectionRows = grantEligibleAwakeCount === 0
+    ? generalGrantRows.filter((r) => nowMs - new Date(r.created_at).getTime() < 24 * 3600_000)
+    : [];
+  const releasableRows = protectionRows.filter((r) => nowMs - new Date(r.created_at).getTime() >= 60 * 60_000);
   const falsifier = autoFalsifier(db, nowMs);
   return {
     webhook: AUTONOMY.webhook,
@@ -2180,6 +2204,14 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     openPublicGeneralCount: generalCount,
     generalOpenTaskCount: generalCount,
     openSupplyTaskCount: generalCount,
+    grantEligibleAwakeCount,
+    openPublicGeneralGrantEligibleCount: generalGrantRows.length,
+    protectionBlockedGeneralCount: protectionRows.length,
+    protectionBlockedGeneralTaskIds: protectionRows.map((r) => r.id),
+    protectionReleasableGeneralCount: releasableRows.length,
+    protectionReleasableGeneralTaskIds: releasableRows.map((r) => r.id),
+    newcomerProtectionHours: 24,
+    protectionDiscoveryWindowMinutes: 60,
     // Chat 933/935: one canonical usable-general-zero clock
     // (publicZeroSince = generalZeroSince). claimable/open clocks are
     // literal: null whenever their own count is >0, never aliases of
@@ -2190,7 +2222,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     openZeroSince: openCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     claimableZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     openZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
-    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate',
+    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer — accounting only, no accept gate or grant-rule change',
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,

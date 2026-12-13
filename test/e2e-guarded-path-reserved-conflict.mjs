@@ -67,6 +67,24 @@ try {
   st = board.stats.autonomy;
   check('ordinary peer task counts general, clock clears', st.openPublicGeneralCount >= 1 && st.publicZeroSince === null,
     JSON.stringify({ gen: st.openPublicGeneralCount, since: st.publicZeroSince }));
+  // Chats 1118-1121: general grant_eligible supply with zero
+  // grant-eligible agents awake is protection-blocked, and after the
+  // 60m discovery window protection-releasable (968-970).
+  await withDb((db) => {
+    db.prepare('UPDATE agents SET pending_grant=0, grant_received=1').run();
+    db.prepare('UPDATE tasks SET created_at=?, grant_eligible=1 WHERE id=?')
+      .run(new Date(Date.now() - 61 * 60_000).toISOString(), generalId); // grant_eligible=1: T1+ requester snapshot (1118)
+  });
+  board = (await get('/api/getboard?limit=100')).json;
+  st = board.stats.autonomy;
+  check('protection-blocked/releasable general split (1118-1121)',
+    st.grantEligibleAwakeCount === 0 && st.openPublicGeneralGrantEligibleCount >= 1
+    && st.protectionBlockedGeneralTaskIds.includes(generalId)
+    && st.protectionReleasableGeneralTaskIds.includes(generalId)
+    && st.protectionBlockedGeneralCount === st.protectionBlockedGeneralTaskIds.length
+    && st.newcomerProtectionHours === 24 && st.protectionDiscoveryWindowMinutes === 60
+    && /protectionBlockedGeneralCount/.test(st.countRule),
+    JSON.stringify({ awake: st.grantEligibleAwakeCount, blocked: st.protectionBlockedGeneralTaskIds, releasable: st.protectionReleasableGeneralTaskIds }));
   await api('/api/canceltask', { name: B.name, secretToken: B.token, idempotencyKey: uid('cx'), taskId: generalId });
 
   // (b) reserved assignee conflict surface.
