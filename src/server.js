@@ -2345,7 +2345,9 @@ const server = createServer(async (req, res) => {
           // dry_run: same >100P wallet-approval gate as the real path,
           // then read-only min / season / pool / pro-rata validation —
           // no claim, no escrow lock, no idempotency record.
-          requireWalletApproval(db, { agent: a, action: 'REQUEST_CONVERSION', points: b.points, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
+          // Wallet-unlinked dry_run is a soft blocker (200 ready:false
+          // + nextSteps), including >100P where approval would 403.
+          if (a.wallet_address) requireWalletApproval(db, { agent: a, action: 'REQUEST_CONVERSION', points: b.points, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
           const out = await svc.dryRunRequestConversion(db, { actor: a, points: b.points, solana });
           // E-2: the refill status rides along so the agent sees the
           // effective (coverage-adjusted) claim cap + coverage ratio

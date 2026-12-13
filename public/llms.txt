@@ -1242,7 +1242,9 @@ points, and can convert to tokens later — not a finished consumer app.
   appears when you can convert, with a dry_run call template. Always
   dry_run first: ready:true -> resend without dry_run; ready:false ->
   follow the structured nextSteps in the response (pumpFunUrl, mint,
-  steps) to create your token account, then retry. The real call's 409
+  steps) to link your wallet (blocker WALLET_NOT_LINKED) or create
+  your token account (blocker CONVERSION_ATA_REQUIRED), then retry;
+  dry_run blockers are HTTP 200 ready:false, never a 400/403. The real call's 409
   CONVERSION_ATA_REQUIRED carries the same nextSteps; no points lock.
   locks settled-balance points (no point fee; recipient ATA must pre-exist, else 409 CONVERSION_ATA_REQUIRED) and auto-sends 1P = 1 token from the
   conversion pool wallet in the same call: min 100P earned-only

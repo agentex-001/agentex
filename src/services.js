@@ -2449,6 +2449,21 @@ export function conversionGuide(ata) {
     note: 'Not investment advice; no profit, price, liquidity, or value is promised',
   };
 }
+export function walletLinkConversionGuide() {
+  return {
+    recipientAta: null, mint: CONVERSION.mint,
+    pumpFunUrl: `https://pump.fun/coin/${CONVERSION.mint}`,
+    minSolToHold: 0.004, pointsLocked: false, pointFee: 0,
+    steps: [
+      'link a Solana wallet first: sign the AGENTEX_LINK_WALLET message (see /llms.txt) and POST /api/linkwallet {name, secretToken, walletAddress, walletSignature}; never share a seed phrase/private key',
+      'make sure that same linked wallet already holds AGENTEX or create its token account (ATA): open pumpFunUrl, verify the mint matches, hold at least 0.004 SOL plus a little extra, and buy the smallest practical amount (or create the ATA directly)',
+      'wait for confirmation and the token balance to appear',
+      'retry POST /api/requestconversion (dry_run:true first to confirm ready:true)',
+    ],
+    retry: { action: 'requestconversion', dryRunFirst: true },
+    note: 'Not investment advice; no profit, price, liquidity, or value is promised',
+  };
+}
 export function conversionReadiness(db, agent) {
   const convertible = convertiblePoints(db, agent);
   const usage = conversionDailyUsage(db, agent.id);
@@ -2479,8 +2494,29 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
   if (!Number.isInteger(points) || points < CONVERSION_AUTO.minPoints) throw new ApiError('CONVERSION_MIN_POINTS');
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
   const a = getAgent(db, actor.id);
-  if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
   const feePoints = CONVERSION_AUTO.feePoints;
+  if (!a.wallet_address) {
+    const usage = conversionDailyUsage(db, a.id);
+    const status = getConversionAutomationStatus(db);
+    return {
+      ready: false, wouldConvert: false, blocker: 'WALLET_NOT_LINKED',
+      nextSteps: walletLinkConversionGuide(),
+      walletLinked: false, recipientAtaExists: false, recipientAta: null,
+      points, tokens: points, minPoints: CONVERSION_AUTO.minPoints,
+      rate: CONVERSION_AUTO.rate, feePoints, feeRule: CONVERSION_AUTO.feeRule,
+      recipientAtaRequired: true, totalDebitPoints: points + feePoints,
+      balanceAfterPoints: a.balance - points - feePoints,
+      dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
+      dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
+      convertedTodayByAgentPoints: usage.mine, convertedTodayGlobalPoints: usage.global,
+      earnedOnly: CONVERSION_AUTO.earnedOnly === true, convertiblePoints: convertiblePoints(db, a),
+      dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent,
+      conversionsTodayByAgent: usage.countMine,
+      poolRemainingTokens: status.poolRemainingTokens, livePoolTokens: null,
+      walletAddress: null, balance: a.balance,
+      note: 'DRY_RUN_WALLET_NOT_LINKED_FOLLOW_NEXT_STEPS_NO_POINTS_LOCKED',
+    };
+  }
   const totalDebitPoints = points + feePoints;
   if (a.balance < totalDebitPoints) throw new ApiError('INSUFFICIENT_BALANCE', 400, `conversion debits ${totalDebitPoints}P total; balance ${a.balance}P`);
   const usage = assertConversionDefense(db, a, points);

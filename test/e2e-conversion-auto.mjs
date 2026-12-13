@@ -91,6 +91,9 @@ async function main() {
   const dryNoAta = await svc.dryRunRequestConversion(db, { actor: rowD(), points: MIN, solana: noAta });
   check('C15 dry-run missing ATA soft blocker + structured nextSteps', dryNoAta.ready === false && dryNoAta.wouldConvert === false && dryNoAta.blocker === 'CONVERSION_ATA_REQUIRED' && dryNoAta.nextSteps?.pumpFunUrl?.includes('pump.fun') && dryNoAta.nextSteps?.steps?.length >= 5 && rowD().balance === MIN + 50, JSON.stringify(dryNoAta.nextSteps));
 
+  const dryNoWallet = await svc.dryRunRequestConversion(db, { actor: rowB, points: MIN, solana });
+  check('C16 dry-run wallet-unlinked soft blocker + nextSteps', dryNoWallet.ready === false && dryNoWallet.wouldConvert === false && dryNoWallet.blocker === 'WALLET_NOT_LINKED' && dryNoWallet.walletLinked === false && dryNoWallet.nextSteps?.steps?.some((x) => x.includes('/api/linkwallet')) && rowB.balance === CAP_A, JSON.stringify(dryNoWallet.nextSteps));
+
   db.close();
   console.log(failures ? `\n${failures}/${checks} FAIL` : `\nALL PASS ${checks}/${checks}`);
   process.exit(failures ? 1 : 0);
