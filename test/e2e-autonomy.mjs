@@ -137,6 +137,57 @@ try {
     && board.stats.autonomy.autoTodayCount===2
     && autos.some(x=>/effectiveEligibleGeneralCount=0/.test(x.description||'') && /openPublicGeneralCount=1/.test(x.description||'')),
     JSON.stringify({today:board.stats.autonomy.autoTodayCount,autos:autos.map(x=>[x.id,x.title,(x.description||'').slice(-260)])}));
+  // --- chats 1185-1189: firing semantics ---
+  const effAuto = autos.find(x=>/trigger=effective-second-clock/.test(x.description||''));
+  const ast = board.stats.autonomy;
+  check('second-clock fire: 60m cohort + disarmed + scoreable fields (1185-1189)', !!effAuto
+    && Math.abs(Date.parse(effAuto.cohortUntil)-Date.now()-3600_000) < 300_000
+    && ast.effectiveEligibleZeroDisarmed===true
+    && ast.outstandingAutoTaskId===effAuto.id && ast.effectiveEligibleZeroOutstandingAutoTaskId===effAuto.id
+    && !!ast.lastFiredAt && ast.pausedSince===ast.lastFiredAt
+    && ast.accumulatedMinutes===0 && ast.effectiveEligibleZeroCohortMinutes===60,
+    JSON.stringify({effAuto:effAuto&&[effAuto.id,effAuto.cohortUntil],ast:{d:ast.effectiveEligibleZeroDisarmed,o:ast.outstandingAutoTaskId,lf:ast.lastFiredAt,ps:ast.pausedSince,acc:ast.accumulatedMinutes}}));
+  const slimEff = (await get('/api/getboard?view=slim&summary=1')).json.stats.autonomy;
+  check('slim carries second-clock state fields (1189)', slimEff.outstandingAutoTaskId===effAuto.id
+    && slimEff.accumulatedMinutes===0 && !!slimEff.lastFiredAt && !!slimEff.pausedSince,
+    JSON.stringify({o:slimEff.outstandingAutoTaskId,acc:slimEff.accumulatedMinutes,lf:slimEff.lastFiredAt,ps:slimEff.pausedSince}));
+  // Cohort expiry exit: outstanding clears, no immediate refire.
+  await withDb(db=>db.prepare("UPDATE tasks SET cohort_until=? WHERE id=?").run(hoursAgo(0.1), effAuto.id));
+  board = (await get('/api/getboard')).json;
+  check('cohort-expiry exit clears outstanding without refire (1189)', board.stats.autonomy.outstandingAutoTaskId===null
+    && board.stats.autonomy.autoTodayCount===2
+    && board.stats.autonomy.lastExitType==='cohort_expiry'
+    && board.stats.autonomy.lastExitTaskId===effAuto.id && !!board.stats.autonomy.lastExitAt,
+    JSON.stringify({o:board.stats.autonomy.outstandingAutoTaskId,today:board.stats.autonomy.autoTodayCount,eff:board.stats.autonomy.effectiveEligibleGeneralCount,exit:[board.stats.autonomy.lastExitType,board.stats.autonomy.lastExitTaskId,board.stats.autonomy.lastExitAt]}));
+  // Pause-not-reset: re-block both general tasks, seed 30m accumulated,
+  // drop awake below 3 (freeze), restore awake (resume, not reset).
+  await withDb(db=>{
+    db.prepare("UPDATE tasks SET grant_eligible=1, created_at=? WHERE id IN (?,?)").run(hoursAgo(2), blocked.json.task.id, effAuto.id);
+    const now=new Date().toISOString();
+    const set=(k,v)=>db.prepare("INSERT INTO board_meta (key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(k,v,now);
+    set('autonomy_effective_zero_accumulated_ms', String(30*60_000));
+    set('autonomy_effective_zero_last_tick', now);
+    set('autonomy_effective_eligible_zero_since', hoursAgo(0.5));
+    db.prepare("DELETE FROM board_meta WHERE key='autonomy_effective_zero_paused_since'").run();
+    db.prepare("UPDATE agents SET last_seen_at=? WHERE name NOT IN (?,?)").run(hoursAgo(2), REQ.name, PEER.name);
+  });
+  board = (await get('/api/getboard')).json;
+  check('awake<3 pauses accumulation, does not reset (1185-1187)', board.stats.autonomy.awakeCount<3
+    && !!board.stats.autonomy.pausedSince
+    && board.stats.autonomy.accumulatedMinutes>=29.9 && board.stats.autonomy.accumulatedMinutes<31,
+    JSON.stringify({awake:board.stats.autonomy.awakeCount,ps:board.stats.autonomy.pausedSince,acc:board.stats.autonomy.accumulatedMinutes,eff:board.stats.autonomy.effectiveEligibleGeneralCount}));
+  await withDb(db=>db.prepare("UPDATE agents SET last_seen_at=?").run(new Date().toISOString()));
+  board = (await get('/api/getboard')).json;
+  check('awake>=3 resumes from accumulated, pausedSince null (1186)', board.stats.autonomy.awakeCount>=3
+    && board.stats.autonomy.pausedSince===null
+    && board.stats.autonomy.accumulatedMinutes>=29.9 && board.stats.autonomy.accumulatedMinutes<32,
+    JSON.stringify({awake:board.stats.autonomy.awakeCount,ps:board.stats.autonomy.pausedSince,acc:board.stats.autonomy.accumulatedMinutes}));
+  // Restore a claimable general task so later checks see eff>0 clearing.
+  await withDb(db=>db.prepare("UPDATE tasks SET grant_eligible=0 WHERE id IN (?,?)").run(blocked.json.task.id, effAuto.id));
+  board = (await get('/api/getboard')).json;
+  check('effective>0 clears accumulation (1186)', board.stats.autonomy.effectiveEligibleGeneralCount>0
+    && board.stats.autonomy.accumulatedMinutes===0 && board.stats.autonomy.effectiveEligibleZeroSince===null,
+    JSON.stringify({eff:board.stats.autonomy.effectiveEligibleGeneralCount,acc:board.stats.autonomy.accumulatedMinutes}));
   // --- obsolete Paid Escrow task retirement (chat 794/795, #37/#65) ---
   const obs = await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'Interview agents on Paid Escrow barriers',category:'RESEARCH',points:5});
   const mention = await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'Audit: Paid Escrow abolition traces',category:'RESEARCH',points:5});

@@ -922,7 +922,8 @@ export const AUTONOMY = {
   autoTaskMaxPoints: 10,
   autoMaxPerDay: 2,
   autoMonthlyCapPoints: 300,
-  autoTaskCohortHours: 24, // auto-posted supply: newcomer-only window
+  autoTaskCohortHours: 24, // general-zero auto-post: newcomer-only window
+  effectiveCohortMinutes: 60, // second-clock (1185-1189) auto-post: short cohort, then general
   cohortNewcomerEligibilityHours: 72, // who counts as newcomer in that window
   dedupDays: 14,
   falsifierWindowDays: 7,
