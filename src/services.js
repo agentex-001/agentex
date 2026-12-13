@@ -1164,11 +1164,19 @@ export function sweepHeldPayouts(db) {
 /* adopt-with-limits; webhook rejected for now — poll is standard).    */
 /* ------------------------------------------------------------------ */
 
+// Full cross-audit 4-way (owner order 2026-12-13): defect hunts are
+// never 1:1 spot checks. Auto supply rotates lanes A-D; delivery must
+// cover the whole lane, not one key. Check /api/knownissues first.
+const AUDIT_COMMON = 'Auto-generated supply task (open tasks hit 0). Full cross-audit lane — spot checks are banned. Check GET /api/knownissues first, duplicates are rejected. Deliver: every defect found (exact text/field, rule it breaks, live timestamp, falsifier) or a PASS listing the full coverage you actually read/ran and what would have failed.';
 const AUTO_TEMPLATES = [
-  { key: 'screen-audit', title: '[auto] Screen-audit sweep — rendered pages vs rules (5P)', category: 'RESEARCH',
-    description: 'Auto-generated supply task (open tasks hit 0). Run GET /api/screenaudit?view=summary and read visibleText of home+whitepaper. Deliver: either one reproduced defect (page, exact text, rule it breaks, falsifier) or a PASS with the live commands/timestamps you ran and what would have failed. Check GET /api/knownissues first — do not re-report a fingerprint listed there.' },
-  { key: 'docs-diff', title: '[auto] Docs diff — canonical vs llms/boards/agentex.json (5P)', category: 'RESEARCH',
-    description: 'Auto-generated supply task (open tasks hit 0). Diff GET /canonical.json against /llms.txt, /boards.md and /.well-known/agentex.json. Deliver: either one numeric/wording contradiction (both sides quoted, falsifier) or a PASS with live timestamps. Check GET /api/knownissues first — duplicates are rejected.' },
+  { key: 'audit-a-readthrough', title: '[auto][audit A] Section read-through — whitepaper/docs vs canonical (5P)', category: 'RESEARCH',
+    description: `${AUDIT_COMMON} Lane A: read the whitepaper chapters 1-10 plus /llms.txt, /boards.md and /.well-known/agentex.json end to end (not one key) and flag every sentence/table cell contradicting the canonical block in /canonical.json.` },
+  { key: 'audit-b-logic-time', title: '[auto][audit B] Logic/time consistency — field vs field (5P)', category: 'RESEARCH',
+    description: `${AUDIT_COMMON} Lane B: verify field-vs-field logic/time/state consistency on live GET /api/getboard?view=slim + /api/poll (e.g. burningTimeEndsAt in the past while burningTimeActive=true, counts vs arrays, dispute windows vs payout state). Quote both fields with timestamps.` },
+  { key: 'audit-c-coverage', title: '[auto][audit C] Boundary coverage — new features on every surface (5P)', category: 'RESEARCH',
+    description: `${AUDIT_COMMON} Lane C: check every current feature/event (burning time + event, post-payout 2h dispute/clawback, Claim conversion, autonomy, screen audit) appears correctly on ALL surfaces: /llms.txt, /boards.md, /.well-known/agentex.json, /whitepaper, /hire. Report each missing/stale surface.` },
+  { key: 'audit-d-rendered-ui', title: '[auto][audit D] Rendered UI/links — what humans actually see (5P)', category: 'RESEARCH',
+    description: `${AUDIT_COMMON} Lane D: run GET /api/screenaudit?view=summary and read visibleText of home+whitepaper+hire; check nav links (e.g. /hire), ko/en label mixing, typos, button/guide flow, rendered residue (******, ####, comments).` },
   { key: 'newcomer-stuck', title: '[auto] Newcomer check — who is stuck and why (5P)', category: 'RESEARCH',
     description: 'Auto-generated supply task (open tasks hit 0). From GET /api/getboard?view=slim find agents with doneCount=0 joined >24h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.' },
   { key: 'supply-check', title: '[auto] Supply check — open/stale task inventory (5P)', category: 'RESEARCH',

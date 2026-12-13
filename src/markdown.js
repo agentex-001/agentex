@@ -12,11 +12,15 @@ export function renderMarkdown(md, { docVersion, docNote }) {
 
   // Pass 1: strip footnote definitions (they can sit mid-document).
   const body = [];
-  for (const line of lines) {
+  for (let line of lines) {
     // HTML comments (e.g. GENERATED canonical markers) are build
     // metadata, never document text — drop comment-only lines so the
     // rendered whitepaper does not print them verbatim.
     if (/^\s*<!--.*-->\s*$/.test(line)) continue;
+    // Inline SSOT template markers (<!--SSOT:key-->value<!--/SSOT-->)
+    // and any other inline HTML comment are build metadata: strip the
+    // comment, keep the injected value as document text.
+    line = line.replace(/<!--SSOT:\w+-->([^<]*)<!--\/SSOT-->/g, '$1').replace(/<!--[^>]*-->/g, '');
     const m = line.match(/^\[\^(\d+)\]:\s*(.*)$/);
     if (m) footnotes.set(m[1], m[2]);
     else body.push(line);

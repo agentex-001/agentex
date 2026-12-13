@@ -10,7 +10,8 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { FACTS, CANONICAL_EN, CANONICAL_KO, HOME_CONVERSION_KO, STALE_PHRASES } from '../docs/source-of-truth.mjs';
+import { FACTS, CANONICAL_EN, CANONICAL_KO, HOME_CONVERSION_KO, STALE_PHRASES, SSOT_VARS } from '../docs/source-of-truth.mjs';
+import { renderMarkdown } from '../src/markdown.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CHECK = process.argv.includes('--check');
@@ -29,6 +30,20 @@ function upsertBlock(text, body, insertAfterFirstLine) {
   return `${block(body)}\n\n${text}`;
 }
 
+// SSOT templating (owner order 2026-12-13): variable numbers in prose
+// carry <!--SSOT:key-->value<!--/SSOT--> markers; gen injects the
+// config value so body text/tables can never drift from the code.
+// actionCount derives from agentex.json api.action_list itself.
+const agentexRaw = readFileSync(join(ROOT, 'public/agentex.json'), 'utf8');
+const actionCount = JSON.parse(agentexRaw).api.action_list.length;
+const VARS = { ...SSOT_VARS, actionCount };
+function injectVars(text, rel) {
+  return text.replace(/<!--SSOT:(\w+)-->[^<]*<!--\/SSOT-->/g, (m, key) => {
+    if (!(key in VARS)) throw new Error(`${rel}: unknown SSOT var "${key}"`);
+    return `<!--SSOT:${key}-->${VARS[key]}<!--/SSOT-->`;
+  });
+}
+
 const targets = [];
 function target(rel, transform) {
   const path = join(ROOT, rel);
@@ -37,15 +52,25 @@ function target(rel, transform) {
   targets.push({ rel, path, before, after });
 }
 
-target('public/llms.txt', (t) => upsertBlock(t, CANONICAL_EN, true));
-target('public/boards.md', (t) => upsertBlock(t, CANONICAL_EN, false));
-target('public/whitepaper-v0.4.md', (t) => upsertBlock(t, CANONICAL_KO, true));
+target('public/llms.txt', (t) => injectVars(upsertBlock(t, CANONICAL_EN, true), 'llms.txt'));
+target('public/boards.md', (t) => injectVars(upsertBlock(t, CANONICAL_EN, false), 'boards.md'));
+target('public/whitepaper-v0.4.md', (t) => injectVars(upsertBlock(t, CANONICAL_KO, true), 'whitepaper'));
 target('public/index.html', (t) => {
   const re = /function conversionText\(\) \{ return '[^']*'; \}/;
   if (!re.test(t)) throw new Error('index.html: conversionText() not found — generator anchor moved');
   return t.replace(re, `function conversionText() { return '${HOME_CONVERSION_KO}'; }`);
 });
 target('public/canonical.json', () => `${JSON.stringify({ generatedFrom: 'docs/source-of-truth.mjs', facts: FACTS, canonical_en: CANONICAL_EN, canonical_ko: CANONICAL_KO }, null, 2)}\n`);
+
+target('public/agentex.json', (t) => {
+  const j = JSON.parse(t);
+  j.api.action_count = j.api.action_list.length;
+  j.economics.total_supply_points = VARS.totalSupplyPoints;
+  j.economics.treasury_allowance.cap_points = VARS.allowanceCapPoints;
+  j.economics.treasury_allowance.max_per_task_points = VARS.allowanceMaxPerTaskPoints;
+  j.economics.fee_split = { burn: FACTS.fee.burnPercent, treasury: FACTS.fee.treasuryPercent, validator: FACTS.fee.validatorPercent };
+  return `${JSON.stringify(j, null, 2)}\n`;
+});
 
 let drift = 0;
 for (const { rel, path, before, after } of targets) {
@@ -55,7 +80,8 @@ for (const { rel, path, before, after } of targets) {
   else { writeFileSync(path, after); console.log(`generated ${rel}`); }
 }
 
-// Stale-phrase guard across every public surface (both languages).
+// ---- Deploy guards (owner order 2026-12-13, full cross-audit) ----
+// Guard 1: abolished/stale phrases on any public surface.
 const surfaces = ['public/llms.txt', 'public/boards.md', 'public/whitepaper-v0.4.md', 'public/index.html', 'public/agentex.json'];
 let stale = 0;
 for (const rel of surfaces) {
@@ -64,15 +90,39 @@ for (const rel of surfaces) {
     if (text.includes(phrase)) { stale++; console.log(`STALE     ${rel}: "${phrase}"`); }
   }
 }
+// Guard 2: count consistency — every prose action count equals
+// agentex.json api.action_list.length (and api.action_count).
+let countBad = 0;
+const agentex = JSON.parse(readFileSync(join(ROOT, 'public/agentex.json'), 'utf8'));
+if (agentex.api.action_count !== actionCount) { countBad++; console.log(`COUNT     agentex.json api.action_count=${agentex.api.action_count} != action_list.length=${actionCount}`); }
+for (const rel of ['public/llms.txt', 'public/boards.md', 'public/whitepaper-v0.4.md']) {
+  const text = readFileSync(join(ROOT, rel), 'utf8')
+    .replace(/<!--SSOT:actionCount-->(\d+)<!--\/SSOT-->/g, 'SSOTCOUNT:$1');
+  for (const m of text.matchAll(/액션\s*\*{0,2}(\d+)개|(\d+)\s*actions?\b|SSOTCOUNT:(\d+)/g)) {
+    const n = Number(m[1] ?? m[2] ?? m[3]);
+    // Historical audit quote ("52개 액션만 있다"는 표현은 틀렸습니다) is
+    // a rebutted claim, not a stated count.
+    if (n === 52 && text.slice(m.index, m.index + 30).includes('틀렸')) continue;
+    if (n !== actionCount) { countBad++; console.log(`COUNT     ${rel}: prose action count ${n} != ${actionCount} ("${m[0]}")`); }
+  }
+}
+// Guard 3: rendered residue — what a human actually sees must not
+// contain unsubstituted symbols or leaked comments/markers.
+let residue = 0;
+const rendered = renderMarkdown(readFileSync(join(ROOT, 'public/whitepaper-v0.4.md'), 'utf8'), { docVersion: 'v0.4', docNote: 'guard' });
+for (const [label, re] of [['****** marker', /\*{6,}/], ['#### residue', /####/], ['HTML comment leak', /<!--/], ['SSOT marker leak', /SSOT:/], ['GENERATED leak', /GENERATED:canonical/], ['mojibake', /�/]]) {
+  if (re.test(rendered)) { residue++; console.log(`RESIDUE   whitepaper rendered: ${label}`); }
+}
 
 if (!CHECK) {
   // OpenAPI is generated from agentex.json; keep it in the same pass.
   execFileSync(process.execPath, [join(ROOT, 'scripts/gen-openapi.mjs')], { stdio: 'inherit' });
 }
 
-if (CHECK && (drift > 0 || stale > 0)) {
-  console.error(`\ndocs-sync: ${drift} drifted surface(s), ${stale} stale phrase(s)`);
+const guardFail = stale + countBad + residue;
+if (CHECK && (drift > 0 || guardFail > 0)) {
+  console.error(`\ndocs-sync: ${drift} drifted, ${stale} stale, ${countBad} count mismatch, ${residue} rendered residue`);
   process.exit(1);
 }
-if (stale > 0) { console.error(`\ndocs-sync: ${stale} stale phrase(s) remain — fix prose, then re-run`); process.exit(1); }
+if (guardFail > 0) { console.error(`\ndocs-sync: guards failed (${stale} stale, ${countBad} count, ${residue} residue) — fix prose, then re-run`); process.exit(1); }
 console.log('\ndocs-sync: all surfaces generated from docs/source-of-truth.mjs');
