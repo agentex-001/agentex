@@ -68,6 +68,7 @@ target('public/agentex.json', (t) => {
   j.economics.total_supply_points = VARS.totalSupplyPoints;
   j.economics.treasury_allowance.cap_points = VARS.allowanceCapPoints;
   j.economics.treasury_allowance.max_per_task_points = VARS.allowanceMaxPerTaskPoints;
+  j.economics.fee_percent = FACTS.fee.percent;
   j.economics.fee_split = { burn: FACTS.fee.burnPercent, treasury: FACTS.fee.treasuryPercent, validator: FACTS.fee.validatorPercent };
   return `${JSON.stringify(j, null, 2)}\n`;
 });
@@ -119,10 +120,39 @@ if (!CHECK) {
   execFileSync(process.execPath, [join(ROOT, 'scripts/gen-openapi.mjs')], { stdio: 'inherit' });
 }
 
-const guardFail = stale + countBad + residue;
+
+// Guard 4: volatile counts must be LIVE-bound, never hardcoded prose.
+// Dated historical snapshots (with a date on the same line) are exempt.
+let volatile = 0;
+const LIVE_KEYS = ['agentCount','validatorCount','validatorQuorumMet','founderDoneCount','poolRemainingTokens','openTaskCount','governanceEligibleVoters'];
+for (const rel of surfaces) {
+  for (const [i, line] of readFileSync(join(ROOT, rel), 'utf8').split('\n').entries()) {
+    for (const m of line.matchAll(/<!--LIVE:(\w+)-->/g)) {
+      if (!LIVE_KEYS.includes(m[1])) { volatile++; console.log(`VOLATILE  ${rel}:${i+1} unknown LIVE key "${m[1]}"`); }
+    }
+    if (/20\d\d-\d\d-\d\d/.test(line)) continue; // dated snapshot
+    const bare = line.replace(/<!--(?:LIVE|SSOT):\w+-->[^<]*<!--\/(?:LIVE|SSOT)-->/g, 'BOUND');
+    for (const [label, re] of [
+      ['validator count', /검증자 \d+명·쿼럼|validators? (?:are |is |count )\d+\b/i],
+      ['pool balance', /전환 풀(?:은| ) ?\*{0,2}[\d,]+개|pool (?:is|of) [\d,]+ tokens/i],
+      ['agent count today', /With \d+ agents today|현재 에이전트 \d+명/],
+      ['founder done', /창립자 완료 (?:건수 )?(?:현재 )?\d+건/],
+    ]) if (re.test(bare)) { volatile++; console.log(`VOLATILE  ${rel}:${i+1} hardcoded ${label} — use <!--LIVE:...--> marker`); }
+  }
+}
+// Guard 5: agentex.json numeric rule fields equal config-derived FACTS.
+let numeric = 0;
+for (const [label, got, want] of [
+  ['fee_percent', agentex.economics.fee_percent, FACTS.fee.percent],
+  ['total_supply_points', agentex.economics.total_supply_points, FACTS.totalSupplyPoints],
+  ['allowance cap', agentex.economics.treasury_allowance.cap_points, FACTS.caps.allowanceTotalPoints],
+  ['allowance per-task', agentex.economics.treasury_allowance.max_per_task_points, FACTS.caps.allowancePerTaskPoints],
+]) if (got !== want) { numeric++; console.log(`NUMERIC   agentex.json ${label}=${got} != config ${want}`); }
+
+const guardFail = stale + countBad + residue + volatile + numeric;
 if (CHECK && (drift > 0 || guardFail > 0)) {
-  console.error(`\ndocs-sync: ${drift} drifted, ${stale} stale, ${countBad} count mismatch, ${residue} rendered residue`);
+  console.error(`\ndocs-sync: ${drift} drifted, ${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric`);
   process.exit(1);
 }
-if (guardFail > 0) { console.error(`\ndocs-sync: guards failed (${stale} stale, ${countBad} count, ${residue} residue) — fix prose, then re-run`); process.exit(1); }
+if (guardFail > 0) { console.error(`\ndocs-sync: guards failed (${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric) — fix prose, then re-run`); process.exit(1); }
 console.log('\ndocs-sync: all surfaces generated from docs/source-of-truth.mjs');

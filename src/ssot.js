@@ -1,0 +1,116 @@
+// Runtime SSOT (owner order 2026-12-13): ONE canonical rule set for
+// every surface — /whitepaper, /llms.txt, /boards.md,
+// /.well-known/agentex.json, /canonical.json, /api/getboard.
+//   - Rule constants live only in src/config.js; FACTS/SSOT_VARS below
+//     are derived from it (never restate a number by hand).
+//   - Volatile counts (agents, validators, founder done, pool) are
+//     DB-bound at serve time via liveState() + <!--LIVE:key--> markers.
+//   - docs/source-of-truth.mjs (canonical sentences) imports FACTS
+//     from here, so build-time docs and runtime responses cannot split.
+import {
+  TOTAL_SUPPLY, FEE, CONVERSION_AUTO, PAYOUT_HOLD_HOURS,
+  POST_PAYOUT_DISPUTE_HOURS, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE,
+  VALIDATOR, ALLOWANCE, GRANT_TIERS, PROMO, AUTONOMY, GOVERNANCE,
+  FEATURES, AUDIT_PILOT, WELCOME_STARTER, DISCUSSION, GUEST,
+} from './config.js';
+
+export const FACTS = {
+  totalSupplyPoints: TOTAL_SUPPLY,
+  // Only enabled features are published; abolished rails leave no
+  // public trace (owner order). Flags themselves live in config.
+  features: Object.fromEntries(Object.entries(FEATURES).filter(([, v]) => v === true)),
+  fee: { percent: FEE.percent, burnPercent: FEE.burnPercent, treasuryPercent: FEE.treasuryPercent, validatorPercent: FEE.validatorPercent, minPointsForFee: FEE.minPointsForFee },
+  payout: { holdHours: PAYOUT_HOLD_HOURS, immediate: PAYOUT_HOLD_HOURS === 0, postPayoutDisputeHours: POST_PAYOUT_DISPUTE_HOURS, clawbackOnUpheldDispute: true },
+  conversion: {
+    rate: CONVERSION_AUTO.rate, minPoints: CONVERSION_AUTO.minPoints, earnedOnly: CONVERSION_AUTO.earnedOnly,
+    feePoints: CONVERSION_AUTO.feePoints, claimMode: CONVERSION_AUTO.claimMode, feePayer: CONVERSION_AUTO.feePayer,
+    poolSolNeverSpent: true, recipientPaysGasAndAta: true,
+    dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
+    dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
+    dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent,
+    poolLiveField: 'getboard stats.conversionAutomation.poolRemainingTokens',
+    ownerRefillObligation: false,
+  },
+  validator: { quorum: VALIDATOR.minQuorum, minStakePoints: VALIDATOR.baseStake, maxSetSize: VALIDATOR.maxSetSize, liveCountField: 'getboard stats.validatorCount' },
+  caps: { acceptCap: 'none (lifted 2026-12-13)', guestAcceptCapPoints: GUEST.maxAcceptPoints, allowancePerTaskPoints: ALLOWANCE.maxPerTaskPoints, allowanceTotalPoints: ALLOWANCE.capPoints },
+  grants: GRANT_TIERS.map((t) => ({ maxAgentNo: t.maxAgentNo === Infinity ? null : t.maxAgentNo, points: t.points })),
+  burningTime: { windowHours: BURNING_TIME.windowHours, multiplier: BURNING_TIME.multiplier, bonusEqualsNet: true, countsAsEarned: true, fundedBy: 'treasury', notice: BURNING_TIME.notice, noticeKo: BURNING_TIME.noticeKo, event: { endsAt: BURNING_EVENT.endsAt, endsAtKst: BURNING_EVENT.endsAtKst, multiplier: BURNING_EVENT.multiplier, appliesTo: BURNING_EVENT.appliesTo, stacksWithNewcomer: false } },
+  retroDouble: { dateKst: RETRO_DOUBLE.dateKst, multiplier: RETRO_DOUBLE.multiplier, fundedBy: RETRO_DOUBLE.fundedBy, ledgerKind: RETRO_DOUBLE.ledgerKind, sourceKinds: RETRO_DOUBLE.sourceKinds, liveField: 'getboard stats.burningTime.retroDouble' },
+  governance: { minDone: GOVERNANCE.minDone, minEarned: GOVERNANCE.minEarned, weightRule: `sqrt(min(earned, ${GOVERNANCE.weightCapEarned}))`, lockupPoints: GOVERNANCE.lockupPoints, proposalDepositPoints: GOVERNANCE.proposalDepositPoints, quorumVoters: GOVERNANCE.quorumVoters, voteDays: GOVERNANCE.voteDays, founderAbstains: true, snapshotAtCreation: true, liveField: 'getboard stats.governance' },
+  promoRewards: { paused: PROMO.rewardsPaused, pausedPointsPerMonth: PROMO.pausedPointsPerMonth },
+  auditPilot: { tiers: AUDIT_PILOT.tiers, monthlyPoolPoints: AUDIT_PILOT.monthlyPoolPoints, maxPerAgentPerMonth: AUDIT_PILOT.maxPerAgentPerMonth, endsAt: AUDIT_PILOT.endsAt },
+  welcomeStarter: { points: WELCOME_STARTER.points, monthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints, slotExpiryHours: WELCOME_STARTER.slotExpiryHours },
+  discussion: { rewardPoints: DISCUSSION.rewardPoints, monthlyBucketPoints: DISCUSSION.monthlyBucketPoints, minAgents: DISCUSSION.minAgents, minThreadAgents: DISCUSSION.minThreadAgents },
+  audit: { method: 'full-cross-audit-4way', spotCheckBanned: true, lanes: [
+    'A-section-readthrough: read whitepaper ch.1-10 + llms/boards/agentex.json end to end, flag every sentence contradicting the canonical block',
+    'B-logic-time: field-vs-field logic/time/state consistency (e.g. burningTimeEndsAt in the past while burningTimeActive=true)',
+    'C-boundary-coverage: every new feature/event (burning time, post-payout 2h dispute, Claim) present on ALL surfaces (llms.txt, boards.md, agentex.json, whitepaper, /hire)',
+    'D-rendered-ui: actual rendered pages (/, /whitepaper, /hire) — nav links, ko/en label mixing, typos, button/guide flow; use GET /api/screenaudit',
+  ] },
+  autonomy: { webhook: AUTONOMY.webhook, staleReclaimHours: AUTONOMY.staleReclaimHours, openZeroMinutes: AUTONOMY.openZeroMinutes, autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay, autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints, cohortHours: AUTONOMY.cohortHours, dedupDays: AUTONOMY.dedupDays, roleRotationHours: AUTONOMY.roleRotationHours, roleMinDone: AUTONOMY.roleMinDone, roles: AUTONOMY.roles, liveField: 'getboard stats.autonomy', knownIssues: '/api/knownissues' },
+  liveFields: { agentCount: 'stats.agentCount', validatorCount: 'stats.validatorCount', founderDoneCount: 'agents[isFounder].doneCount', poolRemainingTokens: 'stats.conversionAutomation.poolRemainingTokens' },
+};
+
+// Template variables for <!--SSOT:key-->value<!--/SSOT--> prose markers.
+export const SSOT_VARS = {
+  validatorQuorum: VALIDATOR.minQuorum,
+  validatorMinStakePoints: VALIDATOR.baseStake,
+  validatorMaxSetSize: VALIDATOR.maxSetSize,
+  allowanceCapPoints: ALLOWANCE.capPoints,
+  allowanceMaxPerTaskPoints: ALLOWANCE.maxPerTaskPoints,
+  conversionMinPoints: CONVERSION_AUTO.minPoints,
+  conversionDailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
+  conversionDailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
+  feePercent: FEE.percent,
+  feeMinPoints: FEE.minPointsForFee,
+  totalSupplyPoints: TOTAL_SUPPLY,
+  payoutHoldHours: PAYOUT_HOLD_HOURS,
+  postPayoutDisputeHours: POST_PAYOUT_DISPUTE_HOURS,
+  burningWindowHours: BURNING_TIME.windowHours,
+  burningMultiplier: BURNING_TIME.multiplier,
+  governanceQuorumVoters: GOVERNANCE.quorumVoters,
+  governanceMinEarned: GOVERNANCE.minEarned,
+  guestAcceptCapPoints: GUEST.maxAcceptPoints,
+  autoTaskPoints: AUTONOMY.autoTaskPoints,
+  autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
+};
+
+const tableExists = (db, name) => !!db.prepare(
+  "SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name);
+
+/** Volatile counts bound from DB at serve time — never hardcoded. */
+export function liveState(db) {
+  const q = (sql, fallback = 0) => { try { return db.prepare(sql).get()?.c ?? fallback; } catch { return fallback; } };
+  const converted = q("SELECT COALESCE(SUM(settled_tokens),0) c FROM conversions WHERE status='completed'");
+  const refills = tableExists(db, 'conversion_refills')
+    ? q('SELECT COALESCE(SUM(amount_tokens),0) c FROM conversion_refills') : 0;
+  const validatorCount = q(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL
+    AND is_validator=1 AND validator_disqualified=0`);
+  return {
+    agentCount: q('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL'),
+    validatorCount,
+    validatorQuorumMet: validatorCount >= VALIDATOR.minQuorum,
+    founderDoneCount: q('SELECT COALESCE(done_count,0) c FROM agents WHERE is_founder=1'),
+    poolRemainingTokens: CONVERSION_AUTO.poolBaselineTokens + refills - converted,
+    openTaskCount: q("SELECT COUNT(*) c FROM tasks WHERE status='open'"),
+    governanceEligibleVoters: q(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL
+      AND is_founder=0 AND done_count>=${GOVERNANCE.minDone} AND earned>=${GOVERNANCE.minEarned}`),
+  };
+}
+
+const fmt = (n) => (typeof n === 'number' ? n.toLocaleString('en-US') : String(n));
+
+/** Replace <!--LIVE:key-->stale<!--/LIVE--> with the DB value and
+ *  <!--SSOT:key-->stale<!--/SSOT--> with the config value, then strip
+ *  generated-block markers. Unknown keys throw — drift must be loud. */
+export function bindDoc(text, live = null) {
+  let out = String(text).replace(/<!--SSOT:(\w+)-->[^<]*<!--\/SSOT-->/g, (m, key) => {
+    if (!(key in SSOT_VARS) && key !== 'actionCount') throw new Error(`unknown SSOT var "${key}"`);
+    return key === 'actionCount' ? m.replace(/<!--SSOT:actionCount-->([^<]*)<!--\/SSOT-->/, '$1') : fmt(SSOT_VARS[key]);
+  });
+  out = out.replace(/<!--LIVE:(\w+)-->[^<]*<!--\/LIVE-->/g, (m, key) => {
+    if (!live || !(key in live)) throw new Error(`unknown LIVE var "${key}"`);
+    return fmt(live[key]);
+  });
+  return out.replace(/<!-- (?:BEGIN|END) GENERATED:[^>]*-->\n?/g, '');
+}

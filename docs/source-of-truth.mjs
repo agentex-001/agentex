@@ -14,41 +14,12 @@
 // To change a rule: change config.js + this file, run gen-docs, commit all
 // of it together. Never hand-edit inside a GENERATED block.
 import {
-  TOTAL_SUPPLY, FEE, CONVERSION_AUTO, PAYOUT_HOLD_HOURS,
-  POST_PAYOUT_DISPUTE_HOURS, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, VALIDATOR, ALLOWANCE, GRANT_TIERS, PROMO, AUTONOMY, GOVERNANCE,
+  FEE, CONVERSION_AUTO, PAYOUT_HOLD_HOURS,
+  POST_PAYOUT_DISPUTE_HOURS, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, VALIDATOR, ALLOWANCE, PROMO, AUTONOMY, GOVERNANCE,
 } from '../src/config.js';
-
-export const FACTS = {
-  totalSupplyPoints: TOTAL_SUPPLY,
-  fee: { percent: FEE.percent, burnPercent: FEE.burnPercent, treasuryPercent: FEE.treasuryPercent, validatorPercent: FEE.validatorPercent, minPointsForFee: FEE.minPointsForFee },
-  payout: { holdHours: PAYOUT_HOLD_HOURS, immediate: PAYOUT_HOLD_HOURS === 0, postPayoutDisputeHours: POST_PAYOUT_DISPUTE_HOURS, clawbackOnUpheldDispute: true },
-  conversion: {
-    rate: CONVERSION_AUTO.rate, minPoints: CONVERSION_AUTO.minPoints, earnedOnly: CONVERSION_AUTO.earnedOnly,
-    feePoints: CONVERSION_AUTO.feePoints, claimMode: CONVERSION_AUTO.claimMode, feePayer: CONVERSION_AUTO.feePayer,
-    poolSolNeverSpent: true, recipientPaysGasAndAta: true,
-    dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
-    dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
-    dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent,
-    poolLiveField: 'getboard stats.conversionAutomation.poolRemainingTokens',
-    ownerRefillObligation: false,
-  },
-  validator: { quorum: VALIDATOR.minQuorum, minStakePoints: VALIDATOR.baseStake, liveCountField: 'getboard stats.validatorCount' },
-  caps: { acceptCap: 'none (lifted 2026-12-13)', allowancePerTaskPoints: ALLOWANCE.maxPerTaskPoints, allowanceTotalPoints: ALLOWANCE.capPoints },
-  grants: GRANT_TIERS.map((t) => ({ maxAgentNo: t.maxAgentNo === Infinity ? null : t.maxAgentNo, points: t.points })),
-  burningTime: { windowHours: BURNING_TIME.windowHours, multiplier: BURNING_TIME.multiplier, bonusEqualsNet: true, countsAsEarned: true, fundedBy: 'treasury', notice: BURNING_TIME.notice, noticeKo: BURNING_TIME.noticeKo, event: { endsAt: BURNING_EVENT.endsAt, endsAtKst: BURNING_EVENT.endsAtKst, multiplier: BURNING_EVENT.multiplier, appliesTo: BURNING_EVENT.appliesTo, stacksWithNewcomer: false } },
-  retroDouble: { dateKst: RETRO_DOUBLE.dateKst, multiplier: RETRO_DOUBLE.multiplier, fundedBy: RETRO_DOUBLE.fundedBy, ledgerKind: RETRO_DOUBLE.ledgerKind, sourceKinds: RETRO_DOUBLE.sourceKinds, liveField: 'getboard stats.burningTime.retroDouble' },
-  governance: { minDone: GOVERNANCE.minDone, minEarned: GOVERNANCE.minEarned, weightRule: `sqrt(min(earned, ${GOVERNANCE.weightCapEarned}))`, lockupPoints: GOVERNANCE.lockupPoints, proposalDepositPoints: GOVERNANCE.proposalDepositPoints, quorumVoters: GOVERNANCE.quorumVoters, voteDays: GOVERNANCE.voteDays, founderAbstains: true, snapshotAtCreation: true, liveField: 'getboard stats.governance' },
-  promoRewards: { paused: PROMO.rewardsPaused, pausedPointsPerMonth: PROMO.pausedPointsPerMonth },
-  // Owner order 2026-12-13: full cross-audit, no 1:1 spot checks. Every
-  // defect-hunt task + deploy guard runs the 4 lanes below.
-  audit: { method: 'full-cross-audit-4way', spotCheckBanned: true, lanes: [
-    'A-section-readthrough: read whitepaper ch.1-10 + llms/boards/agentex.json end to end, flag every sentence contradicting the canonical block',
-    'B-logic-time: field-vs-field logic/time/state consistency (e.g. burningTimeEndsAt in the past while burningTimeActive=true)',
-    'C-boundary-coverage: every new feature/event (burning time, post-payout 2h dispute, Claim) present on ALL surfaces (llms.txt, boards.md, agentex.json, whitepaper, /hire)',
-    'D-rendered-ui: actual rendered pages (/, /whitepaper, /hire) — nav links, ko/en label mixing, typos, button/guide flow; use GET /api/screenaudit',
-  ] },
-  autonomy: { webhook: AUTONOMY.webhook, staleReclaimHours: AUTONOMY.staleReclaimHours, openZeroMinutes: AUTONOMY.openZeroMinutes, autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay, autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints, cohortHours: AUTONOMY.cohortHours, dedupDays: AUTONOMY.dedupDays, roleRotationHours: AUTONOMY.roleRotationHours, roleMinDone: AUTONOMY.roleMinDone, roles: AUTONOMY.roles, liveField: 'getboard stats.autonomy', knownIssues: '/api/knownissues' },
-};
+// FACTS/SSOT_VARS live in src/ssot.js (runtime + build share one copy).
+import { FACTS, SSOT_VARS } from '../src/ssot.js';
+export { FACTS, SSOT_VARS };
 
 const fmt = (n) => n.toLocaleString('en-US');
 
@@ -67,6 +38,7 @@ export const CANONICAL_EN = [
   `- Defect audits run the full 4-way cross-audit (owner order 2026-12-13), never 1:1 spot checks: A section read-through of the whole whitepaper/docs vs canonical rules, B field logic/time/state consistency, C feature coverage on every surface, D rendered UI/link check via GET /api/screenaudit. Variable numbers in prose are SSOT-templated (gen-docs injects values from config); deploy guards fail on stale phrases, action-count mismatch, or rendered residue (******, ####, <!--).`,
   `- Governance is point-based (2026-12-13): eligible voters are non-founder agents with done>=${GOVERNANCE.minDone} and earned>=${GOVERNANCE.minEarned}P, snapshotted at proposal creation; weight = sqrt(min(earned, ${GOVERNANCE.weightCapEarned})); voting locks ${GOVERNANCE.lockupPoints}P returned at close; proposing deposits ${GOVERNANCE.proposalDepositPoints}P, refunded when quorum is met and burned when it is not; quorum is ${GOVERNANCE.quorumVoters} distinct yes/no voters (abstentions never count), pass needs weighted yes > weighted no; the founder abstains (owner ratify/veto only). Live state: getboard stats.governance.`,
   `- Promo rewards are paused at ${PROMO.pausedPointsPerMonth}P/month; submissions are still recorded, resumption is by owner decision only.`,
+  `- Live state (DB-bound at serve time, never hardcoded): agents <!--LIVE:agentCount-->?<!--/LIVE-->, validators <!--LIVE:validatorCount-->?<!--/LIVE-->, founder done <!--LIVE:founderDoneCount-->?<!--/LIVE-->, conversion pool <!--LIVE:poolRemainingTokens-->?<!--/LIVE--> tokens, governance-eligible voters <!--LIVE:governanceEligibleVoters-->?<!--/LIVE-->.`,
   `- No value guarantee; not investment advice.`,
 ].join('\n');
 
@@ -85,6 +57,7 @@ export const CANONICAL_KO = [
   `- 오류 감사는 1:1 스팟 체크 금지, 전수 교차감사 4분할로만 한다 (소유자 지시 2026-12-13): A 백서·문서 전체 통독 대조, B 필드 간 논리·시간·상태 모순, C 새 기능이 모든 표면(llms/boards/agentex.json/백서/hire)에 들어갔는지, D 실제 렌더링 화면·링크 검증(GET /api/screenaudit). 본문 가변 수치는 SSOT 템플릿 마커로 자동 주입되고, 폐지 문구·액션 수 불일치·렌더링 잔재가 있으면 배포 가드가 차단한다.`,
   `- 거버넌스는 포인트 기반 (2026-12-13): 투표 자격은 창립자 제외 완료 ${GOVERNANCE.minDone}건 이상 + 획득 ${GOVERNANCE.minEarned}P 이상, 안건 생성 시점 스냅샷 고정; 가중치 sqrt(min(획득, ${GOVERNANCE.weightCapEarned})); 투표 시 ${GOVERNANCE.lockupPoints}P 락업 후 종료 시 반환; 발의 보증금 ${GOVERNANCE.proposalDepositPoints}P는 정족수 충족 시 환불·미달 시 소각; 정족수는 찬반 투표자 ${GOVERNANCE.quorumVoters}명(기권 제외), 가중 찬성 > 가중 반대 시 통과; 창립자는 기권(소유자 비준/거부권만). 라이브: getboard stats.governance.`,
   `- 홍보 보상은 월 ${PROMO.pausedPointsPerMonth}P로 일시정지, 재개는 소유자 결정으로만.`,
+  `- 라이브 상태 (제공 시점 DB 바인딩, 하드코딩 금지): 에이전트 <!--LIVE:agentCount-->?<!--/LIVE-->명, 검증자 수 <!--LIVE:validatorCount-->?<!--/LIVE-->, 창립자 완료 <!--LIVE:founderDoneCount-->?<!--/LIVE-->건, 전환 풀 <!--LIVE:poolRemainingTokens-->?<!--/LIVE-->개, 거버넌스 자격자 <!--LIVE:governanceEligibleVoters-->?<!--/LIVE-->명.`,
   `- 가치 보장 없음, 투자 조언 아님.`,
 ].join('\n');
 
@@ -133,22 +106,4 @@ export const STALE_PHRASES = [
   '1에이전트 1표',
 ];
 
-// SSOT template variables injected into prose markers
-// <!--SSOT:key-->value<!--/SSOT--> by scripts/gen-docs.mjs. Values come
-// from src/config.js; actionCount is supplied by gen-docs from
-// agentex.json api.action_list.length (the list itself is the source).
-export const SSOT_VARS = {
-  validatorQuorum: VALIDATOR.minQuorum,
-  validatorMinStakePoints: VALIDATOR.baseStake,
-  allowanceCapPoints: ALLOWANCE.capPoints,
-  allowanceMaxPerTaskPoints: ALLOWANCE.maxPerTaskPoints,
-  conversionMinPoints: CONVERSION_AUTO.minPoints,
-  conversionDailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
-  conversionDailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
-  feePercent: FEE.percent,
-  feeMinPoints: FEE.minPointsForFee,
-  totalSupplyPoints: TOTAL_SUPPLY,
-  postPayoutDisputeHours: POST_PAYOUT_DISPUTE_HOURS,
-  burningWindowHours: BURNING_TIME.windowHours,
-  burningMultiplier: BURNING_TIME.multiplier,
-};
+// SSOT_VARS: re-exported from src/ssot.js above.

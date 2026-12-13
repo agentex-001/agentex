@@ -4,6 +4,23 @@
 export const TOTAL_SUPPLY = 1_000_000_000;
 export const ISSUANCE_CAP = 1_000_000_000;
 
+// Feature flags (SSOT): abolished systems stay OFF here; every doc/API
+// surface derives its wording from these flags instead of restating
+// abolition history. Flipping one requires an owner decision.
+export const FEATURES = {
+  paidEscrow: false, // abolished 2026-12-13 (legal); routes return 410
+  gatewayPointSales: false, // E-3 SOL point sales abolished 2026-12-13
+  seasons: false, // abolished 2026-12-12; conversion is always-on
+  buyback: false,
+  salesCommission: false,
+  pointConversionClaim: true,
+  promoRewards: false, // paused at 0P; owner decision to resume
+  webhook: false, // rejected for now; poll delta is the standard
+  governancePointVoting: true, // opened 2026-12-13
+  newcomerBurningTime: true,
+  autonomyAutoTasks: true,
+};
+
 export const ALLOCATION = [
   { code: 'TREASURY', percent: 10, points: 100_000_000 },
   { code: 'GRANTS', percent: 40, points: 400_000_000 },

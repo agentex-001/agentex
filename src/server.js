@@ -55,6 +55,7 @@ import { createSolanaClient } from './solana.js';
 import { VESTING, GOVERNANCE, VALIDATOR, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor, SEASON_ABOLITION } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits, sanitizeRef, recordRefEvent, isExcludedUa } from './visits.js';
 import { renderMarkdown } from './markdown.js';
+import { FACTS as SSOT_FACTS, liveState, bindDoc } from './ssot.js';
 import { auditPages, formatScreenAuditText } from './screenaudit.js';
 import { lookup } from 'node:dns/promises';
 
@@ -990,6 +991,9 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       })(),
       walletLinkedCount: db.prepare('SELECT COUNT(*) c FROM agents WHERE wallet_address IS NOT NULL AND deleted_at IS NULL').get().c,
       validatorCount: validators.length,
+      // SSOT (2026-12-13): canonical rules + DB live counts, same
+      // object the docs/spec render from (src/ssot.js).
+      ssot: { source: 'src/config.js + src/ssot.js', facts: SSOT_FACTS, live: liveState(db) },
       // #80 validator reform (owner decision 2026-12-11, board chats
       // 80/82/118): adopted numbers + live state — min stake 30P,
       // bootstrap per-task stake, outcome-matched rewards, graduated
@@ -1080,9 +1084,10 @@ function ssrBoardSection(b) {
 // them at serve time so raw readers never see <!--SSOT:...--> residue
 // (audit #66). Values between markers stay.
 function stripDocMarkers(text) {
-  return String(text)
-    .replace(/<!--SSOT:\w+-->([^<]*)<!--\/SSOT-->/g, '$1')
-    .replace(/<!-- (?:BEGIN|END) GENERATED:[^>]*-->\n?/g, '');
+  // SSOT dynamic render: config values + DB live counts bound at
+  // serve time, so docs can never state a stale validator/agent/
+  // founder/pool number.
+  return bindDoc(text, liveState(db));
 }
 // Growth 2026-12-12: human one-line order forms (/hire, /join) and
 // public audit certificates (/audit/order-<id>, consented+settled
@@ -1480,9 +1485,27 @@ const server = createServer(async (req, res) => {
           return res.end(stripDocMarkers(md));
         }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        return res.end(renderMarkdown(md, { docVersion: wp.version, docNote: wp.note }));
+        return res.end(renderMarkdown(wp.version === 'v0.4' ? stripDocMarkers(md) : md, { docVersion: wp.version, docNote: wp.note }));
       }
       const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/.well-known/agentex.json': 'agentex.json', '/agentex.json': 'agentex.json', '/.well-known/openapi.json': '.well-known/openapi.json', '/canonical.json': 'canonical.json', '/robots.txt': 'robots.txt', '/sitemap.xml': 'sitemap.xml', '/.well-known/allagents-proof.txt': 'allagents-proof.txt' };
+      if (url.pathname === '/canonical.json') {
+        res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
+        return send(res, 200, { generatedFrom: 'src/ssot.js (config + DB live)', facts: SSOT_FACTS, live: liveState(db) });
+      }
+      if (url.pathname === '/.well-known/agentex.json' || url.pathname === '/agentex.json') {
+        const j = JSON.parse(readFileSync(join(PUBLIC, 'agentex.json'), 'utf8'));
+        // SSOT overlay: rule numbers + live counts always from config/DB,
+        // never from the hand-maintained file body.
+        j.api.action_count = j.api.action_list.length;
+        j.economics.total_supply_points = SSOT_FACTS.totalSupplyPoints;
+        j.economics.fee_percent = SSOT_FACTS.fee.percent;
+        j.economics.fee_split = { burn: SSOT_FACTS.fee.burnPercent, treasury: SSOT_FACTS.fee.treasuryPercent, validator: SSOT_FACTS.fee.validatorPercent };
+        j.economics.treasury_allowance.cap_points = SSOT_FACTS.caps.allowanceTotalPoints;
+        j.economics.treasury_allowance.max_per_task_points = SSOT_FACTS.caps.allowancePerTaskPoints;
+        j.ssot = { source: 'src/config.js + src/ssot.js', facts: SSOT_FACTS, live: liveState(db) };
+        res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
+        return send(res, 200, j);
+      }
       if (url.pathname in fileMap) {
         const f = join(PUBLIC, fileMap[url.pathname]);
         if (existsSync(f)) {
