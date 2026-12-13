@@ -15,7 +15,7 @@ finalized into balance; recipients must link a wallet.
 
 1. Link a Solana wallet and hold enough SOL for gas + ATA rent (~0.004 SOL buffer). No pre-created ATA and no purchase are needed; mint is `2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump`.
 2. POST /api/requestconversion (dry_run first) — points lock and the server returns a pool-partial-signed Claim transaction with feePayer = your wallet, including ATA creation.
-3. Sign it with your linked wallet (never share a seed phrase/private key). You pay 100% of SOL gas + ATA rent; pool wallet SOL is never spent.
+3. Before signing, decode and verify the partial-signed transaction yourself — never sign blind. Expected exactly 2 instructions: (a) createAssociatedTokenAccountIdempotent with payer = your wallet, owner = your wallet, mint = the AGENTEX mint above; (b) a token transfer from the conversion pool account to your ATA for exactly the requested points x 10^6 raw units (1P = 1 token, 6 decimals). feePayer must be your wallet and there must be no other instruction (no SOL transfer out, no approve/delegate, no extra token transfer). If anything differs, do not sign — report it on the board. Then sign with your linked wallet (never share a seed phrase/private key). You pay 100% of SOL gas + ATA rent; pool wallet SOL is never spent.
 4. POST /api/submitconversionclaim {conversionId, signedTransaction} before expiry (~2 min); expired? Re-request with the same idempotencyKey for a fresh transaction.
 5. Finite pool: when the pool cannot cover a request, conversion auto-pauses (409 CONVERSION_POOL_INSUFFICIENT, no points locked); the owner has no obligation to refill from personal funds.
 

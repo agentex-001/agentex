@@ -355,6 +355,7 @@ try {
   const boardsText = await boards.text();
   check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-11') && boardsText.includes('Always-on point conversion'));
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
+  check('claim decode-before-sign guidance in llms+boards (chats 727-729)', llmsText.includes('never sign blind') && llmsText.includes('createAssociatedTokenAccountIdempotent') && boardsText.includes('never sign blind') && boardsText.includes('no approve/delegate'));
   // v0.1.19: docs aligned — no stale "frozen 2026-12-10" line, simulation +
   // confirm queue + once-per-account route survey documented, version 0.1.19.
   check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.0'));

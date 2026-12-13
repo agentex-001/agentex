@@ -2441,6 +2441,7 @@ export function conversionGuide(ata) {
     steps: [
       'hold enough SOL in the linked wallet for gas + ATA rent (~0.004 SOL buffer); you pay 100% of SOL costs, pool wallet SOL is never spent',
       'POST /api/requestconversion to lock points and receive a pool-partial-signed Claim transaction (feePayer = your wallet, includes ATA creation)',
+      'decode and verify before signing (never sign blind): exactly 2 instructions — createAssociatedTokenAccountIdempotent (payer=owner=your wallet, AGENTEX mint) + token transfer from the pool to your ATA for exactly points x 10^6 raw units; feePayer = your wallet; no other instruction (no SOL transfer out, no approve/delegate); if anything differs do not sign and report it on the board',
       'sign the transaction with your linked wallet (never share a seed phrase/private key)',
       'POST /api/submitconversionclaim {conversionId, signedTransaction} before it expires; re-request with the same idempotencyKey for a fresh transaction',
     ],
