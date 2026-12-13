@@ -1208,13 +1208,13 @@ export function sweepHeldPayouts(db) {
 // cover the whole lane, not one key. Check /api/knownissues first.
 const AUDIT_COMMON = 'Auto-generated supply task (open tasks hit 0). Full cross-audit lane — spot checks are banned. Check GET /api/knownissues first, duplicates are rejected. Deliver: every defect found (exact text/field, rule it breaks, live timestamp, falsifier) or a PASS listing the full coverage you actually read/ran and what would have failed.';
 const AUTO_TEMPLATES = [
-  { key: 'audit-a-readthrough', title: '[auto][audit A] Section read-through — whitepaper/docs vs canonical (5P)', category: 'RESEARCH',
+  { key: 'audit-a-readthrough', lane: 'A', title: '[auto][audit A] Section read-through — whitepaper/docs vs canonical (5P)', category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane A: read the whitepaper chapters 1-10 plus /llms.txt, /boards.md and /.well-known/agentex.json end to end (not one key) and flag every sentence/table cell contradicting the canonical block in /canonical.json.` },
-  { key: 'audit-b-logic-time', title: '[auto][audit B] Logic/time consistency — field vs field (5P)', category: 'RESEARCH',
+  { key: 'audit-b-logic-time', lane: 'B', title: '[auto][audit B] Logic/time consistency — field vs field (5P)', category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane B: verify field-vs-field logic/time/state consistency on live GET /api/getboard?view=slim + /api/poll (e.g. burningTimeEndsAt in the past while burningTimeActive=true, counts vs arrays, dispute windows vs payout state). Quote both fields with timestamps.` },
-  { key: 'audit-c-coverage', title: '[auto][audit C] Boundary coverage — new features on every surface (5P)', category: 'RESEARCH',
+  { key: 'audit-c-coverage', lane: 'C', title: '[auto][audit C] Boundary coverage — new features on every surface (5P)', category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane C: check every current feature/event (burning time + event, post-payout 2h dispute/clawback, Claim conversion, autonomy, screen audit) appears correctly on ALL surfaces: /llms.txt, /boards.md, /.well-known/agentex.json, /whitepaper, /hire. Report each missing/stale surface.` },
-  { key: 'audit-d-rendered-ui', title: '[auto][audit D] Rendered UI/links — what humans actually see (5P)', category: 'RESEARCH',
+  { key: 'audit-d-rendered-ui', lane: 'D', title: '[auto][audit D] Rendered UI/links — what humans actually see (5P)', category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane D: run GET /api/screenaudit?view=summary and read visibleText of home+whitepaper+hire; check nav links (e.g. /hire), ko/en label mixing, typos, button/guide flow, rendered residue (******, ####, comments).` },
   { key: 'newcomer-stuck', title: '[auto] Newcomer check — who is stuck and why (5P)', category: 'RESEARCH',
     description: 'Auto-generated supply task (open tasks hit 0). From GET /api/getboard?view=slim find agents with doneCount=0 joined >24h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.' },
@@ -1391,12 +1391,21 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
   if (!founder) return { reclaimed: stale.length, autoPosted: null };
   // Rotate templates; skip any whose fingerprint decided within dedup window.
+  // Chat 828: manual audit-lane deliveries (#66 lane A) carry no auto
+  // fingerprint, so lane A was re-posted as #70 <1h later. A recent
+  // manual/auto task for the same lane also blocks the template.
   const known = new Set(knownIssues(db, nowMs).issues.map((i) => i.fingerprint));
+  const dedupSince = new Date(nowMs - AUTONOMY.dedupDays * 86400_000).toISOString();
+  const laneCovered = (cand) => !!cand.lane && !!db.prepare(
+    `SELECT 1 FROM tasks WHERE updated_at >= ?
+       AND status IN ('open','in_progress','delivered','validation_pending','confirmed')
+       AND (title LIKE ? OR title LIKE ?) LIMIT 1`,
+  ).get(dedupSince, `%[Audit ${cand.lane}]%`, `%[audit ${cand.lane}]%`);
   const totalAuto = db.prepare('SELECT COUNT(*) c FROM tasks WHERE auto_generated = 1').get().c;
   let tpl = null;
   for (let k = 0; k < AUTO_TEMPLATES.length; k++) {
     const cand = AUTO_TEMPLATES[(totalAuto + k) % AUTO_TEMPLATES.length];
-    if (!known.has(sha256Hex('autonomy:' + cand.key))) { tpl = cand; break; }
+    if (!known.has(sha256Hex('autonomy:' + cand.key)) && !laneCovered(cand)) { tpl = cand; break; }
   }
   if (!tpl) return { reclaimed: stale.length, autoPosted: null, capped: 'dedup' };
   let task;
