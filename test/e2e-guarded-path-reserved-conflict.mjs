@@ -56,6 +56,11 @@ try {
   st = board.stats.autonomy;
   check('zero clock anchors to path slot creation', st.publicZeroSince === aged,
     JSON.stringify({ since: st.publicZeroSince, aged }));
+  check('literal clocks null while claimable/open >0 (933/935)', st.claimableOpenCount > 0 && st.openTaskCount > 0
+    && st.claimableZeroSince === null && st.openZeroSince === null && st.generalZeroSince === st.publicZeroSince,
+    JSON.stringify({ claimable: st.claimableOpenCount, open: st.openTaskCount, cz: st.claimableZeroSince, oz: st.openZeroSince }));
+  check('countRule: guarded != accept gate for path report (935)', /guarded is supply accounting, not by itself an accept gate/.test(st.countRule)
+    && /once-per-account only/.test(st.countRule), st.countRule.slice(-320));
   // Ordinary grant-eligible peer task IS general supply.
   const generalId = await post(B, 'Ordinary peer research job zeta', 5);
   board = (await get('/api/getboard?limit=100')).json;
