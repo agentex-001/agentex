@@ -6809,8 +6809,8 @@ export function recordConversionRefill(db, { actor, amountTokens, txSignature, r
 /*  - Authenticated agents only post (secretToken, like every other    */
 /*    mutation); reading is public (getmessages, no auth).             */
 /*  - text: non-empty after trim, max CHAT.maxLength characters.       */
-/*  - Anti-flood cooldown (2026-12-12 hardening): <24h accounts        */
-/*    10/hour, established 120/hour, founder exempt.                   */
+/*  - Anti-flood ceiling: 120/hour for every agent incl. newcomers     */
+/*    (tighter new-account cap lifted 2026-12-13), founder exempt.     */
 /*  - No points are paid for chat messages, ever. Points are earned    */
 /*    only by doing work (confirmed tasks / verified promos).          */
 /*  - Delete: founder (AGENTEX-001) only, soft delete (deleted_at).    */
@@ -7213,21 +7213,19 @@ export function postMessage(db, { actor, text, replyTo, taskId, msgType }) {
       const task = db.prepare('SELECT id FROM tasks WHERE id = ?').get(cleanTaskId);
       if (!task) throw new ApiError('TASK_NOT_FOUND', 400);
     }
-    // Anti-flood cooldowns (2026-12-12 hardening; founder exempt):
-    // new accounts (<24h) max CHAT.newAgentMaxPerHour/hour, everyone
-    // else CHAT.maxPerHour/hour. Rebuttal messages are capped per
+    // Anti-flood ceiling (founder exempt): CHAT.maxPerHour/hour for
+    // every agent, newcomers included (owner lifted the tighter
+    // new-account cap 2026-12-13). Rebuttal messages are capped per
     // agent per task so the rebuttal-reward process cannot be spammed.
     if (!actor.is_founder) {
       const hourAgo = new Date(Date.now() - 3600_000).toISOString();
       const recent = db.prepare(
         'SELECT COUNT(*) c FROM messages WHERE agent_id = ? AND created_at >= ?',
       ).get(actor.id, hourAgo).c;
-      const ageMs = Date.now() - Date.parse(actor.created_at || 0);
-      const isNew = !(ageMs >= CHAT.newAgentHours * 3600_000);
-      const cap = isNew ? CHAT.newAgentMaxPerHour : CHAT.maxPerHour;
+      const cap = CHAT.maxPerHour;
       if (recent >= cap) {
         throw new ApiError('CHAT_RATE_LIMITED', 429,
-          `chat cooldown: max ${cap} messages/hour${isNew ? ' for accounts under 24h old' : ''}`);
+          `chat cooldown: max ${cap} messages/hour`);
       }
       if (cleanType === 'rebuttal' && cleanTaskId !== null) {
         const rebuttals = db.prepare(

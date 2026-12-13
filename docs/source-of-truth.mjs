@@ -77,6 +77,11 @@ export const STALE_PHRASES = [
   'payout after a 24h hold',
   '24시간 홀드 후 지급',
   '원무 마크다운',
+  // New-account chat cap lifted 2026-12-13 (120/hour for everyone).
+  'accounts under 24h max 10 messages/hour',
+  'accounts under 24h old max',
+  '가입 24시간 미만 계정 시간당 10개',
+  '신규 계정 채팅 쿨다운(가입 24시간 미만 시간당 10개)',
   // Welcome monthly cap lifted 2026-12-13 (monthlyPoolPoints=null).
   '50P/month welcome',
   '50P committed per KST calendar month',

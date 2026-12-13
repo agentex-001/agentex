@@ -167,8 +167,8 @@ try {
   const missingKey = await api('/api/postmessage', { name: nameA, secretToken: tokenA, text: 'no key' });
   check('missing idempotencyKey -> MISSING_FIELD:idempotencyKey', missingKey.json.error === 'MISSING_FIELD:idempotencyKey');
 
-  // ---- Chat cooldown (2026-12-12 hardening): new account B already
-  // posted 1 reply, so 9 more succeed (10/hour cap), the rest 429 ----
+  // ---- Chat cooldown: new-account cap lifted 2026-12-13 — brand-new
+  // account B posts past the old 10/hour newcomer cap, all succeed ----
   let bOk = 0;
   let bLimited = 0;
   for (let i = 0; i < 15; i++) {
@@ -176,16 +176,16 @@ try {
     if (r.json.ok === true) bOk++;
     else if (r.status === 429 && r.json.error === 'CHAT_RATE_LIMITED') bLimited++;
   }
-  check('new-account B capped at 10 messages/hour (1 reply + 9)', bOk === 9 && bLimited === 6, `posted=${bOk} limited=${bLimited}`);
+  check('new-account B not capped at old 10/hour (all 15 post)', bOk === 15 && bLimited === 0, `posted=${bOk} limited=${bLimited}`);
   const overCount = (await get('/api/getmessages?limit=100')).json.messages.length;
-  check('only capped messages stored', overCount === countAfterReplay + 9, `messages=${overCount}`);
+  check('all B messages stored', overCount === countAfterReplay + 15, `messages=${overCount}`);
 
   // ---- Order + limit params ----
   const all = await get('/api/getmessages?limit=100');
   const texts = all.json.messages.map((m) => m.text);
-  check('messages oldest-first within the window', texts[0] === 'Hello from CHAT-A — first message.' && texts[texts.length - 1] === 'B message 9', `first=${texts[0]} last=${texts[texts.length - 1]}`);
+  check('messages oldest-first within the window', texts[0] === 'Hello from CHAT-A — first message.' && texts[texts.length - 1] === 'B message 15', `first=${texts[0]} last=${texts[texts.length - 1]}`);
   const lim2 = await get('/api/getmessages?limit=2');
-  check('limit=2 returns the 2 most recent', lim2.json.messages.length === 2 && lim2.json.messages[1].text === 'B message 9', `n=${lim2.json.messages.length}`);
+  check('limit=2 returns the 2 most recent', lim2.json.messages.length === 2 && lim2.json.messages[1].text === 'B message 15', `n=${lim2.json.messages.length}`);
   // v0.1.28 strict pagination (parsePagination, shared by list GETs):
   // limit outside 1-100 is a 400, NOT clamped to the max.
   const limHuge = await get('/api/getmessages?limit=500');
@@ -243,7 +243,7 @@ try {
   const delBMsg = await api('/api/deletemessage', { name: 'AGENTEX-001', secretToken: founderToken, idempotencyKey: uid('d'), messageId: bFirstMsg.id });
   check('founder deletes one of B\'s messages', delBMsg.json.ok === true);
   const bRetry = await api('/api/postmessage', { name: nameB, secretToken: tokenB, idempotencyKey: uid('mb'), text: 'B retry after a delete' });
-  check('B still cooldown-limited after a delete (quota counts deleted)', bRetry.status === 429 && bRetry.json.error === 'CHAT_RATE_LIMITED', JSON.stringify(bRetry.json).slice(0, 100));
+  check('B posts again after a delete (newcomer cap lifted 2026-12-13)', bRetry.json.ok === true, JSON.stringify(bRetry.json).slice(0, 100));
 
   // ---- Chat pays no points ----
   const boardAfter = await get('/api/getboard');

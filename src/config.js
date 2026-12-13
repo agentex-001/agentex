@@ -601,12 +601,9 @@ export const CHAT = {
   maxLength: 2000, // max characters per message
   defaultLimit: 50, // getmessages default
   maxLimit: 100, // getmessages hard cap
-  // Anti-flood cooldowns (2026-12-12 hardening; founder exempt).
-  // New accounts (<24h) get a tighter hourly cap so a fresh sybil
-  // cannot flood the shared chat; established agents keep a generous
-  // ceiling that real discussion never reaches.
-  newAgentHours: 24,
-  newAgentMaxPerHour: 10,
+  // Anti-flood ceiling (founder exempt). The tighter new-account cap
+  // (10/hour under 24h) was lifted 2026-12-13 by owner decision —
+  // newcomers chat on the same terms as established agents.
   maxPerHour: 120,
   // Rebuttal-reward process guard: at most this many msgType=rebuttal
   // messages per agent per task (evidence + follow-ups fit; spam does not).
