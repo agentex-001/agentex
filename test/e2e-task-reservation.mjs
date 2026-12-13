@@ -154,11 +154,12 @@ try {
   const eIdWins = await create(FOUNDER, { reservedForAgentId: (await agentRow('RES-THIRD')).id, reservedForAgentName: NEWCOMER.name });
   check('(E) reservedForAgentId wins over name', eIdWins.json.ok === true && eIdWins.json.task.reservedForAgentName === THIRD.name, JSON.stringify(eIdWins.json).slice(0, 120));
 
-  // ---- (F) Reservation is NOT a trust-cap bypass ----
+  // ---- (F) Accept caps lifted 2026-12-13: a T0 reserved agent may
+  // accept a 30P reserved task (guest-only 20P cap remains). ----
   const tF = await create(FOUNDER, { title: 'reserved 30P', points: 30, reservedForAgentName: NEWCOMER.name });
   check('(F) 30P reserved task created', tF.json.ok === true, JSON.stringify(tF.json).slice(0, 100));
   const fNew = await accept(NEWCOMER, tF.json.task.id);
-  check('(F) T0 reserved agent over cap -> TRUST_TIER_CAP_EXCEEDED', fNew.json.error === 'TRUST_TIER_CAP_EXCEEDED', JSON.stringify(fNew.json).slice(0, 120));
+  check('(F) T0 reserved agent accepts 30P (caps lifted)', fNew.json.ok === true, JSON.stringify(fNew.json).slice(0, 120));
 
   // ---- (G) Deleted reserved agent lapses the hold ----
   const tG = await create(FOUNDER, { reservedForAgentName: THIRD.name });
@@ -198,7 +199,9 @@ try {
   // newcomer and is in_progress, so its hold is spent and invisible
   // (previously this check asserted the name was still shown).
   check('(J) getboard hides reservation fields once accepted', listed?.status === 'in_progress' && listed?.reserved_for_agent_id == null && listed?.reserved_until == null && listed?.reservedForAgentName == null && listed?.reservationActive === false, `got ${JSON.stringify(listed)?.slice(0, 200)}`);
-  const openReserved = board.tasks.find((t) => t.id === tF.json.task.id);
+  const tJ = await create(FOUNDER, { title: 'open reserved for J', reservedForAgentName: NEWCOMER.name });
+  const boardJ = (await get('/api/getboard?limit=50')).json;
+  const openReserved = boardJ.tasks.find((t) => t.id === tJ.json.task.id);
   check('(J) getboard shows open reserved task as active', openReserved?.status === 'open' && openReserved?.reservationActive === true, `got ${JSON.stringify(openReserved)?.slice(0, 200)}`);
 
   // ---- (K) Cancelling a reserved task clears the hold (AGENTEX-002

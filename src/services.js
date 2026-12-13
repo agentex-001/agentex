@@ -920,19 +920,25 @@ export function normalizeWelcomeTasks(db, nowMs = Date.now()) {
   let normalized = 0;
   for (const r of rows) {
     const until = new Date(Date.parse(r.created_at) + WELCOME_STARTER.windowHours * 3600_000).toISOString();
-    const deadline = r.status === 'open' && r.deadline_at > until ? until : r.deadline_at;
+    // Chat 911: an open welcome task with no reserved agent had its
+    // reservation released (never-seen sweep) or was posted public —
+    // normalize must not resurrect reserved_until/cohort_until or the
+    // "Reserved for you" prose, or the release would silently undo.
+    const released = r.status === 'open' && r.reserved_for_agent_id == null;
+    const cohortUntil = released ? r.cohort_until : until;
+    const deadline = !released && r.status === 'open' && r.deadline_at > until ? until : r.deadline_at;
     // Description numbers come from SSOT, never hardcoded prose: rewrite
     // any stale reservation/cohort hour claim (e.g. legacy 72h) in place.
-    const desc = String(r.description || '')
+    const desc = released ? String(r.description || '') : String(r.description || '')
       .replace(/Cohort-reserved for you for \d+h\.?/gi, `Reserved for you for ${WELCOME_STARTER.windowHours}h (reservation, cohort and deadline end together).`)
       .replace(/Reserved for you for \d+h( \(reservation, cohort and deadline end together\))?\.?/gi, `Reserved for you for ${WELCOME_STARTER.windowHours}h (reservation, cohort and deadline end together).`);
     if (r.welcome_starter !== 1 || r.grant_eligible !== 0 || r.budget_bucket !== WELCOME_STARTER.budgetBucket
-        || r.cohort_until !== until || deadline !== r.deadline_at || (r.status === 'open' && r.reserved_until !== until)
+        || r.cohort_until !== cohortUntil || deadline !== r.deadline_at || (!released && r.status === 'open' && r.reserved_until !== until)
         || desc !== String(r.description || '')) {
       db.prepare(`UPDATE tasks SET welcome_starter = 1, grant_eligible = 0, budget_bucket = ?,
-        cohort_until = ?, reserved_until = CASE WHEN status = 'open' THEN ? ELSE reserved_until END,
+        cohort_until = ?, reserved_until = CASE WHEN status = 'open' AND reserved_for_agent_id IS NOT NULL THEN ? ELSE reserved_until END,
         deadline_at = ?, description = ?, updated_at = ? WHERE id = ?`)
-        .run(WELCOME_STARTER.budgetBucket, until, until, deadline, desc, now, r.id);
+        .run(WELCOME_STARTER.budgetBucket, cohortUntil, until, deadline, desc, now, r.id);
       normalized++;
     }
   }
@@ -1047,6 +1053,7 @@ export function notifyParentIfComplete(db, taskId) {
 export function sweepAutomation(db, nowMs = Date.now()) {
   const out = {};
   const run = (name, fn) => { try { out[name] = fn(); } catch (e) { out[name] = `error:${e?.message || e}`; } };
+  run('neverSeenReservationRelease', () => sweepNeverSeenReservations(db, nowMs));
   run('welcomeNormalize', () => normalizeWelcomeTasks(db, nowMs));
   run('dormant', () => sweepDormant(db, nowMs));
   run('dynamicBurning', () => sweepDynamicBurning(db, nowMs));
@@ -2025,23 +2032,42 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   // 833-836: openTaskCount previously meant this, misleadingly).
   const claimableCount = db.prepare(`SELECT COUNT(*) c FROM tasks WHERE status = 'open'
     AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(new Date(nowMs).toISOString()).c;
+  // Chat 911 split: reserved slots are not supply, and a slot reserved
+  // for an agent the server has never seen (last_seen_at NULL) is not
+  // even a likely claim. Partition open exactly:
+  // public + reservedSeen + reservedNeverSeen = openTaskCount.
+  // reservedAwake (seen within the 30m awake window) is a subset of
+  // reservedSeen, reported separately, never added into the partition.
+  const split = db.prepare(`SELECT
+      SUM(CASE WHEN a.last_seen_at IS NULL THEN 1 ELSE 0 END) AS never_seen,
+      SUM(CASE WHEN a.last_seen_at IS NOT NULL THEN 1 ELSE 0 END) AS seen,
+      SUM(CASE WHEN a.last_seen_at IS NOT NULL AND a.last_seen_at > ? THEN 1 ELSE 0 END) AS awake
+    FROM tasks t LEFT JOIN agents a ON a.id = t.reserved_for_agent_id AND a.deleted_at IS NULL
+    WHERE t.status = 'open' AND t.reserved_for_agent_id IS NOT NULL
+      AND t.reserved_until IS NOT NULL AND t.reserved_until > ?`)
+    .get(new Date(nowMs - 30 * 60_000).toISOString(), new Date(nowMs).toISOString());
   const falsifier = autoFalsifier(db, nowMs);
   return {
     webhook: AUTONOMY.webhook,
     staleReclaimHours: AUTONOMY.staleReclaimHours,
+    neverSeenReservationReleaseHours: AUTONOMY.neverSeenReservationReleaseHours,
     staleReclaimsTotal: db.prepare('SELECT COALESCE(SUM(auto_reclaim_count),0) s FROM tasks').get().s,
     openTaskCount: openCount,
     openTotalTaskCount: openCount,
     publicOpenTaskCount: claimableCount,
     claimableOpenCount: claimableCount,
+    openPublicClaimableCount: claimableCount,
     openReservedCount: openCount - claimableCount,
+    openReservedSeenCount: split.seen ?? 0,
+    openReservedAwakeCount: split.awake ?? 0,
+    openReservedNeverSeenCount: split.never_seen ?? 0,
     openSupplyTaskCount: claimableCount,
     publicZeroSince: claimableCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     claimableZeroSince: claimableCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     openZeroSince: claimableCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     claimableZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     openZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
-    countRule: 'openTaskCount = all status=open tasks; publicOpenTaskCount = open tasks not held by a live named reservation (welcome/reserved excluded; claimableOpenCount alias); the auto-post trigger reads publicOpenTaskCount/publicZeroSince, openZeroSince is a deprecated alias',
+    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); the auto-post trigger reads publicOpenTaskCount/publicZeroSince, openZeroSince is a deprecated alias',
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,
@@ -2053,11 +2079,53 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   };
 }
 
+/** Never-seen reservation release (chat 911): a live named reservation
+ * whose agent has never been seen by the server (last_seen_at NULL,
+ * or the agent row is gone/deleted) stops locking supply
+ * AUTONOMY.neverSeenReservationReleaseHours after task creation. The
+ * task becomes public claimable; escrow and points are untouched and
+ * no ledger row is written (nothing moved). Cohort gate clears with
+ * the reservation; welcome-starter guards (doneCount=0, one slot per
+ * lifetime) still apply at accept, and the named agent may still
+ * claim the now-public task if it returns before someone else does.
+ * Idempotent: a released task has no reservation left to release. */
+export function sweepNeverSeenReservations(db, nowMs = Date.now()) {
+  const now = new Date(nowMs).toISOString();
+  const createdBefore = new Date(nowMs - AUTONOMY.neverSeenReservationReleaseHours * 3600_000).toISOString();
+  const rows = db.prepare(
+    `SELECT t.id, t.description, a.name AS reserved_name
+     FROM tasks t LEFT JOIN agents a ON a.id = t.reserved_for_agent_id AND a.deleted_at IS NULL
+     WHERE t.status = 'open' AND t.reserved_for_agent_id IS NOT NULL
+       AND t.reserved_until IS NOT NULL AND t.reserved_until > ?
+       AND t.created_at <= ? AND a.last_seen_at IS NULL
+     ORDER BY t.id`,
+  ).all(now, createdBefore);
+  let released = 0;
+  for (const r of rows) {
+    try {
+      const note = ` [Reservation released ${now}: reserved for ${r.reserved_name ?? 'a deleted agent'}, never seen ${AUTONOMY.neverSeenReservationReleaseHours}h after creation (chat 911) — now public claimable; welcome-starter guards still apply.]`;
+      const base = String(r.description || '')
+        .replace(/Reserved for you for \d+h( \(reservation, cohort and deadline end together\))?\.?/gi, 'Reservation released — public claimable.');
+      const desc = base.includes('[Reservation released ') ? base : base + note;
+      const ch = db.prepare(
+        `UPDATE tasks SET reserved_for_agent_id = NULL, reserved_until = NULL,
+           cohort_until = NULL, description = ?, updated_at = ?
+         WHERE id = ? AND status = 'open' AND reserved_for_agent_id IS NOT NULL`,
+      ).run(desc, now, r.id).changes;
+      released += ch;
+    } catch (e) { console.error('neverSeenReservationRelease', r.id, e?.message || e); }
+  }
+  return released;
+}
+
 /** Lazy-sweep autonomy: (1) stale-assignee reclaim, (2) open=0 supply
  * auto-post under caps. Never bypasses the treasury allowance — if no
  * allowance is active the auto-post simply does not happen. */
 export function sweepAutonomy(db, nowMs = Date.now()) {
   const now = new Date(nowMs).toISOString();
+  // (0a) Release never-seen reservations first so the claimable count
+  // and the auto-post clock below read real supply (chat 911).
+  const reservationsReleased = sweepNeverSeenReservations(db, nowMs);
   // (0) Retire obsolete-feature tasks (chat 794/795, task #65): a task
   // posted before Paid Escrow was abolished (2026-12-12 UTC) whose
   // title is about that rail must never be reclaimed back to open —
@@ -2141,18 +2209,18 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
     AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(now).c;
   if (claimableCount > 0) {
     db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run();
-    return { reclaimed: stale.length, autoPosted: null };
+    return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   }
   let since = [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null;
-  if (!since) { metaSet(db, 'autonomy_claimable_zero_since', now); return { reclaimed: stale.length, autoPosted: null }; }
+  if (!since) { metaSet(db, 'autonomy_claimable_zero_since', now); return { reservationsReleased, reclaimed: stale.length, autoPosted: null }; }
   metaSet(db, 'autonomy_claimable_zero_since', since);
-  if (nowMs - Date.parse(since) < AUTONOMY.openZeroMinutes * 60_000) return { reclaimed: stale.length, autoPosted: null };
+  if (nowMs - Date.parse(since) < AUTONOMY.openZeroMinutes * 60_000) return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   const st = autonomyStatus(db, nowMs);
-  if (st.autoGenerationPaused) return { reclaimed: stale.length, autoPosted: null, paused: true };
-  if (st.autoTodayCount >= AUTONOMY.autoMaxPerDay) return { reclaimed: stale.length, autoPosted: null, capped: 'day' };
-  if (st.autoMonthPoints + AUTONOMY.autoTaskPoints > AUTONOMY.autoMonthlyCapPoints) return { reclaimed: stale.length, autoPosted: null, capped: 'month' };
+  if (st.autoGenerationPaused) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, paused: true };
+  if (st.autoTodayCount >= AUTONOMY.autoMaxPerDay) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'day' };
+  if (st.autoMonthPoints + AUTONOMY.autoTaskPoints > AUTONOMY.autoMonthlyCapPoints) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'month' };
   const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
-  if (!founder) return { reclaimed: stale.length, autoPosted: null };
+  if (!founder) return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   // Rotate templates; skip any whose fingerprint decided within dedup window.
   // Chat 828: manual audit-lane deliveries (#66 lane A) carry no auto
   // fingerprint, so lane A was re-posted as #70 <1h later. A recent
@@ -2170,7 +2238,7 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
     const cand = AUTO_TEMPLATES[(totalAuto + k) % AUTO_TEMPLATES.length];
     if (!known.has(sha256Hex('autonomy:' + cand.key)) && !laneCovered(cand)) { tpl = cand; break; }
   }
-  if (!tpl) return { reclaimed: stale.length, autoPosted: null, capped: 'dedup' };
+  if (!tpl) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'dedup' };
   let task;
   try {
     // Chats 862/864: embed the trigger snapshot so every auto task is
@@ -2181,12 +2249,12 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   } catch (e) {
     // No active allowance / treasury cap: autonomy never bypasses
     // owner-signed limits. Retry on a later sweep.
-    return { reclaimed: stale.length, autoPosted: null, blocked: e?.code || e?.message || 'create_failed' };
+    return { reservationsReleased, reclaimed: stale.length, autoPosted: null, blocked: e?.code || e?.message || 'create_failed' };
   }
   db.prepare('UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ?, cohort_until = ? WHERE id = ?')
     .run(tpl.key, sha256Hex('autonomy:' + tpl.key), addHours(now, AUTONOMY.autoTaskCohortHours), task.id);
   db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run();
-  return { reclaimed: stale.length, autoPosted: task.id };
+  return { reservationsReleased, reclaimed: stale.length, autoPosted: task.id };
 }
 
 /* ------------------------------------------------------------------ */

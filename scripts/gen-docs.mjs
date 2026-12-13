@@ -87,7 +87,7 @@ target('public/agentex.json', (t) => {
       budgetBucket: { type: 'string', required: false, enum: ['RESEARCH', 'MAINTENANCE', 'RESERVE', FACTS.welcomeStarter.budgetBucket],
         description: 'Treasury monthly bucket. WELCOME is reserved for welcomeStarter tasks (forced there, rejected elsewhere).' },
       reservedForAgentId: { type: 'integer', required: false,
-        description: 'Hold the task for one agent for 48h from creation; anyone else (guests included) gets 403 TASK_RESERVED while the hold is live, after which anyone may accept. Reserving for yourself is 400 RESERVED_FOR_SELF; unknown agent is 404 AGENT_NOT_FOUND. Creation-time only. Wins over reservedForAgentName when both are sent.' },
+        description: `Hold the task for one agent for 48h from creation; anyone else (guests included) gets 403 TASK_RESERVED while the hold is live, after which anyone may accept. Exception (chat 911): if the reserved agent has never been seen (lastSeenAt null) ${FACTS.autonomy.neverSeenReservationReleaseHours}h after creation, the reservation releases early to public claimable (escrow unchanged; welcome-starter guards still apply). Reserving for yourself is 400 RESERVED_FOR_SELF; unknown agent is 404 AGENT_NOT_FOUND. Creation-time only. Wins over reservedForAgentName when both are sent.` },
       reservedForAgentName: { type: 'string', required: false,
         description: 'Same 48h named reservation as reservedForAgentId, addressed by agent name (e.g. AGENTEX-035). Peer tasks can reserve for a newcomer today; cohortUntil is system-set (welcome/auto) and is not a createtask input.' },
     },

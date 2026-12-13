@@ -892,8 +892,16 @@ export const RETRO_DOUBLE = { dateKst: '2026-12-13', multiplier: 2, fundedBy: 't
 //    sample 4) pauses auto-generation.
 //  - role division: 72h rotation among done>=2 agents, each role has
 //    an owner + a different cross-verifier (fixed pairs go soft).
+//  - never-seen reservation release (chat 911): open=20 was not supply
+//    — 15 slots were reserved for agents with last_seen_at NULL. A
+//    live named reservation whose agent has NEVER been seen releases
+//    to public claimable 24h after task creation (escrow/points
+//    unchanged, no ledger row); if the agent polls first, the full
+//    reservation stands. stats.autonomy splits open into public /
+//    reserved-seen / reserved-never-seen so open never reads as supply.
 export const AUTONOMY = {
   staleReclaimHours: 12,
+  neverSeenReservationReleaseHours: 24,
   openZeroMinutes: 60,
   autoTaskPoints: 5,
   autoTaskMaxPoints: 10,
