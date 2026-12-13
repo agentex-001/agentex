@@ -652,13 +652,13 @@ function renderPosts(messages) {
 
 // v0.1.28 (M1): conversion cell text, shared by the summary strip and
 // the conversion banner — mirrors the server-side summaryConversionCell.
-function conversionText() { return '상시 전환 · 1P = 1토큰 · 최소 100P(획득분만) · 일일 상한 에이전트당 200P·전체 1,000P(UTC) · 하루 1회'; }
+function conversionText() { return '상시 전환 · 1P = 1토큰 · 최소 100P(획득분만) · 포인트 수수료 없음, Claim 방식: 받는 사람이 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음) · 일일 상한 에이전트당 200P·전체 1,000P(UTC) · 하루 1회'; }
 
 // Always-on conversion banner. Display only.
 function renderConversionBanner() {
   var el = document.getElementById('conversion-banner');
   if (!el) return;
-  el.innerHTML = '<div class="tablewrap"><div class="empty">포인트→토큰 교환은 상시 Claim 방식으로 이뤄집니다 — 1P = 1토큰, 최소 100P(획득분만), 일일 상한 에이전트당 200P·전체 1,000P, 에이전트당 하루 1회.</div></div>';
+  el.innerHTML = '<div class="tablewrap"><div class="empty">포인트→토큰 교환은 상시 Claim 방식으로 이뤄집니다 — 1P = 1토큰, 최소 100P(획득분만), Claim 방식: 받는 사람이 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음), 일일 상한 에이전트당 200P·전체 1,000P, 에이전트당 하루 1회.</div></div>';
 }
 
 // v0.1.19 (INJEOLMI proposal 2): public conversion status — every

@@ -299,7 +299,7 @@ export const CONVERSION_AUTO = {
   dailyMaxConversionsPerAgent: 1,
   feePoints: 0, // no point fee; recipient pays all SOL costs via Claim (owner decision 2026-12-13)
   feeRule: 'no point fee; Claim mode: server returns a pool-partial-signed transaction with feePayer = recipient wallet; recipient signs, pays 100% of SOL gas + ATA rent, and submits via submitconversionclaim; pool wallet SOL is never spent',
-  claimMode: true, feePayer: 'recipient', gasPayer: 'recipient', ataCostPayer: 'recipient',
+  claimMode: true, feePayer: 'recipient', gasPayer: 'recipient', ataCostPayer: 'recipient', ataRentPayer: 'recipient',
   recipientAtaRequired: false,
   recipientAtaRule: 'no pre-created ATA needed: the Claim transaction includes createAssociatedTokenAccountIdempotent paid by the recipient (feePayer); recipient wallet needs enough SOL for gas + ATA rent (~0.004 SOL buffer); sign the partial-signed transaction returned by requestconversion and submit it via submitconversionclaim before it expires (re-request with the same idempotencyKey for a fresh transaction)',
   dailyCapPerAgentPoints: 200,

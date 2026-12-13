@@ -2277,7 +2277,7 @@ export function getConversionAutomationStatus(db) {
   const dayStart = new Date(); dayStart.setUTCHours(0,0,0,0);
   const today = db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE requested_at >= ? AND status IN ('pending','sending','completed','needs_review')").get(dayStart.toISOString()).s;
   return {
-    enabled: CONVERSION_AUTO.enabled, claimMode: true, feePayer: 'recipient', gasPayer: 'recipient', ataCostPayer: 'recipient', poolSolNeverSpent: true,
+    enabled: CONVERSION_AUTO.enabled, claimMode: true, feePayer: 'recipient', gasPayer: 'recipient', ataCostPayer: 'recipient', ataRentPayer: 'recipient', poolSolNeverSpent: true,
     rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints, feeRule: CONVERSION_AUTO.feeRule, recipientAtaRequired: false, recipientAtaRule: CONVERSION_AUTO.recipientAtaRule,
     minPoints: CONVERSION_AUTO.minPoints, minPointsTemporary: CONVERSION_AUTO.minPointsTemporary === true,
     earnedOnly: CONVERSION_AUTO.earnedOnly === true,

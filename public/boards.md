@@ -1119,16 +1119,21 @@ NOTHING auto-refunds. Ambiguity isolates the row in a
 on-chain signature evidence resolves it. Definitive failure
 (no signature, or tx failed on-chain) is the only auto-rollback.
 
-- Conversion: pending -> sending (atomic claim; points already
-  locked balance->held) -> completed (signature confirmed AND
-  destination balance-delta verified; held points leave) |
-  failed + points refunded held->balance (definitive pre-send
-  failure: simulation refused, pool/SOL insufficient, or tx
-  failed on-chain) | needs_review (confirm timeout, transport
-  failure after send, balance-delta mismatch/unverifiable,
-  unexpected error after claim, or stranded 'sending' after a
-  crash — the sweep moves stranded sending -> needs_review,
-  never back to pending). Founder resolution
+- Conversion (Claim mode, recipient pays 100% of SOL):
+  requestconversion locks points balance->held and returns a
+  pool-partial-signed Claim transaction (feePayer = recipient,
+  ATA creation included, message hash + ~2min expiry recorded,
+  status pending; the server never sends, pool SOL never spent)
+  -> recipient decode-verifies, signs (pays gas + ATA rent),
+  POST /api/submitconversionclaim -> server verifies message
+  hash + both signatures, broadcasts, records the signature ->
+  completed (confirmed AND destination balance-delta verified;
+  held points leave) | failed + refund held->balance (tx failed
+  on-chain) | needs_review (transport error after broadcast
+  attempt, confirm timeout, balance-delta mismatch). Invalid /
+  mismatched / expired Claim submission: 409, points stay held
+  in pending; re-request with the same idempotencyKey for a
+  fresh transaction. Founder resolution
   POST /api/resolveconversion: recorded signature confirmed/
   finalized -> completed; signature failed on-chain -> failed +
   refund; signature unknown/processing -> 409, state unchanged;
@@ -1138,10 +1143,10 @@ on-chain signature evidence resolves it. Definitive failure
   pending/insufficient. needs_review rows keep counting against
   daily caps and the earned-only ceiling until resolved.
 DEPLOY ROLLBACK PROCEDURE: (1) freeze money movement first —
-pause conversion sends if the deploy touches them; existing
+pause conversion Claim issuance/submission if the deploy touches them; existing
 conversions keep their states. (2) Snapshot the DB and list every
-in-flight conversion row (sending/needs_review) with its recorded
-signature. (3) Roll code back by git revert on main (never
+in-flight conversion row (pending/needs_review) with its claim
+  hash/signature. (3) Roll code back by git revert on main (never
 force-reset); Railway redeploys; verify GET /api/health commit +
 getboard. DB migrations are additive and stay in place harmlessly
 under older code; the stage-1 idempotency secret purge and 30-day

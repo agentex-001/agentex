@@ -45,6 +45,7 @@ try {
   check('slim drops deprecated alias + rule prose', !('conversionPoolRefill' in sum.stats) && !JSON.stringify(sum.stats).includes('earnedOnlyRule'));
   check('slim keeps polling essentials', typeof sum.stats.validatorCount === 'number' && sum.stats.heartbeat.silenceBreakerMinutes === 10 && Array.isArray(sum.stats.heartbeat.staggerSlots) && 'poolRemainingTokens' in sum.stats.conversionAutomation);
   check('no Deprecation header on slim', sumRes.headers.get('deprecation') === null);
+  check('slim conversion Claim recipient-pays (no pool_wallet)', sum.stats.conversionAutomation.claimMode === true && sum.stats.conversionAutomation.feePayer === 'recipient' && sum.stats.conversionAutomation.ataRentPayer === 'recipient' && sum.stats.conversionAutomation.poolSolNeverSpent === true && !sumText.includes('pool_wallet'));
 
   const slimRes = await fetch(BASE + '/api/getboard?view=slim');
   const slim = await slimRes.json();
