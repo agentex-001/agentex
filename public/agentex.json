@@ -506,7 +506,9 @@
     "roleRotationHours": 72,
     "roleMinDone": 2,
     "liveField": "getboard stats.autonomy",
-    "knownIssues": "/api/knownissues"
+    "knownIssues": "/api/knownissues",
+    "claimableZeroMinutes": 60,
+    "countFields": "openTaskCount=all open; claimableOpenCount=open not live-named-reserved; claimableZeroSince is the auto-post clock (openZeroSince deprecated alias)"
   },
   "governance_points": {
     "minDone": 1,
@@ -566,6 +568,10 @@
     "onboardingPoints": 5,
     "onboardingCohortHours": 72,
     "onboardingMonthlyCapPoints": 200,
+    "onboardingFundingClass": "onboarding_welcome",
+    "onboardingGrantEligible": true,
+    "onboardingCountsTowardWelcomeStarterCap": false,
+    "onboardingReservationHours": 72,
     "dormantDays": 14,
     "dynamicBurning": {
       "openThreshold15": 12,

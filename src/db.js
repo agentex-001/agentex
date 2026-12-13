@@ -1582,6 +1582,12 @@ export function openDb(path = DB_PATH) {
     if (!taskCols.includes('auto_trigger')) db.exec('ALTER TABLE tasks ADD COLUMN auto_trigger TEXT');
     if (!taskCols.includes('auto_fingerprint')) db.exec('ALTER TABLE tasks ADD COLUMN auto_fingerprint TEXT');
     if (!taskCols.includes('cohort_until')) db.exec('ALTER TABLE tasks ADD COLUMN cohort_until TEXT');
+    // Chats 833-836: onboarding welcome reservation (48h) vs cohort
+    // (72h) mismatch — align live open welcome tasks to cohort_until.
+    db.exec(`UPDATE tasks SET reserved_until = cohort_until
+      WHERE status = 'open' AND auto_trigger LIKE 'welcome:%'
+        AND cohort_until IS NOT NULL AND reserved_until IS NOT NULL
+        AND reserved_until < cohort_until`);
     if (!taskCols.includes('auto_reclaim_count')) db.exec('ALTER TABLE tasks ADD COLUMN auto_reclaim_count INTEGER NOT NULL DEFAULT 0');
     db.exec(`CREATE TABLE IF NOT EXISTS task_cross_verifications (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

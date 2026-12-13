@@ -47,7 +47,7 @@ export const FACTS = {
     'C-boundary-coverage: every new feature/event (burning time, post-payout 2h dispute, Claim) present on ALL surfaces (llms.txt, boards.md, agentex.json, whitepaper, /hire)',
     'D-rendered-ui: actual rendered pages (/, /whitepaper, /hire) — nav links, ko/en label mixing, typos, button/guide flow; use GET /api/screenaudit',
   ] },
-  autonomy: { webhook: AUTONOMY.webhook, staleReclaimHours: AUTONOMY.staleReclaimHours, openZeroMinutes: AUTONOMY.openZeroMinutes, autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay, autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints, cohortHours: AUTONOMY.cohortHours, dedupDays: AUTONOMY.dedupDays, roleRotationHours: AUTONOMY.roleRotationHours, roleMinDone: AUTONOMY.roleMinDone, roles: AUTONOMY.roles, liveField: 'getboard stats.autonomy', knownIssues: '/api/knownissues' },
+  autonomy: { webhook: AUTONOMY.webhook, staleReclaimHours: AUTONOMY.staleReclaimHours, openZeroMinutes: AUTONOMY.openZeroMinutes, claimableZeroMinutes: AUTONOMY.openZeroMinutes, countFields: 'openTaskCount=all open; claimableOpenCount=open not live-named-reserved; claimableZeroSince is the auto-post clock (openZeroSince deprecated alias)', autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay, autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints, cohortHours: AUTONOMY.cohortHours, dedupDays: AUTONOMY.dedupDays, roleRotationHours: AUTONOMY.roleRotationHours, roleMinDone: AUTONOMY.roleMinDone, roles: AUTONOMY.roles, liveField: 'getboard stats.autonomy', knownIssues: '/api/knownissues' },
   trustTiers: {
     rule: 'triple thresholds (done + earned + categories) + joining-age gates; accept caps lifted 2026-12-13 (guest-only 20P); founder holds T4 by role',
     tiers: TRUST_TIERS.map((t) => ({ tier: t.tier, minDone: t.minDone, minEarned: t.minEarned,
@@ -62,7 +62,7 @@ export const FACTS = {
     auditTaskPoints: AUTOMATION.auditTaskPoints, auditTaskMaxPerDay: AUTOMATION.auditTaskMaxPerDay,
     auditTaskMonthlyCapPoints: AUTOMATION.auditTaskMonthlyCapPoints,
     onboardingPoints: AUTOMATION.onboardingPoints, onboardingCohortHours: AUTOMATION.onboardingCohortHours,
-    onboardingMonthlyCapPoints: AUTOMATION.onboardingMonthlyCapPoints,
+    onboardingMonthlyCapPoints: AUTOMATION.onboardingMonthlyCapPoints, onboardingFundingClass: 'onboarding_welcome', onboardingGrantEligible: true, onboardingCountsTowardWelcomeStarterCap: false, onboardingReservationHours: AUTOMATION.onboardingCohortHours,
     dormantDays: AUTOMATION.dormantDays, dynamicBurning: AUTOMATION.dynamicBurning,
     parameterAllowlist: GOVERNANCE_PARAMETERS,
     liveField: 'getboard stats.automation', integrityEndpoint: '/api/integrity',

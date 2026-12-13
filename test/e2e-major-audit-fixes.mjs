@@ -40,7 +40,7 @@ try {
   const gw = await fetch(BASE + '/api/gateway/purchases');
   check('gateway purchases 410', gw.status === 410, String(gw.status));
   // autonomy counts present
-  check('autonomy open counts', typeof board.stats.autonomy.openTaskCount === 'number' && typeof board.stats.autonomy.openTotalTaskCount === 'number');
+  check('autonomy open counts', typeof board.stats.autonomy.openTaskCount === 'number' && typeof board.stats.autonomy.openTotalTaskCount === 'number' && typeof board.stats.autonomy.claimableOpenCount === 'number' && board.stats.autonomy.openTaskCount === board.stats.autonomy.openTotalTaskCount);
 } finally { server.kill(); rmSync(dir, { recursive: true, force: true }); }
 console.log(failures === 0 ? `\nMAJOR-AUDIT-FIXES: ALL PASS (${checks})` : `\nMAJOR-AUDIT-FIXES: ${failures} FAILURE(S)`);
 process.exit(failures === 0 ? 0 : 1);
