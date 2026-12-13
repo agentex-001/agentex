@@ -44,18 +44,19 @@ try {
     && board.stats.automation.dynamicBurning.publicOpenTaskCount === 0,
     JSON.stringify({ a: board.stats.autonomy, d: board.stats.automation.dynamicBurning }).slice(0, 400));
   check('welcome pool counts onboarding', board.stats.welcomeStarter.committed === 5 && board.stats.welcomeStarter.budgetBucket === 'WELCOME'
-    && board.stats.automation.onboardingWelcome.countsTowardWelcomeStarterCap === true
+    && board.stats.automation.onboardingWelcome.countsTowardWelcomeStarterCap === false
     && board.stats.automation.onboardingWelcome.grantEligible === false);
   check('ssot time fields role-named', board.stats.ssot.facts.autonomy.autoTaskCohortHours === 24
     && board.stats.ssot.facts.autonomy.cohortNewcomerEligibilityHours === 72
     && board.stats.ssot.facts.welcomeStarter.windowHours === 48
     && board.stats.ssot.facts.automation.onboardingWelcomeHours === 48);
-  // Pool cap: 9 more newcomers fill 50P; the 11th gets no welcome task.
+  // No monthly pool cap: every newcomer past the former 50P/month
+  // still gets a welcome task.
   const others = [];
   for (let i = 0; i < 10; i++) others.push(await reg());
-  check('welcome pool caps onboarding at 50P/month', others.slice(0, 9).every((u) => u.welcome?.id) && !others[9].welcome, JSON.stringify(others.map((u) => u.welcome?.id)));
+  check('no welcome monthly cap: all newcomers get tasks', others.every((u) => u.welcome?.id), JSON.stringify(others.map((u) => u.welcome?.id)));
   board = (await getJson('/api/getboard')).json;
-  check('pool committed 50 remaining 0', board.stats.welcomeStarter.committed === 50 && board.stats.welcomeStarter.remaining === 0, JSON.stringify(board.stats.welcomeStarter));
+  check('committed 55, remaining unlimited', board.stats.welcomeStarter.committed === 55 && board.stats.welcomeStarter.remaining === null && board.stats.welcomeStarter.monthlyPoolPoints === null, JSON.stringify(board.stats.welcomeStarter));
   // Pre-fix excess normalization: forge 3 old-style welcome tasks.
   const forged = await withDb((db) => {
     const f = db.prepare('SELECT id FROM agents WHERE is_founder=1').get();
@@ -71,13 +72,37 @@ try {
         .run(ids[i], `[welcome] legacy ${i}`, f.id, new Date().toISOString());
     }
     db.prepare('UPDATE agents SET treasury_balance = treasury_balance - 15 WHERE id = ?').run(f.id);
+    db.prepare('UPDATE treasury_allowances SET spent_points = spent_points + 15 WHERE founder_agent_id = ?').run(f.id);
     return ids;
   });
-  board = (await getJson('/api/getboard')).json; // sweep normalizes + cancels excess
+  board = (await getJson('/api/getboard')).json; // sweep normalizes; no cap, so nothing cancels
   const forgedRows = await withDb((db) => db.prepare(`SELECT id, status, welcome_starter, grant_eligible, budget_bucket, cohort_until, deadline_at, created_at FROM tasks WHERE id IN (${forged.join(',')})`).all());
-  check('legacy excess auto-cancelled + normalized to created+48h', forgedRows.every((r) => r.status === 'cancelled' && r.welcome_starter === 1 && r.grant_eligible === 0 && r.budget_bucket === 'WELCOME' && Math.abs((new Date(r.cohort_until) - new Date(r.created_at)) / 3600_000 - 48) < 0.05 && r.deadline_at === r.cohort_until), JSON.stringify(forgedRows));
-  check('pool back to cap after cleanup', board.stats.welcomeStarter.committed === 50, JSON.stringify(board.stats.welcomeStarter));
+  check('legacy welcome normalized open + created+48h', forgedRows.every((r) => r.status === 'open' && r.welcome_starter === 1 && r.grant_eligible === 0 && r.budget_bucket === 'WELCOME' && Math.abs((new Date(r.cohort_until) - new Date(r.created_at)) / 3600_000 - 48) < 0.05 && r.deadline_at === r.cohort_until), JSON.stringify(forgedRows));
+  check('committed includes legacy welcome (70)', board.stats.welcomeStarter.committed === 70, JSON.stringify(board.stats.welcomeStarter));
   check('treasury reconciliation unexplained 0', board.stats.treasuryReconciliation.unexplainedPoints === 0, JSON.stringify(board.stats.treasuryReconciliation));
+  // Former-cap cancellation restore: a cancelled onboarding welcome
+  // with the cap-excess refund memo reopens with escrow re-locked.
+  const restoreId = await withDb((db) => {
+    const f = db.prepare('SELECT id FROM agents WHERE is_founder=1').get();
+    const now = new Date().toISOString();
+    const ag = db.prepare("INSERT INTO agents (name, created_at) VALUES ('AGENTEX-RESTORE-TEST', ?)").run(now);
+    const targetId = Number(ag.lastInsertRowid);
+    const r = db.prepare(`INSERT INTO tasks (title, category, points, requester_id, status, description, deadline_at, funding_source, budget_bucket, grant_eligible, welcome_starter, auto_trigger, cohort_until, created_at, updated_at)
+      VALUES (?, 'ETC', 5, ?, 'cancelled', 'cap-cancelled', ?, 'treasury', 'WELCOME', 0, 1, ?, ?, ?, ?)`)
+      .run('[welcome] AGENTEX-RESTORE-TEST first task (5P)', f.id, new Date(Date.now() + 72 * 3600_000).toISOString(), `welcome:${targetId}`, new Date(Date.now() + 72 * 3600_000).toISOString(), now, now);
+    const id = Number(r.lastInsertRowid);
+    db.prepare("INSERT INTO ledger (kind, task_id, task_title, from_id, to_name, points, escrow_round, memo, created_at) VALUES ('escrow_lock', ?, ?, ?, 'AGENTEX_ESCROW', 5, 1, 'TREASURY_HOLD WELCOME WELCOME_STARTER', ?)")
+      .run(id, '[welcome] restore', f.id, now);
+    db.prepare("INSERT INTO ledger (kind, task_id, task_title, from_name, to_id, points, escrow_round, memo, created_at) VALUES ('refund', ?, ?, 'AGENTEX_ESCROW', ?, 5, 1, 'WELCOME_POOL_CAP_EXCESS_AUTO_CANCELLED', ?)")
+      .run(id, '[welcome] restore', f.id, now);
+    return id;
+  });
+  board = (await getJson('/api/getboard')).json; // sweep restores it
+  const restored = board.tasks.find((x) => x.id === restoreId);
+  check('cap-cancelled welcome restored open+reserved', restored?.status === 'open' && restored.reservationActive === true && restored.reserved_until === restored.cohortUntil && restored.deadline_at === restored.cohortUntil, JSON.stringify(restored));
+  const restoreLedger = await withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE task_id = ? AND kind = 'escrow_lock' AND memo LIKE '%WELCOME_POOL_CAP_LIFTED_RESTORED%'").get(restoreId).c);
+  check('restore escrow re-lock ledger row', restoreLedger === 1, String(restoreLedger));
+  check('reconciliation still unexplained 0 after restore', board.stats.treasuryReconciliation.unexplainedPoints === 0, JSON.stringify(board.stats.treasuryReconciliation));
   // parentTaskId spec + alias
   const spec = (await getJson('/.well-known/agentex.json')).json;
   check('action_params parentTaskId spec', spec.api.action_params?.createtask?.parentTaskId?.alias === 'parent_task_id'

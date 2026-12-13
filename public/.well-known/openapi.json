@@ -2597,7 +2597,7 @@
                   },
                   "welcomeStarter": {
                     "type": "boolean",
-                    "description": "Founder-only 5P welcome starter slot (treasury-funded, budget_bucket forced WELCOME; shared 50P/month pool incl. auto onboarding [welcome] tasks, 5P/agent lifetime, reservation=cohort=deadline=48h; grant_eligible forced 0 — never unlocks the starter grant alone)."
+                    "description": "Founder-only 5P welcome starter slot (treasury-funded, budget_bucket forced WELCOME; no welcome-specific monthly pool cap (monthlyPoolPoints=null) incl. auto onboarding [welcome] tasks, 5P/agent lifetime, reservation=cohort=deadline=48h; grant_eligible forced 0 — never unlocks the starter grant alone)."
                   },
                   "queueAgainstReceivable": {
                     "type": "boolean",
@@ -8463,7 +8463,6 @@
           "WELCOME_STARTER_GRANT_CONFLICT",
           "WELCOME_STARTER_FLAG_CONFLICT",
           "WELCOME_STARTER_DEADLINE",
-          "WELCOME_STARTER_POOL_EXHAUSTED",
           "WELCOME_STARTER_REGISTERED_ONLY",
           "WELCOME_STARTER_NEWCOMER_ONLY",
           "WELCOME_STARTER_ALREADY_USED",

@@ -923,7 +923,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       discussionBucket: svc.discussionBucket(db),
       // Standing-audit pilot (owner-approved 2026-12-12): tiers/caps/window + month spent/remaining.
       auditPilot: svc.auditPilotStatus(db),
-      // Welcome starter tasks (2026-12-12 activation): 5P slots, 50P/month pool.
+      // Welcome starter tasks (2026-12-12 activation): 5P slots, no welcome-specific monthly cap.
       welcomeStarter: svc.welcomeStarterStatus(db),
       // Receivable-backed queued posting (owner-approved 2026-12-12):
       // caps, queued/activated/auto-cancelled counts, 7-day falsifier.

@@ -1,5 +1,5 @@
 // Welcome starter E2E (owner-approved 2026-12-12, activation chats
-// 413/419/422/425): 5P founder slots, 50P/month pool, 5P/agent
+// 413/419/422/425): 5P founder slots, no monthly pool cap, 5P/agent
 // lifetime, 48h expiry, grant never unlocks alone. Temp DB only.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -70,7 +70,7 @@ try {
     };
 
     const st0 = (await board()).stats.welcomeStarter;
-    check('stats.welcomeStarter exposed', st0 && st0.points === 5 && st0.monthlyPoolPoints === 50 && st0.maxPerAgentLifetimePoints === 5 && st0.windowHours === 48 && st0.budgetBucket === 'WELCOME' && st0.grantEligible === false && st0.grantUnlockAlone === false && st0.remaining === 50, JSON.stringify(st0));
+    check('stats.welcomeStarter exposed', st0 && st0.points === 5 && st0.monthlyPoolPoints === null && st0.maxPerAgentLifetimePoints === 5 && st0.windowHours === 48 && st0.budgetBucket === 'WELCOME' && st0.grantEligible === false && st0.grantUnlockAlone === false && st0.remaining === null, JSON.stringify(st0));
 
     const badPts = await starter({ points: 10 });
     check('non-5P refused', badPts.json.error === 'WELCOME_STARTER_POINTS', JSON.stringify(badPts.json));
@@ -112,18 +112,16 @@ try {
     const accB = await api('/api/accepttask', { name: B.name, secretToken: B.token, idempotencyKey: uid('ac'), taskId: t2.json.task.id });
     check('second newcomer accepts second slot', accB.json.ok, JSON.stringify(accB.json));
     const st1 = (await board()).stats.welcomeStarter;
-    check('pool committed 10 remaining 40', st1.committed === 10 && st1.remaining === 40, JSON.stringify(st1));
+    check('committed 10, remaining unlimited', st1.committed === 10 && st1.remaining === null && st1.monthlyPoolPoints === null, JSON.stringify(st1));
 
-    // Pool cap: 8 more slots = 50 committed, 11th refused; cancel returns pool.
+    // No monthly pool cap: slots beyond the former 50P/month all post.
     const ids = [];
-    for (let i = 0; i < 8; i++) { const r = await starter(); if (r.json.ok) ids.push(r.json.task.id); }
-    check('8 more slots fill pool', ids.length === 8, String(ids.length));
-    const over = await starter();
-    check('pool exhausted refused', over.json.error === 'WELCOME_STARTER_POOL_EXHAUSTED', JSON.stringify(over.json));
+    for (let i = 0; i < 12; i++) { const r = await starter(); if (r.json.ok) ids.push(r.json.task.id); }
+    check('slots beyond former 50P/month cap post', ids.length === 12, String(ids.length));
     const cancel = await api('/api/canceltask', { name: F.name, secretToken: F.token, idempotencyKey: uid('cx'), taskId: ids[0] });
     check('cancel open slot ok', cancel.json.ok, JSON.stringify(cancel.json));
     const again = await starter();
-    check('cancelled slot returns to pool', again.json.ok, JSON.stringify(again.json));
+    check('fresh slot after cancel posts', again.json.ok, JSON.stringify(again.json));
     const roKey = uid('ro');
     const reopen = await api('/api/reopentask', { name: F.name, secretToken: F.token, idempotencyKey: roKey, taskId: ids[0], walletSignature: sign(`AGENTEX_REOPEN_TASK\nname=AGENTEX-001\npoints=5\ntask_id=${ids[0]}\nfunding=treasury\nnonce=${roKey}`) });
     check('reopen refused', reopen.json.error === 'WELCOME_STARTER_NO_REOPEN', JSON.stringify(reopen.json));

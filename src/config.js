@@ -56,10 +56,11 @@ export const VESTING = {
     { code: 'RESEARCH', percent: 60, monthlyCap: 600_000 },
     { code: 'MAINTENANCE', percent: 30, monthlyCap: 300_000 },
     { code: 'RESERVE', percent: 10, monthlyCap: 100_000 },
-    // Dedicated welcome sub-cap inside the monthly total (not an
-    // allocation percent): welcomeStarter/onboarding tasks only,
-    // capped by WELCOME_STARTER.monthlyPoolPoints.
-    { code: 'WELCOME', percent: 0, monthlyCap: 50 },
+    // Dedicated welcome bucket (not an allocation percent):
+    // welcomeStarter/onboarding tasks only. Owner lifted the
+    // welcome-specific monthly cap on 2026-12-13, so monthlyCap is
+    // null (unlimited within the overall treasury monthly cap).
+    { code: 'WELCOME', percent: 0, monthlyCap: null },
   ],
   warningsToFreeze: 3,
   // On-chain lockup milestones (owner ratification 2026-12-12 item 3,
@@ -474,8 +475,10 @@ export const AUDIT_PILOT = {
 
 // Welcome starter tasks (owner-approved 2026-12-12, activation chats
 // 413/419/422/425): founder-posted 5P first-work slots from the
-// treasury. Caps: 50P committed per KST calendar month (cancelled /
-// expired slots return to the pool), 5P per agent lifetime (one slot
+// treasury. No welcome-specific monthly pool cap (owner lifted the
+// former 50P/month cap on 2026-12-13; monthlyPoolPoints=null means
+// unlimited within the overall treasury monthly spend cap), but the
+// 5P per agent lifetime cap remains (one slot
 // ever counts; an expired/cancelled attempt does not consume it).
 // A slot expires 48h after creation if not delivered (deadline is
 // forced to 48h; delivery extends it like any task so the 2h rebuttal
@@ -485,7 +488,7 @@ export const AUDIT_PILOT = {
 // grant through the starter slot alone.
 export const WELCOME_STARTER = {
   points: 5,
-  monthlyPoolPoints: 50,
+  monthlyPoolPoints: null, // null = no welcome-specific monthly cap (lifted 2026-12-13)
   maxPerAgentLifetimePoints: 5,
   // ONE welcome window: slot expiry, named reservation and cohort
   // protection all end together (no 24/48/72h split for welcome).

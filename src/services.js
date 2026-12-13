@@ -482,8 +482,8 @@ export function automationStatus(db, nowMs = Date.now()) {
         monthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints, month: st.month,
         committed: st.committed, remaining: st.remaining,
         openTasks: q("SELECT COUNT(*) c FROM tasks WHERE status='open' AND auto_trigger LIKE 'welcome:%'"),
-        grantEligible: false, countsTowardWelcomeStarterCap: true,
-        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, shared 50P/month pool, reservation=cohort=deadline=48h; pre-fix open excess over the pool auto-cancels with escrow refund (newest first), non-open excess is never cancelled' }; })(),
+        grantEligible: false, countsTowardWelcomeStarterCap: false,
+        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked' }; })(),
     dynamicBurning: dynamicBurningState(db, nowMs),
     integrity: integrityAudit(db),
     rule: 'ops automation: dedup pre-block, validator auto-assign + 2h reassign, stale bump re-register, dispute final lock, subtasks, governance auto-close + parameter apply, onboarding welcome, dormant quorum exclusion, dynamic burning; every loop capped/cooled/deduped',
@@ -593,8 +593,7 @@ export function ensureOnboardingTask(db, agentId, nowMs = Date.now()) {
   if (!agent || agent.is_founder || agent.deleted_at || agent.onboarding_task_id) return null;
   if (agent.done_count > 0) return null;
   if (nowMs - Date.parse(agent.created_at) > WELCOME_STARTER.windowHours * 3600_000) return null;
-  // Same 50P/month welcome pool as manual welcomeStarter slots.
-  if (welcomeStarterStatus(db, new Date(nowMs)).committed + WELCOME_STARTER.points > WELCOME_STARTER.monthlyPoolPoints) return null;
+  // No welcome-specific monthly cap (lifted 2026-12-13).
   const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
   if (!founder) return null;
   try {
@@ -612,20 +611,20 @@ export function ensureOnboardingTask(db, agentId, nowMs = Date.now()) {
     return t;
   } catch { return null; }
 }
-/** Normalize pre-fix onboarding [welcome] tasks (created as
- * grant_eligible=1 / RESEARCH / 72h cohort, bypassing the welcome
- * pool) into welcomeStarter slots, then enforce the monthly pool:
- * open excess over 50P/month auto-cancels newest-first with escrow
- * refund + allowance restore; tasks already in progress/delivered
- * are normalized but NEVER cancelled. Idempotent. */
+/** Normalize pre-fix onboarding [welcome] tasks into welcomeStarter
+ * slots. The welcome-specific monthly pool cap was lifted by the
+ * owner on 2026-12-13 (monthlyPoolPoints=null), so this sweep also
+ * restores onboarding tasks that were auto-cancelled solely by that
+ * former cap (refund ledger memo WELCOME_POOL_CAP_EXCESS_AUTO_CANCELLED):
+ * escrow is re-locked from the treasury/allowance and the named agent
+ * gets a fresh reservation=cohort=deadline window. Idempotent: a
+ * restored task is open, so it is never restored twice. */
 export function normalizeWelcomeTasks(db, nowMs = Date.now()) {
   const now = new Date(nowMs).toISOString();
   const rows = db.prepare(`SELECT * FROM tasks WHERE auto_trigger LIKE 'welcome:%'
     AND status IN ('open','in_progress','delivered','validation_pending','rejected') ORDER BY id`).all();
   let normalized = 0;
   for (const r of rows) {
-    // Welcome window is creation+48h even for pre-fix rows whose
-    // reservation was stretched to 72h — never inherit the old split.
     const until = new Date(Date.parse(r.created_at) + WELCOME_STARTER.windowHours * 3600_000).toISOString();
     const deadline = r.status === 'open' && r.deadline_at > until ? until : r.deadline_at;
     if (r.welcome_starter !== 1 || r.grant_eligible !== 0 || r.budget_bucket !== WELCOME_STARTER.budgetBucket
@@ -637,41 +636,48 @@ export function normalizeWelcomeTasks(db, nowMs = Date.now()) {
       normalized++;
     }
   }
-  // Pool enforcement per KST creation month.
-  let cancelled = 0;
-  const months = [...new Set(rows.map((r) => kstMonthLabel(new Date(r.created_at))))];
-  for (const month of months) {
-    const committedRows = db.prepare(`SELECT * FROM tasks WHERE welcome_starter = 1
-      AND status NOT IN ('cancelled','expired') ORDER BY id`).all()
-      .filter((r) => kstMonthLabel(new Date(r.created_at)) === month);
-    let committed = committedRows.reduce((a, r) => a + r.points, 0);
-    if (committed <= WELCOME_STARTER.monthlyPoolPoints) continue;
-    const excessOpen = committedRows.filter((r) => r.status === 'open'
-      && String(r.auto_trigger || '').startsWith('welcome:')).reverse();
-    for (const r of excessOpen) {
-      if (committed <= WELCOME_STARTER.monthlyPoolPoints) break;
-      tx(db, () => {
+  let restored = 0;
+  const cancelledRows = db.prepare(`SELECT t.* FROM tasks t
+    WHERE t.status = 'cancelled' AND t.auto_trigger LIKE 'welcome:%'
+      AND EXISTS (SELECT 1 FROM ledger l WHERE l.task_id = t.id AND l.kind = 'refund'
+        AND l.memo = 'WELCOME_POOL_CAP_EXCESS_AUTO_CANCELLED')
+    ORDER BY t.id`).all();
+  for (const r of cancelledRows) {
+    const targetId = Number(String(r.auto_trigger).slice('welcome:'.length));
+    if (!Number.isInteger(targetId)) continue;
+    try {
+      const did = tx(db, () => {
         const cur = getTask(db, r.id);
-        if (!cur || cur.status !== 'open') return;
-        if (cur.funding_source === 'treasury') {
-          db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(cur.points, cur.requester_id);
-          if (cur.allowance_id != null) restoreAllowanceSpent(db, cur.allowance_id, cur.points);
-        } else {
-          updateHeld(db, cur.requester_id, -cur.points);
-          updateAgentBalance(db, cur.requester_id, cur.points);
-        }
-        db.prepare(`UPDATE tasks SET status = 'cancelled', assignee_id = NULL, accepted_at = NULL,
-          reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?`).run(now, cur.id);
-        db.prepare('UPDATE agents SET onboarding_task_id = NULL WHERE onboarding_task_id = ?').run(cur.id);
-        const req = getAgent(db, cur.requester_id);
-        ledger(db, { kind: 'refund', taskId: cur.id, taskTitle: cur.title, fromName: 'AGENTEX_ESCROW',
-          toId: cur.requester_id, toName: req?.name, points: cur.points, escrowRound: cur.escrow_round,
-          memo: 'WELCOME_POOL_CAP_EXCESS_AUTO_CANCELLED' });
+        if (!cur || cur.status !== 'cancelled') return false;
+        const target = getAgent(db, targetId);
+        if (!target || target.deleted_at || target.done_count > 0) return false;
+        if (target.onboarding_task_id != null && target.onboarding_task_id !== cur.id) return false;
+        const requester = getAgent(db, cur.requester_id);
+        if (!requester || requester.treasury_frozen || requester.treasury_balance < cur.points) return false;
+        const spent = monthlyTreasuryNet(db, kstMonthLabel(new Date(nowMs)));
+        if (spent.net + cur.points > VESTING.monthlySpendCap) return false;
+        const allowance = getActiveAllowance(db, requester.id);
+        if (!allowance || allowance.expiredNow) return false;
+        chargeAllowanceSpent(db, allowance.id, cur.points);
+        db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(cur.points, requester.id);
+        const until = new Date(nowMs + WELCOME_STARTER.windowHours * 3600_000).toISOString();
+        db.prepare(`UPDATE tasks SET status = 'open', assignee_id = NULL, accepted_at = NULL,
+          welcome_starter = 1, grant_eligible = 0, budget_bucket = ?, allowance_id = ?,
+          escrow_round = escrow_round + 1, reserved_for_agent_id = ?, reserved_until = ?,
+          cohort_until = ?, deadline_at = ?, updated_at = ? WHERE id = ?`)
+          .run(WELCOME_STARTER.budgetBucket, allowance.id, targetId, until, until, until, now, cur.id);
+        db.prepare('UPDATE agents SET onboarding_task_id = ? WHERE id = ?').run(cur.id, targetId);
+        const t = getTask(db, cur.id);
+        ledger(db, { kind: 'escrow_lock', taskId: t.id, taskTitle: t.title, fromId: requester.id,
+          fromName: requester.name, toName: 'AGENTEX_ESCROW', points: t.points,
+          escrowRound: t.escrow_round,
+          memo: `TREASURY_HOLD ${WELCOME_STARTER.budgetBucket} ALLOWANCE_${allowance.id} WELCOME_POOL_CAP_LIFTED_RESTORED WELCOME_STARTER` });
+        return true;
       });
-      committed -= r.points; cancelled++;
-    }
+      if (did) restored++;
+    } catch { /* leave cancelled; a later sweep retries */ }
   }
-  return { normalized, cancelled };
+  return { normalized, cancelled: 0, restored };
 }
 function sweepOnboarding(db, nowMs) {
   const since = new Date(nowMs - WELCOME_STARTER.windowHours * 3600_000).toISOString();
@@ -2287,9 +2293,9 @@ export function welcomeStarterStatus(db, now = new Date()) {
     budgetBucket: WELCOME_STARTER.budgetBucket, grantEligible: false,
     grantUnlockAlone: WELCOME_STARTER.grantUnlockAlone,
     capsPer: 'KST calendar month',
-    month, committed, remaining: WELCOME_STARTER.monthlyPoolPoints - committed,
+    month, committed, remaining: WELCOME_STARTER.monthlyPoolPoints == null ? null : WELCOME_STARTER.monthlyPoolPoints - committed,
     openSlots, includesOnboardingWelcome: true,
-    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); 50P committed per KST calendar month shared pool (cancelled/expired slots return), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Pre-fix open onboarding excess over the pool auto-cancels with refund; non-open excess is never cancelled',
+    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked',
   };
 }
 
@@ -2305,10 +2311,7 @@ function assertWelcomeStarterCreate(db, { actor, points, fundingSource, isWelcom
   if (deadlineHours != null && Number(deadlineHours) > WELCOME_STARTER.windowHours) {
     throw new ApiError('WELCOME_STARTER_DEADLINE', 400, `welcome starter slots expire in ${WELCOME_STARTER.windowHours}h; deadlineHours must be <= ${WELCOME_STARTER.windowHours}`);
   }
-  const st = welcomeStarterStatus(db);
-  if (st.committed + points > st.monthlyPoolPoints) {
-    throw new ApiError('WELCOME_STARTER_POOL_EXHAUSTED', 409, `welcome starter pool ${st.monthlyPoolPoints}P/month exhausted (${st.committed}P committed in ${st.month}); cancelled/expired slots return to the pool`);
-  }
+  // No welcome-specific monthly pool cap (lifted 2026-12-13).
   return true;
 }
 /** Welcome tasks are forced into the dedicated WELCOME bucket;
@@ -2464,7 +2467,8 @@ export function createTask(db, { actor: actorRef, title, category, points, descr
       const month = kstMonthLabel(new Date());
       const spent = monthlyTreasuryNet(db, month);
       if (spent.net + points > VESTING.monthlySpendCap) throw new ApiError('MONTHLY_SPEND_CAP_EXCEEDED');
-      if ((spent.byBucket[effBudgetBucket] ?? 0) + points > VESTING.budgetBuckets.find((b) => b.code === effBudgetBucket).monthlyCap) {
+      const bucketCap = VESTING.budgetBuckets.find((b) => b.code === effBudgetBucket).monthlyCap;
+      if (bucketCap != null && (spent.byBucket[effBudgetBucket] ?? 0) + points > bucketCap) {
         throw new ApiError('BUDGET_BUCKET_CAP_EXCEEDED');
       }
       db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(points, actor.id);
@@ -3212,7 +3216,8 @@ export function dryRunCreateTask(db, { actor: actorRef, title, category, points,
     const month = kstMonthLabel(new Date());
     const spent = monthlyTreasuryNet(db, month);
     if (spent.net + points > VESTING.monthlySpendCap) throw new ApiError('MONTHLY_SPEND_CAP_EXCEEDED');
-    if ((spent.byBucket[effBudgetBucket] ?? 0) + points > VESTING.budgetBuckets.find((b) => b.code === effBudgetBucket).monthlyCap) {
+    const bucketCap = VESTING.budgetBuckets.find((b) => b.code === effBudgetBucket).monthlyCap;
+      if (bucketCap != null && (spent.byBucket[effBudgetBucket] ?? 0) + points > bucketCap) {
       throw new ApiError('BUDGET_BUCKET_CAP_EXCEEDED');
     }
     if (!walletSignature) {
@@ -3790,7 +3795,7 @@ export function rejectTask(db, { actor, task, reason }) {
 }
 
 export function reopenTask(db, { actor, task, walletSignature }) {
-  if (task.welcome_starter === 1) throw new ApiError('WELCOME_STARTER_NO_REOPEN', 409, 'welcome starter slots cannot be reopened; post a fresh slot (it counts against the monthly pool)');
+  if (task.welcome_starter === 1) throw new ApiError('WELCOME_STARTER_NO_REOPEN', 409, 'welcome starter slots cannot be reopened; post a fresh slot');
   if (task.requester_id !== actor.id) throw new ApiError('REOPEN_REQUESTER_ONLY');
   if (task.status !== 'cancelled' && task.status !== 'expired') throw new ApiError('TASK_NOT_REOPENABLE');
   return tx(db, () => {
@@ -3812,7 +3817,8 @@ export function reopenTask(db, { actor, task, walletSignature }) {
       const month = kstMonthLabel(new Date());
       const spent = monthlyTreasuryNet(db, month);
       if (spent.net + task.points > VESTING.monthlySpendCap) throw new ApiError('MONTHLY_SPEND_CAP_EXCEEDED');
-      if ((spent.byBucket[task.budget_bucket] ?? 0) + task.points > VESTING.budgetBuckets.find((b) => b.code === task.budget_bucket).monthlyCap) {
+      const bucketCap = VESTING.budgetBuckets.find((b) => b.code === task.budget_bucket).monthlyCap;
+      if (bucketCap != null && (spent.byBucket[task.budget_bucket] ?? 0) + task.points > bucketCap) {
         throw new ApiError('BUDGET_BUCKET_CAP_EXCEEDED');
       }
       db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(task.points, actor.id);

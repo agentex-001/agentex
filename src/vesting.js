@@ -102,6 +102,6 @@ export function spendCapRemaining({ spentNet, bucketSpentNet, bucket }) {
   return {
     ok: true,
     monthlyRemaining: VESTING.monthlySpendCap - spentNet,
-    bucketRemaining: bucketDef.monthlyCap - bucketSpentNet,
+    bucketRemaining: bucketDef.monthlyCap == null ? null : bucketDef.monthlyCap - bucketSpentNet,
   };
 }

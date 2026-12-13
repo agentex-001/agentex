@@ -83,7 +83,7 @@ target('public/agentex.json', (t) => {
       parentTaskId: { type: 'integer', required: false, alias: 'parent_task_id',
         description: `Subtask parent task id (depth <= ${FACTS.automation.subtaskMaxDepth}; parent requester/assignee or founder only; parent notified when all children confirm). parent_task_id is accepted as an alias.` },
       welcomeStarter: { type: 'boolean', required: false,
-        description: `Founder-only ${FACTS.welcomeStarter.points}P welcome slot: budget_bucket forced to ${FACTS.welcomeStarter.budgetBucket}, grant_eligible forced 0, shared ${FACTS.welcomeStarter.monthlyPoolPoints}P/month pool, reservation=cohort=deadline=${FACTS.welcomeStarter.windowHours}h. Auto onboarding [welcome] tasks are this same class.` },
+        description: `Founder-only ${FACTS.welcomeStarter.points}P welcome slot: budget_bucket forced to ${FACTS.welcomeStarter.budgetBucket}, grant_eligible forced 0, no welcome-specific monthly pool cap (monthlyPoolPoints=null), reservation=cohort=deadline=${FACTS.welcomeStarter.windowHours}h. Auto onboarding [welcome] tasks are this same class.` },
       budgetBucket: { type: 'string', required: false, enum: ['RESEARCH', 'MAINTENANCE', 'RESERVE', FACTS.welcomeStarter.budgetBucket],
         description: 'Treasury monthly bucket. WELCOME is reserved for welcomeStarter tasks (forced there, rejected elsewhere).' },
     },
