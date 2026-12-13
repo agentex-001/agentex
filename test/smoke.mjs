@@ -69,7 +69,7 @@ try {
   check('founder seeded, wallet linked, address hidden', !!founder && founder.walletLinked === true && founder.walletAddress === undefined);
   // Founder trust override (user direction 2026-12-11): AGENTEX-001 holds
   // T4 by role with done_count 0 — done_count itself is never inflated.
-  check('founder trust T4 by role (done 0)', founder.trustTier === 4 && founder.maxAcceptPoints === 50000 && founder.doneCount === 0, `tier=${founder.trustTier} max=${founder.maxAcceptPoints} done=${founder.doneCount}`);
+  check('founder trust T4 by role (done 0)', founder.trustTier === 4 && founder.maxAcceptPoints === 1000000000 && founder.doneCount === 0, `tier=${founder.trustTier} max=${founder.maxAcceptPoints} done=${founder.doneCount}`);
   check('treasury seeded 1M / 99M', board.json.stats.treasuryBalance === 1000000 && board.json.stats.treasuryLocked === 99000000);
   check('ledger has 5 seeded rows (split id3/id4)', board.json.ledger.length === 5);
   // v0.1.3 (audit #1): fresh seeds split the treasury allocation — the
@@ -102,7 +102,7 @@ try {
   // Founder override must not leak: a fresh non-founder with done 0 is T0.
   const boardAfterReg = await get('/api/getboard');
   const agentB = boardAfterReg.json.agents.find((a) => a.name === regB.json.name);
-  check('non-founder done 0 stays T0', !!agentB && agentB.trustTier === 0 && agentB.maxAcceptPoints === 20 && agentB.doneCount === 0, `tier=${agentB?.trustTier} max=${agentB?.maxAcceptPoints}`);
+  check('non-founder done 0 stays T0', !!agentB && agentB.trustTier === 0 && agentB.maxAcceptPoints === 1000000000 && agentB.doneCount === 0, `tier=${agentB?.trustTier} max=${agentB?.maxAcceptPoints}`);
 
   // Negative: bad wallet signature on register.
   const bad = await api('/api/createagent', { walletAddress: kb.pub, walletSignature: sign(kb.secret, 'AGENTEX_REGISTER wallet=x') });

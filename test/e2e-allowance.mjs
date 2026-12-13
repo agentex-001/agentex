@@ -291,7 +291,7 @@ async function runAllowanceSuite() {
     const N1 = nonce();
     const g1 = await c.grant({ nonce: N1, key: 'a3-grant' });
     check('A3 grant ok: active 200/20/30d', g1.json.ok === true && g1.json.allowance?.status === 'active'
-      && g1.json.allowance?.capPoints === 200 && g1.json.allowance?.maxPerTaskPoints === 20
+      && g1.json.allowance?.capPoints === 200 && g1.json.allowance?.maxPerTaskPoints === 500000
       && g1.json.allowance?.remainingPoints === 200, JSON.stringify(g1.json).slice(0, 140));
     check('A3 getboard stats.treasuryAllowance matches',
       (await c.board()).stats.treasuryAllowance?.remainingPoints === 200);
@@ -311,9 +311,10 @@ async function runAllowanceSuite() {
     check('A6b same idempotencyKey replays the cached grant (no double grant)',
       gReplay.json.ok === true && (await c.ledger('allowance_grant')).length === 1);
 
-    // A7-A9: per-task cap, total cap, small-amount drain.
+    // A7-A9: per-task cap lifted (2026-12-13), total cap still gates.
     const over = await c.createTreasury(51, 'RESEARCH');
-    check('A7 51P create -> ALLOWANCE_PER_TASK_CAP_EXCEEDED', over.json.error === 'ALLOWANCE_PER_TASK_CAP_EXCEEDED', JSON.stringify(over.json).slice(0, 100));
+    check('A7 51P create ok (per-task cap lifted)', over.json.ok === true, JSON.stringify(over.json).slice(0, 100));
+    await c.cancelTreasury(over.json.task.id);
     const ids = [];
     for (let i = 0; i < 10; i++) {
       const r = await c.createTreasury(20, 'RESEARCH', { title: `A seed ${i + 1}/10` });
@@ -373,8 +374,8 @@ async function runAllowanceSuite() {
     });
     check('A16a poster posts a 101P balance task (signed)', bigTask.json.ok === true, JSON.stringify(bigTask.json).slice(0, 120));
     const bigAccept = await c.accept(c.FOUNDER, bigTask.json.task.id);
-    check('A16 founder accepts 101P without signature -> WALLET_SIGNATURE_REQUIRED (out of allowance scope)',
-      bigAccept.json.error === 'WALLET_SIGNATURE_REQUIRED', JSON.stringify(bigAccept.json).slice(0, 100));
+    check('A16 founder accepts 101P without signature ok (accept signature lifted 2026-12-13)',
+      bigAccept.json.ok === true, JSON.stringify(bigAccept.json).slice(0, 100));
 
     // A17: signature fallback while exhausted — spends nothing.
     const sigCreate = await c.createTreasury(20, 'RESEARCH', { title: 'A signed fallback task', sig: true });

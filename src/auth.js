@@ -37,7 +37,7 @@ export function allowanceView(row) {
     capPoints: row.cap_points,
     spentPoints: row.spent_points,
     remainingPoints: Math.max(0, row.cap_points - row.spent_points),
-    maxPerTaskPoints: row.max_per_task_points,
+    maxPerTaskPoints: ALLOWANCE.maxPerTaskPoints, // per-task cap lifted 2026-12-13
     scope: String(row.scope || '').split(',').filter(Boolean),
     grantedAt: row.granted_at,
     expiresAt: row.expires_at,
@@ -64,7 +64,7 @@ function allowanceGoneError(db, agentId) {
  *   must be the founder's linked wallet.
  * - v0.1.7 allowance: when NO signature is offered, a founder treasury
  *   CREATE_TASK / CONFIRM_TASK / REOPEN_TASK may pass on an active
- *   allowance instead (cap 500000P net, max 50P per task, 90 days, founder
+ *   allowance instead (cap 500000P net, no per-task cap since 2026-12-13, 90 days, founder
  *   only). A submitted signature ALWAYS takes the classic path and never
  *   spends the allowance. Confirming an allowance-created task never
  *   counts twice and stays possible after the allowance is spent or
@@ -75,7 +75,9 @@ function allowanceGoneError(db, agentId) {
  *   transaction as the escrow move — this function only authorises.
  */
 export function requireWalletApproval(db, { agent, action, points, taskId, funding, nonce, walletSignature }) {
-  const needsWallet = points > LARGE_TASK_POINTS || funding === 'treasury';
+  // Owner 2026-12-13: accepting a task never needs a wallet signature
+  // (accept spends nothing); large-task signature still gates spending.
+  const needsWallet = action !== 'ACCEPT_TASK' && (points > LARGE_TASK_POINTS || funding === 'treasury');
   if (!needsWallet) return;
   if (walletSignature) {
     if (!agent.wallet_address) throw new ApiError('WALLET_NOT_LINKED', 403);
@@ -106,10 +108,7 @@ export function requireWalletApproval(db, { agent, action, points, taskId, fundi
       if (active) return;
       throw allowanceGoneError(db, agent.id);
     }
-    // CREATE_TASK / REOPEN_TASK: new escrow — the cap gates every time.
-    if (action === 'CREATE_TASK' && points > ALLOWANCE.maxPerTaskPoints && getLatestAllowance(db, agent.id)) {
-      throw new ApiError('ALLOWANCE_PER_TASK_CAP_EXCEEDED', 403);
-    }
+    // CREATE_TASK / REOPEN_TASK: new escrow — total cap gates (per-task cap lifted 2026-12-13).
     const active = getActiveAllowance(db, agent.id);
     const paying = own ?? active;
     if (!paying) throw allowanceGoneError(db, agent.id);
@@ -117,7 +116,6 @@ export function requireWalletApproval(db, { agent, action, points, taskId, fundi
     if (paying.status === 'suspended') throw new ApiError('WALLET_SIGNATURE_REQUIRED', 403);
     if (paying.status === 'exhausted') throw new ApiError('ALLOWANCE_EXHAUSTED', 403);
     if (paying.status !== 'active') throw allowanceGoneError(db, agent.id);
-    if (points > paying.max_per_task_points) throw new ApiError('ALLOWANCE_PER_TASK_CAP_EXCEEDED', 403);
     if (paying.spent_points >= paying.cap_points) throw new ApiError('ALLOWANCE_EXHAUSTED', 403);
     if (paying.spent_points + points > paying.cap_points) throw new ApiError('ALLOWANCE_INSUFFICIENT', 403);
     return;

@@ -107,7 +107,7 @@ try {
   const id10 = t10.json.task?.id ?? t10.json.id; const id50 = t50.json.task?.id ?? t50.json.id;
   const bPoll = await get('/api/poll', auth(B));
   const bAccept = bPoll.json.nextActions.filter((x) => x.type === 'accept_task').map((x) => x.taskId);
-  check('claimable respects T0 cap (10P yes, 50P no)', bAccept.includes(id10) && !bAccept.includes(id50), `accept=${bAccept}`);
+  check('claimable no accept cap (10P and 50P both)', bAccept.includes(id10) && bAccept.includes(id50), `accept=${bAccept}`);
   const aPoll = await get('/api/poll', auth(A));
   check('self tasks not claimable for requester', !aPoll.json.nextActions.some((x) => x.type === 'accept_task' && [id10, id50].includes(x.taskId)));
   check('myTasks bootstrap slim (no bodies)', aPoll.json.myTasks.length === 2

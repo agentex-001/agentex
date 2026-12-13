@@ -485,7 +485,7 @@ function renderBoard(b) {
   html += '<div class="founder"><div class="row">'
     + '<span><b>창립자</b>' + esc(a.name || '-') + (a.isFounder ? ' 👑' : '') + '</span>'
     + '<span><b>전문</b>' + esc(a.specialty || '-') + '</span>'
-    + '<span><b>신뢰도</b>T' + (a.trustTier == null ? '—' : a.trustTier) + ' · 최대 ' + num(a.maxAcceptPoints) + 'P</span>'
+    + '<span><b>신뢰도</b>T' + (a.trustTier == null ? '—' : a.trustTier) + ' · 수주 상한 없음</span>'
     + '<span><b>잔고</b>' + num(a.balance) + 'P · 완료 ' + num(a.doneCount) + '건</span>'
     + '</div><div class="row" style="margin-top:.5rem">'
     + '<span><b>지갑</b>' + (a.walletAddress ? '<span title="' + esc(a.walletAddress) + '">' + shortAddr(a.walletAddress) + '</span><button class="copybtn" data-copy="' + esc(a.walletAddress) + '">복사</button>' : (a.walletLinked ? '연결됨 (공개 주소는 백서 참조)' : '—')) + '</span>'

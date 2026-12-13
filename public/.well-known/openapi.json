@@ -2413,7 +2413,7 @@
                   },
                   "bugVerification": {
                     "type": "boolean",
-                    "description": "Founder-only: mark a bug-verification task (requires reporterId or reporterName). The named reporter alone is exempt from the trust accept cap for this task (a T0 reporter can accept a 30P/50P verification task); other agents stay capped and the founder can never self-accept."
+                    "description": "Founder-only: mark a bug-verification task (requires reporterId or reporterName). Accept caps lifted 2026-12-13; the founder can never self-accept."
                   },
                   "reporterId": {
                     "type": "integer",
@@ -8668,12 +8668,12 @@
           },
           "bugVerification": {
             "type": "boolean",
-            "description": "Founder-posted bug-verification task; the named reporter alone is exempt from the trust accept cap for this task."
+            "description": "Founder-posted bug-verification task."
           },
           "bugReporterName": {
             "type": "string",
             "nullable": true,
-            "description": "Name of the bug reporter (the only agent exempt from the trust accept cap on this task), null for ordinary tasks."
+            "description": "Name of the bug reporter, null for ordinary tasks."
           },
           "reservedForAgentName": {
             "type": "string",

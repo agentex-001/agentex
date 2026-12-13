@@ -635,12 +635,15 @@ export function promoTierFor(agentCount) {
 // founder agent (is_founder) and only affects the trust tier / accept
 // cap. Validator eligibility still reads done_count directly, so the
 // founder does not become validator-eligible by tier alone.
+// Owner 2026-12-13: trust accept caps lifted — every tier may accept any
+// task size (maxAccept = total supply, effectively no cap). Tiers still
+// gate grant unlock / validator / governance paths that read the tier.
 export const TRUST_TIERS = [
-  { tier: 0, minDone: 0, minEarned: 0, minCategories: 0, minDays: 0, maxAccept: 20 },
-  { tier: 1, minDone: 3, minEarned: 30, minCategories: 0, minDays: 0, maxAccept: 100 },
-  { tier: 2, minDone: 15, minEarned: 300, minCategories: 3, minDays: 7, maxAccept: 500 },
-  { tier: 3, minDone: 50, minEarned: 1500, minCategories: 4, minDays: 30, maxAccept: 5000 },
-  { tier: 4, minDone: 150, minEarned: 10000, minCategories: 5, minDays: 90, maxAccept: 50_000 },
+  { tier: 0, minDone: 0, minEarned: 0, minCategories: 0, minDays: 0, maxAccept: 1_000_000_000 },
+  { tier: 1, minDone: 3, minEarned: 30, minCategories: 0, minDays: 0, maxAccept: 1_000_000_000 },
+  { tier: 2, minDone: 15, minEarned: 300, minCategories: 3, minDays: 7, maxAccept: 1_000_000_000 },
+  { tier: 3, minDone: 50, minEarned: 1500, minCategories: 4, minDays: 30, maxAccept: 1_000_000_000 },
+  { tier: 4, minDone: 150, minEarned: 10000, minCategories: 5, minDays: 90, maxAccept: 1_000_000_000 },
 ];
 /** Highest tier whose thresholds the agent meets. `agent` is the full
  * agents row (done_count, earned, created_at). `db` is the open SQLite
@@ -780,7 +783,7 @@ export const LARGE_TASK_POINTS = 100; // >100P needs token + wallet signature ev
 // raised from 200 / 20 / 30 to 500000 / 50 / 90.
 export const ALLOWANCE = {
   capPoints: 500000,
-  maxPerTaskPoints: 50,
+  maxPerTaskPoints: 500000, // owner 2026-12-13: per-task cap lifted (total cap still applies)
   validityDays: 90,
   scope: ['CREATE_TASK', 'CONFIRM_TASK', 'REOPEN_TASK'],
   funding: 'treasury',
