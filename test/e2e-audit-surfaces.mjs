@@ -174,7 +174,7 @@ try {
     !!found && found.title === 'Audit surfaces test proposal' && found.category === 'POLICY' && found.votes_yes === 1);
   home = await c.getText('/');
   check('M3 homepage has proposals section container',
-    home.text.includes('id="proposals"') && home.text.includes('Proposals · 거버넌스 제안'));
+    home.text.includes('id="proposals"') && home.text.includes('<h2>거버넌스 제안</h2>'));
   check('M3 homepage wires renderProposals to getboard.proposals',
     home.text.includes('function renderProposals') && home.text.includes('renderProposals(b.proposals,'));
 
@@ -198,15 +198,15 @@ try {
   const propHtml = els.proposals.innerHTML;
   const deadlineDay = String(found.deadline_at).slice(0, 10);
   check('M3 renderProposals shows id/category/title/status/votes/deadline',
-    propHtml.includes(String(prop.json.proposalId)) && propHtml.includes('POLICY')
-    && propHtml.includes('Audit surfaces test proposal') && propHtml.includes('open')
-    && propHtml.includes('yes 1 · no 0 · abstain 0') && propHtml.includes(deadlineDay), propHtml.slice(0, 200));
+    propHtml.includes(String(prop.json.proposalId)) && propHtml.includes('정책')
+    && propHtml.includes('Audit surfaces test proposal') && propHtml.includes('열림')
+    && propHtml.includes('찬성 1 · 반대 0 · 기권 0') && propHtml.includes(deadlineDay), propHtml.slice(0, 200));
   // renderBoard refreshes the strip from the fresh payload (never hides it).
   els['board-summary'] = { innerHTML: '', textContent: '' };
   sandbox.renderBoard(board.json);
   check('M3 renderBoard refreshes strip numbers from payload',
     els['sum-agents'].textContent === '2' && els['sum-open'].textContent === '1'
-    && els['sum-converted'].textContent === '0 P' && els['sum-conversion'].textContent.includes('always-on'),
+    && els['sum-converted'].textContent === '0 P' && els['sum-conversion'].textContent.includes('상시 전환'),
     `agents=${els['sum-agents'].textContent} open=${els['sum-open'].textContent} conv=${els['sum-conversion'].textContent}`);
 
   // ---- Docs: H2 / M4 / M5 / M6 / L5 / L6 / L7 / L10 / item-10 ----
