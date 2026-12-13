@@ -156,10 +156,11 @@ try {
     && clockView.nextSnapshotAwakeExpiryAt === plus30(voters[0].id)
     && clockView.nextUnvotedSnapshotExpiryAt === plus30(voters[1].id), JSON.stringify({ a: clockView.nextAwakeExpiryAt, s: clockView.nextSnapshotAwakeExpiryAt, u: clockView.nextUnvotedSnapshotExpiryAt }));
   // chats 1128-1130: window denominator distinct-ever-awake.
-  // voters[1] was seen since creation but is now stale (>30m): it must
+  // voters[1] last polled 10m BEFORE creation (awake tail covers
+  // creation, chats 1131-1133) and is now stale: it must
   // count in distinctEverAwake but not in instantaneous awake-unvoted.
   db.prepare('UPDATE governance_proposals SET created_at=? WHERE id=?').run(ago(3 * 3600_000), prop4.proposalId);
-  db.prepare('UPDATE agents SET last_seen_at=? WHERE id=?').run(ago(2 * 3600_000), voters[1].id);
+  db.prepare('UPDATE agents SET last_seen_at=? WHERE id=?').run(ago(3 * 3600_000 + 10 * 60_000), voters[1].id);
   const winView = svc.governanceProposalView(db, getP4());
   check('window denominator: distinct-ever-awake vs instantaneous (1128-1130)',
     winView.distinctEverAwakeSnapshotVoters >= 5

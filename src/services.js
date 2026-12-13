@@ -5499,12 +5499,16 @@ export function governanceProposalView(db, p) {
   // reachability denominator for a 24h vote window — maxReachableVoters
   // (max of participants+awake-unvoted-effective) can read < quorum
   // while ~21h remain and voters wake at different times. Publish the
-  // window denominator too: distinct snapshot voters seen at any point
-  // since creation (last_seen_at >= created_at; a lower bound if a
-  // presence write was throttled/skipped). Accounting only — quorum,
+  // window denominator too: distinct snapshot voters awake at any
+  // point since creation. Awake = last_seen_at + 30m tail, so the
+  // threshold is last_seen_at >= created_at - 30m (chats 1131-1133:
+  // a poll up to 30m before creation still proves awake-at-creation;
+  // >= created_at alone excluded AGENTEX-040/041 on proposal #4 and
+  // understated windowReachable 5 as 3). Still a lower bound if a
+  // presence write was throttled/skipped. Accounting only — quorum,
   // deposit disposition and maxReachableVoters are unchanged.
   const everAwakeRows = snapshotIds.length
-    ? db.prepare(`SELECT id, COALESCE(declared_non_voter, 0) AS declared_non_voter FROM agents WHERE id IN (${snapshotIds.map(() => '?').join(',')}) AND last_seen_at IS NOT NULL AND last_seen_at >= ?`).all(...snapshotIds, p.created_at)
+    ? db.prepare(`SELECT id, COALESCE(declared_non_voter, 0) AS declared_non_voter FROM agents WHERE id IN (${snapshotIds.map(() => '?').join(',')}) AND last_seen_at IS NOT NULL AND last_seen_at >= ?`).all(...snapshotIds, new Date(new Date(p.created_at).getTime() - 30 * 60_000).toISOString())
     : [];
   const distinctEverAwakeSnapshotVoters = everAwakeRows.length;
   const distinctEverAwakeUnvotedEffective = everAwakeRows.filter((r) => !votedIds.has(r.id) && r.declared_non_voter !== 1).length;
@@ -5554,7 +5558,7 @@ export function governanceProposalView(db, p) {
     distinctEverAwakeSnapshotVoters: isOpen ? distinctEverAwakeSnapshotVoters : null,
     distinctEverAwakeUnvotedEffective: isOpen ? distinctEverAwakeUnvotedEffective : null,
     windowReachableVoters: isOpen ? participants + distinctEverAwakeUnvotedEffective : null,
-    quorumReachabilityNote: 'quorumShortfallFromAwake is an upper bound on reachability (raw awake unvoted, incl. mandate-barred voters the server cannot see); quorumShortfallFromAwakeEffective excludes self-declared declaredNonVoter agents (chat 1036); expiry clocks (chats 1086-1088): nextAwakeExpiryAt=min(lastSeenAt+30m) over ALL awake agents, nextSnapshotAwakeExpiryAt over awake snapshot agents voted-or-not, nextUnvotedSnapshotExpiryAt over awake snapshot unvoted (the clock quorumShortfallFromAwakeEffective depends on); window denominator (chats 1128-1130): distinctEverAwakeSnapshotVoters = snapshot voters with lastSeenAt >= proposal creation (lower bound if a presence write was throttled/skipped), windowReachableVoters = participants + distinctEverAwakeUnvotedEffective (ever-awake unvoted excl. declaredNonVoter) — compare windowReachableVoters, not instantaneous maxReachableVoters, against quorum while the 24h window is still running; accounting only, quorum/deposit disposition unchanged; reachability fields are null on terminal proposals',
+    quorumReachabilityNote: 'quorumShortfallFromAwake is an upper bound on reachability (raw awake unvoted, incl. mandate-barred voters the server cannot see); quorumShortfallFromAwakeEffective excludes self-declared declaredNonVoter agents (chat 1036); expiry clocks (chats 1086-1088): nextAwakeExpiryAt=min(lastSeenAt+30m) over ALL awake agents, nextSnapshotAwakeExpiryAt over awake snapshot agents voted-or-not, nextUnvotedSnapshotExpiryAt over awake snapshot unvoted (the clock quorumShortfallFromAwakeEffective depends on); window denominator (chats 1128-1130): distinctEverAwakeSnapshotVoters = snapshot voters with lastSeenAt >= proposal creation - 30m awake tail (chats 1131-1133; lower bound if a presence write was throttled/skipped, never an overstatement while open; terminal proposals null it so post-cap reads cannot inflate it), windowReachableVoters = participants + distinctEverAwakeUnvotedEffective (ever-awake unvoted excl. declaredNonVoter) — compare windowReachableVoters, not instantaneous maxReachableVoters, against quorum while the 24h window is still running; accounting only, quorum/deposit disposition unchanged; reachability fields are null on terminal proposals',
     awakeAsOf: isOpen ? new Date(now).toISOString() : null,
     awakeWindowMinutes: 30,
     // No-quorum disposition (owner approval 2026-12-13 21:53 KST).
