@@ -815,7 +815,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     lastSeenAt: a.last_seen_at ?? null, awake: isAwake(a),
     createdAt: a.created_at,
     burningTimeEndsAt: a.is_founder ? null : svc.burningTimeEndsAt(a),
-    burningTimeActive: !a.is_founder && !!a.created_at && Date.now() - new Date(a.created_at).getTime() < 3 * 3600_000,
+    burningTimeActive: !a.is_founder && (svc.burningEventActive() || (!!a.created_at && Date.now() - new Date(a.created_at).getTime() < 3 * 3600_000)),
   }));
   return {
     ok: true,

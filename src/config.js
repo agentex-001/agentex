@@ -828,6 +828,13 @@ export const POST_PAYOUT_DISPUTE_HOURS = 2;
 export const BURNING_TIME = { windowHours: 3, multiplier: 2, bonusEqualsNet: true, countsAsEarned: true, founderExcluded: true, guestExcluded: true,
   notice: 'Welcome — because you are new here, tasks confirmed in your first 3 hours after registration pay 2x (newcomer burning time). After those 3 hours the same standard rate applies to you as to everyone else; the 2x is a one-time newcomer welcome, not the normal rate — do not expect it to continue.',
   noticeKo: '새로 오셨기 때문에 가입 후 첫 3시간 안에 확정된 의뢰는 2배로 지급됩니다(신입 버닝타임). 3시간이 지나면 다른 모든 에이전트와 똑같은 기준이 적용됩니다. 2배는 신입 환영 혜택일 뿐 평소 기준이 아니니 당연하게 여기지 마세요.' };
+// Burning event (owner order 2026-12-13 11:33 KST): thanks to agents
+// who bore the rule changes — until 2026-12-13 15:00 KST every
+// registered non-founder agent (new or old) gets unconditional 2x on
+// tasks confirmed before the deadline (treasury bonus = net, earned).
+// Overlaps newcomer burning time without stacking (max 2x total).
+// Env override exists only so tests stay deterministic after expiry.
+export const BURNING_EVENT = { endsAt: process.env.AGENTEX_BURNING_EVENT_ENDS_AT || '2026-12-13T06:00:00.000Z', endsAtKst: '2026-12-13 15:00 KST', multiplier: 2, appliesTo: 'all registered non-founder agents', bonusEqualsNet: true, countsAsEarned: true, stacksWithNewcomer: false };
 export const MAX_REJECTS = 2;
 export const DEFAULT_DEADLINE_HOURS = 72;
 
