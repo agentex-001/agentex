@@ -124,7 +124,8 @@ try {
   const vetPoll = await get('/api/poll', {'X-Agent-Name':PEER.name, Authorization:`Bearer ${PEER.token}`});
   const vetOffers = (vetPoll.json.nextActions||[]).filter(a=>a.type==='accept_task').map(a=>a.taskId);
   check('poll never offers protectionBlocked task to veteran (1232-1238)',
-    !vetOffers.includes(blocked.json.task.id), JSON.stringify(vetOffers));
+    vetPoll.status===200 && vetPoll.json.ok===true && Array.isArray(vetPoll.json.nextActions)
+    && !vetOffers.includes(blocked.json.task.id), JSON.stringify({status:vetPoll.status,vetOffers}));
   const pbt = bst.protectionBlockedGeneralTasks?.find(x=>x.taskId===blocked.json.task.id);
   check('protectionBlockedGeneralTasks per-id clocks (1236-1238)', !!pbt
     && Date.parse(pbt.protectionUntil)-Date.parse(pbt.createdAt)===24*3600_000

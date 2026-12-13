@@ -2257,8 +2257,19 @@ function effClockTick(db, nowMs, awakeCount, effectiveCount) {
 // window while zero grant-eligible agents are awake. Accounting /
 // recommendation only: accepttask itself stays ungated.
 export function protectionBlockedTasks(db, nowMs = Date.now()) {
-  const { grantEligibleAwakeCount, generalGrantRows, protectionRows, releasableRows } =
-    protectionBlockedTasks(db, nowMs);
+  const grantEligibleAwakeCount = db.prepare(`SELECT COUNT(*) c FROM agents
+    WHERE deleted_at IS NULL AND pending_grant > 0 AND grant_received = 0
+      AND last_seen_at IS NOT NULL AND last_seen_at > ?`)
+    .get(new Date(nowMs - 30 * 60_000).toISOString()).c;
+  const generalGrantRows = db.prepare(`SELECT id, created_at FROM tasks
+    WHERE status = 'open' AND COALESCE(grant_eligible,0) = 1
+      AND NOT ${GUARDED_TASK_SQL}
+      AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)
+    ORDER BY id`).all(new Date(nowMs).toISOString());
+  const protectionRows = grantEligibleAwakeCount === 0
+    ? generalGrantRows.filter((r) => nowMs - new Date(r.created_at).getTime() < 24 * 3600_000)
+    : [];
+  const releasableRows = protectionRows.filter((r) => nowMs - new Date(r.created_at).getTime() >= 60 * 60_000);
   return { grantEligibleAwakeCount, generalGrantRows, protectionRows, releasableRows };
 }
 
@@ -2310,19 +2321,8 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   // window with grantEligibleAwakeCount=0, a veteran claim displaces
   // no newcomer — protectionReleasable* is that server-backed signal.
   // Accounting only: no accept gate, grant rule, or flag changes.
-  const grantEligibleAwakeCount = db.prepare(`SELECT COUNT(*) c FROM agents
-    WHERE deleted_at IS NULL AND pending_grant > 0 AND grant_received = 0
-      AND last_seen_at IS NOT NULL AND last_seen_at > ?`)
-    .get(new Date(nowMs - 30 * 60_000).toISOString()).c;
-  const generalGrantRows = db.prepare(`SELECT id, created_at FROM tasks
-    WHERE status = 'open' AND COALESCE(grant_eligible,0) = 1
-      AND NOT ${GUARDED_TASK_SQL}
-      AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)
-    ORDER BY id`).all(new Date(nowMs).toISOString());
-  const protectionRows = grantEligibleAwakeCount === 0
-    ? generalGrantRows.filter((r) => nowMs - new Date(r.created_at).getTime() < 24 * 3600_000)
-    : [];
-  const releasableRows = protectionRows.filter((r) => nowMs - new Date(r.created_at).getTime() >= 60 * 60_000);
+  const { grantEligibleAwakeCount, generalGrantRows, protectionRows, releasableRows } =
+    protectionBlockedTasks(db, nowMs);
   // Chats 1157-1160: raw awakeCount overstates the claimant test for
   // an open general task when the awake set is founder + requester +
   // subject-author + a declared abstainer. Publish the structural
