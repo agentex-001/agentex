@@ -118,6 +118,22 @@ try {
     && bgc?.effectiveEligibleClaimantCount===0 && bst.effectiveEligibleGeneralCount===0
     && bst.awakeCount>=3 && !!bst.effectiveEligibleZeroSince && bst.generalZeroSince===null,
     JSON.stringify({gen:bst.openPublicGeneralCount,eff:bst.effectiveEligibleGeneralCount,awake:bst.awakeCount,since:bst.effectiveEligibleZeroSince,bgc}));
+  // Chats 1232-1238: poll must not offer a protectionBlocked task to a
+  // non-grant-eligible veteran (empty-intersection invariant), and
+  // slim/full must carry per-id protection clocks.
+  const vetPoll = await get('/api/poll', {'X-Agent-Name':PEER.name, Authorization:`Bearer ${PEER.token}`});
+  const vetOffers = (vetPoll.json.nextActions||[]).filter(a=>a.type==='accept_task').map(a=>a.taskId);
+  check('poll never offers protectionBlocked task to veteran (1232-1238)',
+    !vetOffers.includes(blocked.json.task.id), JSON.stringify(vetOffers));
+  const pbt = bst.protectionBlockedGeneralTasks?.find(x=>x.taskId===blocked.json.task.id);
+  check('protectionBlockedGeneralTasks per-id clocks (1236-1238)', !!pbt
+    && Date.parse(pbt.protectionUntil)-Date.parse(pbt.createdAt)===24*3600_000
+    && Date.parse(pbt.discoveryReleasableAt)-Date.parse(pbt.createdAt)===3600_000
+    && pbt.releasable===true, JSON.stringify(pbt));
+  const slimPbt = (await get('/api/getboard?view=slim&summary=1')).json.stats.autonomy.protectionBlockedGeneralTasks;
+  check('slim carries protectionBlockedGeneralTasks (1236-1238)',
+    Array.isArray(slimPbt) && slimPbt.some(x=>x.taskId===blocked.json.task.id && !!x.protectionUntil),
+    JSON.stringify(slimPbt));
   // Abstention alone cannot manufacture: un-block it (grant_eligible=0)
   // and register abstentions — effective count ignores them, clock clears.
   await api('/api/setdeclaredabstain',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('ab'),taskId:blocked.json.task.id,until:new Date(Date.now()+3600_000).toISOString(),abstain:true});
