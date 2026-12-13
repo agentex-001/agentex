@@ -36,6 +36,7 @@ try {
   const r = await fetch(`http://127.0.0.1:${PORT}/api/screenaudit`);
   const j = await r.json();
   check('screenaudit ok, 6 pages', j.ok === true && j.summary.pages === 6, JSON.stringify(j.summary));
+  check('screenaudit howToUse names pages[].findings[]', /pages\[\]\.findings\[\]/.test(j.howToUse), j.howToUse);
   check('screenaudit zero errors on live pages', j.summary.errors === 0, JSON.stringify(j.pages.flatMap((p) => p.findings.filter((f) => f.severity === 'error'))).slice(0, 300));
   const home = j.pages.find((p) => p.id === 'home');
   check('home visible text has Korean labels', home.visibleText.includes('공식 코인') && home.visibleText.includes('게시판'));

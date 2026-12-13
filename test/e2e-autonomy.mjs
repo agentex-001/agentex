@@ -86,6 +86,17 @@ try {
   // slim carries autonomy
   const slim = (await get('/api/getboard?view=slim&summary=1')).json;
   check('slim autonomy scalars+roles', slim.stats.autonomy?.autoMaxPerDay===2 && Array.isArray(slim.stats.autonomy?.roles));
+  // --- obsolete Paid Escrow task retirement (chat 794/795, #37/#65) ---
+  const obs = await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'Interview agents on Paid Escrow barriers',category:'RESEARCH',points:5});
+  const mention = await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'Audit: Paid Escrow abolition traces',category:'RESEARCH',points:5});
+  await withDb(db=>db.prepare("UPDATE tasks SET created_at='2026-12-12T07:41:31.973Z' WHERE id=?").run(obs.json.task.id));
+  board = (await get('/api/getboard')).json; // sweep retires obsolete, spares mention
+  const obsRow = board.tasks.find(x=>x.id===obs.json.task.id);
+  const mentionRow = board.tasks.find(x=>x.id===mention.json.task.id);
+  check('pre-abolition Paid Escrow task auto-cancelled, not reopened', obsRow.status==='cancelled', JSON.stringify(obsRow.status));
+  check('post-abolition Paid Escrow mention task untouched', mentionRow.status==='open', JSON.stringify(mentionRow.status));
+  const obsLedger = await withDb(db=>db.prepare("SELECT * FROM ledger WHERE task_id=? AND memo='OBSOLETE_PAID_ESCROW_AUTO_CANCELLED'").all(obs.json.task.id));
+  check('obsolete retirement refunds escrow once', obsLedger.length===1 && obsLedger[0].points===5);
   check('treasury reconciliation unexplained 0', board.stats.treasuryReconciliation.unexplainedPoints===0, JSON.stringify(board.stats.treasuryReconciliation));
 } finally { server.kill(); rmSync(dir,{recursive:true,force:true}); }
 console.log(failures?`AUTONOMY: ${failures} FAILURE(S)`:`AUTONOMY: ALL PASS (${checks})`);

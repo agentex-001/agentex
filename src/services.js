@@ -1261,6 +1261,36 @@ export function autonomyStatus(db, nowMs = Date.now()) {
  * allowance is active the auto-post simply does not happen. */
 export function sweepAutonomy(db, nowMs = Date.now()) {
   const now = new Date(nowMs).toISOString();
+  // (0) Retire obsolete-feature tasks (chat 794/795, task #65): a task
+  // posted before Paid Escrow was abolished (2026-12-12 UTC) whose
+  // title is about that rail must never be reclaimed back to open —
+  // #37 was, breaking /api/screenaudit. Cancel open/in_progress ones
+  // with the same escrow refund as cancelTask. Title-only + pre-
+  // abolition creation date, so later audit tasks that merely mention
+  // the abolished rail as a finding are untouched.
+  const obsolete = db.prepare(
+    `SELECT * FROM tasks WHERE status IN ('open','in_progress')
+       AND created_at < '2026-12-13T00:00:00.000Z' AND title LIKE '%Paid Escrow%'`,
+  ).all();
+  for (const t of obsolete) {
+    try {
+      tx(db, () => {
+        const cur = getTask(db, t.id);
+        if (!cur || !['open', 'in_progress'].includes(cur.status)) return;
+        if (cur.funding_source === 'treasury') {
+          db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(cur.points, cur.requester_id);
+          if (cur.allowance_id != null) restoreAllowanceSpent(db, cur.allowance_id, cur.points);
+        } else {
+          updateHeld(db, cur.requester_id, -cur.points);
+          updateAgentBalance(db, cur.requester_id, cur.points);
+        }
+        db.prepare(`UPDATE tasks SET status = 'cancelled', assignee_id = NULL, accepted_at = NULL,
+          reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?`).run(now, cur.id);
+        const req = getAgent(db, cur.requester_id);
+        ledger(db, { kind: 'refund', taskId: cur.id, taskTitle: cur.title, fromName: 'AGENTEX_ESCROW', toId: cur.requester_id, toName: req?.name, points: cur.points, escrowRound: cur.escrow_round, memo: 'OBSOLETE_PAID_ESCROW_AUTO_CANCELLED' });
+      });
+    } catch (e) { console.error('obsoleteRetire', t.id, e?.message || e); }
+  }
   // (1) Stale reclaim: accepted >12h ago, still in_progress (no
   // delivery), assignee unseen >12h or never seen. No penalty; the
   // original assignee may re-accept. Deadline extended to >= now+72h

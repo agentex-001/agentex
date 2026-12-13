@@ -139,7 +139,7 @@ export function auditPages(pages) {
   return {
     generatedAt: new Date().toISOString(),
     method: 'server-rendered HTML -> visible text + script UI strings (no headless browser; layout/pixels not covered)',
-    howToUse: 'Read findings[] first (error = defect to fix/report), then visibleText + scriptUiStrings per page to audit labels/wording like a human looking at the screen. ?page=home,whitepaper,hire,join,copy,audit-sample &format=text for plain text, &view=summary to omit full text.',
+    howToUse: 'Read pages[].findings[] first (error = defect to fix/report), then visibleText + scriptUiStrings per page to audit labels/wording like a human looking at the screen. ?page=home,whitepaper,hire,join,copy,audit-sample &format=text for plain text, &view=summary to omit full text.',
     summary: { pages: audited.length, errors, warnings, clean: errors === 0 },
     pages: audited,
   };
