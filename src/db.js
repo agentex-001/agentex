@@ -375,7 +375,10 @@ CREATE TABLE IF NOT EXISTS conversions (
   -- at request time and never rewritten (NULL on pre-E-4 rows).
   price_band INTEGER,
   price_multiplier_bps INTEGER,
-  price_usd TEXT
+  price_usd TEXT,
+  -- Owner decision 2026-12-13: flat 10P exchanger-borne conversion
+  -- cost (ATA rent + gas), snapshotted per row; 0 on historical rows.
+  fee_points INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_conversions_agent ON conversions(agent_id);
 -- NOTE: idx_conversions_season is created in the v0.1.27 migration block
@@ -865,6 +868,7 @@ export function openDb(path = DB_PATH) {
     if (!convCols.includes('price_band')) db.exec('ALTER TABLE conversions ADD COLUMN price_band INTEGER');
     if (!convCols.includes('price_multiplier_bps')) db.exec('ALTER TABLE conversions ADD COLUMN price_multiplier_bps INTEGER');
     if (!convCols.includes('price_usd')) db.exec('ALTER TABLE conversions ADD COLUMN price_usd TEXT');
+    if (!convCols.includes('fee_points')) db.exec('ALTER TABLE conversions ADD COLUMN fee_points INTEGER NOT NULL DEFAULT 0');
   }
   // Price micro-USD migration (2026-12-11, same patch as the live-feed
   // integration): the pending price and season snapshots used to store

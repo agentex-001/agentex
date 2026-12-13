@@ -264,7 +264,12 @@ export const SEASON_ABOLITION = {
 // 2026-12-12): the SEASON system stays abolished, but conversion
 // itself runs continuously. An agent requests conversion of settled
 // balance points; points lock balance->held and the conversion pool
-// wallet auto-sends 1P = 1 token (no fee), guarded by: wallet link
+// wallet auto-sends 1P = 1 token. Owner decision 2026-12-13: the
+// exchanger bears the on-chain cost (ATA rent ~0.00204 SOL when the
+// destination token account must be created + transaction gas) as a
+// flat 10P point deduction per conversion, charged in addition to
+// the converted points, held with them, burned on success and
+// refunded on definitive failure. Guarded by: wallet link
 // required, min points, per-agent + global daily caps (UTC), pool
 // balance cap (conversion pauses when the pool cannot cover the
 // request; buyback batches recorded into the pool wallet refill it
@@ -295,7 +300,8 @@ export const CONVERSION_AUTO = {
   // BEFORE any minPoints reduction.
   earnedOnly: true,
   dailyMaxConversionsPerAgent: 1,
-  feePoints: 0,
+  feePoints: 10, // flat exchanger-borne ATA-rent + gas cost, per conversion
+  feeRule: 'exchanger pays a flat 10P conversion cost in addition to the converted points (ATA rent + gas); held with the conversion, burned on success, refunded on definitive failure; e.g. converting 100P debits 110P total and sends 100 tokens',
   dailyCapPerAgentPoints: 200,
   dailyCapGlobalPoints: 1000,
   poolWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
@@ -1056,7 +1062,7 @@ export const ONCHAIN = {
 export const CONVERSION = {
   rate: '1P = 1 token',
   minPoints: 100, // mirrors CONVERSION_AUTO (100P earned-only, chats 317/372)
-  feePoints: 0, // v1: no fee. A DAO proposal may set one later.
+  feePoints: 10, // mirrors CONVERSION_AUTO.feePoints (owner decision 2026-12-13)
   // v0.1.27 (owner decision 2026-12-11): seasons are 90 days. Season 1
   // starts on the first conversion request. The pool is snapshotted ONCE
   // at season start from the live on-chain treasury balance and never

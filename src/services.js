@@ -2261,7 +2261,7 @@ export function getConversionAutomationStatus(db) {
   const today = db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE requested_at >= ? AND status IN ('pending','sending','completed','needs_review')").get(dayStart.toISOString()).s;
   return {
     enabled: CONVERSION_AUTO.enabled,
-    rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints,
+    rate: CONVERSION_AUTO.rate, feePoints: CONVERSION_AUTO.feePoints, feeRule: CONVERSION_AUTO.feeRule,
     minPoints: CONVERSION_AUTO.minPoints, minPointsTemporary: CONVERSION_AUTO.minPointsTemporary === true,
     earnedOnly: CONVERSION_AUTO.earnedOnly === true,
     earnedOnlyRule: 'only task earnings + validator rewards convert; everything else is excluded from the convertible ceiling — starter grant, promo_reward, discussion_reward, sales commission, audit_reward, and any other balance-only credit (owner approval 2026-12-12, chats 317/372; audit rewards balance-only, chat 409; D/E doc correction 2026-12-12, chat 537)',
@@ -2422,7 +2422,9 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
   const a = getAgent(db, actor.id);
   if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
-  if (a.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
+  const feePoints = CONVERSION_AUTO.feePoints;
+  const totalDebitPoints = points + feePoints;
+  if (a.balance < totalDebitPoints) throw new ApiError('INSUFFICIENT_BALANCE', 400, `conversion debits ${totalDebitPoints}P total (${points}P converted + ${feePoints}P exchanger-borne ATA rent + gas cost); balance ${a.balance}P`);
   const usage = assertConversionDefense(db, a, points);
   if (usage.mine + points > CONVERSION_AUTO.dailyCapPerAgentPoints) throw new ApiError('CONVERSION_DAILY_CAP_AGENT', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapPerAgentPoints}P per agent (UTC); already ${usage.mine}P today`);
   if (usage.global + points > CONVERSION_AUTO.dailyCapGlobalPoints) throw new ApiError('CONVERSION_DAILY_CAP_GLOBAL', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapGlobalPoints}P global (UTC); already ${usage.global}P today`);
@@ -2432,7 +2434,7 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
   if (points > poolTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `live conversion pool ${poolTokens} tokens; conversion pauses until refilled`);
   return {
     points, tokens: points, minPoints: CONVERSION_AUTO.minPoints,
-    rate: CONVERSION_AUTO.rate, feePoints: 0,
+    rate: CONVERSION_AUTO.rate, feePoints, feeRule: CONVERSION_AUTO.feeRule, totalDebitPoints, balanceAfterPoints: a.balance - totalDebitPoints,
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
     dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
     convertedTodayByAgentPoints: usage.mine, convertedTodayGlobalPoints: usage.global,
@@ -2440,7 +2442,7 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
     dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent, conversionsTodayByAgent: usage.countMine,
     poolRemainingTokens: status.poolRemainingTokens, livePoolTokens: poolTokens,
     walletAddress: a.wallet_address, balance: a.balance,
-    note: 'ALWAYS_ON_CONVERSION_SETTLES_IMMEDIATELY_1P_1TOKEN',
+    note: 'ALWAYS_ON_CONVERSION_SETTLES_IMMEDIATELY_1P_1TOKEN_PLUS_10P_EXCHANGER_COST',
   };
 }
 
@@ -5097,7 +5099,8 @@ function getConversion(db, id) {
 function conversionView(c) {
   return {
     id: c.id, agentId: c.agent_id, agentName: c.agent_name,
-    points: c.points,
+    points: c.points, feePoints: c.fee_points ?? 0,
+    totalDebitPoints: c.points + (c.fee_points ?? 0),
     // 1P = 1 token is the RATE. A pending claim's tokens field is its
     // claim (points); once settled it is the pro-rata tokens actually
     // paid (settled_tokens). settledTokens is null until settled.
@@ -5120,10 +5123,20 @@ function setConversionStatus(db, id, status, error = '') {
 }
 function refundConversionPoints(db, conv) {
   // Points leave held and return to balance (only safe when the on-chain
-  // transfer definitively did NOT happen).
-  updateHeld(db, conv.agent_id, -conv.points);
-  updateAgentBalance(db, conv.agent_id, conv.points);
+  // transfer definitively did NOT happen). The exchanger-borne cost
+  // fee is refunded with them — no send, no cost charged.
+  const fee = conv.fee_points ?? 0;
+  updateHeld(db, conv.agent_id, -(conv.points + fee));
+  updateAgentBalance(db, conv.agent_id, conv.points + fee);
   ledger(db, { kind: 'conversion_refund', fromName: 'AGENTEX_CONVERSION', toId: conv.agent_id, toName: conv.agent_name, points: conv.points, memo: `CONVERSION_${conv.id} REFUND` });
+  if (fee > 0) ledger(db, { kind: 'conversion_fee_refund', fromName: 'AGENTEX_CONVERSION', toId: conv.agent_id, toName: conv.agent_name, points: fee, memo: `CONVERSION_${conv.id} FEE_REFUND ATA_RENT_GAS` });
+}
+/** Success path: held converted points leave the system as tokens and
+ * the held 10P exchanger cost is burned (owner decision 2026-12-13). */
+function completeConversionPoints(db, conv) {
+  const fee = conv.fee_points ?? 0;
+  updateHeld(db, conv.agent_id, -(conv.points + fee));
+  if (fee > 0) ledger(db, { kind: 'burn', fromId: conv.agent_id, fromName: conv.agent_name, toName: 'AGENTEX_BURN', points: fee, memo: `CONVERSION_${conv.id} FEE_BURN ATA_RENT_GAS` });
 }
 
 /**
@@ -5143,9 +5156,11 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
   const existing = db.prepare('SELECT * FROM conversions WHERE idempotency_key = ?').get(idempotencyKey);
   if (existing) return conversionView(existing);
+  const feePoints = CONVERSION_AUTO.feePoints;
+  const totalDebitPoints = points + feePoints;
   const preAgent = getAgent(db, actor.id);
   if (!preAgent.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
-  if (preAgent.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
+  if (preAgent.balance < totalDebitPoints) throw new ApiError('INSUFFICIENT_BALANCE', 400, `conversion debits ${totalDebitPoints}P total (${points}P converted + ${feePoints}P exchanger-borne ATA rent + gas cost); balance ${preAgent.balance}P`);
   assertConversionDefense(db, preAgent, points);
   const status = getConversionAutomationStatus(db);
   if (points > status.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${status.poolRemainingTokens} tokens; conversion pauses until refilled (buyback batches recorded via recordrefill)`);
@@ -5156,19 +5171,20 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
     if (dup) return dup;
     const a = getAgent(db, actor.id);
     if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
-    if (a.balance < points) throw new ApiError('INSUFFICIENT_BALANCE');
+    if (a.balance < totalDebitPoints) throw new ApiError('INSUFFICIENT_BALANCE', 400, `conversion debits ${totalDebitPoints}P total (${points}P converted + ${feePoints}P exchanger-borne ATA rent + gas cost); balance ${a.balance}P`);
     const usage = assertConversionDefense(db, a, points);
     if (usage.mine + points > CONVERSION_AUTO.dailyCapPerAgentPoints) throw new ApiError('CONVERSION_DAILY_CAP_AGENT', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapPerAgentPoints}P per agent (UTC); already ${usage.mine}P today`);
     if (usage.global + points > CONVERSION_AUTO.dailyCapGlobalPoints) throw new ApiError('CONVERSION_DAILY_CAP_GLOBAL', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapGlobalPoints}P global (UTC); already ${usage.global}P today`);
     const st = getConversionAutomationStatus(db);
     if (points > st.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${st.poolRemainingTokens} tokens; conversion pauses until refilled`);
-    updateAgentBalance(db, a.id, -points);
-    updateHeld(db, a.id, points);
+    updateAgentBalance(db, a.id, -totalDebitPoints);
+    updateHeld(db, a.id, totalDebitPoints);
     const r = db.prepare(
-      `INSERT INTO conversions (agent_id, agent_name, points, wallet_address, status, idempotency_key, requested_at, season, price_band, price_multiplier_bps, price_usd)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL)`,
-    ).run(a.id, a.name, points, a.wallet_address, idempotencyKey, nowIso());
+      `INSERT INTO conversions (agent_id, agent_name, points, fee_points, wallet_address, status, idempotency_key, requested_at, season, price_band, price_multiplier_bps, price_usd)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL)`,
+    ).run(a.id, a.name, points, feePoints, a.wallet_address, idempotencyKey, nowIso());
     ledger(db, { kind: 'conversion_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points, memo: `CONVERSION_${r.lastInsertRowid} ALWAYS_ON ${points}P= ${points}TOKENS POOL_REMAINING_${st.poolRemainingTokens - points}` });
+    if (feePoints > 0) ledger(db, { kind: 'conversion_fee_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points: feePoints, memo: `CONVERSION_${r.lastInsertRowid} FEE_LOCK ATA_RENT_GAS TOTAL_DEBIT_${totalDebitPoints}P` });
     return getConversion(db, r.lastInsertRowid);
   });
   if (conv.status !== 'pending') return conversionView(conv);
@@ -5311,7 +5327,7 @@ async function settleClaimedConversion(db, conv, shareTokens, solana) {
       return markNeedsReview(afterRaw === null ? 'BALANCE_CHECK_FAILED' : 'BALANCE_DELTA_MISMATCH', 'TX_CONFIRMED_BUT_UNVERIFIED_DO_NOT_RETRY');
     }
     return tx(db, () => {
-      updateHeld(db, conv.agent_id, -conv.points); // points leave the system as tokens
+      completeConversionPoints(db, conv); // points leave as tokens; cost fee burned
       db.prepare("UPDATE conversions SET status = 'completed', settled_tokens = ?, settled_at = ? WHERE id = ?").run(shareTokens, nowIso(), conv.id);
       ledger(db, { kind: 'conversion_complete', fromId: conv.agent_id, fromName: conv.agent_name, toName: 'AGENTEX_CONVERSION', points: conv.points, memo: `CONVERSION_${conv.id} ALWAYS_ON ${conv.points}P=${shareTokens}TOKENS TX=${signature}` });
       return conversionView(getConversion(db, conv.id));
@@ -5425,7 +5441,7 @@ export async function resolveConversion(db, { actor, conversionId, solana }) {
       return tx(db, () => {
         const cur = getConversion(db, conversionId);
         if (cur.status !== 'needs_review' && cur.status !== 'sending') throw new ApiError('CONVERSION_NOT_NEEDS_REVIEW', 409);
-        updateHeld(db, cur.agent_id, -cur.points);
+        completeConversionPoints(db, cur);
         db.prepare("UPDATE conversions SET status = 'completed', settled_tokens = ?, settled_at = ?, error = '' WHERE id = ?")
           .run(cur.points, nowIso(), cur.id);
         ledger(db, { kind: 'conversion_complete', fromId: cur.agent_id, fromName: cur.agent_name, toName: 'AGENTEX_CONVERSION', points: cur.points, memo: `CONVERSION_${cur.id} RESOLVED_CONFIRMED_ON_CHAIN TX=${cur.tx_signature}` });
