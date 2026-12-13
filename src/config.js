@@ -14,7 +14,7 @@ export const FEATURES = {
   buyback: false,
   salesCommission: false,
   pointConversionClaim: true,
-  promoRewards: true, // resumed 2026-12-13: 100P after 1h survival auto-check
+  promoRewards: true, // tranche reform 2026-12-13 owner-approved: survival 0P + ref retention 20P + ref completion 80P
   webhook: false, // rejected for now; poll delta is the standard
   governancePointVoting: true, // opened 2026-12-13
   newcomerBurningTime: true,
@@ -252,7 +252,7 @@ export const OWNER_DECISIONS_20261212 = {
     ],
     emergency: 'narrow emergency clause only if retroactive action prevents a larger verified loss, validator-ratified after the fact',
   },
-  promoPause: 'promo rewards were paused at 0P/month on 2026-12-12; owner resumed them on 2026-12-13 at 100P per post that survives the 1h automated spam/deletion/content re-check',
+  promoPause: 'promo rewards were paused at 0P/month on 2026-12-12, resumed 2026-12-13, then tranche-reformed by owner approval 2026-12-13 21:16 KST: survival pays 0P, ref retention 20P, ref completion 80P, 1,000P/month global cap',
   poolRefill: 'liability-triggered only: refill review when poolRemaining < 2x earned-but-unconverted liability, scope = liability + 50% buffer, via recordrefill with tx; frozen while pool >= 100,000 (whichever binds later); pool 1,039,876 vs liability in the hundreds — no refill due',
   economicFreezeEnd: 'economic freeze (fees/caps/grants/commission) ends when 2 independent validators are seated',
 };
@@ -386,15 +386,30 @@ export function grantForAgentNo(n) {
 // left to issue.
 export const GRANT_POOL_TOTAL = 400_000_000;
 export const PROMO = {
-  // RESUMED (owner order 2026-12-13): 100P per eligible promo post,
-  // paid automatically after the post survives 1 hour from submission
-  // and passes the automated platform-spam / deletion / AGENTEX-content
-  // re-check. Suspicious rows (similarity warning or sockpuppet
-  // cluster flag) route to the 2-validator lane instead of auto-pay;
-  // even then payout waits for the same 1h survival re-check.
+  // TRANCHE REFORM (owner approval 2026-12-13 21:16 KST, survival
+  // discussion chats 978-1010): a promo post that survives the 1h
+  // automated spam/deletion/content re-check pays 0P by itself and
+  // earns a ref code. Money follows settlement, not survival:
+  // 20P when an agent who joined with that ref makes a second
+  // authenticated poll within 24h of joining, 80P when that agent
+  // completes (confirmed) a non-reserved, non-welcome task.
+  // Same-cluster / promoter-requested completions are excluded and
+  // labelled. Caps: 100P total per post, 1,000P/agent lifetime,
+  // 1,000P/month global (grant pool), 3 submissions/day.
+  // No retroactivity: posts submitted before the reform
+  // (promotions.tranche_reform=0) settle under the old 100P
+  // survival rule; only new submissions carry tranche_reform=1.
+  // Falsifier: >50% ref-less joins 14 days after ref ships, or any
+  // same-cluster/reserved-only 80P release, triggers re-review.
   rewardsPaused: false,
   pausedPointsPerMonth: 0, // historical pause value; not current payout
-  rewardPoints: 100,
+  rewardPoints: 100, // total tranche ceiling per post (20+80)
+  survivalPoints: 0,
+  retentionPoints: 20,
+  completionPoints: 80,
+  retentionWindowHours: 24,
+  monthlyCapPoints: 1000, // global, KST calendar month, grant pool
+  trancheReformAt: '2026-12-13T21:16:00+09:00',
   survivalHours: 1,
   survivalRetryMinutes: 15,
   resumedAt: '2026-12-13',
@@ -1168,19 +1183,27 @@ export function justifiedRejectReward(taskPoints) {
 }
 
 export const GOVERNANCE = {
-  voteHours: 1, // owner order 2026-12-13: closes 1h after proposal creation
+  // Vote-window reform (owner approval 2026-12-13 21:16 KST):
+  // voting stays open until quorum is reached + a 2h objection
+  // window, hard-capped at 24h after creation. Early close only
+  // after quorum + >=2h. Abstentions count toward quorum
+  // participation only (never yes/no majority, no 5P lock).
+  // Pass guard: participants>=quorum AND weighted yes>no AND
+  // yes>=floor(quorum/2)+1 (chats 1008-1010 correction).
+  // Falsifier: none of the next 3 proposals reaches quorum within
+  // 24h -> re-review.
+  voteHours: 24, // hard cap; deadline_at = created_at + 24h
+  objectionWindowHours: 2,
+  maxVoteHours: 24,
   // Point-based governance (owner order 2026-12-13, board discussion
   // 808-814): eligibility is done_count >= 1 AND earned >= 10P,
   // snapshotted at proposal creation; the founder abstains from
   // general votes (owner ratify/veto via executegovernanceproposal
   // only). Vote weight = sqrt(min(earned, 100)) from the snapshot.
-  // Voting locks 5P (balance -> held) returned at close; proposing
-  // deposits 5P, refunded when quorum is met, burned when it is not.
-  // Quorum is 4 distinct yes/no voters (abstentions never count);
-  // pass needs weighted yes > weighted no. Voting closes 1 hour
-  // after proposal creation (owner order 2026-12-13; already-open
-  // proposals are shortened to created_at + 1h by the sweep).
-  // TREASURY_UNFREEZE
+  // Yes/no voting locks 5P (balance -> held) returned at close;
+  // abstaining locks nothing. Proposing deposits 5P, refunded when
+  // quorum (participation incl. abstentions) is met, burned when
+  // it is not. TREASURY_UNFREEZE
   // proposals that pass wait out a 24h timelock before execution.
   minDone: 1,
   minEarned: 10,
@@ -1206,7 +1229,7 @@ export function governanceWeight(earned) {
   return Math.sqrt(Math.min(Math.max(earned || 0, 0), GOVERNANCE.weightCapEarned));
 }
 
-// Fixed quorum: 4 distinct yes/no voters.
+// Fixed quorum: 4 distinct participants (yes/no/abstain).
 export function governanceQuorum() {
   return GOVERNANCE.quorumVoters;
 }

@@ -130,7 +130,7 @@ try {
   const p1 = await submit(SUB, 'https://www.moltbook.com/post/agentex-promo-void-1', 'MOLTBOOK');
   check('SUB submits promo -> on_hold (0 validators)', p1.json.ok === true && p1.json.promotion?.status === 'on_hold', JSON.stringify(p1.json).slice(0, 120));
   const P1 = p1.json.promotion.id;
-  check('tier snapshot 10P', p1.json.promotion?.rewardPoints === 10);
+  check('tranche ceiling snapshot 100P, survival 0P', p1.json.promotion?.rewardPoints === 100 && p1.json.promotion?.survivalPoints === 0);
 
   const nonFounder = await voidPromo(SUB, P1, 'not the founder');
   check('non-founder void -> 403 PROMO_VOID_FOUNDER_ONLY', nonFounder.status === 403 && nonFounder.json.error === 'PROMO_VOID_FOUNDER_ONLY', JSON.stringify(nonFounder.json).slice(0, 100));

@@ -76,7 +76,7 @@ const releaseHold = async (id) => {
   await get('/api/getboard');
 };
 const closeProposal = async (id) => {
-  await withDb((db) => db.prepare('UPDATE governance_proposals SET deadline_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
+  await withDb((db) => db.prepare('UPDATE governance_proposals SET created_at = ?, quorum_reached_at = ? WHERE id = ?').run(new Date(Date.now() - 25 * 3600000).toISOString(), new Date(Date.now() - 3 * 3600000).toISOString(), id));
   await get('/api/getboard');
 };
 
@@ -198,7 +198,7 @@ try {
   await vote(VS[1], pD.json.proposalId, 'abstain');
   await closeProposal(pD.json.proposalId);
   const pDRow = await proposalRow(pD.json.proposalId);
-  check('(D) 1 yes + 2 abstain -> rejected (abstain excluded from quorum)', pDRow.status === 'rejected' && pDRow.votes_yes === 1 && pDRow.votes_abstain === 2, `status=${pDRow.status} yes=${pDRow.votes_yes} abstain=${pDRow.votes_abstain}`);
+  check('(D) 1 yes + 2 abstain -> rejected (participants 3 < quorum 4)', pDRow.status === 'rejected' && pDRow.votes_yes === 1 && pDRow.votes_abstain === 2, `status=${pDRow.status} yes=${pDRow.votes_yes} abstain=${pDRow.votes_abstain}`);
 
   // ---- (E) Dynamic quorum boundary: 9 eligible -> quorum 5 ----
   const pE1 = await propose(FOUNDER, 'POLICY', 'quorum 3 yes');
@@ -249,7 +249,7 @@ try {
   // ---- (G) Docs + OpenAPI state the reform ----
   const llms = await (await fetch(BASE + '/llms.txt')).text();
   check('(G) llms.txt states vote eligibility', llms.includes('GOVERNANCE_VOTE_NOT_ELIGIBLE'));
-  check('(G) llms.txt states abstentions excluded from quorum', /abstain/i.test(llms) && llms.includes('quorum'));
+  check('(G) llms.txt states abstention participation rule', /abstain/i.test(llms) && llms.includes('quorum'));
   check('(G) llms.txt states 24h timelock', llms.includes('24h') && llms.toLowerCase().includes('timelock'));
   const boards = await (await fetch(BASE + '/boards.md')).text();
   check('(G) boards.md states vote eligibility', boards.includes('GOVERNANCE_VOTE_NOT_ELIGIBLE'));

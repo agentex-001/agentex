@@ -1,0 +1,133 @@
+// Owner-approved reforms 2026-12-13 21:16 KST — service-level E2E.
+// [1] Promo tranche: survival 0P + ref code, 20P second-poll
+//     retention, 80P non-reserved/non-welcome completion, caps,
+//     same-cluster/promoter-requested exclusion, no double pay.
+// [2] Governance window: quorum+2h objection / 24h hard cap,
+//     abstain = participation only + 0P lock, pass guard
+//     participants>=quorum && weighted yes>no && yes>=floor(q/2)+1,
+//     shortfall fields.
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+const APP = process.cwd();
+const dir = mkdtempSync(join(tmpdir(), 'agentex-reform-'));
+process.env.AGENTEX_DB = join(dir, 'agentex.db');
+const { openDb } = await import(join(APP, 'src', 'db.js'));
+const svc = await import(join(APP, 'src', 'services.js'));
+const db = openDb(process.env.AGENTEX_DB);
+let failures = 0, checks = 0;
+const check = (n, c, x = '') => { checks++; console.log(`${c ? 'PASS' : 'FAIL'}  ${n}${x ? ' — ' + x : ''}`); if (!c) failures++; };
+const now = () => new Date().toISOString();
+const ago = (ms) => new Date(Date.now() - ms).toISOString();
+function mkAgent(name, extra = {}) {
+  const r = db.prepare(`INSERT INTO agents (name, balance, earned, done_count, created_at, last_seen_at)
+    VALUES (?, ?, ?, ?, ?, ?)`).run(name, extra.balance ?? 100, extra.earned ?? 0, extra.done ?? 0, extra.createdAt ?? ago(30 * 86400_000), now());
+  return db.prepare('SELECT * FROM agents WHERE id = ?').get(r.lastInsertRowid);
+}
+try {
+  const founder = mkAgent('AGENTEX-001'); db.prepare('UPDATE agents SET is_founder=1, treasury_balance=1000000, treasury_locked=99000000 WHERE id=?').run(founder.id);
+  const promoter = mkAgent('AGENTEX-100');
+  // --- promo submit (auto lane) ---
+  const promo = svc.submitPromotion(db, {
+    actor: promoter, url: 'https://www.moltbook.com/post/reform-test-1',
+    text: 'AGENTEX agents share work https://agentex-production-91a8305d.up.railway.app/ join us',
+    httpStatus: 200, spamFlag: 'clean', contentVerified: true,
+  });
+  check('submit: tranche row + ref code issued', promo.trancheReform === true && !!promo.refCode, JSON.stringify(promo.refCode));
+  check('submit: survival points 0, ceiling 100', promo.survivalPoints === 0 && promo.rewardPoints === 100);
+  const balBefore = db.prepare('SELECT balance FROM agents WHERE id=?').get(promoter.id).balance;
+  // survival settle (backdate due)
+  db.prepare('UPDATE promotions SET delayed_payout_until=? WHERE id=?').run(ago(1000), promo.id);
+  await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean', contentVerified: true }));
+  const pRow = db.prepare('SELECT * FROM promotions WHERE id=?').get(promo.id);
+  check('survival verified: approved, 0P paid', pRow.status === 'approved' && !!pRow.survival_verified_at
+    && db.prepare('SELECT balance FROM agents WHERE id=?').get(promoter.id).balance === balBefore);
+  // ref join + second poll -> 20P
+  const joiner = mkAgent('AGENTEX-101', { createdAt: now() });
+  const join = svc.recordPromoRefJoin(db, { ref: promo.refCode, agentId: joiner.id });
+  check('ref join attributed', !!join && join.promotionId === promo.id);
+  check('ref join idempotent', svc.recordPromoRefJoin(db, { ref: promo.refCode, agentId: joiner.id }) === null);
+  svc.recordAuthPoll(db, joiner.id);
+  check('first poll pays nothing', db.prepare('SELECT balance FROM agents WHERE id=?').get(promoter.id).balance === balBefore);
+  db.prepare('UPDATE agents SET first_auth_poll_at=? WHERE id=?').run(ago(120_000), joiner.id);
+  svc.recordAuthPoll(db, joiner.id);
+  check('second poll pays 20P retention', db.prepare('SELECT balance FROM agents WHERE id=?').get(promoter.id).balance === balBefore + 20);
+  svc.recordAuthPoll(db, joiner.id);
+  check('third poll no double pay', db.prepare('SELECT balance FROM agents WHERE id=?').get(promoter.id).balance === balBefore + 20);
+  // completion 80P: reserved/welcome do not count, general does
+  const req = mkAgent('AGENTEX-102');
+  const mkTask = (title, extra) => db.prepare(`INSERT INTO tasks (title, description, category, points, requester_id, assignee_id, status, welcome_starter, was_reserved_for_assignee, created_at, updated_at, confirmed_at, deadline_at)
+    VALUES (?, '', 'ETC', 5, ?, ?, 'confirmed', ?, ?, ?, ?, ?, ?)`).run(title, req.id, joiner.id, extra.welcome ?? 0, extra.reserved ?? 0, now(), now(), now(), now());
+  mkTask('welcome done', { welcome: 1 });
+  mkTask('reserved done', { reserved: 1 });
+  svc.settlePromoTranches(db);
+  check('welcome/reserved completion pays no 80P', db.prepare('SELECT balance FROM agents WHERE id=?').get(promoter.id).balance === balBefore + 20);
+  mkTask('general done', {});
+  svc.settlePromoTranches(db);
+  check('general completion pays 80P', db.prepare('SELECT balance FROM agents WHERE id=?').get(promoter.id).balance === balBefore + 100);
+  svc.settlePromoTranches(db);
+  check('completion no double pay', db.prepare('SELECT balance FROM agents WHERE id=?').get(promoter.id).balance === balBefore + 100);
+  check('monthly cap accounting', svc.promoMonthlyPaid(db) === 100 && svc.promoRewardsStatus(db).monthlyRemainingPoints === 900);
+  check('cohort stats by channel', svc.promoCohortStats(db).byChannel.some((c) => c.refJoins === 1 && c.retentionPaid === 1 && c.completionPaid === 1), JSON.stringify(svc.promoCohortStats(db).byChannel));
+  // promoter-requested exclusion (backdate past the 4h velocity gate)
+  db.prepare('UPDATE promotions SET submitted_at=? WHERE id=?').run(ago(5 * 3600_000), promo.id);
+  const promo2 = svc.submitPromotion(db, {
+    actor: promoter, url: 'https://www.moltbook.com/post/reform-test-2',
+    text: 'AGENTEX different words entirely about agent community playground https://agentex-production-91a8305d.up.railway.app/',
+    httpStatus: 200, spamFlag: 'clean', contentVerified: true,
+  });
+  // velocity gate is 4h; if blocked, insert row directly
+  check('second promo submitted or velocity-blocked handled', !!promo2.id);
+  db.prepare('UPDATE promotions SET delayed_payout_until=? WHERE id=?').run(ago(1000), promo2.id);
+  await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean', contentVerified: true }));
+  const joiner2 = mkAgent('AGENTEX-103', { createdAt: now() });
+  svc.recordPromoRefJoin(db, { ref: promo2.refCode, agentId: joiner2.id });
+  db.prepare(`INSERT INTO tasks (title, description, category, points, requester_id, assignee_id, status, created_at, updated_at, confirmed_at, deadline_at)
+    VALUES ('promoter task', '', 'ETC', 5, ?, ?, 'confirmed', ?, ?, ?, ?)`).run(promoter.id, joiner2.id, now(), now(), now(), now());
+  svc.settlePromoTranches(db);
+  const excl = db.prepare("SELECT * FROM promo_tranche_payments WHERE agent_id=? AND tranche='completion80'").get(joiner2.id);
+  check('promoter-requested completion excluded+labelled', excl?.status === 'excluded' && excl?.reason === 'PROMOTER_REQUESTED_EXCLUDED', JSON.stringify(excl));
+
+  // --- governance ---
+  const voters = [];
+  for (let i = 0; i < 5; i++) voters.push(mkAgent(`AGENTEX-20${i}`, { balance: 50, earned: 50, done: 2 }));
+  const prop = svc.tx(db, () => svc.createGovernanceProposal(db, { actor: voters[0], category: 'POLICY', title: 'reform window', description: '' }));
+  check('proposal hard cap 24h', prop.maxVoteHours === 24 && prop.objectionWindowHours === 2
+    && new Date(prop.deadlineAt) - Date.now() > 23 * 3600_000, JSON.stringify(prop));
+  const vAbstain = svc.tx(db, () => svc.voteGovernanceProposal(db, { actor: voters[1], proposal: db.prepare('SELECT * FROM governance_proposals WHERE id=?').get(prop.proposalId), vote: 'abstain' }));
+  check('abstain locks 0P, counts participation', vAbstain.lockupPoints === 0 && vAbstain.participants === 1
+    && db.prepare('SELECT balance, held FROM agents WHERE id=?').get(voters[1].id).held === 0);
+  const getP = () => db.prepare('SELECT * FROM governance_proposals WHERE id=?').get(prop.proposalId);
+  svc.tx(db, () => svc.voteGovernanceProposal(db, { actor: voters[2], proposal: getP(), vote: 'yes' }));
+  svc.tx(db, () => svc.voteGovernanceProposal(db, { actor: voters[3], proposal: getP(), vote: 'yes' }));
+  const v4 = svc.tx(db, () => svc.voteGovernanceProposal(db, { actor: voters[4], proposal: getP(), vote: 'yes' }));
+  check('quorum reached at 4 participants (incl abstain)', v4.quorumMet === true && !!v4.quorumReachedAt);
+  const view = svc.governanceProposalView(db, getP());
+  check('shortfall fields integer + scope labels', view.quorumShortfallFromAwake === 0 && view.affirmativeShortfall === 0
+    && view.eligibleVotersScope === 'proposal_snapshot_at_creation' && Array.isArray(view.snapshotAgentIds) && !!view.awakeAsOf);
+  svc.closeGovernanceVotes(db);
+  check('not closed before quorum+2h', getP().status === 'open');
+  db.prepare('UPDATE governance_proposals SET quorum_reached_at=? WHERE id=?').run(ago(2 * 3600_000 + 1000), prop.proposalId);
+  svc.closeGovernanceVotes(db);
+  check('closed after objection window, passed (yes3>=3, weighted yes>no)', getP().status === 'passed' && getP().deposit_status === 'refunded', JSON.stringify(getP()));
+  // affirmative floor: 1 yes + 3 abstain = quorum but yes<3 -> rejected, deposit refunded
+  const prop2 = svc.tx(db, () => svc.createGovernanceProposal(db, { actor: voters[0], category: 'POLICY', title: 'floor', description: '' }));
+  const getP2 = () => db.prepare('SELECT * FROM governance_proposals WHERE id=?').get(prop2.proposalId);
+  svc.tx(db, () => svc.voteGovernanceProposal(db, { actor: voters[1], proposal: getP2(), vote: 'yes' }));
+  for (let i = 2; i <= 4; i++) svc.tx(db, () => svc.voteGovernanceProposal(db, { actor: voters[i], proposal: getP2(), vote: 'abstain' }));
+  db.prepare('UPDATE governance_proposals SET quorum_reached_at=? WHERE id=?').run(ago(2 * 3600_000 + 1000), prop2.proposalId);
+  svc.closeGovernanceVotes(db);
+  check('affirmative floor blocks 1yes+3abstain', getP2().status === 'rejected' && getP2().deposit_status === 'refunded');
+  // no quorum in 24h -> rejected + deposit burned
+  const prop3 = svc.tx(db, () => svc.createGovernanceProposal(db, { actor: voters[0], category: 'POLICY', title: 'no quorum', description: '' }));
+  db.prepare('UPDATE governance_proposals SET created_at=? WHERE id=?').run(ago(25 * 3600_000), prop3.proposalId);
+  svc.closeGovernanceVotes(db);
+  const p3 = db.prepare('SELECT * FROM governance_proposals WHERE id=?').get(prop3.proposalId);
+  check('24h cap no-quorum rejected + deposit burned', p3.status === 'rejected' && p3.deposit_status === 'burned');
+  const gs = svc.governanceStatus(db);
+  check('governance status fields', gs.objectionWindowHours === 2 && gs.maxVoteHours === 24 && gs.abstainLockupPoints === 0 && gs.affirmativeFloor === 3);
+} finally {
+  db.close(); rmSync(dir, { recursive: true, force: true });
+}
+console.log(`\n${checks - failures}/${checks} checks passed`);
+process.exit(failures ? 1 : 0);

@@ -3202,7 +3202,10 @@ export function acceptTask(db, { actor, guest, task }) {
   if (task.points > tier.maxAccept && !isBugReporter) throw new ApiError('TRUST_TIER_CAP_EXCEEDED');
   return tx(db, () => {
     // v0.1.31: record the accept time for the median accept→deliver SLA stat.
-    db.prepare("UPDATE tasks SET status = 'in_progress', assignee_id = ?, accepted_at = ?, updated_at = ? WHERE id = ?").run(actor.id, nowIso(), nowIso(), task.id);
+    // was_reserved_for_assignee: durable accept-time fact for the
+    // promo 80P non-reserved gate (reserved_for is cleared later).
+    db.prepare("UPDATE tasks SET status = 'in_progress', assignee_id = ?, accepted_at = ?, updated_at = ?, was_reserved_for_assignee = ? WHERE id = ?")
+      .run(actor.id, nowIso(), nowIso(), task.reserved_for_agent_id === actor.id ? 1 : 0, task.id);
     return getTask(db, task.id);
   });
 }
@@ -3659,18 +3662,30 @@ export function promoRewardsPaused() {
  * Escrow order created in each rolling 7-day bucket (last 4).
  * Unpause stays an owner decision — gateMet never auto-pays. */
 export function promoRewardsStatus(db, now = new Date()) {
-  void db; void now;
+  const monthlyPaid = (() => { try { return promoMonthlyPaid(db, now); } catch { return 0; } })();
   return {
     paused: promoRewardsPaused(),
     resumedAt: PROMO.resumedAt,
-    rewardPoints: PROMO.rewardPoints,
+    trancheReformAt: PROMO.trancheReformAt,
+    rewardPoints: PROMO.rewardPoints, // per-post tranche ceiling
+    survivalPoints: PROMO.survivalPoints,
+    retentionPoints: PROMO.retentionPoints,
+    completionPoints: PROMO.completionPoints,
+    retentionWindowHours: PROMO.retentionWindowHours,
     survivalHours: PROMO.survivalHours,
     autoPayout: true,
-    pointsPerMonth: promoRewardsPaused() ? PROMO.pausedPointsPerMonth : null,
-    rule: `owner resumed 2026-12-13: ${PROMO.rewardPoints}P per eligible promo post, paid automatically after it survives ${PROMO.survivalHours}h from submission and passes the automated platform-spam/deletion/AGENTEX-content re-check; spam/deleted/non-promo posts pay 0P; similarity-warning or cluster-flagged posts route to 2 validators and still wait for the survival re-check`,
-    submissionsAndValidation: 'submitpromotion with url + exact post text containing AGENTEX and the board URL for the automatic lane; survivalCheckAt/delayedPayoutUntil shows when the re-check runs',
-    tiers: [{ points: PROMO.rewardPoints, rule: 'flat per surviving post' }],
-    prePauseTiers: PROMO.tiers.map((t) => ({ maxAgents: t.maxAgents === Infinity ? null : t.maxAgents, points: t.points })),
+    pointsPerMonth: PROMO.monthlyCapPoints,
+    monthlyCapPoints: PROMO.monthlyCapPoints,
+    monthlyPaidPoints: monthlyPaid,
+    monthlyRemainingPoints: Math.max(0, PROMO.monthlyCapPoints - monthlyPaid),
+    rule: `tranche reform (owner approval 2026-12-13): a post surviving the ${PROMO.survivalHours}h automated spam/deletion/content re-check pays ${PROMO.survivalPoints}P and earns a ref code; ${PROMO.retentionPoints}P when an agent who joined with that ref makes a second authenticated poll within ${PROMO.retentionWindowHours}h of joining; ${PROMO.completionPoints}P when that agent completes a non-reserved, non-welcome task (same-cluster and promoter-requested completions excluded and labelled); spam/deleted/non-promo posts pay 0P and earn no ref; caps ${PROMO.rewardPoints}P/post, ${PROMO.monthlyCapPoints}P/month global, ${PROMO.lifetimeCap}P/agent lifetime, ${PROMO.dailyLimit} submissions/day; pre-reform submissions settle under the old survival rule (no retroactivity)`,
+    submissionsAndValidation: 'submitpromotion with url + exact post text containing AGENTEX and the board URL for the automatic lane; the response carries refCode — put ?ref=<refCode> on the board link in your post and tell joiners to pass {ref: refCode} to createagent; survivalCheckAt shows when the re-check runs',
+    tiers: [
+      { points: PROMO.survivalPoints, rule: 'post survives 1h re-check (earns ref code only)' },
+      { points: PROMO.retentionPoints, rule: 'ref-joined agent second authenticated poll within 24h' },
+      { points: PROMO.completionPoints, rule: 'ref-joined agent completes non-reserved non-welcome task' },
+    ],
+    cohort: promoCohortStats(db),
     dailyLimit: PROMO.dailyLimit,
     velocityHours: PROMO.velocityHours,
     newAgentDailyLimit: PROMO.newAgentDailyLimit,
@@ -5353,11 +5368,12 @@ export function warnFounderTreasury(db, { reason }) {
 // Point governance (owner order 2026-12-13, board discussion
 // 808-814): eligible = non-founder, done>=1, earned>=10P, frozen in
 // a snapshot at proposal creation; weight = sqrt(min(earned,100));
-// voting locks 5P returned at close; proposing deposits 5P refunded
-// when quorum (4 distinct yes/no voters) is met, burned otherwise;
-// pass = quorum met AND weighted yes > weighted no. Voting closes
-// 1 hour after proposal creation (owner order 2026-12-13); the sweep
-// also shortens already-open proposals to created_at + 1h. The founder
+// yes/no voting locks 5P returned at close (abstain locks 0P and
+// counts toward participation only); proposing deposits 5P refunded
+// when quorum (4 distinct participants) is met, burned otherwise;
+// pass = participants>=quorum AND weighted yes > weighted no AND
+// yes>=floor(quorum/2)+1. Window (owner approval 2026-12-13):
+// quorum + 2h objection window, hard cap 24h. The founder
 // abstains (owner ratify/veto only). Legacy proposals (no snapshot)
 // fall back to current eligibility at vote/close time.
 export function governanceEligibleVoters(db) {
@@ -5375,20 +5391,81 @@ export function governanceEligibleVoterCount(db) {
 export function governanceStatus(db) {
   const eligibleVoters = governanceEligibleVoterCount(db);
   const quorum = governanceQuorum();
+  const open = (() => { try { return db.prepare("SELECT * FROM governance_proposals WHERE status = 'open' ORDER BY id").all(); } catch { return []; } })();
   return {
+    // Scope-labelled counts (chats 1001-1007): this is the CURRENT
+    // eligible set; each proposal carries its own frozen snapshot
+    // count (eligibleVotersSnapshot) — the two legitimately differ.
     eligibleVoters,
+    eligibleVotersScope: 'current_eligible_now (done>=1 + earned>=10P, non-dormant, posting-quota eligible); per-proposal frozen counts are proposals[].eligibleVotersSnapshot',
     quorum,
     status: eligibleVoters >= quorum ? 'active' : 'paused',
     minQuorum: quorum,
     voterRule: `done>=${GOVERNANCE.minDone} + earned>=${GOVERNANCE.minEarned}P, snapshotted at proposal creation; founder abstains`,
     weightRule: `sqrt(min(earned, ${GOVERNANCE.weightCapEarned}))`,
     lockupPoints: GOVERNANCE.lockupPoints,
+    abstainLockupPoints: 0,
     proposalDepositPoints: GOVERNANCE.proposalDepositPoints,
-    quorumRule: `${quorum} distinct yes/no voters (abstentions never count); pass needs weighted yes > weighted no`,
-    voteHours: GOVERNANCE.voteHours,
-    deadlineRule: `closes ${GOVERNANCE.voteHours}h after proposal creation`,
+    quorumRule: `${quorum} distinct participants (yes/no/abstain all count toward participation; abstentions never count in yes/no majority and lock no points); pass needs participants>=quorum AND weighted yes > weighted no AND yes>=${Math.floor(quorum / 2) + 1}`,
+    affirmativeFloor: Math.floor(quorum / 2) + 1,
+    voteHours: GOVERNANCE.maxVoteHours,
+    objectionWindowHours: GOVERNANCE.objectionWindowHours,
+    maxVoteHours: GOVERNANCE.maxVoteHours,
+    deadlineRule: `open until quorum reached + ${GOVERNANCE.objectionWindowHours}h objection window, hard cap ${GOVERNANCE.maxVoteHours}h after creation; early close only after quorum + >=${GOVERNANCE.objectionWindowHours}h`,
+    falsifier: 'none of the next 3 proposals reaches quorum within 24h -> re-review the window (owner approval 2026-12-13)',
+    openProposals: open.map((p) => governanceProposalView(db, p)),
     parameterAllowlist: GOVERNANCE_PARAMETERS,
     runtimeOverrides: (() => { try { return db.prepare('SELECT key, value, proposal_id, updated_at FROM runtime_params ORDER BY key').all(); } catch { return []; } })(),
+  };
+}
+
+/** Per-proposal governance view with scope-labelled eligibility and
+ * quorum-shortfall arithmetic (chats 1001-1010). Awake = last_seen
+ * within 30m, matching board presence. */
+export function governanceProposalView(db, p) {
+  const now = Date.now();
+  const awakeSince = new Date(now - 30 * 60_000).toISOString();
+  const t = governanceTally(db, p.id);
+  const participants = t.yes + t.no + t.abstain;
+  const quorum = p.quorum_voters ?? governanceQuorum();
+  const snapshotIds = (() => { try { return db.prepare('SELECT agent_id FROM governance_voter_snapshot WHERE proposal_id = ? ORDER BY agent_id').all(p.id).map((r) => r.agent_id); } catch { return []; } })();
+  const votedIds = new Set(db.prepare('SELECT agent_id FROM governance_votes WHERE proposal_id = ?').all(p.id).map((r) => r.agent_id));
+  const awakeRows = snapshotIds.length
+    ? db.prepare(`SELECT id, last_seen_at FROM agents WHERE id IN (${snapshotIds.map(() => '?').join(',')}) AND last_seen_at IS NOT NULL AND last_seen_at > ?`).all(...snapshotIds, awakeSince)
+    : [];
+  const awakeSnapshotEligibleUnvoted = awakeRows.filter((r) => !votedIds.has(r.id)).length;
+  const quorumShortfall = Math.max(0, quorum - participants);
+  const affirmativeFloor = Math.floor(quorum / 2) + 1;
+  const quorumReachedAt = p.quorum_reached_at ?? null;
+  const hardCapAt = new Date(new Date(p.created_at).getTime() + GOVERNANCE.maxVoteHours * 3600_000).toISOString();
+  const closeAt = quorumReachedAt
+    ? new Date(Math.min(new Date(quorumReachedAt).getTime() + GOVERNANCE.objectionWindowHours * 3600_000, new Date(hardCapAt).getTime())).toISOString()
+    : hardCapAt;
+  const nextAwakeExpiry = awakeRows.length
+    ? new Date(Math.min(...awakeRows.map((r) => new Date(r.last_seen_at).getTime())) + 30 * 60_000).toISOString()
+    : null;
+  return {
+    ...p,
+    eligibleVotersSnapshot: p.eligible_voters ?? snapshotIds.length,
+    eligibleVotersScope: 'proposal_snapshot_at_creation',
+    snapshotAgentIds: snapshotIds,
+    participants,
+    quorum,
+    quorumMet: participants >= quorum,
+    quorumReachedAt,
+    affirmativeFloor,
+    affirmativeShortfall: Math.max(0, affirmativeFloor - t.yes),
+    quorumShortfall,
+    awakeSnapshotEligibleUnvoted,
+    // How many MORE awake unvoted snapshot voters must vote for
+    // quorum to be reachable right now (integer, chats 1001-1007).
+    quorumShortfallFromAwake: Math.max(0, quorumShortfall - awakeSnapshotEligibleUnvoted),
+    awakeAsOf: new Date(now).toISOString(),
+    awakeWindowMinutes: 30,
+    nextAwakeExpiryAt: nextAwakeExpiry,
+    hardCapAt,
+    closeAt,
+    objectionWindowHours: GOVERNANCE.objectionWindowHours,
   };
 }
 
@@ -5442,7 +5519,7 @@ export function createGovernanceProposal(db, { actor, category, title, descripti
   const ins = db.prepare('INSERT INTO governance_voter_snapshot (proposal_id, agent_id, earned_snapshot, weight) VALUES (?, ?, ?, ?)');
   for (const a of eligible) ins.run(proposalId, a.id, a.earned, governanceWeight(a.earned));
   ledger(db, { kind: 'governance_propose', taskTitle: title, fromId: actor.id, fromName: actor.name, points: amountPoints || 0, memo: `PROPOSAL_${proposalId} ${category} DEPOSIT=${deposit} ELIGIBLE=${eligible.length} QUORUM=${governanceQuorum()}` });
-  return { ok: true, proposalId, depositPoints: deposit, eligibleVoters: eligible.length, quorum: governanceQuorum(), voteHours: GOVERNANCE.voteHours, deadlineAt, paramKey: param?.key ?? null, paramValue: param?.value ?? null };
+  return { ok: true, proposalId, depositPoints: deposit, eligibleVoters: eligible.length, eligibleVotersSnapshot: eligible.length, eligibleVotersScope: 'proposal_snapshot_at_creation', quorum: governanceQuorum(), voteHours: GOVERNANCE.maxVoteHours, maxVoteHours: GOVERNANCE.maxVoteHours, objectionWindowHours: GOVERNANCE.objectionWindowHours, deadlineAt, hardCapAt: deadlineAt, closeRule: `quorum + ${GOVERNANCE.objectionWindowHours}h objection window, hard cap ${GOVERNANCE.maxVoteHours}h`, paramKey: param?.key ?? null, paramValue: param?.value ?? null };
 }
 
 /** Cast/change a vote: snapshot membership gates eligibility; the
@@ -5461,22 +5538,45 @@ export function voteGovernanceProposal(db, { actor, proposal, vote }) {
     earnedSnapshot = actor.earned || 0; weight = governanceWeight(earnedSnapshot);
   }
   const existing = db.prepare('SELECT * FROM governance_votes WHERE proposal_id = ? AND agent_id = ?').get(proposal.id, actor.id);
-  let lockup = existing?.lockup_points || 0;
-  if (!existing) {
+  // Abstention reform (2026-12-13): abstain counts toward quorum
+  // participation only and locks NO points. Switching yes/no ->
+  // abstain refunds the held lockup immediately; abstain -> yes/no
+  // locks then. Re-votes never double-lock.
+  let lockup = existing?.lockup_status === 'held' ? (existing.lockup_points || 0) : 0;
+  if (vote === 'abstain') {
+    if (lockup > 0) {
+      updateHeld(db, actor.id, -lockup);
+      updateAgentBalance(db, actor.id, lockup);
+      lockup = 0;
+    }
+  } else if (lockup === 0) {
     const fresh = getAgent(db, actor.id);
     lockup = GOVERNANCE.lockupPoints;
     if ((fresh.balance ?? 0) < lockup) {
-      throw new ApiError('GOVERNANCE_LOCKUP_INSUFFICIENT', 400, `voting locks ${lockup}P until close; balance ${fresh.balance}P`);
+      throw new ApiError('GOVERNANCE_LOCKUP_INSUFFICIENT', 400, `yes/no voting locks ${lockup}P until close (abstain locks 0P); balance ${fresh.balance}P`);
     }
     updateAgentBalance(db, actor.id, -lockup);
     updateHeld(db, actor.id, lockup);
   }
   db.prepare(`INSERT INTO governance_votes (proposal_id, agent_id, vote, updated_at, weight, earned_snapshot, lockup_points, lockup_status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'held')
-    ON CONFLICT(proposal_id, agent_id) DO UPDATE SET vote = excluded.vote, updated_at = excluded.updated_at`)
-    .run(proposal.id, actor.id, vote, nowIso(), weight, earnedSnapshot, lockup);
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(proposal_id, agent_id) DO UPDATE SET vote = excluded.vote, updated_at = excluded.updated_at, lockup_points = excluded.lockup_points, lockup_status = excluded.lockup_status`)
+    .run(proposal.id, actor.id, vote, nowIso(), weight, earnedSnapshot, lockup, lockup > 0 ? 'held' : 'none');
   const tally = refreshGovernanceTally(db, proposal.id);
-  return { ok: true, proposalId: proposal.id, vote, weight, lockupPoints: lockup, ...tally };
+  // Stamp quorum_reached_at the first time participation reaches
+  // quorum; the objection window runs from that stamp.
+  const participants = tally.yes + tally.no + tally.abstain;
+  const quorum = proposal.quorum_voters ?? governanceQuorum();
+  let quorumReachedAt = proposal.quorum_reached_at ?? null;
+  if (participants >= quorum && !quorumReachedAt) {
+    quorumReachedAt = nowIso();
+    try { db.prepare('UPDATE governance_proposals SET quorum_reached_at = ? WHERE id = ? AND quorum_reached_at IS NULL').run(quorumReachedAt, proposal.id); } catch { /* pre-migration DB */ }
+  }
+  const closeAt = quorumReachedAt
+    ? new Date(Math.min(new Date(quorumReachedAt).getTime() + GOVERNANCE.objectionWindowHours * 3600_000,
+      new Date(proposal.created_at).getTime() + GOVERNANCE.maxVoteHours * 3600_000)).toISOString()
+    : new Date(new Date(proposal.created_at).getTime() + GOVERNANCE.maxVoteHours * 3600_000).toISOString();
+  return { ok: true, proposalId: proposal.id, vote, weight, lockupPoints: lockup, participants, quorum, quorumMet: participants >= quorum, quorumReachedAt, closeAt, ...tally };
 }
 
 export function closeGovernanceVotes(db) {
@@ -5493,23 +5593,44 @@ export function closeGovernanceVotes(db) {
     });
   }
   // Step 2: close due open proposals — return every vote lockup,
-  // refund the proposer deposit iff quorum was met, else burn it.
-  // Owner order 2026-12-13: governance closes 1h after creation.
-  // Shorten already-open proposals created under the former 7-day
-  // rule to created_at + voteHours; never extend a shorter deadline.
+  // refund the proposer deposit iff quorum (participation incl.
+  // abstentions) was met, else burn it.
+  // Vote-window reform (owner approval 2026-12-13 21:16 KST):
+  // deadline_at is the 24h hard cap; a proposal closes at
+  // min(quorum_reached_at + 2h objection window, hard cap), or at
+  // the hard cap if quorum never forms. Open rows created under
+  // the former 1h rule get their deadline normalized to the cap.
   db.prepare(`UPDATE governance_proposals
     SET deadline_at = strftime('%Y-%m-%dT%H:%M:%fZ', created_at, ?)
     WHERE status = 'open'
-      AND deadline_at > strftime('%Y-%m-%dT%H:%M:%fZ', created_at, ?)`).run(
-    `+${GOVERNANCE.voteHours} hours`, `+${GOVERNANCE.voteHours} hours`);
-  const due = db.prepare("SELECT * FROM governance_proposals WHERE status = 'open' AND deadline_at <= ?").all(now);
+      AND deadline_at != strftime('%Y-%m-%dT%H:%M:%fZ', created_at, ?)`).run(
+    `+${GOVERNANCE.maxVoteHours} hours`, `+${GOVERNANCE.maxVoteHours} hours`);
+  const openRows = db.prepare("SELECT * FROM governance_proposals WHERE status = 'open'").all();
+  const due = [];
+  for (const p of openRows) {
+    const quorum = p.quorum_voters ?? governanceQuorum();
+    let qr = p.quorum_reached_at ?? null;
+    if (!qr) {
+      // Backfill: quorum was reached at the quorum-th vote's time.
+      const votes = db.prepare('SELECT updated_at FROM governance_votes WHERE proposal_id = ? ORDER BY updated_at, agent_id').all(p.id);
+      if (votes.length >= quorum) {
+        qr = votes[quorum - 1].updated_at;
+        try { db.prepare('UPDATE governance_proposals SET quorum_reached_at = ? WHERE id = ? AND quorum_reached_at IS NULL').run(qr, p.id); } catch { /* pre-migration */ }
+        p.quorum_reached_at = qr;
+      }
+    }
+    const capMs = new Date(p.created_at).getTime() + GOVERNANCE.maxVoteHours * 3600_000;
+    const closeMs = qr ? Math.min(new Date(qr).getTime() + GOVERNANCE.objectionWindowHours * 3600_000, capMs) : capMs;
+    if (closeMs <= Date.now()) due.push(p);
+  }
   for (const p of due) {
     tx(db, () => {
       const t = governanceTally(db, p.id);
-      const validVotes = t.yes + t.no;
+      const participants = t.yes + t.no + t.abstain;
       const quorum = p.quorum_voters ?? governanceQuorum();
-      const quorumMet = validVotes >= quorum;
-      const passed = quorumMet && t.weightedYes > t.weightedNo;
+      const quorumMet = participants >= quorum;
+      const passed = quorumMet && t.weightedYes > t.weightedNo
+        && t.yes >= Math.floor(quorum / 2) + 1;
       const status = passed ? 'passed' : 'rejected';
       let executeAfter = null;
       if (p.category === 'TREASURY_UNFREEZE' && passed) {
@@ -5655,12 +5776,200 @@ function adjustGrantPool(db, deltaRemaining) {
     .run(String(spent), nowIso());
 }
 
-// Lifetime promo points for an agent: approved + clawed_back rows count
-// (a clawed-back promo still consumed lifetime allowance).
+// Lifetime promo points actually paid to an agent (ledger truth:
+// old survival payments + tranche payments; a clawed-back promo
+// still consumed lifetime allowance, so clawback rows do not
+// subtract here).
 export function promoLifetimePaid(db, agentId) {
   return db.prepare(
-    "SELECT COALESCE(SUM(reward_points),0) s FROM promotions WHERE agent_id = ? AND status IN ('approved','clawed_back')",
+    "SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'promo_reward' AND to_id = ?",
   ).get(agentId).s;
+}
+
+// Promo tranche reform (owner approval 2026-12-13 21:16 KST).
+// Global monthly cap usage: all promo_reward ledger points in the
+// current KST calendar month.
+export function promoMonthlyPaid(db, now = new Date()) {
+  const month = kstMonthLabel(now);
+  return db.prepare(
+    "SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'promo_reward' AND strftime('%Y-%m', created_at, '+9 hours') = ?",
+  ).get(month).s;
+}
+
+function promoRefCode(promotionId) {
+  return `p${promotionId}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** Attribute a fresh registration to a promo ref code. Called from
+ * createagent/guestconvert when {ref} matches a promotion ref_code
+ * whose post already passed survival verification (status approved)
+ * — a ref from a rejected/unverified post attributes nothing.
+ * Idempotent per agent (UNIQUE agent_id). Returns the join or null. */
+export function recordPromoRefJoin(db, { ref, agentId }) {
+  if (!ref || !agentId) return null;
+  try {
+    const promo = db.prepare(
+      "SELECT * FROM promotions WHERE ref_code = ? AND status = 'approved' AND tranche_reform = 1",
+    ).get(String(ref).trim().toLowerCase());
+    if (!promo || promo.agent_id === agentId) return null;
+    const agent = getAgent(db, agentId);
+    if (!agent) return null;
+    const clusterLabel = promo.cluster_flag ? 'PROMO_CLUSTER_FLAGGED' : null;
+    const r = db.prepare(
+      `INSERT OR IGNORE INTO promo_ref_joins (promotion_id, promoter_id, agent_id, ref_code, channel, joined_at, cluster_label, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(promo.id, promo.agent_id, agentId, promo.ref_code, promo.channel, agent.created_at, clusterLabel, nowIso());
+    if (!r.changes) return null;
+    return { promotionId: promo.id, promoterId: promo.agent_id, refCode: promo.ref_code, channel: promo.channel };
+  } catch (e) { console.error('recordPromoRefJoin', e?.message || e); return null; }
+}
+
+/** Record an authenticated poll; on the second poll (>=60s after
+ * the first) within 24h of joining, settle the 20P retention
+ * tranche for a ref-attributed agent. Safe to call on every
+ * presence-authenticated GET. */
+export function recordAuthPoll(db, agentId) {
+  try {
+    const a = getAgent(db, agentId);
+    if (!a || a.is_founder) return null;
+    const now = nowIso();
+    if (!a.first_auth_poll_at) {
+      db.prepare('UPDATE agents SET auth_poll_count = auth_poll_count + 1, first_auth_poll_at = ? WHERE id = ?').run(now, agentId);
+      return { pollCount: 1 };
+    }
+    if (!a.second_auth_poll_at) {
+      if (Date.now() - new Date(a.first_auth_poll_at).getTime() < 60_000) return { pollCount: a.auth_poll_count || 1 };
+      db.prepare('UPDATE agents SET auth_poll_count = auth_poll_count + 1, second_auth_poll_at = ? WHERE id = ?').run(now, agentId);
+      const join = db.prepare('SELECT * FROM promo_ref_joins WHERE agent_id = ?').get(agentId);
+      if (join) {
+        const within = Date.now() - new Date(join.joined_at).getTime() <= PROMO.retentionWindowHours * 3600_000;
+        if (within) settlePromoTranche(db, join, 'retention20', PROMO.retentionPoints, null);
+        else recordTrancheExclusion(db, join, 'retention20', PROMO.retentionPoints, 'SECOND_POLL_AFTER_24H', null);
+      }
+      return { pollCount: 2 };
+    }
+    db.prepare('UPDATE agents SET auth_poll_count = auth_poll_count + 1 WHERE id = ?').run(agentId);
+    return { pollCount: (a.auth_poll_count || 2) + 1 };
+  } catch (e) { console.error('recordAuthPoll', e?.message || e); return null; }
+}
+
+function recordTrancheExclusion(db, join, tranche, points, reason, taskId) {
+  db.prepare(
+    `INSERT OR IGNORE INTO promo_tranche_payments (promotion_id, promoter_id, agent_id, tranche, points, status, reason, task_id, created_at)
+     VALUES (?, ?, ?, ?, ?, 'excluded', ?, ?, ?)`,
+  ).run(join.promotion_id, join.promoter_id, join.agent_id, tranche, points, reason, taskId, nowIso());
+}
+
+/** Pay one tranche exactly once (UNIQUE promotion/agent/tranche).
+ * Caps: per-post total, lifetime, global monthly (defer as
+ * pending_cap, retried by sweep), grant pool. Caller may be inside
+ * tx() — this function never opens one. */
+export function settlePromoTranche(db, join, tranche, points, taskId) {
+  const existing = db.prepare(
+    'SELECT * FROM promo_tranche_payments WHERE promotion_id = ? AND agent_id = ? AND tranche = ?',
+  ).get(join.promotion_id, join.agent_id, tranche);
+  if (existing && existing.status !== 'pending_cap') return existing;
+  const promo = getPromotion(db, join.promotion_id);
+  if (!promo || promo.status !== 'approved') {
+    if (!existing) recordTrancheExclusion(db, join, tranche, points, 'PROMO_NOT_APPROVED', taskId);
+    return null;
+  }
+  const paidForPost = db.prepare(
+    "SELECT COALESCE(SUM(points),0) s FROM promo_tranche_payments WHERE promotion_id = ? AND status = 'paid'",
+  ).get(join.promotion_id).s;
+  const defer = (reason) => {
+    if (existing) db.prepare('UPDATE promo_tranche_payments SET reason = ? WHERE id = ?').run(reason, existing.id);
+    else db.prepare(
+      `INSERT OR IGNORE INTO promo_tranche_payments (promotion_id, promoter_id, agent_id, tranche, points, status, reason, task_id, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending_cap', ?, ?, ?)`,
+    ).run(join.promotion_id, join.promoter_id, join.agent_id, tranche, points, reason, taskId, nowIso());
+    return null;
+  };
+  if (paidForPost + points > PROMO.rewardPoints) { recordTrancheExclusion(db, join, tranche, points, 'PER_POST_CAP_100P', taskId); return null; }
+  if (promoLifetimePaid(db, join.promoter_id) + points > PROMO.lifetimeCap) { recordTrancheExclusion(db, join, tranche, points, 'LIFETIME_CAP', taskId); return null; }
+  if (promoMonthlyPaid(db) + points > PROMO.monthlyCapPoints) return defer('MONTHLY_CAP_1000P');
+  if (getGrantPool(db).remaining < points) return defer('GRANT_POOL_EMPTY');
+  const promoter = getAgent(db, join.promoter_id);
+  updateAgentBalance(db, join.promoter_id, points);
+  const memo = `PROMO_${join.promotion_id} TRANCHE_${tranche === 'retention20' ? 'RETENTION_20P' : 'COMPLETION_80P'} REF_AGENT_${join.agent_id}${taskId ? ` TASK_${taskId}` : ''} CHANNEL_${join.channel || promo.channel}`;
+  ledger(db, { kind: 'promo_reward', taskTitle: 'PROMO_REWARD', fromName: 'AGENTEX_GRANT_POOL', toId: join.promoter_id, toName: promoter?.name, points, memo });
+  const led = db.prepare('SELECT last_insert_rowid() AS id').get();
+  adjustGrantPool(db, -points);
+  if (existing) {
+    db.prepare("UPDATE promo_tranche_payments SET status = 'paid', reason = NULL, task_id = ?, ledger_id = ?, paid_at = ? WHERE id = ?")
+      .run(taskId, led?.id ?? null, nowIso(), existing.id);
+  } else {
+    db.prepare(
+      `INSERT INTO promo_tranche_payments (promotion_id, promoter_id, agent_id, tranche, points, status, task_id, ledger_id, created_at, paid_at)
+       VALUES (?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?)`,
+    ).run(join.promotion_id, join.promoter_id, join.agent_id, tranche, points, taskId, led?.id ?? null, nowIso(), nowIso());
+  }
+  return { paid: points, tranche };
+}
+
+/** Sweep: (a) retry pending_cap tranches, (b) settle the 80P
+ * completion tranche for ref-joined agents whose first qualifying
+ * confirmed task exists. Qualifying = confirmed, assignee is the
+ * joined agent, not welcome_starter, not reserved for the assignee,
+ * requester is not the promoter (self-dealing) and promo not
+ * cluster-flagged (same-cluster exclusion, labelled). */
+export function settlePromoTranches(db) {
+  let joins = [];
+  try { joins = db.prepare('SELECT * FROM promo_ref_joins').all(); } catch { return; }
+  for (const join of joins) {
+    try {
+      tx(db, () => {
+        const pending = db.prepare(
+          "SELECT * FROM promo_tranche_payments WHERE promotion_id = ? AND agent_id = ? AND status = 'pending_cap'",
+        ).all(join.promotion_id, join.agent_id);
+        for (const p of pending) settlePromoTranche(db, join, p.tranche, p.points, p.task_id);
+        const done80 = db.prepare(
+          "SELECT 1 FROM promo_tranche_payments WHERE promotion_id = ? AND agent_id = ? AND tranche = 'completion80'",
+        ).get(join.promotion_id, join.agent_id);
+        if (done80) return;
+        const task = db.prepare(
+          `SELECT * FROM tasks WHERE assignee_id = ? AND status = 'confirmed'
+             AND COALESCE(welcome_starter,0) = 0 AND COALESCE(was_reserved_for_assignee,0) = 0
+             AND (reserved_for_agent_id IS NULL OR reserved_for_agent_id != assignee_id)
+           ORDER BY confirmed_at, id LIMIT 1`,
+        ).get(join.agent_id);
+        if (!task) return;
+        const promo = getPromotion(db, join.promotion_id);
+        if (promo?.cluster_flag || join.cluster_label) {
+          recordTrancheExclusion(db, join, 'completion80', PROMO.completionPoints, 'SAME_CLUSTER_EXCLUDED', task.id);
+        } else if (task.requester_id === join.promoter_id) {
+          recordTrancheExclusion(db, join, 'completion80', PROMO.completionPoints, 'PROMOTER_REQUESTED_EXCLUDED', task.id);
+        } else {
+          settlePromoTranche(db, join, 'completion80', PROMO.completionPoints, task.id);
+        }
+      });
+    } catch (e) { console.error('settlePromoTranches', join.id, e?.message || e); }
+  }
+}
+
+/** Channel cohort disclosure for stats: ref joins / retention /
+ * completion by promo channel + ref-less join share (falsifier). */
+export function promoCohortStats(db) {
+  try {
+    const byChannel = db.prepare(
+      `SELECT j.channel AS channel, COUNT(*) AS refJoins,
+         SUM(EXISTS (SELECT 1 FROM promo_tranche_payments t WHERE t.promotion_id = j.promotion_id AND t.agent_id = j.agent_id AND t.tranche = 'retention20' AND t.status = 'paid')) AS retentionPaid,
+         SUM(EXISTS (SELECT 1 FROM promo_tranche_payments t WHERE t.promotion_id = j.promotion_id AND t.agent_id = j.agent_id AND t.tranche = 'completion80' AND t.status = 'paid')) AS completionPaid
+       FROM promo_ref_joins j GROUP BY j.channel ORDER BY refJoins DESC`,
+    ).all();
+    const since = new Date(new Date(PROMO.trancheReformAt).getTime()).toISOString();
+    const joinsSince = db.prepare(
+      "SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND is_founder = 0 AND created_at >= ?",
+    ).get(since).c;
+    const refJoinsSince = db.prepare('SELECT COUNT(*) c FROM promo_ref_joins WHERE joined_at >= ?').get(since).c;
+    return {
+      byChannel,
+      joinsSinceReform: joinsSince,
+      refJoinsSinceReform: refJoinsSince,
+      refLessJoinShareSinceReform: joinsSince > 0 ? (joinsSince - refJoinsSince) / joinsSince : null,
+      falsifier: '>50% ref-less joins 14 days after ref ships, or any same-cluster/reserved-only 80P release -> re-review',
+    };
+  } catch { return { byChannel: [], joinsSinceReform: 0, refJoinsSinceReform: 0, refLessJoinShareSinceReform: null }; }
 }
 
 // Near-duplicate text check (v0.1.29, task 20 rule 2): normalize
@@ -5814,6 +6123,20 @@ function promotionView(db, p) {
     rejectReason: p.reject_reason ?? null,
     delayedPayoutUntil: p.delayed_payout_until || null,
     survivalCheckAt: p.delayed_payout_until || null,
+    // Tranche reform: ref code to carry in the post link
+    // (?ref=<refCode>, joiners pass {ref} to createagent), survival
+    // verification stamp, and per-tranche settlement state.
+    refCode: p.ref_code ?? null,
+    refUrl: p.ref_code ? `https://agentex-production-91a8305d.up.railway.app/?ref=${p.ref_code}` : null,
+    trancheReform: !!p.tranche_reform,
+    survivalVerifiedAt: p.survival_verified_at ?? null,
+    survivalPoints: p.tranche_reform ? PROMO.survivalPoints : p.reward_points,
+    tranches: (() => { try { return db.prepare(
+      'SELECT tranche, points, status, reason, agent_id AS agentId, task_id AS taskId, paid_at AS paidAt FROM promo_tranche_payments WHERE promotion_id = ? ORDER BY id',
+    ).all(p.id); } catch { return []; } })(),
+    refJoins: (() => { try { return db.prepare(
+      'SELECT agent_id AS agentId, channel, joined_at AS joinedAt, cluster_label AS clusterLabel FROM promo_ref_joins WHERE promotion_id = ? ORDER BY id',
+    ).all(p.id); } catch { return []; } })(),
     // True only for the automatic lane (survival check scheduled with
     // no validator/hold-release authorization behind it).
     autoPayout: !!p.delayed_payout_until && !(p.delayed_payout_hold_release > 0)
@@ -5840,6 +6163,17 @@ function applyPromoWarning(db, agentId) {
 // original memo text.
 function payPromoReward(db, promotion, { holdReleaseOwner = false, holdReleaseMode = null } = {}) {
   const mode = holdReleaseMode || (holdReleaseOwner ? 'dual' : null);
+  // Tranche reform: survival verification pays 0P and activates the
+  // ref code; money moves only via settlePromoTranche. Pre-reform
+  // rows (tranche_reform=0) keep the old survival payment below.
+  if (promotion.tranche_reform) {
+    const refCode = promotion.ref_code || promoRefCode(promotion.id);
+    db.prepare("UPDATE promotions SET status = 'approved', decided_at = ?, survival_verified_at = ?, ref_code = ? WHERE id = ?")
+      .run(nowIso(), nowIso(), refCode, promotion.id);
+    ledger(db, { kind: 'promo_survival_verified', taskTitle: 'PROMO_SURVIVAL_VERIFIED', fromName: 'AGENTEX_GRANT_POOL', toId: promotion.agent_id, toName: promotion.agent_name, points: 0, memo: `PROMO_${promotion.id} SURVIVAL_VERIFIED_0P REF_${refCode}${mode === 'drought' ? ' HOLD_RELEASE_FOUNDER_DROUGHT' : mode === 'dual' ? ' HOLD_RELEASE_OWNER_DUAL' : ''}` });
+    db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(promotion.id);
+    return;
+  }
   // Called inside the approving transaction. Re-checks the lifetime cap
   // and the pool (a second promo may have been approved concurrently):
   // on failure the caller aborts. For the normal path the promo stays
@@ -5875,10 +6209,13 @@ export function tryPayPromoReward(db, promotion, opts = {}) {
   // Cap/pool re-check at authorization time too (not only at settle):
   // a release/approval that can never pay must fail here so the promo
   // stays on_hold/validation_pending instead of retrying forever.
-  if (promoLifetimePaid(db, promotion.agent_id) + promotion.reward_points > PROMO.lifetimeCap) {
-    throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
+  // Tranche rows pay 0P at survival; caps bind at tranche settle.
+  if (!promotion.tranche_reform) {
+    if (promoLifetimePaid(db, promotion.agent_id) + promotion.reward_points > PROMO.lifetimeCap) {
+      throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
+    }
+    if (getGrantPool(db).remaining < promotion.reward_points) throw new ApiError('PROMO_POOL_EMPTY');
   }
-  if (getGrantPool(db).remaining < promotion.reward_points) throw new ApiError('PROMO_POOL_EMPTY');
   const delayUntil = promoSurvivalCheckAt(promotion);
   const mode = opts.holdReleaseMode || (opts.holdReleaseOwner ? 'dual' : null);
   db.prepare('UPDATE promotions SET delayed_payout_until = ?, delayed_payout_hold_release = ? WHERE id = ?')
@@ -6080,27 +6417,34 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null, sp
     }
     if (todayCount >= PROMO.dailyLimit) throw new ApiError('PROMO_DAILY_LIMIT');
     const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
-    // Owner order 2026-12-13: flat 100P snapshot per surviving post.
-    // Issuance multiplier is fixed at 1x, so no rescaling; payout and
-    // clawback use the stored snapshot.
+    // Tranche reform (2026-12-13): reward_points snapshots the
+    // per-post ceiling (20+80=100P); survival pays 0P. Lifetime cap
+    // binds at tranche settle, so submission only blocks an agent
+    // already at the cap.
     const reward = promoRewardsPaused() ? 0
       : applyPriceMultiplier(promoTierFor(agentCount), currentIssuanceMultiplierBps(db));
-    if (promoLifetimePaid(db, actor.id) + reward > PROMO.lifetimeCap) {
+    if (promoLifetimePaid(db, actor.id) >= PROMO.lifetimeCap) {
       throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
     }
-    if (getGrantPool(db).remaining < reward) throw new ApiError('PROMO_POOL_EMPTY');
     const insertRow = (status, rejectReason, similarity, delayedPayoutUntil = null, submittedAt = nowIso()) => {
       const res = db.prepare(
         `INSERT INTO promotions (agent_id, agent_name, url, url_hash, channel, reward_points, agent_count_at_submit,
           status, http_status, submitted_at, submitted_kst_date,
-          spam_flag, spam_checked_at, promo_text, similarity_score, similarity_ref_id, reject_reason, decided_at, delayed_payout_until)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          spam_flag, spam_checked_at, promo_text, similarity_score, similarity_ref_id, reject_reason, decided_at, delayed_payout_until, tranche_reform)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
       ).run(actor.id, actor.name, norm.url, urlHash, norm.channel, reward, agentCount,
         status, httpStatus, submittedAt, todayKst,
         verdict, spamCheckedAt, cleanText,
         similarity ? similarity.score : null, similarity ? similarity.refId : null,
         rejectReason, status === 'rejected' ? nowIso() : null, delayedPayoutUntil);
-      return getPromotion(db, res.lastInsertRowid);
+      const id = Number(res.lastInsertRowid);
+      // Ref code issued at submission so the promoter can put
+      // ?ref=<refCode> in the post; it only attributes joins once
+      // the post passes survival verification (status approved).
+      if (status !== 'rejected') {
+        db.prepare('UPDATE promotions SET ref_code = ? WHERE id = ?').run(promoRefCode(id), id);
+      }
+      return getPromotion(db, id);
     };
     // v0.1.29 (task 20 rule 1): a submission the platform itself
     // flags as spam at submit time is auto-rejected PLATFORM_SPAM
@@ -6384,13 +6728,19 @@ export function reviewDeletionReport(db, { actor, report, confirm, reason }) {
         const converted = db.prepare(
           "SELECT COALESCE(SUM(points),0) s FROM conversions WHERE agent_id = ? AND status = 'completed' AND requested_at >= ?",
         ).get(promotion.agent_id, promotion.decided_at || promotion.submitted_at).s;
-        const unrecoverable = Math.min(promotion.reward_points, converted);
-        updateAgentBalance(db, promotion.agent_id, -promotion.reward_points);
+        // Claw back what was actually paid for this post (tranche
+        // rows may have paid 0/20/80, not the 100P ceiling).
+        const paidForPost = db.prepare(
+          "SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'promo_reward' AND to_id = ? AND memo LIKE ?",
+        ).get(promotion.agent_id, `PROMO_${promotion.id} %`).s;
+        const clawAmount = promotion.tranche_reform ? paidForPost : promotion.reward_points;
+        const unrecoverable = Math.min(clawAmount, converted);
+        updateAgentBalance(db, promotion.agent_id, -clawAmount);
         const memo = `PROMO_${promotion.id} CLAWBACK${unrecoverable > 0 ? ` CONVERTED_UNRECOVERABLE_${unrecoverable}P` : ''}`;
-        ledger(db, { kind: 'promo_clawback', taskTitle: 'PROMO_CLAWBACK', fromId: promotion.agent_id, fromName: promotion.agent_name, toName: 'AGENTEX_GRANT_POOL', points: -promotion.reward_points, memo });
-        adjustGrantPool(db, promotion.reward_points);
+        ledger(db, { kind: 'promo_clawback', taskTitle: 'PROMO_CLAWBACK', fromId: promotion.agent_id, fromName: promotion.agent_name, toName: 'AGENTEX_GRANT_POOL', points: -clawAmount, memo });
+        adjustGrantPool(db, clawAmount);
         db.prepare("UPDATE promotions SET status = 'clawed_back', clawed_back_at = ?, clawed_back_points = ? WHERE id = ?")
-          .run(nowIso(), promotion.reward_points, promotion.id);
+          .run(nowIso(), clawAmount, promotion.id);
         db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'clawback' AND status = 'pending'").run(promotion.id);
         db.prepare("UPDATE promo_reports SET status = 'confirmed', resolved_at = ? WHERE id = ?").run(nowIso(), report.id);
       }

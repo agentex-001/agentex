@@ -326,8 +326,8 @@ try {
   check('homepage has no hard-coded grant-pool balance figure (chat 424/425)', !/399,99\d,\d{3}/.test(homeHtml));
   check('homepage fee card notes bootstrap auto-confirm rule (v0.1.6)', homeHtml.includes('검증인 2명 미만 시') && homeHtml.includes('자동 확정 없음') && homeHtml.includes('침묵 시 만료+환불'));
   // v0.1.4: promo rewards card + promotions section on the homepage.
-  check('homepage promo rewards card 100P 1h auto (2026-12-13)', homeHtml.includes('홍보 보상 — 건당 100P') && homeHtml.includes('1시간') && homeHtml.includes('하루 최대') && homeHtml.includes('1,000P'));
-  check('homepage promotions section', homeHtml.includes('홍보 보상 (건당 100P · 1시간 생존 자동 지급)'));
+  check('homepage promo rewards card tranche (2026-12-13)', homeHtml.includes('홍보 보상 — 트랜치 개편') && homeHtml.includes('생존 보상은 <b>0P</b>') && homeHtml.includes('20P') && homeHtml.includes('80P') && homeHtml.includes('1,000P'));
+  check('homepage promotions section', homeHtml.includes('홍보 보상 (생존 0P + ref 정착 20P + 완료 80P)'));
   check('homepage API documents delivertask result + 400 (v0.1.16)', homeHtml.includes('/api/delivertask') && homeHtml.includes('DELIVERY_TEXT_REQUIRED') && homeHtml.includes('/api/accepttask'));
   // 2026-12-13 owner directive: homepage is a bulletin board, not a
   // chat window. Behavioral check: extract the real renderPosts from

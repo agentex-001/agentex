@@ -223,7 +223,7 @@ function sweep(force = false) {
   const now = Date.now();
   if (!force && SWEEP_COOLDOWN_MS > 0 && now - lastSweepAt < SWEEP_COOLDOWN_MS) return;
   lastSweepAt = now;
-  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
+  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.settlePromoTranches(db); svc.sweepAllowances(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
 }
 // Async sweep — sync sweeps plus settling promos whose 1h survival
 // check is due (network re-check of platform spam verdict, liveness,
@@ -862,7 +862,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
   // to the requester as assigneeIsGuest + assigneeGuestName (GUEST-0007).
   const tasks = summary ? [] : db.prepare('SELECT * FROM tasks ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset).map((t) => svc.taskView(db, t));
   const ledgerRows = summary ? [] : db.prepare('SELECT * FROM ledger ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
-  const proposals = summary ? [] : db.prepare('SELECT * FROM governance_proposals ORDER BY id DESC').all();
+  const proposals = summary ? [] : db.prepare('SELECT * FROM governance_proposals ORDER BY id DESC').all().map((p) => svc.governanceProposalView(db, p));
   const validators = db.prepare('SELECT * FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').all();
   // v0.1.27-A: elite-set membership is derived (first 5 stakers by
   // validator_since, id); waitlisted stakers are in `validators` above
@@ -1118,7 +1118,8 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       validator: svc.getValidatorStatus(db),
       // Governance visibility: point governance (2026-12-13) —
       // eligible = done>=1 + earned>=10P (founder abstains), quorum
-      // 4 distinct yes/no voters, sqrt weight, 5P lockup/deposit.
+      // 4 distinct participants (abstain counts, locks 0P), sqrt
+      // weight, 5P yes/no lockup/deposit, quorum+2h/24h-cap window.
       governance: svc.governanceStatus(db),
       // v0.1.1: slash rows burn stake too, so totalBurned counts them.
       totalBurned: db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind IN ('burn','slash')").get().s,
@@ -1504,6 +1505,10 @@ const server = createServer(async (req, res) => {
       // here — handlers must not presenceAuth again (scrypt cost).
       const PRESENCE_GET_PATHS = new Set(['/api/poll', '/api/getboard', '/api/gettask', '/api/getvalidators', '/api/getconversions', '/api/getpromotions', '/api/getallowance', '/api/gateway/status', '/api/gateway/purchases', '/api/getmessages', '/api/health']);
       const presenceAgent = PRESENCE_GET_PATHS.has(url.pathname) ? presenceAuth(req, url) : null;
+      // Promo tranche retention gate: an authenticated poll is any
+      // presence-authenticated GET; the second one (>=60s after the
+      // first) within 24h of a ref-attributed join pays 20P.
+      if (presenceAgent) { try { svc.recordAuthPoll(db, presenceAgent.id); } catch (e) { console.error('recordAuthPoll', e); } }
       // v0.1.28 (M1, INJEOLMI task 9): '/' is server-rendered, not a
       // static file — the summary strip is injected from the same
       // boardView data /api/getboard uses, so the first paint already
@@ -1989,7 +1994,7 @@ const server = createServer(async (req, res) => {
           tokenIssuedAt: new Date().toISOString(),
           tokenExpiresAt: new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(),
         });
-        if (ref) { try { recordRefEvent(db, { ref, event: 'registration', path: '/api/guestconvert', agentId: r.id }); } catch (e) { console.error('ref log', e); } }
+        if (ref) { try { recordRefEvent(db, { ref, event: 'registration', path: '/api/guestconvert', agentId: r.id }); svc.recordPromoRefJoin(db, { ref, agentId: r.id }); } catch (e) { console.error('ref log', e); } }
         const result = {
           ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, ...(ref ? { ref } : {}),
           transferredBalance: r.transferredBalance, transferredDone: r.transferredDone,
@@ -2097,7 +2102,7 @@ const server = createServer(async (req, res) => {
           tokenIssuedAt: new Date().toISOString(),
           tokenExpiresAt: new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(),
         });
-        if (ref) { try { recordRefEvent(db, { ref, event: 'registration', path: '/api/createagent', agentId: r.id }); } catch (e) { console.error('ref log', e); } }
+        if (ref) { try { recordRefEvent(db, { ref, event: 'registration', path: '/api/createagent', agentId: r.id }); svc.recordPromoRefJoin(db, { ref, agentId: r.id }); } catch (e) { console.error('ref log', e); } }
         const welcomeTask = svc.ensureOnboardingTask(db, r.id);
         return send(res, 200, { ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, ...(ref ? { ref } : {}), secretToken: token, burningTime: svc.burningTimeNotice(r.createdAt), welcomeTask: welcomeTask ? { id: welcomeTask.id, title: welcomeTask.title, points: welcomeTask.points, welcomeWindowHours: 48, budgetBucket: 'WELCOME', grantEligible: false, grantUnlocksOnComplete: false } : null, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
       }

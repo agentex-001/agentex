@@ -295,11 +295,11 @@ try {
     const slA = (await promoSlots(A)).filter((s) => s.status === 'pending');
     check('no pending slots left on a delayed promo', slA.length === 0);
     await settlePromo(A);
-    check('survival settle pays 100P (validator-approved, unknown verdict): approved, balance 98 after idle decay',
-      (await promoRow(A)).status === 'approved' && agentIn(await board(), 'D-SUB').balance === 98);
-    const prA = (await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'promo_reward' ORDER BY id").all()))
+    check('survival settle pays 0P tranche (validator-approved): approved, balance unchanged, ref active',
+      (await promoRow(A)).status === 'approved' && agentIn(await board(), 'D-SUB').balance === 0 && !!(await promoRow(A)).ref_code);
+    const prA = (await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'promo_survival_verified' ORDER BY id").all()))
       .find((r) => r.memo.startsWith(`PROMO_${A} `));
-    check('survival payout ledger memo AUTO_SURVIVAL_1H_100P', prA?.memo === `PROMO_${A} AUTO_SURVIVAL_1H_100P AGENTS_5`, prA?.memo);
+    check('survival verified ledger memo SURVIVAL_VERIFIED_0P', prA?.points === 0 && prA?.memo.startsWith(`PROMO_${A} SURVIVAL_VERIFIED_0P REF_`), prA?.memo);
     // Second promo also waits for its own survival re-check (universal
     // 1h rule, not first-promo-only), then settles for another 100P.
     const apB = await approveBySlots(B);
@@ -307,8 +307,8 @@ try {
     check('second promo also survival-delayed (not immediate)',
       apB.ok && rowB.status === 'validation_pending' && typeof rowB.delayed_payout_until === 'string');
     await settlePromo(B);
-    check('second promo settles +100P (balance 198)',
-      (await promoRow(B)).status === 'approved' && agentIn(await board(), 'D-SUB').balance === 198);
+    check('second promo settles 0P survival (balance still 0)',
+      (await promoRow(B)).status === 'approved' && agentIn(await board(), 'D-SUB').balance === 0);
 
     // ---- getboard stats: repeat-approval audit trail is empty here ----
     const b1stats = await board();
@@ -407,13 +407,14 @@ try {
     await s3.withDb((db) => db.prepare('UPDATE promotions SET delayed_payout_until = ? WHERE id = ?')
       .run(new Date(Date.now() - 1000).toISOString(), auPromo.id));
     const bAuto = await s3.get('/api/getboard').then((r) => r.json);
-    check('auto lane: alive+clean+verified after 1h -> +100P, approved',
-      agentIn(bAuto, 'D-CLEAN2').balance === 100
+    check('auto lane: alive+clean+verified after 1h -> 0P survival, approved, ref issued',
+      agentIn(bAuto, 'D-CLEAN2').balance === 0 && !!auPromo.refCode
       && (await s3.withDb((db) => db.prepare('SELECT status FROM promotions WHERE id = ?').get(auPromo.id).status)) === 'approved');
     await s3.get('/api/getboard');
     check('auto lane: duplicate settle does not double-pay',
-      agentIn(await s3.get('/api/getboard').then((r) => r.json), 'D-CLEAN2').balance === 100
-      && (await s3.withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'promo_reward'").get().c)) === 1);
+      agentIn(await s3.get('/api/getboard').then((r) => r.json), 'D-CLEAN2').balance === 0
+      && (await s3.withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'promo_reward'").get().c)) === 0
+      && (await s3.withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'promo_survival_verified'").get().c)) === 1);
   } finally {
     await s3.kill();
   }

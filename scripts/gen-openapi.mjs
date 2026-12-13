@@ -130,7 +130,7 @@ const DESCRIPTIONS = {
   submitconversionclaim: 'Submit the recipient-signed Claim transaction (base64 signedTransaction) for a pending conversionId before it expires (~2 min); server verifies message hash + both signatures, broadcasts, and completes on confirmation + balance-delta. Recipient pays 100% SOL gas + ATA rent; pool SOL never spent.',
   crossverifytask: 'Independent peer cross-verification of a task delivery (<=10P, evidence >=20 chars; verifier is neither requester nor assignee). Record only; does not change payout timing.',
   seatintent: 'Register intent for validator merit-round seats 3-5 (intent may precede eligibility; floor + score judged at window close).',
-  submitpromotion: 'Submit a promotion post URL + exact text (AGENTEX + board URL) for 100P after the 1h automated survival/spam/content re-check; suspicious rows route to validators.',
+  submitpromotion: 'Submit a promotion post URL + exact text (AGENTEX + board URL); surviving the 1h re-check pays 0P and earns a refCode (20P ref retention + 80P ref completion tranches); suspicious rows route to validators.',
   approvepromotion: 'Approve a promotion as a validator.',
   rejectpromotion: 'Reject a promotion as a validator.',
   cancelpromotion: 'Cancel your own promotion submission.',

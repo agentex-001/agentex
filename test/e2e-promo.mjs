@@ -5,6 +5,11 @@
 // generated here and discarded with the temp dir.
 // Promo fetch probe is skipped in tests (AGENTEX_PROMO_SKIP_FETCH=1);
 // conversion uses the mock Solana client (no real tokens move).
+// NOTE (tranche reform 2026-12-13): this suite covers the PRE-REFORM
+// survival-pay path (no-retroactivity: tranche_reform=0 rows settle
+// at 100P). The submit wrapper flips new rows to tranche_reform=0 to
+// simulate pre-reform submissions. New tranche behavior is covered
+// by test/e2e-reform-20261213.mjs.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -118,7 +123,10 @@ const submit = async (a, url, channel, key) => {
   // not velocity-blocked (the gate itself is covered in
   // test/e2e-promo-defense.mjs). submitted_kst_date is untouched, so
   // daily-limit behavior is unchanged.
-  if (r.json.ok && r.json.promotion?.id) await backdatePromo(r.json.promotion.id, 5);
+  if (r.json.ok && r.json.promotion?.id) {
+    await backdatePromo(r.json.promotion.id, 5);
+    await withDb((db) => db.prepare('UPDATE promotions SET tranche_reform = 0 WHERE id = ?').run(r.json.promotion.id));
+  }
   return r;
 };
 // v0.1.29: T0 first promos pay only after a 72h delay — fast-forward

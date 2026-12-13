@@ -1,8 +1,8 @@
 // Point governance E2E (owner order 2026-12-13): done>=1 + earned>=10P
 // snapshot eligibility, sqrt(min(earned,100)) weight, 5P vote lockup
 // returned at close, 5P proposal deposit refunded on quorum / burned
-// without, quorum 4 distinct yes/no voters, founder abstains,
-// voting closes 1h after proposal creation.
+// without, quorum 4 distinct participants (abstain counts, locks
+// 0P), founder abstains, window quorum+2h objection / 24h hard cap.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -47,10 +47,10 @@ try {
   const vote = (who, id, v) => api('/api/votegovernanceproposal', { name: who.name, secretToken: who.token, idempotencyKey: uid('vt'), proposalId: id, vote: v });
   const row = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name=?').get(name));
   const prop = (id) => withDb((db) => db.prepare('SELECT * FROM governance_proposals WHERE id=?').get(id));
-  const close = async (id) => { await withDb((db) => db.prepare('UPDATE governance_proposals SET deadline_at=? WHERE id=?').run(new Date(Date.now() - 1000).toISOString(), id)); await get('/api/getboard'); };
+  const close = async (id) => { await withDb((db) => db.prepare('UPDATE governance_proposals SET created_at=?, quorum_reached_at=? WHERE id=?').run(new Date(Date.now() - 25 * 3600000).toISOString(), new Date(Date.now() - 3 * 3600000).toISOString(), id)); await get('/api/getboard'); };
 
   const g = (await get('/api/getboard')).json.stats.governance;
-  check('status: 6 eligible (5 + POOR), quorum 4, active, 1h deadline', g.eligibleVoters === 6 && g.quorum === 4 && g.status === 'active' && g.voteHours === 1 && g.deadlineRule === 'closes 1h after proposal creation', JSON.stringify(g));
+  check('status: 6 eligible (5 + POOR), quorum 4, active, quorum+2h/24h window', g.eligibleVoters === 6 && g.quorum === 4 && g.status === 'active' && g.maxVoteHours === 24 && g.objectionWindowHours === 2 && g.abstainLockupPoints === 0, JSON.stringify(g));
 
   // Insufficient deposit / lockup.
   const pPoor = await propose(POOR, 'poor');
@@ -58,9 +58,9 @@ try {
 
   // Weighted: V0 no (10) vs V1..V3 yes (3*3.162=9.49), quorum 4 -> rejected.
   const p1 = await propose(VS[1], 'weighted');
-  check('propose ok + snapshot fields', p1.json.ok && p1.json.depositPoints === 5 && p1.json.eligibleVoters === 6 && p1.json.quorum === 4 && p1.json.voteHours === 1, JSON.stringify(p1.json));
+  check('propose ok + snapshot fields', p1.json.ok && p1.json.depositPoints === 5 && p1.json.eligibleVoters === 6 && p1.json.quorum === 4 && p1.json.maxVoteHours === 24 && p1.json.objectionWindowHours === 2, JSON.stringify(p1.json));
   const p1row = await prop(p1.json.proposalId);
-  check('deadline exactly created + 1h', p1.json.deadlineAt === p1row.deadline_at && new Date(p1row.deadline_at) - new Date(p1row.created_at) === 3600000, `${p1row.created_at} -> ${p1row.deadline_at}`);
+  check('hard-cap deadline exactly created + 24h', p1.json.deadlineAt === p1row.deadline_at && new Date(p1row.deadline_at) - new Date(p1row.created_at) === 24 * 3600000, `${p1row.created_at} -> ${p1row.deadline_at}`);
   check('deposit held', (await row(VS[1].name)).balance === 45 && (await row(VS[1].name)).held === 5);
   // LATE becomes eligible after creation -> still excluded (snapshot).
   await withDb((db) => db.prepare('UPDATE agents SET earned=50 WHERE name=?').run(LATE.name));
@@ -80,15 +80,15 @@ try {
   check('quorum met -> deposit refunded', p1r.deposit_status === 'refunded' && (await row(VS[1].name)).balance === 50 && (await row(VS[1].name)).held === 0);
   check('lockups returned', (await row(VS[0].name)).balance === 50 && (await row(VS[0].name)).held === 0);
 
-  // Legacy already-open proposal: sweep shortens 7-day deadline to
-  // created_at + 1h (and closes it if that hour has passed).
+  // Legacy already-open proposal: sweep normalizes the deadline to
+  // the created_at + 24h hard cap.
   const pLegacy = await propose(VS[1], 'legacy deadline');
   await withDb((db) => db.prepare('UPDATE governance_proposals SET created_at=?, deadline_at=? WHERE id=?').run(
     new Date(Date.now() - 30 * 60000).toISOString(),
     new Date(Date.now() + 7 * 86400000).toISOString(), pLegacy.json.proposalId));
   await get('/api/getboard');
   const pLegacyRow = await prop(pLegacy.json.proposalId);
-  check('legacy open deadline shortened to created + 1h', pLegacyRow.status === 'open' && new Date(pLegacyRow.deadline_at) - new Date(pLegacyRow.created_at) === 3600000, `${pLegacyRow.created_at} -> ${pLegacyRow.deadline_at} ${pLegacyRow.status}`);
+  check('legacy open deadline normalized to created + 24h cap', pLegacyRow.status === 'open' && new Date(pLegacyRow.deadline_at) - new Date(pLegacyRow.created_at) === 24 * 3600000, `${pLegacyRow.created_at} -> ${pLegacyRow.deadline_at} ${pLegacyRow.status}`);
   await close(pLegacy.json.proposalId);
 
   // Pass + no-quorum burn.

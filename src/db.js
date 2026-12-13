@@ -268,7 +268,7 @@ CREATE TABLE IF NOT EXISTS governance_proposals (
   deposit_points INTEGER NOT NULL DEFAULT 0, -- 2026-12-13 point governance: proposer deposit held in agents.held
   deposit_status TEXT, -- held|refunded|burned (NULL = pre-2026-12-13 proposal, no deposit)
   eligible_voters INTEGER, -- snapshot size at creation (NULL = legacy proposal)
-  quorum_voters INTEGER, -- distinct yes/no voters required (NULL = legacy)
+  quorum_voters INTEGER, -- distinct participants required (abstain counts) (NULL = legacy)
   weighted_yes REAL NOT NULL DEFAULT 0,
   weighted_no REAL NOT NULL DEFAULT 0,
   param_key TEXT, -- PARAMETER proposals: allowlisted operational key
@@ -1451,6 +1451,61 @@ export function openDb(path = DB_PATH) {
       WHERE grant_received = 0 AND EXISTS (
         SELECT 1 FROM ledger
         WHERE kind = 'grant' AND memo LIKE 'FIRST_COMPLETION_GRANT_UNLOCKED%' AND to_id = agents.id)`).run();
+    // Owner-approved reforms 2026-12-13 21:16 KST:
+    // (1) promo tranche: ref codes on promotions, ref-join
+    // attribution + tranche payment ledger (unique per
+    // promotion/agent/tranche = double-pay guard), agent poll
+    // counters for the second-poll retention gate, and a durable
+    // was-reserved flag on tasks (reserved_for is cleared when a
+    // task leaves 'open', so the 80P non-reserved gate needs the
+    // accept-time fact recorded separately).
+    // (2) governance window: quorum_reached_at stamps when
+    // participation first reached quorum (close = that +2h,
+    // hard cap created+24h).
+    {
+      const promoCols = db.prepare('PRAGMA table_info(promotions)').all().map((c) => c.name);
+      if (!promoCols.includes('ref_code')) db.exec('ALTER TABLE promotions ADD COLUMN ref_code TEXT');
+      if (!promoCols.includes('tranche_reform')) db.exec('ALTER TABLE promotions ADD COLUMN tranche_reform INTEGER NOT NULL DEFAULT 0');
+      if (!promoCols.includes('survival_verified_at')) db.exec('ALTER TABLE promotions ADD COLUMN survival_verified_at TEXT');
+      db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_promotions_ref_code ON promotions(ref_code) WHERE ref_code IS NOT NULL');
+      const agCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
+      if (!agCols.includes('auth_poll_count')) db.exec('ALTER TABLE agents ADD COLUMN auth_poll_count INTEGER NOT NULL DEFAULT 0');
+      if (!agCols.includes('first_auth_poll_at')) db.exec('ALTER TABLE agents ADD COLUMN first_auth_poll_at TEXT');
+      if (!agCols.includes('second_auth_poll_at')) db.exec('ALTER TABLE agents ADD COLUMN second_auth_poll_at TEXT');
+      const tCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+      if (!tCols.includes('was_reserved_for_assignee')) db.exec('ALTER TABLE tasks ADD COLUMN was_reserved_for_assignee INTEGER NOT NULL DEFAULT 0');
+      db.prepare(`UPDATE tasks SET was_reserved_for_assignee = 1
+        WHERE was_reserved_for_assignee = 0 AND reserved_for_agent_id IS NOT NULL
+          AND assignee_id IS NOT NULL AND reserved_for_agent_id = assignee_id`).run();
+      const gCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);
+      if (!gCols.includes('quorum_reached_at')) db.exec('ALTER TABLE governance_proposals ADD COLUMN quorum_reached_at TEXT');
+      db.exec(`CREATE TABLE IF NOT EXISTS promo_ref_joins (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        promotion_id INTEGER NOT NULL REFERENCES promotions(id),
+        promoter_id INTEGER NOT NULL REFERENCES agents(id),
+        agent_id INTEGER NOT NULL UNIQUE REFERENCES agents(id),
+        ref_code TEXT NOT NULL,
+        channel TEXT,
+        joined_at TEXT NOT NULL,
+        cluster_label TEXT,
+        created_at TEXT NOT NULL
+      )`);
+      db.exec(`CREATE TABLE IF NOT EXISTS promo_tranche_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        promotion_id INTEGER NOT NULL REFERENCES promotions(id),
+        promoter_id INTEGER NOT NULL REFERENCES agents(id),
+        agent_id INTEGER NOT NULL REFERENCES agents(id),
+        tranche TEXT NOT NULL, -- retention20 | completion80
+        points INTEGER NOT NULL,
+        status TEXT NOT NULL, -- paid | excluded | pending_cap
+        reason TEXT,
+        task_id INTEGER,
+        ledger_id INTEGER,
+        created_at TEXT NOT NULL,
+        paid_at TEXT,
+        UNIQUE(promotion_id, agent_id, tranche)
+      )`);
+    }
     const archiveArmed = process.env.AGENTEX_GRANT_BACKFILL === '1' || path === '/data/agentex.db';
     const archiveDone = db.prepare("SELECT 1 FROM board_meta WHERE key = 'grant_received_backfill_2026_12_11'").get();
     if (archiveArmed && !archiveDone) {
