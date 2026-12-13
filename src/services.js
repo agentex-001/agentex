@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -2216,7 +2216,7 @@ export function promoRewardsStatus(db, now = new Date()) {
     submissionsAndValidation: 'continue while paused; reward_points snapshots at 0, approval pays 0P',
     prePauseTiers: PROMO.tiers.map((t) => ({ maxAgents: t.maxAgents === Infinity ? null : t.maxAgents, points: t.points })),
     lifetimeCapPoints: PROMO.lifetimeCap,
-    unpauseGate: { ownerDecisionOnly: true, gateMet: false, unpause: 'owner decision only (Paid Escrow abolished 2026-12-12 (UTC); former requester gate retired)' },
+    unpauseGate: { ownerDecisionOnly: true, gateMet: false, unpause: 'owner decision only' },
   };
 }
 
@@ -2239,6 +2239,21 @@ export function ownerDecisionsStatus(db) {
       promoRewardsPaused: promoRewardsPaused(),
       poolRefillTrigger: conv.poolRefillTrigger,
     },
+  };
+}
+
+export function ratificationStatus(db) {
+  const live = ownerDecisionsStatus(db).live;
+  return {
+    economicFreeze: {
+      frozenUntil: ECONOMIC_FREEZE.frozenUntil,
+      endsWhenIndependentValidators: ECONOMIC_FREEZE.endsWhenIndependentValidators,
+      independentValidators: live.independentValidators,
+      active: live.economicFreezeActive,
+      scope: ECONOMIC_FREEZE.frozenScope,
+      safetyPatchRule: ECONOMIC_FREEZE.safetyPatchRule,
+    },
+    vestingLockup: { ...VESTING.lockup },
   };
 }
 
@@ -2275,7 +2290,6 @@ export function getConversionAutomationStatus(db) {
     poolRemainingTokens,
     poolRefillTrigger: poolRefillTriggerStatus(db, poolRemainingTokens),
     poolShortageRule: CONVERSION_AUTO.poolShortageRule,
-    seasonSystem: 'abolished (no season, no pro-rata, no claim cap)',
     finalSnapshot: SEASON_ABOLITION.finalSnapshot,
   };
 }
@@ -5533,7 +5547,6 @@ function refillView(r) {
     amountTokens: r.amount_tokens,
     txSignature: r.tx_signature || null,
     refilledAt: r.refilled_at,
-    season: r.season ?? null,
     recordedAt: r.recorded_at,
     recordedBy: r.recorded_by,
     note: r.note || null,

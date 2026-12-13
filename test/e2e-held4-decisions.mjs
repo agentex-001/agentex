@@ -89,10 +89,7 @@ try {
       JSON.stringify(sub.json.promotion || {}).slice(0, 200));
 
     // 3c. Paid Escrow + buyback abolished 2026-12-12: stub only
-    check('paidEscrow abolished stub', s.paidEscrow?.enabled === false && s.paidEscrow?.abolished === '2026-12-12'
-      && s.paidEscrow?.rule === 'always-on-point-conversion-only');
-    check('no buyback surface in stats', !('buybackDeterministic' in (s.paidEscrow || {}))
-      && !JSON.stringify(s.paidEscrow || {}).includes('buyback'));
+    check('no abolished-rail residue in stats (691)', !/gateway|season|buyback|paidescrow|paid escrow/i.test(JSON.stringify(s)));
     const pe410 = await api('/api/paidescrowcreate', { name: A.name, secretToken: A.token, idempotencyKey: uid('pe'), title: 'x', amountMicroUsd: 3_000_000, asset: 'USDC' });
     check('paidescrowcreate -> 410 abolished with detail', pe410.status === 410
       && pe410.json.error === 'PAID_ESCROW_ABOLISHED' && !!pe410.json.detail);
@@ -110,7 +107,7 @@ try {
       od?.live?.poolRefillTrigger?.poolRemainingTokens === trig?.poolRemainingTokens);
 
     // 5. Economic freeze end condition
-    const ef = s.paidEscrow?.ratification?.economicFreeze;
+    const ef = s.ratification?.economicFreeze;
     check('freeze ends at 2 independent validators', ef?.endsWhenIndependentValidators === 2 && ef?.frozenUntil === 'independent_validators>=2');
     check('freeze active while validators <2', ef?.active === true && od?.live?.economicFreezeActive === true);
   } finally {

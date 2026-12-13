@@ -229,7 +229,6 @@ export const OWNER_DECISIONS_20261212 = {
     emergency: 'narrow emergency clause only if retroactive action prevents a larger verified loss, validator-ratified after the fact',
   },
   promoPause: 'promo rewards paused at 0P/month until owner decision to resume; submissions/validation continue at reward_points=0',
-  buyback: 'abolished with Paid Escrow 2026-12-12 (UTC); former deterministic rule retired: weekly Monday 00:00-01:00 UTC window, only when buybackPending >= $1 published threshold, 24h pre-notice, owner no-sell window around execution, proceeds burn/validator-auditor bonus only; owner executes and records tx (no automatic market buy)',
   poolRefill: 'liability-triggered only: refill review when poolRemaining < 2x earned-but-unconverted liability, scope = liability + 50% buffer, via recordrefill with tx; frozen while pool >= 100,000 (whichever binds later); pool 1,039,876 vs liability in the hundreds — no refill due',
   economicFreezeEnd: 'economic freeze (fees/caps/grants/commission) ends when 2 independent validators are seated',
 };

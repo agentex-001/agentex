@@ -265,7 +265,7 @@ try {
   check('D29 dry run exposes pool + caps', dryConv.json.poolRemainingTokens === 39876 && dryConv.json.dailyCapPerAgentPoints === 200 && dryConv.json.dailyCapGlobalPoints === 1000 && dryConv.json.dailyMaxConversionsPerAgent === 1, JSON.stringify(dryConv.json));
   const b2 = await board();
   check('D30 dry_run conversion creates no claim', b2.stats.conversionsTotal === conv0, `${b2.stats.conversionsTotal} vs ${conv0}`);
-  check('D31 dry_run conversion starts no season', b2.stats.conversionSeason === null, JSON.stringify(b2.stats.conversionSeason));
+  check('D31 dry_run conversion starts no season', !('conversionSeason' in b2.stats), JSON.stringify(Object.keys(b2.stats)));
   const plainRow2 = await agentRow('plain');
   check('D32 dry_run conversion moves no balance', plainRow2.balance === 110, `balance=${plainRow2.balance}`);
   // >100P needs a wallet signature even for dry_run (same gate as the

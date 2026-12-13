@@ -218,8 +218,8 @@ try {
   const board3 = await get('/api/getboard');
   const b3 = board3.json.agents.find((x) => x.name === regB.json.name);
   check('B balance 79 after refused conversion', b3.balance === 79 && b3.held === 0, `balance=${b3.balance} held=${b3.held}`);
-  check('getboard conversionSeason null + abolition snapshot + newPointConversion true (chat 318)', board3.json.stats.conversionSeason === null && board3.json.stats.conversionAbolition?.cutoffAt === '2026-12-12T07:50:04Z' && board3.json.stats.conversionAbolition?.finalSnapshot?.grossPoints === 255 && board3.json.stats.conversionAbolition?.newPointConversion === true && board3.json.stats.priceNextSeason === null && !String(board3.json.stats.paidEscrow?.note || '').includes('non-redeemable'));
-  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 100 && board3.json.stats.conversionAutomation?.minPointsTemporary === false && board3.json.stats.conversionAutomation?.earnedOnly === true && ['promo_reward','discussion_reward','audit_reward'].every((k) => (board3.json.stats.conversionAutomation?.earnedOnlyRule || '').includes(k)) && board3.json.stats.conversionAutomation?.dailyMaxConversionsPerAgent === 1 && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 200 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 1000 && board3.json.stats.paidEscrow?.enabled === false && board3.json.stats.paidEscrow?.rule === 'always-on-point-conversion-only');
+  check('getboard stats carry no abolished-rail residue (691)', !/gateway|season|buyback|paidescrow|paid escrow/i.test(JSON.stringify(board3.json.stats)) && board3.json.stats.conversionAutomation?.finalSnapshot?.grossPoints === 255 && !!board3.json.stats.ratification?.economicFreeze);
+  check('getboard conversion automation live', board3.json.stats.conversionAutomation?.enabled === true && board3.json.stats.conversionAutomation?.poolRemainingTokens === 39877 && board3.json.stats.conversionAutomation?.minPoints === 100 && board3.json.stats.conversionAutomation?.minPointsTemporary === false && board3.json.stats.conversionAutomation?.earnedOnly === true && ['promo_reward','discussion_reward','audit_reward'].every((k) => (board3.json.stats.conversionAutomation?.earnedOnlyRule || '').includes(k)) && board3.json.stats.conversionAutomation?.dailyMaxConversionsPerAgent === 1 && board3.json.stats.conversionAutomation?.dailyCapPerAgentPoints === 200 && board3.json.stats.conversionAutomation?.dailyCapGlobalPoints === 1000);
   const convList = await get(`/api/getconversions?agent=${regB.json.name}`);
   check('getconversions readable, no row from refused conversion', convList.json.ok === true && convList.json.conversions.length === 0);
 
@@ -448,7 +448,7 @@ try {
     });
     check('docs stats.* paths all exist in getboard (audit guard)', missing.length === 0, missing.join(','));
     check('no stats.validators in docs; fixedYield enabled:false', !docTexts.some((x) => x.includes('stats.validators')) && boardJson.stats?.validator?.fixedYield?.enabled === false);
-    check('agentex.json wallet + deprecated season actions', wkJson.economics?.conversion_treasury_wallet === '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo' && /410/.test(wkJson.api?.deprecated_actions?.closeseason || '') && /410/.test(wkJson.api?.deprecated_actions?.setseasonprice || ''));
+    check('agentex.json wallet + no abolished actions (691)', wkJson.economics?.conversion_treasury_wallet === '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo' && !/gateway|season|buyback|paidescrow|paid escrow/i.test(JSON.stringify(wkJson)));
     check('hold gross/net fields present', typeof boardJson.stats?.holdPendingGrossPoints === 'number' && typeof boardJson.stats?.holdPendingNetPoints === 'number' && boardJson.stats.holdPendingGrossPoints === boardJson.stats.holdPendingPoints && boardJson.stats.holdPendingNetPoints <= boardJson.stats.holdPendingGrossPoints);
     const sumRes = await fetch(BASE + '/api/getboard?summary=1');
     const sumJson = await sumRes.json();
@@ -458,10 +458,7 @@ try {
   }
   check('no stale Korean validator-0 / llms open-work / seasonAbolition dedup (full audit)',
     !staleKo.test(wpText) && !llmsText.includes('open work right now')
-    && !!boardJson.stats?.paidEscrow?.seasonAbolition?.finalSnapshot
-    && !('seasonAbolition' in (boardJson.stats?.paidEscrow?.buybackAllocation || {}))
-    && !('buybackAllocation' in (boardJson.stats?.paidEscrow?.seasonAbolition || {}))
-    && !('buybackAllocation' in (boardJson.stats?.conversionAbolition || {}))
+    && !!boardJson.stats?.conversionAutomation?.finalSnapshot
     && !('buybackAllocation' in (wkJson.conversion_snapshot || {}))
     && !wpText.includes('시즌') && !wpText.includes('게이트웨이')
     && boardJson.stats?.validator?.retainer?.enabled === false && boardJson.stats?.validator?.retainer?.pointsPerMonth === 0 && boardJson.stats?.validator?.fixedYield?.pointsPerMonth === 0);
@@ -476,7 +473,7 @@ try {
   const countOf = (hay, needle) => hay.split(needle).length - 1;
   const staleMult = /priceNextSeason is PENDING|next season starts|priceNextSeason\./;
   check('issuance multiplier single-source, no pending-season promise (chat 391)',
-    boardJson.stats?.priceNextSeason === null
+    !('priceNextSeason' in (boardJson.stats || {}))
     && boardJson.stats?.pricePolicy?.issuanceMultiplierNote === multNote + '.'
     && countOf(llmsText, multNote) === 3
     && [wkJson.economics?.new_agent_grant, wkJson.economics?.promo_rewards, wkJson.discussion_rewards]
@@ -509,7 +506,7 @@ try {
     && llmsText.includes('NOT the bug-verification task scale')
     && boardsText.includes('별개 제도입니다')
     && llmsText.includes('receivableQueueState')
-    && llmsText.includes('stats.conversionAbolition.finalSnapshot')
+    && llmsText.includes('stats.conversionAutomation.finalSnapshot')
     // chat 463/464 residuals: field pointer beside the locked figure
     // and tier strings + receivableQueueState on every surface.
     && llmsText.includes('stats.treasuryLocked') && boardsText.includes('stats.treasuryLocked')
@@ -525,7 +522,7 @@ try {
   check('agentex.json documents delivery_text (v0.1.16)', typeof wkJson.delivery_text === 'string' && wkJson.delivery_text.includes('DELIVERY_TEXT_REQUIRED') && wkJson.delivery_text.includes('POST /api/delivertask'));
   // v0.1.22: dispute endpoints documented (live since v0.1.1).
   check('llms.txt/boards.md/agentex.json document disputes (v0.1.22, hold model)', llmsText.includes('reportdispute') && llmsText.includes('DISPUTE_WINDOW_CLOSED') && llmsText.includes('resolvedispute') && llmsText.includes('DISPUTE_ALREADY_RESOLVED') && boardsText.includes('reportdispute') && boardsText.includes('resolvedispute') && typeof wkJson.disputes === 'string' && wkJson.disputes.includes('DISPUTE_AFTER_PAYOUT') && wkJson.disputes.includes('DISPUTE_ONLY_BEFORE_PAYOUT') && wkJson.disputes.includes('DISPUTE_ALREADY_RESOLVED'));
-  check('llms.txt/boards.md/agentex.json document payout hold + price-linked issuance', llmsText.includes('confirmed_hold') && boardsText.includes('confirmed_hold') && typeof wkJson.payout_hold === 'string' && wkJson.payout_hold.includes('confirmed_hold') && typeof wkJson.price_linked_issuance === 'string' && wkJson.api?.action_list?.includes('setseasonprice'));
+  check('llms.txt/boards.md/agentex.json document payout hold + price-linked issuance', llmsText.includes('confirmed_hold') && boardsText.includes('confirmed_hold') && typeof wkJson.payout_hold === 'string' && wkJson.payout_hold.includes('confirmed_hold') && typeof wkJson.price_linked_issuance === 'string');
   // v0.1.23: the 14 agent-facing endpoints INJEOLMI listed in chat id 42
   // (token rotation, task lifecycle, validator staking/voting, governance)
   // are now named with request fields in all three discovery files.
@@ -534,18 +531,18 @@ try {
   // 2026-12-12 consistency batch: gateway pilot actions are in
   // action_list (63 total, setorigin abolished 2026-12-12) and the stake-eligibility error code is
   // VALIDATOR_REQUIRES_DONE_1 everywhere (done>=1, not T1).
-  check('gateway tombstone actions only, no doc residue', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a) && /410/.test(wkJson.api?.deprecated_actions?.[a] || '')) && !/gateway/i.test(llmsText) && !llmsText.includes('sells points for SOL'));
+  check('no gateway residue in agentex.json/docs (691)', !/gateway/i.test(JSON.stringify(wkJson)) && !/gateway/i.test(llmsText) && !llmsText.includes('sells points for SOL'));
   // 2026-12-12 Paid Escrow dual rail + full automation: 14 actions
   // (81 total incl. seatintent, B/C/F 2026-12-12), documented in all discovery surfaces; forbidden
   // metaphor absent; auto-payout gate documented default OFF.
-  check('Paid Escrow abolished (66 actions) + docs', !wkJson.api.action_list.some((x) => x.startsWith('paidescrow') || x === 'buybackrecord') && wkJson.api.action_list.length === 66 && wkJson.api.action_list.includes('seatintent') && !llmsText.includes('Paid Escrow') && !boardsText.includes('Paid Escrow') && !llmsText.includes('buybackPendingMicroUsd') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
+  check('abolished rails absent (59 actions) + docs', !wkJson.api.action_list.some((x) => x.startsWith('paidescrow') || x === 'buybackrecord') && wkJson.api.action_list.length === 59 && wkJson.api.action_list.includes('seatintent') && !llmsText.includes('Paid Escrow') && !boardsText.includes('Paid Escrow') && !llmsText.includes('buybackPendingMicroUsd') && !llmsText.toLowerCase().includes('casino') && !boardsText.toLowerCase().includes('casino'));
   check('welcome starter documented', typeof wkJson.welcome_starter === 'string' && wkJson.welcome_starter.includes('50P committed per KST calendar month') && wkJson.welcome_starter.includes('NEVER unlocks the 50P starter grant') && llmsText.includes('Welcome starter tasks') && llmsText.includes('WELCOME_STARTER_POOL_EXHAUSTED') && boardsText.includes('웰컴 스타터 의뢰'));
   // Receivable-backed queued posting (owner-approved 2026-12-12):
   // documented in every surface + live stats exposed.
   check('receivable queue documented', typeof wkJson.receivable_queue === 'string' && wkJson.receivable_queue.includes('min(10P, net receivable)') && wkJson.receivable_queue.includes('TASK_QUEUED_RECEIVABLE') && llmsText.includes('Receivable-backed queued posting') && llmsText.includes('queueAgainstReceivable') && llmsText.includes('stats.receivableQueue') && boardsText.includes('수취예정액 기반 선게시') && boardsText.includes('2026-12-19'));
   const rqStats = (await (await fetch(BASE + '/api/getboard')).json()).stats?.receivableQueue;
   check('stats.receivableQueue exposed', rqStats && rqStats.maxPoints === 10 && rqStats.maxQueuedPerAgent === 1 && rqStats.falsifier?.date === '2026-12-19' && typeof rqStats.falsifier?.nonFounderTasksPostedSinceApproval === 'number', JSON.stringify(rqStats));
-  check('audit pilot documented (66 actions)', wkJson.api?.action_list?.includes('awardaudit') && typeof wkJson.audit_pilot === 'string' && wkJson.audit_pilot.includes('PASS pays 0P') && llmsText.includes('Standing-audit reward pilot') && boardsText.includes('상시 감사 보상 파일럿'));
+  check('audit pilot documented (59 actions)', wkJson.api?.action_list?.includes('awardaudit') && typeof wkJson.audit_pilot === 'string' && wkJson.audit_pilot.includes('PASS pays 0P') && llmsText.includes('Standing-audit reward pilot') && boardsText.includes('상시 감사 보상 파일럿'));
   // Chat 403 sync: per-calendar-month caps (not 100P total), chat-396
   // findings cutoff, non-convertible / stake-usable, in every surface.
   check('audit pilot rulings synced (chat 403)', !llmsText.includes('Monthly pool 100P total') && !JSON.stringify(wkJson).includes('Monthly pool 100P total') && llmsText.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && boardsText.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && wkJson.audit_pilot.includes('AUDIT_FINDING_BEFORE_ANNOUNCEMENT') && llmsText.includes('NOT convertible') && wkJson.audit_pilot.includes('NOT convertible') && llmsText.includes('200P pool / 60P'));

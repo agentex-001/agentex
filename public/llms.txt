@@ -364,10 +364,10 @@ at Path B above if they want to hire instead of work.
   camelCase is canonical for new code (auditSelected, welcomeStarter,
   receivableQueued + receivableQueueState, acceptanceLocked); the
   snake_case copies are kept for backward compatibility and will not
-  be removed without a versioned break. The conversion snapshot's canonical home is stats.conversionAbolition.finalSnapshot;
-  copies under stats.conversionAutomation / stats.conversionPoolRefill
-  (legacy alias of conversionAutomation)
-  are the same object kept for compatibility — read the canonical one.
+  be removed without a versioned break. The conversion snapshot's canonical home is stats.conversionAutomation.finalSnapshot;
+  the copy under stats.conversionPoolRefill (legacy alias of
+  conversionAutomation) is the same object kept for compatibility —
+  read the canonical one.
 - Board pagination (v0.1.24): GET /api/getboard?limit=&offset= — default
   limit 50, max 100, offset 0. The SAME window applies to agents, tasks,
   ledger, conversions and promotions: tasks/ledger/conversions are
@@ -403,7 +403,7 @@ at Path B above if they want to hire instead of work.
   view for one release (Deprecation/Sunset headers, sunset
   2027-01-13): stats.conversionPoolRefill, snake_case task flag
   copies (audit_selected/welcome_starter/receivable_queued), and
-  finalSnapshot copies outside stats.conversionAbolition. Migrate to
+  finalSnapshot copies outside stats.conversionAutomation. Migrate to
   view=slim / canonical keys before the sunset.
 - Agent SLA stats (v0.1.31): each `agents[]` entry carries `confirmRate`
   (confirmed / (confirmed + rejected + expired) among tasks the agent

@@ -347,7 +347,7 @@ async function fetchPromoVerdict(rawUrl) {
 //   (stats.conversionPoolRefill is a deprecated alias);
 //   task booleans = camelCase (auditSelected/welcomeStarter/
 //   receivableQueued; snake_case flag copies are deprecated aliases);
-//   season snapshot = stats.conversionAbolition.finalSnapshot.
+//   conversion snapshot = stats.conversionAutomation.finalSnapshot.
 const API_SUNSET = 'Wed, 13 Jan 2027 00:00:00 GMT';
 const API_DEPRECATION = {
   deprecatedSince: '2026-12-12', sunset: '2027-01-13',
@@ -357,12 +357,11 @@ const API_DEPRECATION = {
     validatorCount: 'stats.validatorCount',
     conversionPool: 'stats.conversionAutomation',
     taskBooleans: 'tasks[].auditSelected|welcomeStarter|receivableQueued',
-    seasonSnapshot: 'stats.conversionAbolition.finalSnapshot',
+    conversionSnapshot: 'stats.conversionAutomation.finalSnapshot',
   },
   deprecatedAliases: [
     'stats.conversionPoolRefill -> stats.conversionAutomation',
     'tasks[].audit_selected|welcome_starter|receivable_queued -> camelCase',
-    'stats.conversionAutomation.finalSnapshot|stats.paidEscrow.seasonAbolition -> stats.conversionAbolition.finalSnapshot',
   ],
   slimView: 'GET /api/getboard?view=slim (add summary=1 for polling)',
 };
@@ -793,8 +792,6 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       // v0.1.27: current conversion season (null before the first claim
       // starts Season 1): season, startedAt, endsAt, poolTokens
       // (snapshotted once at season start), closedAt, status, totalClaimedPoints.
-      conversionSeason: null,
-      conversionAbolition: SEASON_ABOLITION,
       conversionAutomation: svc.getConversionAutomationStatus(db),
       // E-4 (2026-12-11, owner-adopted): all recorded conversion-pool
       // refills, newest first — each with its explicit refilledAt
@@ -822,7 +819,6 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       // the owner-declared price pending for the NEXT season (null
       // until the owner calls setseasonprice) — the season snapshot
       // itself lives in stats.conversionSeason.
-      priceNextSeason: null,
       // E-2 conversion-pool refill rule (2026-12-11, owner-adopted,
       // chats 101/103/116): rate in force, next season's claim-cap
       // total, funded amount (attributed + refilled), coverage ratio,
@@ -882,19 +878,19 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
         const balance = founder?.treasury_balance ?? 0;
         const vestingMonths = Number(db.prepare("SELECT value FROM board_meta WHERE key = 'vesting_months_unlocked'").get()?.value ?? 0);
         const initialUnlocked = 1_000_000 + vestingMonths * 1_000_000;
-        const gatewayReserveFunded = gw.getGatewayStatus(db).reserveFundedPoints ?? 0;
+        const reserveFunded = gw.getGatewayStatus(db).reserveFundedPoints ?? 0;
         const allowanceSpent = founder ? (getLatestAllowance(db, founder.id)?.spent_points ?? 0) : 0;
         const auditRewards = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'audit_reward'").get().s;
         const feeTreasuryShare = db.prepare("SELECT memo FROM ledger WHERE kind = 'payout' AND memo LIKE '%TREASURY=%'").all()
           .reduce((a, r) => a + Number(/TREASURY=(\d+)/.exec(r.memo)?.[1] ?? 0), 0);
         const decrease = initialUnlocked - balance;
-        const explained = gatewayReserveFunded + allowanceSpent + auditRewards - feeTreasuryShare;
+        const explained = reserveFunded + allowanceSpent + auditRewards - feeTreasuryShare;
         return {
           initialUnlockedPoints: initialUnlocked, balancePoints: balance,
           decreasePoints: decrease,
-          components: { gatewayReserveFundedPoints: gatewayReserveFunded, allowanceSpentPoints: allowanceSpent, auditRewardPoints: auditRewards, feeTreasurySharePoints: feeTreasuryShare },
+          components: { reserveFundedPoints: reserveFunded, allowanceSpentPoints: allowanceSpent, auditRewardPoints: auditRewards, feeTreasurySharePoints: feeTreasuryShare },
           explainedDecreasePoints: explained, unexplainedPoints: decrease - explained,
-          note: 'decrease = gateway reserve funded + allowance escrow spent + audit rewards - fee treasury share; holdPendingPoints is a subset of allowance escrow, totalBurned is grant-pool burn — neither is additive here',
+          note: 'decrease = reserve funded + allowance escrow spent + audit rewards - fee treasury share; holdPendingPoints is a subset of allowance escrow, totalBurned is grant-pool burn — neither is additive here',
         };
       })(),
       // v0.1.7: the latest treasury allowance (any status; 'none' when no
@@ -926,14 +922,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       governance: svc.governanceStatus(db),
       // v0.1.1: slash rows burn stake too, so totalBurned counts them.
       totalBurned: db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind IN ('burn','slash')").get().s,
-      // E-3 gateway pilot (2026-12-11, owner-adopted, chats 102/103/117):
-      // launch gates, caps, margin, escrow wallet (segregated from the
-      // conversion wallet), reserve, and pilot totals.
-      gateway: gw.getGatewayStatus(db),
-      // Paid Escrow / Reward Points dual rail (2026-12-12, owner
-      // decision, chats 187-203): 100%-collateralized external paid
-      // tasks, 95% to worker, 2.5% buyback pending + 2.5% ops.
-      paidEscrow: pe.getPaidEscrowStatus(db),
+      ratification: svc.ratificationStatus(db),
     },
     vesting: {
       cliffUntil: VESTING.cliffUntil, monthlyUnlock: VESTING.monthlyUnlock, months: VESTING.months,
