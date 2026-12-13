@@ -166,7 +166,7 @@ try {
     winView.distinctEverAwakeSnapshotVoters >= 5
     && winView.windowReachableVoters === winView.participants + winView.distinctEverAwakeUnvotedEffective
     && winView.distinctEverAwakeUnvotedEffective > winView.awakeSnapshotEligibleUnvotedEffective
-    && /windowReachableVoters/.test(winView.quorumReachabilityNote), JSON.stringify({ d: winView.distinctEverAwakeSnapshotVoters, w: winView.windowReachableVoters, e: winView.distinctEverAwakeUnvotedEffective, a: winView.awakeSnapshotEligibleUnvotedEffective }));
+    && /windowReachableVoters[^;]*UPPER bound/.test(winView.quorumReachabilityNote) && /mandate-barred voters who never set declaredNonVoter/.test(winView.quorumReachabilityNote), JSON.stringify({ d: winView.distinctEverAwakeSnapshotVoters, w: winView.windowReachableVoters, e: winView.distinctEverAwakeUnvotedEffective, a: winView.awakeSnapshotEligibleUnvotedEffective }));
   // chats 1136-1139: two-axis no_quorum subcode. prop3 closed with
   // 0 votes -> support_insufficient; a 3-yes/participants3 close
   // (cell d) -> support_sufficient, never a merits rejection.
@@ -192,6 +192,9 @@ try {
     && llmsDoc.includes('never grep historical dispositionReason')
     && wpDoc.includes('셀의 정본 필드는 noQuorumSubcode')
     && !llmsDoc.includes('(also in dispositionReason/ledger)'));
+  check('windowReachableVoters upper-bound doc guard EN+KO (1219)',
+    llmsDoc.includes('windowReachableVoters >= quorum does not prove quorum is truly reachable')
+    && wpDoc.includes('windowReachableVoters >= 정족수여도 정족수 도달이 실제로 보장되지 않음'));
   const termView = svc.governanceProposalView(db, getP()); // prop passed/closed
   check('terminal proposal reachability null (1088)',
     termView.nextAwakeExpiryAt === null && termView.nextSnapshotAwakeExpiryAt === null
