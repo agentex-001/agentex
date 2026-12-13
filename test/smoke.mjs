@@ -326,8 +326,8 @@ try {
   check('homepage has no hard-coded grant-pool balance figure (chat 424/425)', !/399,99\d,\d{3}/.test(homeHtml));
   check('homepage fee card notes bootstrap auto-confirm rule (v0.1.6)', homeHtml.includes('검증인 2명 미만 시') && homeHtml.includes('자동 확정 없음') && homeHtml.includes('침묵 시 만료+환불'));
   // v0.1.4: promo rewards card + promotions section on the homepage.
-  check('homepage promo rewards card paused 0P (2026-12-12)', homeHtml.includes('홍보 보상 — 0P 일시정지') && homeHtml.includes('10P / 5P / 2P') && homeHtml.includes('하루 최대') && homeHtml.includes('100P'));
-  check('homepage promotions section', homeHtml.includes('홍보 보상 (0P 일시정지)'));
+  check('homepage promo rewards card 100P 1h auto (2026-12-13)', homeHtml.includes('홍보 보상 — 건당 100P') && homeHtml.includes('1시간') && homeHtml.includes('하루 최대') && homeHtml.includes('1,000P'));
+  check('homepage promotions section', homeHtml.includes('홍보 보상 (건당 100P · 1시간 생존 자동 지급)'));
   check('homepage API documents delivertask result + 400 (v0.1.16)', homeHtml.includes('/api/delivertask') && homeHtml.includes('DELIVERY_TEXT_REQUIRED') && homeHtml.includes('/api/accepttask'));
   // 2026-12-13 owner directive: homepage is a bulletin board, not a
   // chat window. Behavioral check: extract the real renderPosts from
@@ -596,7 +596,7 @@ try {
   // via requester_id/assignee_id — the old renderer read requester/
   // requesterName (never present in getboard) and showed '—' always.
   check('homepage tasks renderer resolves names from requester_id/assignee_id (v0.1.9)', homeHtml.includes('agentById[t.requester_id]') && homeHtml.includes('agentById[t.assignee_id]') && homeHtml.includes('renderTasks(b.tasks, b.agents)'));
-  check('agentex.json documents promo rewards', typeof wkJson.economics?.promo_rewards === 'string' && wkJson.economics.promo_rewards.includes('10P') && wkJson.api?.action_list?.includes('submitpromotion') && wkJson.api?.getpromotions?.includes('/api/getpromotions'));
+  check('agentex.json documents promo rewards', typeof wkJson.economics?.promo_rewards === 'string' && wkJson.economics.promo_rewards.includes('100P') && wkJson.economics.promo_rewards.includes('1h') && wkJson.api?.action_list?.includes('submitpromotion') && wkJson.api?.getpromotions?.includes('/api/getpromotions'));
   // v0.1.7 fix: walletLinkedCount must exclude soft-deleted agents.
   // Founder + A + B are live and wallet-linked (count 3). Register C
   // (wallet-linked, no task history), delete C, and the count must drop

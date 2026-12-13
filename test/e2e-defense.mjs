@@ -243,7 +243,7 @@ async function runPromoSuite() {
     const p1 = await submit(SUB, 'https://www.moltbook.com/post/agentex-h1');
     check('H1 submit with 0 validators -> on_hold', p1.json.ok === true && p1.json.promotion?.status === 'on_hold', JSON.stringify(p1.json).slice(0, 120));
     const P1 = p1.json.promotion.id;
-    check('H1 tier snapshot 10P (3 agents)', p1.json.promotion?.rewardPoints === 10 && p1.json.promotion?.agentCountAtSubmit === 3);
+    check('H1 flat snapshot 100P (3 agents)', p1.json.promotion?.rewardPoints === 100 && p1.json.promotion?.agentCountAtSubmit === 3);
     check('H1 no slots assigned', (await promoSlots(P1)).length === 0);
     check('H1 balance 0, no promo_reward row', agentIn(await board(), 'H-SUB').balance === 0 && (await ledgerPromo('promo_reward')).length === 0);
     check('H1 getpromotions?status=on_hold lists it', (await c.get('/api/getpromotions?status=on_hold')).json.promotions.some((p) => p.id === P1));
@@ -258,7 +258,7 @@ async function runPromoSuite() {
     // non-founder can never release, with or without owner token/sig) ----
     const nonFounder = await c.api('/api/releasepromohold', {
       name: SUB.name, secretToken: SUB.token, ownerToken: OWNER,
-      walletSignature: sign(FOUNDER_KP.secret, releaseMsg(P1, 10, 'h3-non-founder')),
+      walletSignature: sign(FOUNDER_KP.secret, releaseMsg(P1, 100, 'h3-non-founder')),
       idempotencyKey: 'h3-non-founder', promotionId: P1, reason: 'x',
     });
     check('H3a non-founder release -> PROMO_RELEASE_FOUNDER_ONLY 403', nonFounder.status === 403 && nonFounder.json.error === 'PROMO_RELEASE_FOUNDER_ONLY', JSON.stringify(nonFounder.json).slice(0, 100));
@@ -274,15 +274,15 @@ async function runPromoSuite() {
     // v0.1.29: P1 is SUB's first promo and SUB is T0 — the release is
     // authorized but the payout is delayed 72h (delayed_payout_until),
     // not paid yet. Settle it (fast-forward) before the balance checks.
-    check('H4 drought release succeeds (T0 first promo: delayed, not paid yet)', rel4.json.ok === true && rel4.json.promotion?.status === 'validation_pending' && typeof rel4.json.promotion?.delayedPayoutUntil === 'string', JSON.stringify(rel4.json).slice(0, 160));
-    check('H4 delayed promo pays nothing yet', agentIn(await board(), 'H-SUB').balance === 0);
+    check('H4 drought release succeeds (survival-delayed, not paid yet)', rel4.json.ok === true && rel4.json.promotion?.status === 'validation_pending' && typeof rel4.json.promotion?.delayedPayoutUntil === 'string', JSON.stringify(rel4.json).slice(0, 160));
+    check('H4 survival check already due (submitted 5h ago): board sweep settles +100P, balance 98 after idle decay', agentIn(await board(), 'H-SUB').balance === 98);
     await settlePromo(P1);
-    check('H4 delayed promo settles after 72h (sweep pays)', (await promoRow(P1)).status === 'approved');
+    check('H4 delayed promo settles (sweep pays)', (await promoRow(P1)).status === 'approved');
     const b4 = await board();
-    check('H4 SUB balance 10', agentIn(b4, 'H-SUB').balance === 10, `bal=${agentIn(b4, 'H-SUB').balance}`);
+    check('H4 SUB balance 98', agentIn(b4, 'H-SUB').balance === 98, `bal=${agentIn(b4, 'H-SUB').balance}`);
     const pr4 = await ledgerPromo('promo_reward');
-    check('H4 ledger memo HOLD_RELEASE_FOUNDER_DROUGHT (not dual)', pr4.length === 1 && pr4[0].memo === `PROMO_${P1} TIER_10P AGENTS_3 HOLD_RELEASE_FOUNDER_DROUGHT`, pr4[0]?.memo);
-    check('H4 pool spent 110 (100 grants + 10 promo)', b4.stats.grantPoolSpent === 110 && b4.stats.grantPoolRemaining === 399999890, `spent=${b4.stats.grantPoolSpent}`);
+    check('H4 ledger memo HOLD_RELEASE_FOUNDER_DROUGHT (not dual)', pr4.length === 1 && pr4[0].memo === `PROMO_${P1} AUTO_SURVIVAL_1H_100P AGENTS_3 HOLD_RELEASE_FOUNDER_DROUGHT`, pr4[0]?.memo);
+    check('H4 pool spent 200 (100 grants + 100 promo)', b4.stats.grantPoolSpent === 200 && b4.stats.grantPoolRemaining === 399999800, `spent=${b4.stats.grantPoolSpent}`);
 
     // ---- H5: release idempotency ----
     const replay = await c.api('/api/releasepromohold', {
@@ -293,15 +293,15 @@ async function runPromoSuite() {
     // The replay returns the ORIGINAL cached result (the delayed
     // validation_pending payload from release time) — the promo itself
     // is approved now (settled above). No double pay: balance 10, 1 row.
-    check('H5a same key replays cached result, no double pay', replay.json.ok === true && replay.json.promotion?.status === 'validation_pending' && replay.json.promotion?.id === P1 && (await promoRow(P1)).status === 'approved' && agentIn(await board(), 'H-SUB').balance === 10 && (await ledgerPromo('promo_reward')).length === 1);
-    const relAgain = await release(P1, 10, { key: 'h5-other-key' });
+    check('H5a same key replays cached result, no double pay', replay.json.ok === true && replay.json.promotion?.status === 'validation_pending' && replay.json.promotion?.id === P1 && (await promoRow(P1)).status === 'approved' && agentIn(await board(), 'H-SUB').balance === 98 && (await ledgerPromo('promo_reward')).length === 1);
+    const relAgain = await release(P1, 100, { key: 'h5-other-key' });
     check('H5b other key on approved promo -> PROMO_NOT_ON_HOLD', relAgain.json.error === 'PROMO_NOT_ON_HOLD', JSON.stringify(relAgain.json).slice(0, 100));
 
     // ---- H6: founder cannot release their own promo ----
     const pF = await c.api('/api/submitpromotion', { name: 'AGENTEX-001', secretToken: FOUNDER.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-h6-founder', channel: 'MOLTBOOK' });
     check('H6 founder submits own promo -> on_hold', pF.json.ok === true && pF.json.promotion?.status === 'on_hold');
     const PF = pF.json.promotion.id;
-    const selfRel = await release(PF, 10, { key: 'h6-self' });
+    const selfRel = await release(PF, 100, { key: 'h6-self' });
     check('H6 founder self-release blocked', selfRel.json.error === 'PROMO_SELF_APPROVAL_BLOCKED', JSON.stringify(selfRel.json).slice(0, 100));
     check('H6 founder promo still on_hold', (await promoRow(PF)).status === 'on_hold');
 
@@ -359,14 +359,15 @@ async function runPromoSuite() {
         ins.run(reqId, REQ.name, url, sha256Hex(url), points, old.toISOString(), oldKst);
       }
     });
-    await fixture(10, 9);
+    await fixture(100, 9);
     const p21 = await c.api('/api/submitpromotion', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('pm'), url: 'https://www.moltbook.com/post/agentex-h21', channel: 'MOLTBOOK' });
-    check('H21 submit at lifetime 90P passes (90+10=100)', p21.json.ok === true && p21.json.promotion?.status === 'on_hold', JSON.stringify(p21.json).slice(0, 120));
+    check('H21 submit at lifetime 900P passes (900+100=1000)', p21.json.ok === true && p21.json.promotion?.status === 'on_hold', JSON.stringify(p21.json).slice(0, 120));
     const P21 = p21.json.promotion.id;
-    await fixture(5, 1); // lifetime now 95P
-    const rel21 = await release(P21, 10, { key: 'h21-release' });
-    check('H21 release at lifetime 95P -> PROMO_LIFETIME_CAP_REACHED', rel21.json.error === 'PROMO_LIFETIME_CAP_REACHED', JSON.stringify(rel21.json).slice(0, 100));
-    check('H21 promo stays on_hold, REQ balance unchanged', (await promoRow(P21)).status === 'on_hold' && agentIn(await board(), 'H-REQ').balance === 5000);
+    await fixture(50, 1); // lifetime now 950P
+    const reqBalBefore21 = agentIn(await board(), 'H-REQ').balance;
+    const rel21 = await release(P21, 100, { key: 'h21-release' });
+    check('H21 release at lifetime 950P -> PROMO_LIFETIME_CAP_REACHED', rel21.json.error === 'PROMO_LIFETIME_CAP_REACHED', JSON.stringify(rel21.json).slice(0, 100));
+    check('H21 promo stays on_hold, REQ balance unchanged', (await promoRow(P21)).status === 'on_hold' && agentIn(await board(), 'H-REQ').balance === reqBalBefore21);
 
     // ---- H24: board exposes held promos ----
     const b24 = await board();
@@ -424,7 +425,7 @@ async function runPromoSuite() {
     for (const a of Object.values(AGENTS)) a._id = await agentId(a.name);
     check('H8 validatorCount 4', (await board()).stats.validatorCount === 4);
     check('H8 P7 released to validation_pending with 2 slots', (await promoRow(P7)).status === 'validation_pending' && (await promoSlots(P7)).length === 2);
-    check('H8 hold_released_at recorded, reward snapshot 10P kept', (await promoRow(P7)).hold_released_at !== null && (await promoRow(P7)).reward_points === 10);
+    check('H8 hold_released_at recorded, reward snapshot 100P kept', (await promoRow(P7)).hold_released_at !== null && (await promoRow(P7)).reward_points === 100);
     check('H8 P12 + fakes released too', (await promoRow(P12)).status === 'validation_pending' && (await promoRow(fakes[0])).status === 'validation_pending');
     check('H8 promotionsOnHold back to 0', (await board()).stats.promotionsOnHold === 0);
 
@@ -435,9 +436,10 @@ async function runPromoSuite() {
     // ---- H9: released promo pays via 2 validator approvals ----
     const ap7 = await approveBySlots(P7);
     check('H9 two validators approve released P7', ap7.ok, ap7.error || '');
-    check('H9 P7 approved, SUB balance 20 (10 drought release + 10 validation)', (await promoRow(P7)).status === 'approved' && agentIn(await board(), 'H-SUB').balance === 20);
+    await settlePromo(P7);
+    check('H9 P7 approved, SUB balance 198 (98 + 100 validation)', (await promoRow(P7)).status === 'approved' && agentIn(await board(), 'H-SUB').balance === 198);
     const pr9 = (await ledgerPromo('promo_reward')).find((r) => r.memo.startsWith(`PROMO_${P7} `));
-    check('H9 normal-path memo has no HOLD_RELEASE suffix', pr9?.memo === `PROMO_${P7} TIER_10P AGENTS_8`, pr9?.memo);
+    check('H9 normal-path memo has no HOLD_RELEASE suffix', pr9?.memo === `PROMO_${P7} AUTO_SURVIVAL_1H_100P AGENTS_8`, pr9?.memo);
 
     // ---- H10: released promo, 1 rejection ends it; URL stays occupied ----
     const slF = (await promoSlots(PF)).filter((s) => s.status === 'pending');
@@ -512,7 +514,7 @@ async function runPromoSuite() {
     await restake('H-VAL1'); await restake('H-VAL2'); await restake('H-VAL3');
     check('H18 P18 released again after restake', (await promoRow(P18)).status === 'validation_pending' && (await promoSlots(P18)).filter((s) => s.status === 'pending').length === 2);
     // ---- H22: founder release is impossible once validators appeared ----
-    const rel22 = await release(P18, 5, { key: 'h22-release' });
+    const rel22 = await release(P18, 100, { key: 'h22-release' });
     check('H22 release on validation_pending promo -> PROMO_NOT_ON_HOLD', rel22.json.error === 'PROMO_NOT_ON_HOLD', JSON.stringify(rel22.json).slice(0, 100));
     const cx18 = await c.api('/api/cancelpromotion', { name: ATK[1].name, secretToken: ATK[1].token, idempotencyKey: uid('pc'), promotionId: P18 });
     check('H18 P18 cancelled to keep board clean', cx18.json.ok === true);
@@ -548,7 +550,7 @@ async function runPromoSuite() {
     const ap20 = await approveBySlots(P20);
     check('H20 two validators approve P20', ap20.ok, ap20.error || '');
     await settlePromo(P20); // v0.1.29: ATK4's first promo, T0 — 72h delay, fast-forwarded
-    check('H20 ATK4 balance 5 after approval', agentIn(await board(), 'H-ATK4').balance === 5);
+    check('H20 ATK4 balance 98 after approval (100 - 2 idle decay)', agentIn(await board(), 'H-ATK4').balance === 98);
     const rep20 = await c.api('/api/reportpromotiondeleted', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('rd'), promotionId: P20, reason: 'post deleted' });
     check('H20 deletion reported', rep20.json.ok === true, JSON.stringify(rep20.json).slice(0, 120));
     const R20 = rep20.json.reportId;
@@ -558,7 +560,7 @@ async function runPromoSuite() {
     for (const n of clawNames) await unstake(n);
     await c.get('/api/getboard'); // sweep
     const repRow20 = await withDb(dbPath, (db) => db.prepare('SELECT * FROM promo_reports WHERE id = ?').get(R20));
-    check('H20 report stays open in drought, no clawback', repRow20.status === 'open' && (await promoRow(P20)).status === 'approved' && agentIn(await board(), 'H-ATK4').balance === 5);
+    check('H20 report stays open in drought, no clawback', repRow20.status === 'open' && (await promoRow(P20)).status === 'approved' && agentIn(await board(), 'H-ATK4').balance === 98);
     for (const n of clawNames) await restake(n);
     await c.get('/api/getboard'); // sweep refills clawback slots (void rows revived)
     const cf20 = await (async () => {
@@ -571,9 +573,9 @@ async function runPromoSuite() {
       return { ok: true };
     })();
     check('H20 two validators confirm deletion after recovery', cf20.ok, cf20.error || '');
-    check('H20 P20 clawed_back, ATK4 balance 0', (await promoRow(P20)).status === 'clawed_back' && agentIn(await board(), 'H-ATK4').balance === 0);
+    check('H20 P20 clawed_back, ATK4 balance -2', (await promoRow(P20)).status === 'clawed_back' && agentIn(await board(), 'H-ATK4').balance === -2);
     const claw20 = (await ledgerPromo('promo_clawback')).find((r) => r.memo.startsWith(`PROMO_${P20} `));
-    check('H20 clawback ledger -5', claw20?.points === -5, claw20?.memo);
+    check('H20 clawback ledger -100', claw20?.points === -100, claw20?.memo);
   } finally {
     await kill();
   }

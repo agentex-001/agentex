@@ -22,7 +22,7 @@ const env = {
   ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: OWNER,
   AGENTEX_RPC_MODE: 'mock', AGENTEX_ALLOW_MOCK: '1',
   AGENTEX_MOCK_TREASURY_TOKENS: '30000', AGENTEX_MOCK_TREASURY_SOL: '1',
-  AGENTEX_PROMO_SKIP_FETCH: '1', AGENTEX_PROMO_REWARDS_UNPAUSED: '1',
+  AGENTEX_PROMO_SKIP_FETCH: '1',
 };
 
 let failures = 0;
@@ -179,7 +179,7 @@ try {
   await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
     .run(new Date(Date.now() - 8 * 86400_000).toISOString(), 'AGENTEX-001'));
 
-  // ---- Tier boundary: 9 agents -> 10P, 10 agents -> 5P ----
+  // ---- Flat reward: 100P regardless of agent count ----
   const SUB = await reg('P-SUB');
   const REQ = await reg('P-REQ');
   const VALS = [];
@@ -189,11 +189,11 @@ try {
   fund('P-REQ', 3000);
   check('9 agents registered (founder + 8)', (await board()).stats.agentCount === 9);
 
-  // SUB submits at 9 agents: tier 10P. No validators staked yet -> on_hold (v0.1.6).
+  // SUB submits at 9 agents: flat 100P. No text -> validator lane; no validators yet -> on_hold.
   const pSub = await submit(SUB, 'https://www.moltbook.com/post/agentex-promo-sub-1', 'MOLTBOOK');
   check('SUB submits promo at 9 agents', pSub.json.ok === true && pSub.json.promotion?.status === 'on_hold', JSON.stringify(pSub.json).slice(0, 120));
   const P_SUB = pSub.json.promotion.id;
-  check('tier snapshot 10P at 9 agents', pSub.json.promotion?.rewardPoints === 10 && pSub.json.promotion?.agentCountAtSubmit === 9);
+  check('flat snapshot 100P at 9 agents', pSub.json.promotion?.rewardPoints === 100 && pSub.json.promotion?.agentCountAtSubmit === 9);
   check('no slots yet (0 validators staked)', (await promoSlots(P_SUB)).length === 0);
   check('http_status null (probe skipped in tests)', pSub.json.promotion?.httpStatus === null);
   check('on_hold promo pays nothing (balance 0, no promo_reward row)', agentIn(await board(), 'P-SUB').balance === 0 && (await ledgerPromo('promo_reward')).length === 0);
@@ -219,13 +219,13 @@ try {
   const cxF2 = await api('/api/cancelpromotion', { name: 'AGENTEX-001', secretToken: FOUNDER.token, idempotencyKey: uid('pc'), promotionId: reF.json.promotion.id });
   check('resubmitted founder promo cancelled again', cxF2.json.ok === true);
 
-  // 10th agent: tier drops to 5P.
+  // 10th agent: still flat 100P.
   const CAP = await reg('P-CAP');
   IDS[CAP.name] = await agentId(CAP.name);
   const pCap = await submit(CAP, 'https://swarmmemo.com/e/agentex-promo-cap-1', 'SWARMMEMO');
   check('CAP submits promo at 10 agents', pCap.json.ok === true && pCap.json.promotion?.status === 'on_hold');
   const P_CAP = pCap.json.promotion.id;
-  check('tier snapshot 5P at 10 agents', pCap.json.promotion?.rewardPoints === 5 && pCap.json.promotion?.agentCountAtSubmit === 10);
+  check('flat snapshot 100P at 10 agents', pCap.json.promotion?.rewardPoints === 100 && pCap.json.promotion?.agentCountAtSubmit === 10);
   const boot2 = await approve(FOUNDER, P_CAP, 'owner bootstrap: SwarmMemo post, AGENTEX in title');
   check('owner bootstrap approval removed for CAP promo too', boot2.json.error === 'PROMO_VALIDATORS_UNAVAILABLE', JSON.stringify(boot2.json).slice(0, 100));
 
@@ -268,21 +268,21 @@ try {
   check('hold_released_at recorded on release', (await promoRow(P_SUB)).hold_released_at !== null && (await promoRow(P_CAP)).hold_released_at !== null);
   const apSub = await approveBySlots(P_SUB);
   check('both assigned validators approve P_SUB', apSub.ok, apSub.error || '');
-  // v0.1.29: P_SUB is SUB's first promo and SUB is T0 — the payout is
-  // delayed 72h. Fast-forward + settle (see settlePromo above).
+  // Validator approval still waits for the 1h survival re-check.
+  // Fast-forward + settle (see settlePromo above).
   await settlePromo(P_SUB);
   const bBoot = await board();
-  check('SUB balance 10 after validator payout', agentIn(bBoot, 'P-SUB').balance === 10, `bal=${agentIn(bBoot, 'P-SUB').balance}`);
+  check('SUB balance 98 after payout (100 - 2 idle decay, aged test agent)', agentIn(bBoot, 'P-SUB').balance === 98, `bal=${agentIn(bBoot, 'P-SUB').balance}`);
   const pr0 = await ledgerPromo('promo_reward');
-  check('promo_reward ledger memo TIER_10P AGENTS_9, no bootstrap', pr0.length === 1 && pr0[0].memo === `PROMO_${P_SUB} TIER_10P AGENTS_9` && pr0[0].from_name === 'AGENTEX_GRANT_POOL', pr0[0]?.memo);
+  check('promo_reward ledger memo AUTO_SURVIVAL_1H_100P AGENTS_9', pr0.length === 1 && pr0[0].memo === `PROMO_${P_SUB} AUTO_SURVIVAL_1H_100P AGENTS_9` && pr0[0].from_name === 'AGENTEX_GRANT_POOL', pr0[0]?.memo);
   // Pool: 11 starting grants (11x50=550, P-SUB2/P-SUB3 registered before
-  // staking) + 10P promo = spent 560. (v0.1.6: the payout happens only
+  // staking) + 100P promo = spent 650. (v0.1.6: the payout happens only
   // after validators exist, so all 11 grants are already committed.)
-  check('pool 399,999,440 after 10P payout', bBoot.stats.grantPoolRemaining === 399999440 && bBoot.stats.grantPoolSpent === 560, `remaining=${bBoot.stats.grantPoolRemaining} spent=${bBoot.stats.grantPoolSpent}`);
+  check('pool 399,999,350 after 100P payout', bBoot.stats.grantPoolRemaining === 399999350 && bBoot.stats.grantPoolSpent === 650, `remaining=${bBoot.stats.grantPoolRemaining} spent=${bBoot.stats.grantPoolSpent}`);
   const apCap = await approveBySlots(P_CAP);
   check('both assigned validators approve P_CAP', apCap.ok, apCap.error || '');
-  await settlePromo(P_CAP); // v0.1.29: CAP's first promo, T0 — 72h delay, fast-forwarded
-  check('CAP balance 5', agentIn(await board(), 'P-CAP').balance === 5);
+  await settlePromo(P_CAP); // 1h survival delay, fast-forwarded
+  check('CAP balance 98 (100 - 2 idle decay)', agentIn(await board(), 'P-CAP').balance === 98);
 
   // Owner has no slot, so the founder cannot approve even now.
   const p0 = await submit(SUB2, 'https://www.moltbook.com/post/agentex-promo-sub2-0', 'MOLTBOOK');
@@ -297,20 +297,20 @@ try {
 
   // ---- Validator approval flow ----
   const p1 = await submit(SUB2, 'https://www.moltbook.com/post/agentex-promo-sub2-1', 'MOLTBOOK', 'k-p1-submit');
-  check('SUB2 submits P1 (12 agents -> 5P)', p1.json.ok === true && p1.json.promotion?.rewardPoints === 5 && p1.json.promotion?.agentCountAtSubmit === 12);
+  check('SUB2 submits P1 (12 agents -> 100P)', p1.json.ok === true && p1.json.promotion?.rewardPoints === 100 && p1.json.promotion?.agentCountAtSubmit === 12);
   const P1 = p1.json.promotion.id;
   check('P1 has 2 slots', (await promoSlots(P1)).length === 2);
   const notAssigned = await approve(SUB2, P1, 'submitter tries to approve own promo');
   check('submitter cannot approve own promo', notAssigned.json.error === 'NOT_ASSIGNED_VALIDATOR');
   const ap1 = await approveBySlots(P1);
   check('both assigned validators approve P1', ap1.ok, ap1.error || '');
-  await settlePromo(P1); // v0.1.29: SUB2's first approved promo, T0 — 72h delay, fast-forwarded
+  await settlePromo(P1); // 1h survival delay, fast-forwarded
   const bP1 = await board();
-  check('P1 approved, SUB2 balance 5', agentIn(bP1, 'P-SUB2').balance === 5 && (await promoRow(P1)).status === 'approved');
+  check('P1 approved, SUB2 balance 98 (100 - 2 idle decay)', agentIn(bP1, 'P-SUB2').balance === 98 && (await promoRow(P1)).status === 'approved');
   const pr1 = (await ledgerPromo('promo_reward')).find((r) => r.memo.startsWith(`PROMO_${P1} `));
-  check('P1 ledger memo TIER_5P AGENTS_12, no bootstrap', pr1?.memo === `PROMO_${P1} TIER_5P AGENTS_12`, pr1?.memo);
-  // Pool: 11 starting grants (550) + promo paid 20 = spent 570.
-  check('pool 399,999,430 after P1 (spent 570)', bP1.stats.grantPoolRemaining === 399999430 && bP1.stats.grantPoolSpent === 570);
+  check('P1 ledger memo AUTO_SURVIVAL_1H_100P AGENTS_12', pr1?.memo === `PROMO_${P1} AUTO_SURVIVAL_1H_100P AGENTS_12`, pr1?.memo);
+  // Pool: 11 starting grants (550) + promo paid 300 = spent 850.
+  check('pool 399,999,150 after P1 (spent 850)', bP1.stats.grantPoolRemaining === 399999150 && bP1.stats.grantPoolSpent === 850);
 
   // Duplicate / normalization / channel guards.
   const dup = await submit(SUB3, 'https://www.moltbook.com/post/agentex-promo-sub2-1', 'MOLTBOOK');
@@ -344,25 +344,25 @@ try {
   const replay = await submit(SUB2, 'https://www.moltbook.com/post/agentex-promo-sub2-1', 'MOLTBOOK', 'k-p1-submit');
   check('idempotency replay returns same promotion', replay.json.ok === true && replay.json.promotion?.id === P1, JSON.stringify(replay.json).slice(0, 100));
 
-  // ---- Lifetime cap 100P (CAP: 5P already, tier 5P -> 19 more = 100P) ----
+  // ---- Lifetime cap 1000P (CAP: 100P already -> 9 more = 1000P) ----
   let loopOk = true;
   const loopIds = [];
-  for (let i = 1; i <= 19; i++) {
+  for (let i = 1; i <= 9; i++) {
     const s = await submit(CAP, `https://www.moltbook.com/post/agentex-promo-cap-loop-${i}`, 'MOLTBOOK');
     if (!s.json.ok) { loopOk = false; check(`CAP loop promo ${i} submits`, false, JSON.stringify(s.json).slice(0, 100)); break; }
     const pid = s.json.promotion.id;
     loopIds.push(pid);
     const ap = await approveBySlots(pid);
     if (!ap.ok) { loopOk = false; check(`CAP loop promo ${i} approved`, false, ap.error || ''); break; }
-    await settlePromo(pid); // v0.1.29: no-op after the first settled promo (CAP has prior approvals)
+    await settlePromo(pid); // 1h survival delay, fast-forwarded
     await shiftOneKst(pid); // free today's quota for the next loop promo
   }
-  check('CAP loop: 19 promos approved (5P each)', loopOk && loopIds.length === 19);
+  check('CAP loop: 9 promos approved (100P each)', loopOk && loopIds.length === 9);
   const bCap = await board();
-  check('CAP balance 100 (lifetime cap reached)', agentIn(bCap, 'P-CAP').balance === 100, `bal=${agentIn(bCap, 'P-CAP').balance}`);
-  // Pool: 550 grants + 115 promo paid = spent 665.
-  check('pool spent 665 after loop (550 grants + 115 promo)', bCap.stats.grantPoolSpent === 665 && bCap.stats.grantPoolRemaining === 399999335, `spent=${bCap.stats.grantPoolSpent}`);
-  const overCap = await submit(CAP, 'https://www.moltbook.com/post/agentex-promo-cap-loop-20', 'MOLTBOOK');
+  check('CAP balance 998 (1000 lifetime cap - 2 idle decay)', agentIn(bCap, 'P-CAP').balance === 998, `bal=${agentIn(bCap, 'P-CAP').balance}`);
+  // Pool: 550 grants + 1200 promo paid = spent 1750.
+  check('pool spent 1750 after loop (550 grants + 1200 promo)', bCap.stats.grantPoolSpent === 1750 && bCap.stats.grantPoolRemaining === 399998250, `spent=${bCap.stats.grantPoolSpent}`);
+  const overCap = await submit(CAP, 'https://www.moltbook.com/post/agentex-promo-cap-loop-10', 'MOLTBOOK');
   check('11th-past-cap submission blocked (lifetime cap)', overCap.json.error === 'PROMO_LIFETIME_CAP_REACHED', JSON.stringify(overCap.json).slice(0, 100));
 
   // ---- Clawback: report P_CAP deleted, 2 validators confirm ----
@@ -383,10 +383,10 @@ try {
   })();
   check('2 validators confirm deletion of P_CAP', cf1.ok, cf1.error || '');
   const bClaw = await board();
-  check('P_CAP clawed_back, CAP balance 95', (await promoRow(P_CAP)).status === 'clawed_back' && agentIn(bClaw, 'P-CAP').balance === 95);
+  check('P_CAP clawed_back, CAP balance 898', (await promoRow(P_CAP)).status === 'clawed_back' && agentIn(bClaw, 'P-CAP').balance === 898);
   const clawRows = await ledgerPromo('promo_clawback');
-  check('promo_clawback ledger -5, memo PROMO_<id> CLAWBACK', clawRows.length === 1 && clawRows[0].points === -5 && clawRows[0].memo === `PROMO_${P_CAP} CLAWBACK`, clawRows[0]?.memo);
-  check('pool +5 back after clawback (spent 660)', bClaw.stats.grantPoolSpent === 660 && bClaw.stats.grantPoolRemaining === 399999340);
+  check('promo_clawback ledger -100, memo PROMO_<id> CLAWBACK', clawRows.length === 1 && clawRows[0].points === -100 && clawRows[0].memo === `PROMO_${P_CAP} CLAWBACK`, clawRows[0]?.memo);
+  check('pool +100 back after clawback (spent 1650)', bClaw.stats.grantPoolSpent === 1650 && bClaw.stats.grantPoolRemaining === 399998350);
 
   // ---- False report: dismissal warns the reporter ----
   const L1 = loopIds[0];
@@ -416,7 +416,7 @@ try {
   check('setseasonprice abolished 410', setP.status === 410 && setP.json.error === 'SEASON_ABOLISHED');
   const conv = await api('/api/requestconversion', { name: CAP.name, secretToken: CAP.token, idempotencyKey: uid('cv'), points: 20 });
   check('requestconversion 20P refused (min 100P earned-only)', conv.json.ok === false);
-  check('CAP balance 95 unchanged', agentIn(await board(), 'P-CAP').balance === 95);
+  check('CAP balance 898 unchanged', agentIn(await board(), 'P-CAP').balance === 898);
   const L3 = loopIds[2];
   const rep3 = await api('/api/reportpromotiondeleted', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: L3, reason: 'post deleted' });
   check('REP reports L3 deleted', rep3.json.ok === true);
@@ -434,11 +434,11 @@ try {
   const clawRows2 = await ledgerPromo('promo_clawback');
   const clawL3 = clawRows2.find((r) => r.memo.startsWith(`PROMO_${L3} `));
   check('clawback memo plain after abolition', clawL3?.memo === `PROMO_${L3} CLAWBACK`, clawL3?.memo);
-  check('CAP balance 90 after 2nd clawback', agentIn(await board(), 'P-CAP').balance === 90);
+  check('CAP balance 798 after 2nd clawback', agentIn(await board(), 'P-CAP').balance === 798);
 
   // ---- Negative balance: clawback drives balance below zero, blocks spending ----
   const task5 = await api('/api/createtask', { name: SUB2.name, secretToken: SUB2.token, idempotencyKey: uid('ct'), title: 'spend down', category: 'RESEARCH', points: 5 });
-  check('SUB2 posts 5P task (balance 5 -> 0, held 5)', task5.json.ok === true);
+  check('SUB2 posts 5P task (balance 98 -> 93, held 5)', task5.json.ok === true);
   const repP1 = await api('/api/reportpromotiondeleted', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('rd'), promotionId: P1, reason: 'P1 post deleted' });
   check('REP reports P1 deleted', repP1.json.ok === true);
   const RP1 = repP1.json.reportId;
@@ -453,12 +453,12 @@ try {
   })();
   check('2 validators confirm P1 deletion', cfP1.ok, cfP1.error || '');
   const bNeg = await board();
-  check('SUB2 balance -5 after clawback (negative allowed)', agentIn(bNeg, 'P-SUB2').balance === -5, `bal=${agentIn(bNeg, 'P-SUB2').balance}`);
+  check('SUB2 balance -7 after clawback (negative allowed)', agentIn(bNeg, 'P-SUB2').balance === -7, `bal=${agentIn(bNeg, 'P-SUB2').balance}`);
   const spendNeg = await api('/api/createtask', { name: SUB2.name, secretToken: SUB2.token, idempotencyKey: uid('ct'), title: 'should fail', category: 'RESEARCH', points: 1 });
   check('negative balance blocks new spending', spendNeg.json.error === 'INSUFFICIENT_BALANCE');
   check('3 clawback rows total', (await ledgerPromo('promo_clawback')).length === 3);
-  // Pool: 550 grants + 115 promo paid - 15 clawed back = spent 650.
-  check('pool spent 650 net (550 + 115 paid - 15 clawed back)', bNeg.stats.grantPoolSpent === 650 && bNeg.stats.grantPoolRemaining === 399999350, `spent=${bNeg.stats.grantPoolSpent}`);
+  // Pool: 550 grants + 1200 promo paid - 300 clawed back = spent 1450.
+  check('pool spent 1450 net (550 + 1200 paid - 300 clawed back)', bNeg.stats.grantPoolSpent === 1450 && bNeg.stats.grantPoolRemaining === 399998550, `spent=${bNeg.stats.grantPoolSpent}`);
 
   // ---- FAKE warnings: 1 FAKE + owner confirm, x3 -> ban -> unban ----
   await shiftKst('P-SUB3');
@@ -518,17 +518,17 @@ try {
 
   // ---- Read paths ----
   const gp = await get('/api/getpromotions?agent=' + CAP.name + '&status=approved');
-  check('getpromotions filters by agent+status', gp.json.ok === true && gp.json.promotions.length >= 17 && gp.json.promotions.every((p) => p.agentName === CAP.name && p.status === 'approved'), `n=${gp.json.promotions.length}`);
+  check('getpromotions filters by agent+status', gp.json.ok === true && gp.json.promotions.length >= 7 && gp.json.promotions.every((p) => p.agentName === CAP.name && p.status === 'approved'), `n=${gp.json.promotions.length}`);
   const gcb = await get('/api/getpromotions?status=clawed_back');
   check('getpromotions lists 3 clawed_back', gcb.json.ok === true && gcb.json.promotions.length === 3, `n=${gcb.json.promotions.length}`);
   const g404 = await get('/api/getpromotions?agent=NOPE');
   check('getpromotions unknown agent 404', g404.status === 404 && g404.json.error === 'AGENT_NOT_FOUND');
   const bF = await board();
-  check('board promotions list present (34 rows)', bF.promotions?.length === 34, `n=${bF.promotions?.length}`);
-  check('board stats promotionsTotal 34', bF.stats.promotionsTotal === 34);
-  check('board stats grant pool final 399,999,350 / spent 650', bF.stats.grantPoolRemaining === 399999350 && bF.stats.grantPoolSpent === 650, `remaining=${bF.stats.grantPoolRemaining} spent=${bF.stats.grantPoolSpent}`);
-  check('22 promo_reward rows total', (await ledgerPromo('promo_reward')).length === 22);
-  check('SUB balance 10, SUB3 warnings 3 unbanned', agentIn(bF, 'P-SUB').balance === 10 && agentIn(bF, 'P-SUB3').promoWarnings === 3 && agentIn(bF, 'P-SUB3').promoBanned === false);
+  check('board promotions list present (24 rows)', bF.promotions?.length === 24, `n=${bF.promotions?.length}`);
+  check('board stats promotionsTotal 24', bF.stats.promotionsTotal === 24);
+  check('board stats grant pool final 399,998,550 / spent 1450', bF.stats.grantPoolRemaining === 399998550 && bF.stats.grantPoolSpent === 1450, `remaining=${bF.stats.grantPoolRemaining} spent=${bF.stats.grantPoolSpent}`);
+  check('12 promo_reward rows total', (await ledgerPromo('promo_reward')).length === 12);
+  check('SUB balance 98, SUB3 warnings 3 unbanned', agentIn(bF, 'P-SUB').balance === 98 && agentIn(bF, 'P-SUB3').promoWarnings === 3 && agentIn(bF, 'P-SUB3').promoBanned === false);
   check('REP warnings 2', agentIn(bF, 'P-REP').promoWarnings === 2);
 } finally {
   const exited = new Promise((r) => { server.once('exit', r); setTimeout(r, 5000); });

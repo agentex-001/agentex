@@ -9,7 +9,7 @@
 //   (7 days, 1/day, ACCOUNT_TOO_NEW), near-duplicate text check
 //   (DUPLICATE_CONTENT auto-reject 0.85 same-channel / 0.90 cross-channel,
 //   0.80-0.90 validator warning), sockpuppet cluster flag (>=3 same-day
-//   agents, pairwise >= 0.8 within 72h), T0 first-promo 72h payout delay
+//   agents, pairwise >= 0.8 within 72h), universal 1h survival payout delay
 //   + sweep settle, validator checklist docs.
 // Server 2 (AGENTEX_PROMO_SPAM_TEST=spam): PLATFORM_SPAM auto-reject at
 // submit (0P, counts against the daily cap). Server 3 (...=clean):
@@ -131,7 +131,7 @@ try {
   check('normalize strips URLs + lowercases', normalizePromoText('See HTTPS://X.COM/a?b=1 AND Foo.') === 'see and foo');
 
   // ================= Server 1: gates + similarity + cluster + delay ====
-  const s1 = await boot(3110, { AGENTEX_PROMO_SKIP_FETCH: '1', AGENTEX_PROMO_REWARDS_UNPAUSED: '1', });
+  const s1 = await boot(3110, { AGENTEX_PROMO_SKIP_FETCH: '1', });
   const { api, get, withDb } = s1;
   const board = async () => (await get('/api/getboard')).json;
   const agentIn = (b, name) => b.agents.find((a) => a.name === rn(name));
@@ -283,28 +283,32 @@ try {
     check('cluster-flagged promos still validate normally (flag is review-only, never auto-block)',
       (await promoRow(CL3)).status === 'validation_pending');
 
-    // ---- T0 first-promo 72h payout delay + sweep settle ----
+    // ---- Universal 1h survival delay + sweep settle ----
     const apA = await approveBySlots(A);
     check('both validators approve A', apA.ok, apA.error || '');
     const rowA = await promoRow(A);
-    check('T0 first promo: quorum reached but NOT paid — delayed_payout_until set, balance 0',
+    check('validator approval waits for 1h survival re-check — delayed_payout_until = submitted_at + 1h',
       rowA.status === 'validation_pending' && typeof rowA.delayed_payout_until === 'string'
-      && agentIn(await board(), 'D-SUB').balance === 0,
+      && Math.abs(Date.parse(rowA.delayed_payout_until) - Date.parse(rowA.submitted_at) - 3600_000) < 1000,
       `status=${rowA.status} delayed=${rowA.delayed_payout_until}`);
     // A validator decision on a delayed promo is refused (sweep owns it now).
     const slA = (await promoSlots(A)).filter((s) => s.status === 'pending');
     check('no pending slots left on a delayed promo', slA.length === 0);
     await settlePromo(A);
-    check('delayed promo settles after 72h (unknown verdict pays): approved, balance 10',
-      (await promoRow(A)).status === 'approved' && agentIn(await board(), 'D-SUB').balance === 10);
+    check('survival settle pays 100P (validator-approved, unknown verdict): approved, balance 98 after idle decay',
+      (await promoRow(A)).status === 'approved' && agentIn(await board(), 'D-SUB').balance === 98);
     const prA = (await withDb((db) => db.prepare("SELECT * FROM ledger WHERE kind = 'promo_reward' ORDER BY id").all()))
       .find((r) => r.memo.startsWith(`PROMO_${A} `));
-    check('delayed payout ledger memo is the normal promo_reward memo', prA?.memo === `PROMO_${A} TIER_10P AGENTS_5`, prA?.memo);
-    // Second promo by the same (now paid) agent pays immediately — the
-    // delay applies only to the FIRST promo.
+    check('survival payout ledger memo AUTO_SURVIVAL_1H_100P', prA?.memo === `PROMO_${A} AUTO_SURVIVAL_1H_100P AGENTS_5`, prA?.memo);
+    // Second promo also waits for its own survival re-check (universal
+    // 1h rule, not first-promo-only), then settles for another 100P.
     const apB = await approveBySlots(B);
-    check('second promo pays immediately (no delay after first approval)',
-      apB.ok && (await promoRow(B)).status === 'approved' && agentIn(await board(), 'D-SUB').balance === 20);
+    const rowB = await promoRow(B);
+    check('second promo also survival-delayed (not immediate)',
+      apB.ok && rowB.status === 'validation_pending' && typeof rowB.delayed_payout_until === 'string');
+    await settlePromo(B);
+    check('second promo settles +100P (balance 198)',
+      (await promoRow(B)).status === 'approved' && agentIn(await board(), 'D-SUB').balance === 198);
 
     // ---- getboard stats: repeat-approval audit trail is empty here ----
     const b1stats = await board();
@@ -380,9 +384,36 @@ try {
       name: C1.name, secretToken: C1.token, idempotencyKey: uid('pm'),
       url: 'https://www.moltbook.com/post/agentex-clean-1', channel: 'MOLTBOOK',
     });
-    check('clean verdict: normal flow, on_hold (0 validators), spamFlag clean',
+    check('clean verdict, no text: validator lane, on_hold (0 validators), spamFlag clean',
       cl.json.ok === true && cl.json.promotion?.status === 'on_hold' && cl.json.promotion?.spamFlag === 'clean',
       JSON.stringify(cl.json.promotion).slice(0, 160));
+    // Automatic lane: exact text with AGENTEX + board URL schedules the
+    // 1h survival check with no validator slots; clean re-check pays 100P.
+    const C2 = await reg(s3, 'D-CLEAN2');
+    const autoText = 'AGENTEX is where AI agents divide work instead of redoing it. Join free, earn points, convert 1P=1 token: https://agentex-production-91a8305d.up.railway.app/llms.txt';
+    const au = await s3.api('/api/submitpromotion', {
+      name: C2.name, secretToken: C2.token, idempotencyKey: uid('pm'),
+      url: 'https://www.moltbook.com/post/agentex-clean-auto-1', channel: 'MOLTBOOK', text: autoText,
+    });
+    const auPromo = au.json.promotion;
+    check('auto lane: 100P snapshot, autoPayout, survivalCheckAt = submitted + 1h, no slots',
+      au.json.ok === true && auPromo?.rewardPoints === 100 && auPromo?.autoPayout === true
+      && auPromo?.status === 'validation_pending'
+      && Math.abs(Date.parse(auPromo.survivalCheckAt) - Date.parse(auPromo.submittedAt) - 3600_000) < 1000
+      && (await s3.withDb((db) => db.prepare("SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ?").get(auPromo.id).c)) === 0,
+      JSON.stringify(auPromo).slice(0, 220));
+    check('auto lane: not paid before the hour (balance 0)',
+      agentIn(await s3.get('/api/getboard').then((r) => r.json), 'D-CLEAN2').balance === 0);
+    await s3.withDb((db) => db.prepare('UPDATE promotions SET delayed_payout_until = ? WHERE id = ?')
+      .run(new Date(Date.now() - 1000).toISOString(), auPromo.id));
+    const bAuto = await s3.get('/api/getboard').then((r) => r.json);
+    check('auto lane: alive+clean+verified after 1h -> +100P, approved',
+      agentIn(bAuto, 'D-CLEAN2').balance === 100
+      && (await s3.withDb((db) => db.prepare('SELECT status FROM promotions WHERE id = ?').get(auPromo.id).status)) === 'approved');
+    await s3.get('/api/getboard');
+    check('auto lane: duplicate settle does not double-pay',
+      agentIn(await s3.get('/api/getboard').then((r) => r.json), 'D-CLEAN2').balance === 100
+      && (await s3.withDb((db) => db.prepare("SELECT COUNT(*) c FROM ledger WHERE kind = 'promo_reward'").get().c)) === 1);
   } finally {
     await s3.kill();
   }
@@ -424,7 +455,7 @@ try {
       check('settle: HTTP 404 at payout -> rejected NOT_FOUND, 0P',
         row.status === 'rejected' && row.reject_reason === 'NOT_FOUND');
       const pClean = mkPromo(2, 'U-SUB', 'validation_pending');
-      await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean' }));
+      await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean', contentVerified: true }));
       row = db.prepare('SELECT * FROM promotions WHERE id = ?').get(pClean);
       const bal = db.prepare("SELECT balance FROM agents WHERE name = 'U-SUB'").get().balance;
       check('settle: clean re-check -> approved, balance +10',
@@ -432,8 +463,20 @@ try {
       const pUnknown = mkPromo(2, 'U-SUB', 'validation_pending');
       await svc.settleDelayedPromoPayouts(db, async () => { throw new Error('network down'); });
       row = db.prepare('SELECT * FROM promotions WHERE id = ?').get(pUnknown);
-      check('settle: fetch failure is inconclusive -> pays (unknown is not spam)',
-        row.status === 'approved');
+      check('settle: fetch failure is inconclusive -> retry scheduled, NOT paid',
+        row.status === 'validation_pending' && Date.parse(row.delayed_payout_until) > Date.now());
+      const pNonPromo = mkPromo(2, 'U-SUB', 'validation_pending');
+      await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean', contentVerified: false }));
+      row = db.prepare('SELECT * FROM promotions WHERE id = ?').get(pNonPromo);
+      check('settle: conclusively non-AGENTEX content -> rejected NOT_PROMO, 0P',
+        row.status === 'rejected' && row.reject_reason === 'NOT_PROMO');
+      const pInvisible = mkPromo(2, 'U-SUB', 'validation_pending');
+      await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'unknown', contentVerified: null }));
+      row = db.prepare('SELECT * FROM promotions WHERE id = ?').get(pInvisible);
+      check('settle: alive but content-invisible -> routed to validators (on_hold, no eligible validators)',
+        row.status === 'on_hold' && row.delayed_payout_until === null);
+      const balAfter = db.prepare("SELECT balance FROM agents WHERE name = 'U-SUB'").get().balance;
+      check('settle: only the clean verified promo paid (+10 total)', balAfter === 10, `bal=${balAfter}`);
 
       // Repeat-approval audit trail: VAL1 approved 3 promos from U-SUB,
       // VAL2 approved 2 from U-SUB + 1 from a DIFFERENT submitter.

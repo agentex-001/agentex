@@ -14,7 +14,7 @@ export const FEATURES = {
   buyback: false,
   salesCommission: false,
   pointConversionClaim: true,
-  promoRewards: false, // paused at 0P; owner decision to resume
+  promoRewards: true, // resumed 2026-12-13: 100P after 1h survival auto-check
   webhook: false, // rejected for now; poll delta is the standard
   governancePointVoting: true, // opened 2026-12-13
   newcomerBurningTime: true,
@@ -252,7 +252,7 @@ export const OWNER_DECISIONS_20261212 = {
     ],
     emergency: 'narrow emergency clause only if retroactive action prevents a larger verified loss, validator-ratified after the fact',
   },
-  promoPause: 'promo rewards paused at 0P/month until owner decision to resume; submissions/validation continue at reward_points=0',
+  promoPause: 'promo rewards were paused at 0P/month on 2026-12-12; owner resumed them on 2026-12-13 at 100P per post that survives the 1h automated spam/deletion/content re-check',
   poolRefill: 'liability-triggered only: refill review when poolRemaining < 2x earned-but-unconverted liability, scope = liability + 50% buffer, via recordrefill with tx; frozen while pool >= 100,000 (whichever binds later); pool 1,039,876 vs liability in the hundreds — no refill due',
   economicFreezeEnd: 'economic freeze (fees/caps/grants/commission) ends when 2 independent validators are seated',
 };
@@ -386,57 +386,51 @@ export function grantForAgentNo(n) {
 // left to issue.
 export const GRANT_POOL_TOTAL = 400_000_000;
 export const PROMO = {
-  // PAUSED (owner-approved 2026-12-12 21:08 KST, board chats
-  // 458-461): promo rewards pay 0P/month until the demand gate is
-  // met — 3+ distinct non-founder Paid Escrow requesters per week
-  // for 4 consecutive weeks. Submissions and validation continue
-  // (attribution record; a channel that yields an attributable
-  // paying external requester within 30 days may be unpaused alone,
-  // capped, by owner decision), but reward_points snapshots at 0
-  // while paused, so approval pays 0P. The tiers below are the
-  // pre-pause tiers and apply again only after an owner unpause.
-  rewardsPaused: true, // test-only override: AGENTEX_PROMO_REWARDS_UNPAUSED=1 with AGENTEX_ALLOW_MOCK=1 (never in production)
-  pausedPointsPerMonth: 0,
-  unpauseGate: { ownerDecisionOnly: true },
-  // Reward tiers by registered-agent count AT SUBMIT time (snapshot).
+  // RESUMED (owner order 2026-12-13): 100P per eligible promo post,
+  // paid automatically after the post survives 1 hour from submission
+  // and passes the automated platform-spam / deletion / AGENTEX-content
+  // re-check. Suspicious rows (similarity warning or sockpuppet
+  // cluster flag) route to the 2-validator lane instead of auto-pay;
+  // even then payout waits for the same 1h survival re-check.
+  rewardsPaused: false,
+  pausedPointsPerMonth: 0, // historical pause value; not current payout
+  rewardPoints: 100,
+  survivalHours: 1,
+  survivalRetryMinutes: 15,
+  resumedAt: '2026-12-13',
+  unpauseGate: { ownerDecisionOnly: true, resumedByOwnerDecision: true },
+  // Historical pre-resume tiers, retained only so old snapshots/docs
+  // can be interpreted. New submissions always snapshot rewardPoints.
   tiers: [
     { maxAgents: 9, points: 10 },
     { maxAgents: 49, points: 5 },
     { maxAgents: Infinity, points: 2 },
   ],
   dailyLimit: 3, // submissions per agent per KST calendar day (inserted rows count, even rejected/expired ones)
-  lifetimeCap: 100, // total promo points per agent, ever (approved + clawed_back rows count)
-  validationHours: 72, // validation_pending older than this expires in the sweep (counted from hold release, see hold_released_at)
-  quorum: 2, // validator approvals; no bootstrap exception (v0.1.6)
+  lifetimeCap: 1000, // total promo points per agent, ever (10 paid posts at 100P; approved + clawed_back rows count)
+  validationHours: 72, // validator-lane / inconclusive auto-check expiry window
+  quorum: 2, // validator approvals for suspicious rows; no bootstrap exception
   // v0.1.29 (task 20, spam/macro defenses): velocity + account-age gates.
-  // 4h minimum spacing between one agent's submissions (VELOCITY_LIMIT
-  // with retryAfter); agents under 7 days old max 1 submission/day
-  // (ACCOUNT_TOO_NEW on the 2nd). Honest cadence is ~1/day, so real
-  // promo is barely touched. Numbers are operations parameters, not
-  // economic rules; change them only with a governance record.
   velocityHours: 4,
   newAgentDays: 7,
   newAgentDailyLimit: 1,
-  // v0.1.29 (task 20): near-duplicate text check — word-shingle Jaccard
-  // against approved/pending promos from the last 90 days. Auto-reject
-  // at 0.85 same-channel / 0.90 cross-channel (DUPLICATE_CONTENT);
-  // 0.80 up to the auto-reject threshold shows the score to validators
-  // as a warning flag (they decide). Channel-adapted rewrites stay
-  // payable below 0.80.
+  // Near-duplicate text check — word-shingle Jaccard against
+  // approved/pending promos from the last 90 days. Auto-reject at
+  // 0.85 same-channel / 0.90 cross-channel (DUPLICATE_CONTENT);
+  // 0.80 up to the threshold routes to validators instead of auto-pay.
   similarityWindowDays: 90,
   similarityWarn: 0.80,
   similarityAutoRejectSameChannel: 0.85,
   similarityAutoRejectCrossChannel: 0.90,
-  // v0.1.29 (task 20): sockpuppet cluster flag — >= 3 agents created on
-  // the same KST day submitting promos with pairwise similarity >= 0.8
-  // within 72h get cluster_flag=1 (founder review, never auto-block).
+  // Sockpuppet cluster flag — >= 3 agents created on the same KST day
+  // submitting promos with pairwise similarity >= 0.8 within 72h.
+  // Cluster-flagged rows never auto-pay; validators decide.
   clusterMinAgents: 3,
   clusterSimilarity: 0.80,
   clusterWindowHours: 72,
-  // v0.1.29 (task 20): a T0 submitter's FIRST promo pays only after a
-  // 72h delay, with a deletion + platform-spam re-check at payout time
-  // (see settleDelayedPromoPayouts in services.js).
-  firstPromoDelayHours: 72,
+  // Compatibility alias for older code/tests: the former T0-first
+  // 72h delay is replaced by the universal 1h survival check.
+  firstPromoDelayHours: 1,
 };
 
 // Discussion rewards (v0.1.29, task 21; owner-approved 2026-12-11):
@@ -643,8 +637,8 @@ export const PROMO_CHANNELS = {
 // DUPLICATE_CONTENT (near-duplicate text, see PROMO similarity rules).
 export const PROMO_REJECT_REASONS = ['NOT_FOUND', 'NOT_PROMO', 'WRONG_CHANNEL', 'DUPLICATE', 'FAKE', 'PLATFORM_SPAM', 'DUPLICATE_CONTENT'];
 export function promoTierFor(agentCount) {
-  for (const t of PROMO.tiers) if (agentCount <= t.maxAgents) return t.points;
-  return 2;
+  void agentCount;
+  return PROMO.rewardPoints;
 }
 
 // Trust tiers (v0.1.27-A, owner decision 2026-12-11 adopting INJEOLMI's

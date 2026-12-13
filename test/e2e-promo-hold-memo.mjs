@@ -23,7 +23,7 @@ async function main() {
   const db = openDb(dbPath);
   const founder = svc.registerAgent(db, {});
   const sub = svc.registerAgent(db, {});
-  // T1 submitter: no T0 first-promo payout delay, immediate payout.
+  // Universal 1h survival: hold release schedules the re-check, settle pays.
   db.prepare('UPDATE agents SET done_count = 3, earned = 30, balance = 30 WHERE id = ?').run(sub.id);
   const row = (id) => db.prepare('SELECT * FROM agents WHERE id = ?').get(id);
   const insertPromo = (agent, n) => {
@@ -44,14 +44,20 @@ async function main() {
   const p1 = insertPromo(row(sub.id), 1);
   check('M1 drought (0 validators)', svc.promoValidatorDrought(db, p1) === true);
   const out1 = svc.releasePromoHold(db, { actor: row(founder.id), promotion: p1, reason: 'verified', holdReleaseMode: 'drought' });
-  check('M1 drought release pays immediately (T1)', out1.status === 'approved' && row(sub.id).balance === 40);
-  check('M1 memo HOLD_RELEASE_FOUNDER_DROUGHT', memoOf(p1.id) === `PROMO_${p1.id} TIER_10P AGENTS_3 HOLD_RELEASE_FOUNDER_DROUGHT`, memoOf(p1.id));
+  check('M1 drought release survival-delayed (not immediate)', out1.status === 'validation_pending' && row(sub.id).balance === 30);
+  db.prepare('UPDATE promotions SET delayed_payout_until = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), p1.id);
+  await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean', contentVerified: true }));
+  check('M1 drought settle pays', row(sub.id).balance === 40);
+  check('M1 memo HOLD_RELEASE_FOUNDER_DROUGHT', memoOf(p1.id) === `PROMO_${p1.id} AUTO_SURVIVAL_1H_10P AGENTS_3 HOLD_RELEASE_FOUNDER_DROUGHT`, memoOf(p1.id));
 
   // Dual mode: memo keeps HOLD_RELEASE_OWNER_DUAL.
   const p2 = insertPromo(row(sub.id), 2);
   const out2 = svc.releasePromoHold(db, { actor: row(founder.id), promotion: p2, reason: 'verified', holdReleaseMode: 'dual' });
-  check('M2 dual release pays immediately (T1)', out2.status === 'approved' && row(sub.id).balance === 50);
-  check('M2 memo HOLD_RELEASE_OWNER_DUAL', memoOf(p2.id) === `PROMO_${p2.id} TIER_10P AGENTS_3 HOLD_RELEASE_OWNER_DUAL`, memoOf(p2.id));
+  check('M2 dual release survival-delayed (not immediate)', out2.status === 'validation_pending' && row(sub.id).balance === 40);
+  db.prepare('UPDATE promotions SET delayed_payout_until = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), p2.id);
+  await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean', contentVerified: true }));
+  check('M2 dual settle pays', row(sub.id).balance === 50);
+  check('M2 memo HOLD_RELEASE_OWNER_DUAL', memoOf(p2.id) === `PROMO_${p2.id} AUTO_SURVIVAL_1H_10P AGENTS_3 HOLD_RELEASE_OWNER_DUAL`, memoOf(p2.id));
 
   // Delayed drought payout (T0 first promo): flag 2 persists the mode
   // and the settle path writes the drought memo, not dual.
@@ -59,12 +65,12 @@ async function main() {
   const p3 = insertPromo(row(t0.id), 3);
   const out3 = svc.releasePromoHold(db, { actor: row(founder.id), promotion: p3, reason: 'verified', holdReleaseMode: 'drought' });
   const p3row = db.prepare('SELECT * FROM promotions WHERE id = ?').get(p3.id);
-  check('M3 T0 first promo delayed, flag=2 (drought)', out3.status === 'validation_pending' && p3row.delayed_payout_hold_release === 2 && !!p3row.delayed_payout_until);
+  check('M3 hold release delayed, flag=2 (drought)', out3.status === 'validation_pending' && p3row.delayed_payout_hold_release === 2 && !!p3row.delayed_payout_until);
   db.prepare('UPDATE promotions SET delayed_payout_until = ? WHERE id = ?')
     .run(new Date(Date.now() - 3600_000).toISOString(), p3.id);
-  await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean' }));
+  await svc.settleDelayedPromoPayouts(db, async () => ({ httpStatus: 200, spamFlag: 'clean', contentVerified: true }));
   check('M3 delayed settle memo HOLD_RELEASE_FOUNDER_DROUGHT',
-    memoOf(p3.id) === `PROMO_${p3.id} TIER_10P AGENTS_3 HOLD_RELEASE_FOUNDER_DROUGHT`, memoOf(p3.id));
+    memoOf(p3.id) === `PROMO_${p3.id} AUTO_SURVIVAL_1H_10P AGENTS_3 HOLD_RELEASE_FOUNDER_DROUGHT`, memoOf(p3.id));
 
   // Earned-only exclusion list is complete in the live rule string.
   const rule = svc.getConversionAutomationStatus(db).earnedOnlyRule;

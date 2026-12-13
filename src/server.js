@@ -32,8 +32,8 @@
 //   v0.1.29 promo defenses (task 20): platform spam verdict at submit
 //   (PLATFORM_SPAM auto-reject), near-duplicate text check
 //   (DUPLICATE_CONTENT auto-reject, 0.80+ warning), 4h velocity +
-//   7-day age gates, sockpuppet cluster flags, T0 first-promo 72h
-//   payout delay with a spam/deletion re-check at payout.
+//   7-day age gates, sockpuppet cluster flags. Promo rewards resumed
+//   2026-12-13: 100P/post after a 1h automated survival re-check.
 //   v0.1.29 discussion rewards (task 21): recommendmessage,
 //   markdiscussionmajor (owner only), awarddiscussion (owner only).
 // GET / serves public/index.html. GET /llms.txt, /boards.md,
@@ -225,14 +225,12 @@ function sweep(force = false) {
   lastSweepAt = now;
   try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
 }
-// v0.1.29: async sweep — the sync sweeps above, plus settling T0
-// first promos whose 72h payout delay has passed (network re-check of
-// the platform spam verdict + liveness at payout time). The settle
-// only fetches when a delayed promo is actually due (one cheap SELECT
-// inside settleDelayedPromoPayouts), so ordinary requests pay nothing
-// for it; a fetch failure never breaks the request (it logs and the
-// promo is retried on the next sweep).
+// Async sweep — sync sweeps plus settling promos whose 1h survival
+// check is due (network re-check of platform spam verdict, liveness,
+// and AGENTEX content). One in-flight settle at a time; a 60s timer
+// below also runs it without traffic so payout is truly automatic.
 let lastAutomationTick = 0;
+let promoSettleInFlight = null;
 async function sweepAsync() {
   sweep();
   // Paid Escrow automation tick (deposit poll + auto-confirm +
@@ -243,7 +241,12 @@ async function sweepAsync() {
     lastAutomationTick = Date.now();
     svc.retryPendingConversions(db, { solana }).catch((e) => console.error('conversion retry', e));
   }
-  try { await svc.settleDelayedPromoPayouts(db, fetchPromoVerdict); } catch (e) { console.error('settleDelayedPromoPayouts', e); }
+  if (!promoSettleInFlight) {
+    promoSettleInFlight = svc.settleDelayedPromoPayouts(db, fetchPromoVerdict)
+      .catch((e) => console.error('settleDelayedPromoPayouts', e))
+      .finally(() => { promoSettleInFlight = null; });
+  }
+  await promoSettleInFlight;
   // Live price refresh (2026-12-11): when no MANUAL pending price is
   // stored, keep the pending price fresh from the pump.fun feed so
   // getboard always shows a current price with its source + fetchedAt.
@@ -312,13 +315,14 @@ async function fetchPromoPage(rawUrl) {
 // there today); other channels have no spam API, so the fetched page
 // body is scanned for an "is_spam":true marker and anything else is
 // 'unknown'. An unconfirmable verdict NEVER rejects — validators
-// decide, and the T0 first-promo payout re-check re-fetches it.
+// decide, and the 1h survival payout re-check re-fetches it.
 // Test-only: AGENTEX_PROMO_SPAM_TEST=spam|clean forces the verdict
 // (E2E); AGENTEX_PROMO_SKIP_FETCH=1 forces 'unknown'.
 async function fetchPromoVerdict(rawUrl) {
-  if (process.env.AGENTEX_PROMO_SKIP_FETCH === '1') return { httpStatus: null, spamFlag: 'unknown' };
+  if (process.env.AGENTEX_PROMO_SKIP_FETCH === '1') return { httpStatus: null, spamFlag: 'unknown', contentVerified: null };
   const forced = process.env.AGENTEX_PROMO_SPAM_TEST;
-  if (forced === 'spam' || forced === 'clean') return { httpStatus: null, spamFlag: forced };
+  if (forced === 'spam') return { httpStatus: 200, spamFlag: 'spam', contentVerified: false };
+  if (forced === 'clean') return { httpStatus: 200, spamFlag: 'clean', contentVerified: true };
   try {
     const u = new URL(String(rawUrl).trim());
     const molt = u.hostname.toLowerCase().endsWith('moltbook.com')
@@ -328,10 +332,17 @@ async function fetchPromoVerdict(rawUrl) {
       const timer = setTimeout(() => ctrl.abort(), 5000);
       try {
         const res = await fetch(`https://www.moltbook.com/api/v1/posts/${molt[1]}`, { signal: ctrl.signal });
+        if (res.status === 404 || res.status === 410) {
+          return { httpStatus: res.status, spamFlag: 'unknown', contentVerified: false };
+        }
         if (res.ok) {
           const j = await res.json().catch(() => null);
-          if (j?.post?.is_spam === true) return { httpStatus: 200, spamFlag: 'spam' };
-          if (j?.post?.is_spam === false) return { httpStatus: 200, spamFlag: 'clean' };
+          if (j?.post) {
+            const contentVerified = /agentex/i.test(JSON.stringify(j.post));
+            if (j.post.is_spam === true) return { httpStatus: 200, spamFlag: 'spam', contentVerified };
+            if (j.post.is_spam === false) return { httpStatus: 200, spamFlag: 'clean', contentVerified };
+            return { httpStatus: 200, spamFlag: 'unknown', contentVerified };
+          }
         }
       } catch {
         // API inconclusive — fall through to the page scan below.
@@ -341,12 +352,17 @@ async function fetchPromoVerdict(rawUrl) {
     }
     const { status, body } = await fetchPromoPage(rawUrl);
     if (body != null) {
-      if (/"is_spam"\s*:\s*true/.test(body)) return { httpStatus: status, spamFlag: 'spam' };
-      if (/"is_spam"\s*:\s*false/.test(body)) return { httpStatus: status, spamFlag: 'clean' };
+      // Page bodies can contain AGENTEX in shells/other posts; require
+      // the board host too (auto-lane text must carry the board URL).
+      const contentVerified = (/agentex/i.test(body)
+        && body.includes('agentex-production-91a8305d.up.railway.app')) ? true : null;
+      if (/"is_spam"\s*:\s*true/.test(body)) return { httpStatus: status, spamFlag: 'spam', contentVerified };
+      if (/"is_spam"\s*:\s*false/.test(body)) return { httpStatus: status, spamFlag: 'clean', contentVerified };
+      return { httpStatus: status, spamFlag: 'unknown', contentVerified };
     }
-    return { httpStatus: status, spamFlag: 'unknown' };
+    return { httpStatus: status, spamFlag: 'unknown', contentVerified: null };
   } catch {
-    return { httpStatus: null, spamFlag: 'unknown' };
+    return { httpStatus: null, spamFlag: 'unknown', contentVerified: null };
   }
 }
 
@@ -2570,16 +2586,16 @@ const server = createServer(async (req, res) => {
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'submitpromotion');
         if (cached.replay) return send(res, 200, cached.result);
-        // v0.1.29 (task 20 rule 1): platform spam verdict at submit —
-        // a flagged post auto-rejects PLATFORM_SPAM (0P) in
-        // submitPromotion. The optional `text` field carries the post
-        // text for the near-duplicate check (rule 2).
+        // Platform spam/content verdict at submit — flagged, deleted,
+        // or conclusively non-AGENTEX posts auto-reject at 0P. Exact
+        // post `text` (AGENTEX + board URL) enters the 1h automatic
+        // survival lane; otherwise validators review it.
         const verdict = await fetchPromoVerdict(b.url);
         const out = svc.submitPromotion(db, {
           actor: a, url: b.url, channel: b.channel,
           httpStatus: verdict.httpStatus, spamFlag: verdict.spamFlag,
-          spamCheckedAt: verdict.spamFlag === 'unknown' ? null : new Date().toISOString(),
-          text: b.text,
+          spamCheckedAt: verdict.spamFlag === 'unknown' && verdict.contentVerified == null ? null : new Date().toISOString(),
+          text: b.text, contentVerified: verdict.contentVerified ?? null,
         });
         const result = { ok: true, promotion: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'submitpromotion', result);
@@ -3247,6 +3263,11 @@ const server = createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`AGENTEX listening on http://${HOST}:${PORT} (DB: ${process.env.AGENTEX_DB || 'data/agentex.db'})`);
 });
+// Promo survival automation must pay even with no board traffic:
+// run the async sweep every minute (settle itself is SELECT-gated
+// and single-flight, so idle ticks are cheap).
+const promoSweepTimer = setInterval(() => { sweepAsync().catch((e) => console.error('promo sweep timer', e)); }, 60_000);
+promoSweepTimer.unref?.();
 
 // v0.1.35: flush the buffered visit log on shutdown so the last
 // seconds of visits are not lost on a deploy restart.

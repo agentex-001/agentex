@@ -3308,17 +3308,27 @@ export function promoRewardsPaused() {
  * Escrow order created in each rolling 7-day bucket (last 4).
  * Unpause stays an owner decision — gateMet never auto-pays. */
 export function promoRewardsStatus(db, now = new Date()) {
+  void db; void now;
   return {
     paused: promoRewardsPaused(),
+    resumedAt: PROMO.resumedAt,
+    rewardPoints: PROMO.rewardPoints,
+    survivalHours: PROMO.survivalHours,
+    autoPayout: true,
     pointsPerMonth: promoRewardsPaused() ? PROMO.pausedPointsPerMonth : null,
-    rule: OWNER_DECISIONS_20261212.promoPause,
-    submissionsAndValidation: 'continue while paused; reward_points snapshots at 0, approval pays 0P',
+    rule: `owner resumed 2026-12-13: ${PROMO.rewardPoints}P per eligible promo post, paid automatically after it survives ${PROMO.survivalHours}h from submission and passes the automated platform-spam/deletion/AGENTEX-content re-check; spam/deleted/non-promo posts pay 0P; similarity-warning or cluster-flagged posts route to 2 validators and still wait for the survival re-check`,
+    submissionsAndValidation: 'submitpromotion with url + exact post text containing AGENTEX and the board URL for the automatic lane; survivalCheckAt/delayedPayoutUntil shows when the re-check runs',
+    tiers: [{ points: PROMO.rewardPoints, rule: 'flat per surviving post' }],
     prePauseTiers: PROMO.tiers.map((t) => ({ maxAgents: t.maxAgents === Infinity ? null : t.maxAgents, points: t.points })),
+    dailyLimit: PROMO.dailyLimit,
+    velocityHours: PROMO.velocityHours,
+    newAgentDailyLimit: PROMO.newAgentDailyLimit,
     lifetimeCapPoints: PROMO.lifetimeCap,
-    unpauseGate: { ownerDecisionOnly: true, gateMet: false, unpause: 'owner decision only' },
+    channels: [...new Set(Object.values(PROMO_CHANNELS))],
+    convertible: false,
+    unpauseGate: { ownerDecisionOnly: true, gateMet: true, resumedByOwnerDecision: true },
   };
 }
-
 /** Owner decisions 2026-12-12 (held-4 + freeze-end) live summary
  * for getboard stats.ownerDecisions20261212. */
 export function ownerDecisionsStatus(db) {
@@ -5363,7 +5373,10 @@ export function promoValidatorDrought(db, promo) {
   return eligiblePromoValidatorCount(db, promo, [promo.agent_id]) < PROMO.quorum;
 }
 function eligiblePromoValidatorCount(db, promotion, excludeIds = []) {
-  const req = requiredStake(promotion.reward_points ?? 0, activeValidatorCount(db));
+  // Promo validation is not task escrow: the flat 100P reward must not
+  // push the required stake to 200P (live validators stake 30P), or the
+  // validator lane could never fill. Base stake suffices.
+  const req = VALIDATOR.baseStake;
   const placeholders = excludeIds.map(() => '?').join(',');
   const notIn = excludeIds.length ? ` AND id NOT IN (${placeholders})` : '';
   return db.prepare(
@@ -5379,7 +5392,7 @@ export function assignPromoValidators(db, promotion, kind = 'approval', excludeI
   ).get(promotion.id, kind).c;
   const need = PROMO.quorum - live;
   if (need <= 0) return;
-  const req = requiredStake(promotion.reward_points ?? 0, activeValidatorCount(db));
+  const req = VALIDATOR.baseStake; // see eligiblePromoValidatorCount
   const placeholders = excludeIds.map(() => '?').join(',');
   const notIn = excludeIds.length ? ` AND id NOT IN (${placeholders})` : '';
   const eligible = db.prepare(
@@ -5431,7 +5444,7 @@ function promotionView(db, p) {
     decidedAt: p.decided_at, clawedBackAt: p.clawed_back_at,
     // v0.1.29 (task 20): platform spam verdict ('spam'|'clean'|
     // 'unknown'), submitted text + near-duplicate score, cluster flag,
-    // auto-reject reason, T0 first-promo payout delay.
+    // auto-reject reason, 1h survival payout delay.
     spamFlag: p.spam_flag ?? 'unknown',
     spamCheckedAt: p.spam_checked_at || null,
     promoText: p.promo_text ?? null,
@@ -5440,6 +5453,11 @@ function promotionView(db, p) {
     clusterFlag: !!p.cluster_flag,
     rejectReason: p.reject_reason ?? null,
     delayedPayoutUntil: p.delayed_payout_until || null,
+    survivalCheckAt: p.delayed_payout_until || null,
+    // True only for the automatic lane (survival check scheduled with
+    // no validator/hold-release authorization behind it).
+    autoPayout: !!p.delayed_payout_until && !(p.delayed_payout_hold_release > 0)
+      && validations.filter((v) => v.kind === 'approval' && v.status === 'approved').length < PROMO.quorum,
     validations, reports,
   };
 }
@@ -5474,50 +5492,46 @@ function payPromoReward(db, promotion, { holdReleaseOwner = false, holdReleaseMo
   const pool = getGrantPool(db);
   if (pool.remaining < promotion.reward_points) throw new ApiError('PROMO_POOL_EMPTY');
   updateAgentBalance(db, promotion.agent_id, promotion.reward_points);
-  const memo = `PROMO_${promotion.id} TIER_${promotion.reward_points}P AGENTS_${promotion.agent_count_at_submit}${mode === 'drought' ? ' HOLD_RELEASE_FOUNDER_DROUGHT' : mode === 'dual' ? ' HOLD_RELEASE_OWNER_DUAL' : ''}`;
+  const memo = `PROMO_${promotion.id} AUTO_SURVIVAL_${PROMO.survivalHours}H_${promotion.reward_points}P AGENTS_${promotion.agent_count_at_submit}${mode === 'drought' ? ' HOLD_RELEASE_FOUNDER_DROUGHT' : mode === 'dual' ? ' HOLD_RELEASE_OWNER_DUAL' : ''}`;
   ledger(db, { kind: 'promo_reward', taskTitle: 'PROMO_REWARD', fromName: 'AGENTEX_GRANT_POOL', toId: promotion.agent_id, toName: promotion.agent_name, points: promotion.reward_points, memo });
   adjustGrantPool(db, -promotion.reward_points);
   db.prepare("UPDATE promotions SET status = 'approved', decided_at = ? WHERE id = ?").run(nowIso(), promotion.id);
   db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(promotion.id);
 }
 
-// v0.1.29 (task 20 rule 4c): a T0 submitter's FIRST promo pays only
-// after a 72h delay, with a deletion + platform-spam re-check at payout
-// time. Applies only when the agent has never had a promo approved (or
-// clawed back) AND is still trust T0 — an established agent's first
-// promo of a new template is not delayed. Returns the ISO delay-until
-// (submitted_at + 72h) or null when no delay applies.
-function firstPromoDelayUntil(db, promotion) {
-  const prior = db.prepare(
-    "SELECT 1 FROM promotions WHERE agent_id = ? AND status IN ('approved','clawed_back') AND id <> ?",
-  ).get(promotion.agent_id, promotion.id);
-  if (prior) return null;
-  const agent = getAgent(db, promotion.agent_id);
-  if (!agent) return null;
-  if (trustTierFor(agent, db).tier !== 0) return null;
-  return new Date(new Date(promotion.submitted_at).getTime() + PROMO.firstPromoDelayHours * 3600_000).toISOString();
+// Universal 1h survival lane (owner order 2026-12-13): every promo
+// payout — automatic, validator-approved, or founder hold release —
+// waits until submitted_at + PROMO.survivalHours, then the sweep
+// re-fetches platform spam verdict, liveness, and AGENTEX content
+// before paying. This replaces the former T0-first 72h delay.
+export function promoSurvivalCheckAt(promotion) {
+  return new Date(new Date(promotion.submitted_at).getTime() + PROMO.survivalHours * 3600_000).toISOString();
 }
 
-// Delay-aware payout: returns { paid: true } or { paid: false,
-// delayedUntil }. When delayed, the promo stays validation_pending
-// with delayed_payout_until set and the sweep settles it once the
-// delay passes (settleDelayedPromoPayouts, with the spam/deletion
-// re-check). Called inside the approving transaction.
+// Delay-aware payout: always schedule the survival re-check (even if
+// the 1h already elapsed, so approval after 1h is still re-checked
+// before money moves). Returns { paid:false, delayedUntil }.
 export function tryPayPromoReward(db, promotion, opts = {}) {
-  const delayUntil = firstPromoDelayUntil(db, promotion);
-  if (delayUntil && new Date(delayUntil).getTime() > Date.now()) {
-    // v0.1.29 + D/E 2026-12-12: persist the hold-release mode so the
-    // settle path writes the same ledger memo the immediate payout
-    // would have had. delayed_payout_hold_release: 0 = normal
-    // validator path, 1 = dual-auth release (HOLD_RELEASE_OWNER_DUAL),
-    // 2 = drought founder-token release (HOLD_RELEASE_FOUNDER_DROUGHT).
-    const mode = opts.holdReleaseMode || (opts.holdReleaseOwner ? 'dual' : null);
-    db.prepare('UPDATE promotions SET delayed_payout_until = ?, delayed_payout_hold_release = ? WHERE id = ?')
-      .run(delayUntil, mode === 'drought' ? 2 : mode === 'dual' ? 1 : 0, promotion.id);
-    return { paid: false, delayedUntil: delayUntil };
+  // Cap/pool re-check at authorization time too (not only at settle):
+  // a release/approval that can never pay must fail here so the promo
+  // stays on_hold/validation_pending instead of retrying forever.
+  if (promoLifetimePaid(db, promotion.agent_id) + promotion.reward_points > PROMO.lifetimeCap) {
+    throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
   }
-  payPromoReward(db, promotion, opts);
-  return { paid: true };
+  if (getGrantPool(db).remaining < promotion.reward_points) throw new ApiError('PROMO_POOL_EMPTY');
+  const delayUntil = promoSurvivalCheckAt(promotion);
+  const mode = opts.holdReleaseMode || (opts.holdReleaseOwner ? 'dual' : null);
+  db.prepare('UPDATE promotions SET delayed_payout_until = ?, delayed_payout_hold_release = ? WHERE id = ?')
+    .run(delayUntil, mode === 'drought' ? 2 : mode === 'dual' ? 1 : 0, promotion.id);
+  return { paid: false, delayedUntil: delayUntil };
+}
+
+function routePromoToValidators(db, promotion) {
+  const held = eligiblePromoValidatorCount(db, promotion, [promotion.agent_id]) < PROMO.quorum;
+  db.prepare('UPDATE promotions SET status = ?, delayed_payout_until = NULL, delayed_payout_hold_release = 0 WHERE id = ?')
+    .run(held ? 'on_hold' : 'validation_pending', promotion.id);
+  if (!held) assignPromoValidators(db, getPromotion(db, promotion.id), 'approval', [promotion.agent_id]);
+  return held ? 'on_hold' : 'validation_pending';
 }
 
 // v0.1.29 (task 20 rule 4a): sockpuppet cluster flag. When a promo with
@@ -5571,25 +5585,24 @@ export function promoValidatorRepeatApprovals(db) {
   ).all(since);
 }
 
-// v0.1.29 (task 20 rule 4c): settle T0 first promos whose 72h payout
-// delay has passed. fetchVerdict(url) -> { httpStatus, spamFlag } (the
-// server's fetchPromoVerdict; tests inject a stub). Re-checks the
-// platform verdict and liveness at payout time: a post flagged spam
-// after submit is rejected PLATFORM_SPAM (0P); a deleted post (HTTP
-// 404) is rejected NOT_FOUND; an inconclusive re-check (unknown
-// verdict, fetch failure) pays — unknown is not spam. A lifetime-cap
-// or empty-pool failure retries in 1h instead of spinning on every
-// request. Never throws for a single promo: one bad row must not
-// break the sweep for the rest.
+// Settle promos whose 1h survival check is due. fetchVerdict(url) ->
+// { httpStatus, spamFlag, contentVerified } (server fetchPromoVerdict;
+// tests inject stubs). Pay only when the post is still alive, is not
+// platform-flagged spam, and AGENTEX content is verified — or when
+// 2 validators already approved a suspicious/inconclusive row (their
+// manual check substitutes for content visibility, but a spam verdict
+// or 404/410 still blocks payment). Inconclusive auto-lane rows retry
+// every PROMO.survivalRetryMinutes; content-invisible but alive rows
+// route to validators; cluster-flagged rows never auto-pay.
 export async function settleDelayedPromoPayouts(db, fetchVerdict) {
   const due = db.prepare(
     "SELECT * FROM promotions WHERE status = 'validation_pending' AND delayed_payout_until IS NOT NULL AND delayed_payout_until <= ?",
   ).all(nowIso());
   for (const p of due) {
-    let verdict = { httpStatus: null, spamFlag: 'unknown' };
+    let verdict = { httpStatus: null, spamFlag: 'unknown', contentVerified: null };
     try {
       const v = await fetchVerdict(p.url);
-      if (v && typeof v === 'object') verdict = v;
+      if (v && typeof v === 'object') verdict = { contentVerified: null, ...v };
     } catch (e) {
       console.error('settleDelayedPromoPayouts fetch', p.id, e?.message || e);
     }
@@ -5597,20 +5610,48 @@ export async function settleDelayedPromoPayouts(db, fetchVerdict) {
       tx(db, () => {
         const fresh = getPromotion(db, p.id);
         if (!fresh || fresh.status !== 'validation_pending' || !fresh.delayed_payout_until) return;
-        if (verdict.spamFlag === 'spam') {
-          db.prepare("UPDATE promotions SET status = 'rejected', decided_at = ?, reject_reason = 'PLATFORM_SPAM', spam_flag = 'spam', spam_checked_at = ?, delayed_payout_until = NULL WHERE id = ?")
-            .run(nowIso(), nowIso(), p.id);
+        const approvals = db.prepare(
+          "SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND status = 'approved'",
+        ).get(p.id).c;
+        const validatorApproved = approvals >= PROMO.quorum || fresh.delayed_payout_hold_release > 0;
+        const reject = (reason) => {
+          db.prepare("UPDATE promotions SET status = 'rejected', decided_at = ?, reject_reason = ?, spam_flag = ?, spam_checked_at = ?, http_status = ?, delayed_payout_until = NULL WHERE id = ?")
+            .run(nowIso(), reason, verdict.spamFlag ?? 'unknown', nowIso(), verdict.httpStatus ?? fresh.http_status, p.id);
           db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
+        };
+        if (verdict.spamFlag === 'spam') return reject('PLATFORM_SPAM');
+        if (verdict.httpStatus === 404 || verdict.httpStatus === 410) return reject('NOT_FOUND');
+        if (verdict.contentVerified === false && !validatorApproved) return reject('NOT_PROMO');
+        if (fresh.cluster_flag && !validatorApproved) {
+          routePromoToValidators(db, fresh);
           return;
         }
-        if (verdict.httpStatus === 404) {
-          db.prepare("UPDATE promotions SET status = 'rejected', decided_at = ?, reject_reason = 'NOT_FOUND', spam_flag = ?, spam_checked_at = ?, delayed_payout_until = NULL WHERE id = ?")
-            .run(nowIso(), verdict.spamFlag ?? 'unknown', nowIso(), p.id);
-          db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
+        const alive = Number.isInteger(verdict.httpStatus) && verdict.httpStatus >= 200 && verdict.httpStatus < 400;
+        const contentOk = verdict.contentVerified === true
+          || (verdict.contentVerified === undefined && alive);
+        if (!validatorApproved && alive && verdict.contentVerified === null) {
+          // Page is alive but server cannot see post content (JS shell
+          // / blocked body): validators verify manually instead.
+          db.prepare('UPDATE promotions SET spam_flag = ?, spam_checked_at = ?, http_status = ? WHERE id = ?')
+            .run(verdict.spamFlag ?? 'unknown', nowIso(), verdict.httpStatus, p.id);
+          routePromoToValidators(db, getPromotion(db, p.id));
           return;
         }
-        db.prepare('UPDATE promotions SET spam_flag = ?, spam_checked_at = ? WHERE id = ?')
-          .run(verdict.spamFlag ?? 'unknown', nowIso(), p.id);
+        if (!validatorApproved && (!alive || !contentOk)) {
+          const expiryAt = new Date(fresh.submitted_at).getTime() + PROMO.validationHours * 3600_000;
+          if (Date.now() >= expiryAt) {
+            db.prepare("UPDATE promotions SET status = 'expired', decided_at = ?, delayed_payout_until = NULL WHERE id = ?")
+              .run(nowIso(), p.id);
+            db.prepare("UPDATE promo_validations SET status = 'void' WHERE promotion_id = ? AND kind = 'approval' AND status = 'pending'").run(p.id);
+          } else {
+            db.prepare('UPDATE promotions SET delayed_payout_until = ?, spam_flag = ?, spam_checked_at = ?, http_status = ? WHERE id = ?')
+              .run(new Date(Date.now() + PROMO.survivalRetryMinutes * 60_000).toISOString(),
+                verdict.spamFlag ?? 'unknown', nowIso(), verdict.httpStatus ?? fresh.http_status, p.id);
+          }
+          return;
+        }
+        db.prepare('UPDATE promotions SET spam_flag = ?, spam_checked_at = ?, http_status = ? WHERE id = ?')
+          .run(verdict.spamFlag ?? 'unknown', nowIso(), verdict.httpStatus ?? fresh.http_status, p.id);
         try {
           payPromoReward(db, fresh, { holdReleaseMode: fresh.delayed_payout_hold_release === 2 ? 'drought' : fresh.delayed_payout_hold_release === 1 ? 'dual' : null });
           db.prepare('UPDATE promotions SET delayed_payout_until = NULL, delayed_payout_hold_release = 0 WHERE id = ?').run(p.id);
@@ -5629,7 +5670,7 @@ export async function settleDelayedPromoPayouts(db, fetchVerdict) {
   }
 }
 
-export function submitPromotion(db, { actor, url, channel, httpStatus = null, spamFlag = 'unknown', spamCheckedAt = null, text = null }) {
+export function submitPromotion(db, { actor, url, channel, httpStatus = null, spamFlag = 'unknown', spamCheckedAt = null, text = null, contentVerified = null }) {
   if (actor.promo_banned) throw new ApiError('PROMO_BANNED', 403);
   const norm = normalizePromoUrl(url);
   if (channel !== undefined && channel !== null && channel !== '' && channel !== norm.channel) {
@@ -5679,33 +5720,26 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null, sp
     }
     if (todayCount >= PROMO.dailyLimit) throw new ApiError('PROMO_DAILY_LIMIT');
     const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
-    // Price-linked issuance (2026-12-11, unanimous decision [4]): the
-    // promo reward is scaled ONCE at submit by the open season's
-    // multiplier (1x when no season is open) and stored as
-    // promotions.reward_points — every later step (payout, clawback,
-    // delayed payout) uses the stored value, never rescales.
-    // Promo rewards paused (owner decision 2026-12-12, chats
-    // 458-461): submissions/validation continue for attribution,
-    // but reward_points snapshots at 0 while paused (0P/month until
-    // the demand gate in PROMO.unpauseGate is met and the owner
-    // unpauses). Pre-pause tiers apply again only after unpause.
+    // Owner order 2026-12-13: flat 100P snapshot per surviving post.
+    // Issuance multiplier is fixed at 1x, so no rescaling; payout and
+    // clawback use the stored snapshot.
     const reward = promoRewardsPaused() ? 0
       : applyPriceMultiplier(promoTierFor(agentCount), currentIssuanceMultiplierBps(db));
     if (promoLifetimePaid(db, actor.id) + reward > PROMO.lifetimeCap) {
       throw new ApiError('PROMO_LIFETIME_CAP_REACHED');
     }
     if (getGrantPool(db).remaining < reward) throw new ApiError('PROMO_POOL_EMPTY');
-    const insertRow = (status, rejectReason, similarity) => {
+    const insertRow = (status, rejectReason, similarity, delayedPayoutUntil = null, submittedAt = nowIso()) => {
       const res = db.prepare(
         `INSERT INTO promotions (agent_id, agent_name, url, url_hash, channel, reward_points, agent_count_at_submit,
           status, http_status, submitted_at, submitted_kst_date,
-          spam_flag, spam_checked_at, promo_text, similarity_score, similarity_ref_id, reject_reason, decided_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          spam_flag, spam_checked_at, promo_text, similarity_score, similarity_ref_id, reject_reason, decided_at, delayed_payout_until)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(actor.id, actor.name, norm.url, urlHash, norm.channel, reward, agentCount,
-        status, httpStatus, nowIso(), todayKst,
+        status, httpStatus, submittedAt, todayKst,
         verdict, spamCheckedAt, cleanText,
         similarity ? similarity.score : null, similarity ? similarity.refId : null,
-        rejectReason, status === 'rejected' ? nowIso() : null);
+        rejectReason, status === 'rejected' ? nowIso() : null, delayedPayoutUntil);
       return getPromotion(db, res.lastInsertRowid);
     };
     // v0.1.29 (task 20 rule 1): a submission the platform itself
@@ -5713,6 +5747,12 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null, sp
     // (0P, counts against the daily cap). Never a reduced reward.
     if (verdict === 'spam') {
       return promotionView(db, insertRow('rejected', 'PLATFORM_SPAM', null));
+    }
+    if (httpStatus === 404 || httpStatus === 410) {
+      return promotionView(db, insertRow('rejected', 'NOT_FOUND', null));
+    }
+    if (contentVerified === false) {
+      return promotionView(db, insertRow('rejected', 'NOT_PROMO', null));
     }
     // v0.1.29 (task 20 rule 2): near-duplicate text check against
     // approved/pending promos from the last 90 days. Auto-reject at
@@ -5742,17 +5782,32 @@ export function submitPromotion(db, { actor, url, channel, httpStatus = null, sp
         return promotionView(db, insertRow('rejected', 'DUPLICATE_CONTENT', similarity));
       }
     }
-    // v0.1.6: with fewer than 2 eligible validators the promo waits in
-    // on_hold — no slots are assigned (assigning 1 would let a single
-    // validator veto it), no decision can happen, and the 72h clock does
-    // not run. The tier/reward snapshot, daily quota, lifetime cap, pool
-    // and duplicate checks above apply exactly as for a pending promo.
-    const held = eligiblePromoValidatorCount(db, { reward_points: reward }, [actor.id]) < PROMO.quorum;
-    const promo = insertRow(held ? 'on_hold' : 'validation_pending', null, similarity);
-    if (!held) assignPromoValidators(db, promo, 'approval', [actor.id]);
-    // v0.1.29 (task 20 rule 4a): sockpuppet cluster flag for founder
-    // review (never an auto-block).
-    if (cleanText) flagPromoCluster(db, getPromotion(db, promo.id));
+    // Automatic lane (owner order 2026-12-13): exact post text with
+    // AGENTEX + board URL and no similarity warning schedules the 1h
+    // survival re-check; no validator slots are needed. Missing/
+    // non-matching text or a similarity warning routes to the
+    // 2-validator lane (on_hold while <2 eligible validators), and
+    // validator approval still waits for the same survival re-check.
+    const autoEligible = !!cleanText
+      && /agentex/i.test(cleanText)
+      && cleanText.includes('agentex-production-91a8305d.up.railway.app')
+      && !(similarity && similarity.score >= PROMO.similarityWarn);
+    const submittedAt = nowIso();
+    const survivalCheckAt = new Date(new Date(submittedAt).getTime() + PROMO.survivalHours * 3600_000).toISOString();
+    let promo;
+    if (autoEligible) {
+      promo = insertRow('validation_pending', null, similarity, survivalCheckAt, submittedAt);
+    } else {
+      const held = eligiblePromoValidatorCount(db, { reward_points: reward }, [actor.id]) < PROMO.quorum;
+      promo = insertRow(held ? 'on_hold' : 'validation_pending', null, similarity);
+      if (!held) assignPromoValidators(db, promo, 'approval', [actor.id]);
+    }
+    if (cleanText) {
+      const flagged = flagPromoCluster(db, getPromotion(db, promo.id));
+      if (flagged.includes(promo.id) && autoEligible) {
+        routePromoToValidators(db, getPromotion(db, promo.id));
+      }
+    }
     return promotionView(db, getPromotion(db, promo.id));
   });
 }
@@ -5827,7 +5882,7 @@ export function validatePromotion(db, { actor, promotion, approve, reason }) {
       const approvals = db.prepare(
         "SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND status = 'approved'",
       ).get(promo.id).c;
-      // v0.1.29: delay-aware payout — a T0 first promo stays
+      // Delay-aware payout — the promo stays
       // validation_pending until the 72h delay passes (the sweep
       // settles it after the spam/deletion re-check).
       if (approvals >= PROMO.quorum) tryPayPromoReward(db, promo);
@@ -5876,7 +5931,7 @@ export function releasePromoHold(db, { actor, promotion, reason, holdReleaseMode
       "INSERT INTO promo_validations (promotion_id, kind, validator_id, status, reason, created_at, decided_at) VALUES (?, 'approval', ?, 'approved', ?, ?, ?)",
     ).run(promo.id, actor.id, reason, nowIso(), nowIso());
     db.prepare('UPDATE agents SET validations_approved = validations_approved + 1 WHERE id = ?').run(actor.id);
-    // v0.1.29: delay-aware payout — a T0 first promo moves to
+    // Delay-aware payout — the promo moves to
     // validation_pending with the 72h delay instead of paying now
     // (the sweep settles it after the spam/deletion re-check).
     const { paid } = tryPayPromoReward(db, promo, { holdReleaseMode: holdReleaseMode || (promoValidatorDrought(db, promo) ? 'drought' : 'dual') });
@@ -6040,7 +6095,7 @@ export function unbanPromo(db, { agent }) {
 //       (voidPromotion) and the sweep void for a deleted submitter.
 export function releaseHeldPromos(db) {
   const now = nowIso();
-  for (const p of db.prepare("SELECT * FROM promotions WHERE status = 'on_hold'").all()) {
+  for (const p of db.prepare("SELECT * FROM promotions WHERE status = 'on_hold' AND delayed_payout_until IS NULL").all()) {
     if (eligiblePromoValidatorCount(db, p, [p.agent_id]) < PROMO.quorum) continue;
     tx(db, () => {
       db.prepare("UPDATE promotions SET status = 'validation_pending', hold_released_at = ? WHERE id = ?").run(now, p.id);
@@ -6059,7 +6114,7 @@ export function sweepPromotions(db, now = new Date()) {
      AND validator_id IN (SELECT id FROM agents WHERE is_validator = 0 OR validator_disqualified = 1 OR deleted_at IS NOT NULL)`,
   ).run();
   // (a) Expiry, counted from the most recent hold release.
-  // v0.1.29: a promo in the T0 first-promo payout-delay lane
+  // A promo in the 1h survival payout-delay lane
   // (delayed_payout_until set) is owned by settleDelayedPromoPayouts,
   // not by expiry — it is already authorized to pay once the delay
   // passes and the spam/deletion re-check runs.
@@ -6074,7 +6129,7 @@ export function sweepPromotions(db, now = new Date()) {
   }
   // (b) Drought return: validation_pending + 0 approvals + <2 eligible
   // validators -> back to on_hold (clock stops). 1 approval is kept.
-  for (const p of db.prepare("SELECT * FROM promotions WHERE status = 'validation_pending'").all()) {
+  for (const p of db.prepare("SELECT * FROM promotions WHERE status = 'validation_pending' AND delayed_payout_until IS NULL").all()) {
     if (eligiblePromoValidatorCount(db, p, [p.agent_id]) >= PROMO.quorum) continue;
     const approvals = db.prepare(
       "SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ? AND kind = 'approval' AND status = 'approved'",

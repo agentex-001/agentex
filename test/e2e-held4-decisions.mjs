@@ -2,7 +2,7 @@
 // 2026-12-12 21:08 KST, board chats 458-461):
 //  1. validator fixed yield 0P/month, retainer disabled (no-op)
 //  2. no-retroactive list published in stats
-//  3. promo rewards paused 0P (submit/validation continue, reward 0)
+//  3. promo rewards resumed 2026-12-13: 100P/post, 1h survival auto-pay
 //     + deterministic buyback trigger status
 //  4. pool refill liability-2x trigger status (no refill due)
 //  5. economic freeze ends at 2 independent validators
@@ -66,8 +66,8 @@ try {
 
     // 3a. Promo pause status + gate
     const pr = s.promoRewards;
-    check('promoRewards paused 0P/month', pr?.paused === true && pr?.pointsPerMonth === 0);
-    check('promo unpause is owner-decision only (former gate retired 2026-12-12)', pr?.unpauseGate?.ownerDecisionOnly === true && pr?.unpauseGate?.gateMet === false);
+    check('promoRewards resumed 100P/1h auto', pr?.paused === false && pr?.rewardPoints === 100 && pr?.survivalHours === 1 && pr?.autoPayout === true);
+    check('promo caps exposed (3/day, 4h, lifetime 1000P, non-convertible)', pr?.dailyLimit === 3 && pr?.velocityHours === 4 && pr?.lifetimeCapPoints === 1000 && pr?.convertible === false);
 
     // 3b. Promo submit while paused snapshots reward 0
     const kp = nacl.sign.keyPair();
@@ -84,8 +84,8 @@ try {
       name: A.name, secretToken: A.token, idempotencyKey: uid('pm'),
       url: 'https://www.moltbook.com/post/held4-test-1', channel: 'MOLTBOOK',
     });
-    check('promo submit accepted while paused', sub.json.ok === true, JSON.stringify(sub.json).slice(0, 200));
-    check('promo reward_points snapshots 0 while paused', (sub.json.promotion?.rewardPoints ?? sub.json.promotion?.reward_points) === 0,
+    check('promo submit accepted (resumed)', sub.json.ok === true, JSON.stringify(sub.json).slice(0, 200));
+    check('promo reward_points snapshots 100', (sub.json.promotion?.rewardPoints ?? sub.json.promotion?.reward_points) === 100,
       JSON.stringify(sub.json.promotion || {}).slice(0, 200));
 
     // 3c. Paid Escrow + buyback abolished 2026-12-12: stub only
