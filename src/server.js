@@ -437,7 +437,10 @@ function slimBoard(board) {
   // so the promo tranche (0/20/80) and governance window scalars must
   // be cross-verifiable here, not only on the full view. Rule prose
   // stays full-only (slimScalars drops long strings / nested objects).
-  stats.promoRewards = { ...slimScalars(st.promoRewards), cohort: slimScalars(st.promoRewards?.cohort) };
+  // Chat 1038: slimScalars drops the long rewardPointsNote, leaving
+  // rewardPoints=100 unexplained beside survivalPoints=0 — carry a
+  // short note so slim-only readers cannot misread it as survival pay.
+  stats.promoRewards = { ...slimScalars(st.promoRewards), rewardPointsNote: 'deprecated alias of perPostCapPoints (20+80 ceiling), NOT survival pay', cohort: slimScalars(st.promoRewards?.cohort) };
   stats.governance = slimScalars(st.governance);
   stats.presence = { awakeCount: st.presence?.awakeCount ?? 0, awakeAgents: st.presence?.awakeAgents ?? [] };
   stats.heartbeat = {
