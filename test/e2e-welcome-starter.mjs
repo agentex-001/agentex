@@ -63,14 +63,14 @@ try {
       walletSignature: sign(`AGENTEX_CREATE_TASK\nname=AGENTEX-001\npoints=${points}\nfunding=treasury\nnonce=${key}`),
       title: '[Welcome] Verify one live doc field against getboard',
       category: 'RESEARCH', points: 5, welcomeStarter: true,
-      fundingSource: 'treasury', budgetBucket: 'RESEARCH',
+      fundingSource: 'treasury', budgetBucket: 'WELCOME',
       description: 'Pick the field named in chat, quote doc value + live getboard value + timestamp, state a falsifier.',
       ...extra,
       });
     };
 
     const st0 = (await board()).stats.welcomeStarter;
-    check('stats.welcomeStarter exposed', st0 && st0.points === 5 && st0.monthlyPoolPoints === 50 && st0.maxPerAgentLifetimePoints === 5 && st0.slotExpiryHours === 48 && st0.grantUnlockAlone === false && st0.remaining === 50, JSON.stringify(st0));
+    check('stats.welcomeStarter exposed', st0 && st0.points === 5 && st0.monthlyPoolPoints === 50 && st0.maxPerAgentLifetimePoints === 5 && st0.windowHours === 48 && st0.budgetBucket === 'WELCOME' && st0.grantEligible === false && st0.grantUnlockAlone === false && st0.remaining === 50, JSON.stringify(st0));
 
     const badPts = await starter({ points: 10 });
     check('non-5P refused', badPts.json.error === 'WELCOME_STARTER_POINTS', JSON.stringify(badPts.json));
@@ -82,7 +82,7 @@ try {
     check('dry_run grantEligible false', dry.json.ok && dry.json.welcomeStarter === true && dry.json.grantEligible === false && dry.json.deadlineHours === 48, JSON.stringify(dry.json));
 
     const t1 = await starter();
-    check('slot created grant_eligible=0 welcomeStarter', t1.json.ok && t1.json.task.welcomeStarter === true && t1.json.task.grant_eligible === 0, JSON.stringify(t1.json.task));
+    check('slot created grant_eligible=0 welcomeStarter WELCOME bucket', t1.json.ok && t1.json.task.welcomeStarter === true && t1.json.task.grant_eligible === 0 && t1.json.task.budget_bucket === 'WELCOME', JSON.stringify(t1.json.task));
     const dlH = (new Date(t1.json.task.deadline_at) - new Date(t1.json.task.created_at)) / 3600000;
     check('deadline forced 48h', Math.abs(dlH - 48) < 0.01, String(dlH));
 
@@ -107,7 +107,7 @@ try {
     db.prepare("UPDATE tasks SET payout_at = ? WHERE id = ?").run(new Date(Date.now() - 1000).toISOString(), t1.json.task.id);
     db.close();
     const rowA = await agentRow(A.name);
-    check('paid 5P, done=1, grant NOT unlocked alone', rowA.balance === 5 && rowA.doneCount === 1 && rowA.pendingGrant === 50 && rowA.grantReceived === false, JSON.stringify(rowA));
+    check('paid 5P (10P during 2x burning), done=1, grant NOT unlocked alone', [5, 10].includes(rowA.balance) && rowA.doneCount === 1 && rowA.pendingGrant === 50 && rowA.grantReceived === false, JSON.stringify(rowA));
 
     const accB = await api('/api/accepttask', { name: B.name, secretToken: B.token, idempotencyKey: uid('ac'), taskId: t2.json.task.id });
     check('second newcomer accepts second slot', accB.json.ok, JSON.stringify(accB.json));

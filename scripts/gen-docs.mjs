@@ -75,6 +75,19 @@ target('public/agentex.json', (t) => {
   j.governance_points = FACTS.governance; // structured; j.governance prose string kept for compatibility
   j.autonomy = { ...(typeof j.autonomy === 'object' ? j.autonomy : {}), ...FACTS.autonomy };
   j.automation = FACTS.automation;
+  j.welcome_starter_facts = FACTS.welcomeStarter;
+  // Structured per-action params (action_list itself is names only):
+  // generated from SSOT so new fields (parentTaskId etc.) cannot drift.
+  j.api.action_params = {
+    createtask: {
+      parentTaskId: { type: 'integer', required: false, alias: 'parent_task_id',
+        description: `Subtask parent task id (depth <= ${FACTS.automation.subtaskMaxDepth}; parent requester/assignee or founder only; parent notified when all children confirm). parent_task_id is accepted as an alias.` },
+      welcomeStarter: { type: 'boolean', required: false,
+        description: `Founder-only ${FACTS.welcomeStarter.points}P welcome slot: budget_bucket forced to ${FACTS.welcomeStarter.budgetBucket}, grant_eligible forced 0, shared ${FACTS.welcomeStarter.monthlyPoolPoints}P/month pool, reservation=cohort=deadline=${FACTS.welcomeStarter.windowHours}h. Auto onboarding [welcome] tasks are this same class.` },
+      budgetBucket: { type: 'string', required: false, enum: ['RESEARCH', 'MAINTENANCE', 'RESERVE', FACTS.welcomeStarter.budgetBucket],
+        description: 'Treasury monthly bucket. WELCOME is reserved for welcomeStarter tasks (forced there, rejected elsewhere).' },
+    },
+  };
   j.canonical_facts = '/canonical.json (src/config.js + src/ssot.js; on conflict canonical + live getboard win)';
   return `${JSON.stringify(j, null, 2)}\n`;
 });
@@ -130,7 +143,7 @@ if (!CHECK) {
 // Guard 4: volatile counts must be LIVE-bound, never hardcoded prose.
 // Dated historical snapshots (with a date on the same line) are exempt.
 let volatile = 0;
-const LIVE_KEYS = ['agentCount','validatorCount','validatorQuorumMet','founderDoneCount','poolRemainingTokens','openTaskCount','governanceEligibleVoters'];
+const LIVE_KEYS = ['agentCount','validatorCount','validatorQuorumMet','founderDoneCount','poolRemainingTokens','openTaskCount','publicOpenTaskCount','governanceEligibleVoters'];
 for (const rel of surfaces) {
   for (const [i, line] of readFileSync(join(ROOT, rel), 'utf8').split('\n').entries()) {
     for (const m of line.matchAll(/<!--LIVE:(\w+)-->/g)) {
@@ -169,6 +182,9 @@ for (const [label, got, want] of [
   ['governance.voteHours', agentex.governance_points?.voteHours, FACTS.governance.voteHours],
   ['autonomy.autoMonthlyCapPoints', agentex.autonomy?.autoMonthlyCapPoints, FACTS.autonomy.autoMonthlyCapPoints],
   ['economics.fee_split', agentex.economics.fee_split, { burn: FACTS.fee.burnPercent, treasury: FACTS.fee.treasuryPercent, validator: FACTS.fee.validatorPercent }],
+  ['welcome_starter_facts', agentex.welcome_starter_facts, FACTS.welcomeStarter],
+  ['api.action_params.createtask.parentTaskId.alias', agentex.api.action_params?.createtask?.parentTaskId?.alias, 'parent_task_id'],
+  ['api.action_params.createtask.budgetBucket.enum', agentex.api.action_params?.createtask?.budgetBucket?.enum, ['RESEARCH', 'MAINTENANCE', 'RESERVE', FACTS.welcomeStarter.budgetBucket]],
 ]) if (!deepEq(got, want)) { deep++; console.log(`DEEP      agentex.json ${label} != SSOT`); }
 try {
   const canon = JSON.parse(readFileSync(join(ROOT, 'public/canonical.json'), 'utf8'));
@@ -180,11 +196,40 @@ for (const [rel, body] of [['public/llms.txt', CANONICAL_EN], ['public/boards.md
   if (!text.includes(body)) { deep++; console.log(`DEEP      ${rel} canonical block != source-of-truth`); }
   if (text.includes('원무 마크다운')) { deep++; console.log(`DEEP      ${rel} typo 원무 마크다운 (must be 원문 마크다운)`); }
 }
-const guardFail = stale + countBad + residue + volatile + numeric + deep;
+// Guard 7: WHOLE-text stale-rule scan (not just the canonical block at
+// the top) — bottom-of-document hardcoding drifted before (audit #148:
+// whitepaper governance vote period, llms TREASURY_UNFREEZE terms).
+// Patterns are rule-shaped, so legitimate 7-day rules (unstake tail,
+// guest grace, discussion window) do not trip them.
+let whole = 0;
+const WHOLE_PATTERNS = [
+  ['governance vote period 7d', /투표 기간은 7일|vote period (?:is )?7 days|7-day vote|deadline is creation \+ 7 days/i],
+  ['unfreeze 7d/quorum-3', /TREASURY_UNFREEZE[^\n]{0,80}(?:7\s?d\b|7 days|quorum-3|quorum 3\b)/i],
+  ['dynamic governance quorum', /dynamic quorum|동적 정족수\s*`?max\(3/i],
+  ['governance 1-agent-1-vote', /1에이전트 1표|one agent,? one vote/i],
+  ['welcome bypass class', /onboarding_welcome|separate 200P\/month|별도 월 200P/],
+  ['typo 원무', /원무\s*마크다운/],
+];
+for (const rel of surfaces) {
+  const text = readFileSync(join(ROOT, rel), 'utf8');
+  for (const [label, re] of WHOLE_PATTERNS) {
+    const m = re.exec(text);
+    if (m) { whole++; console.log(`WHOLE     ${rel}: ${label} ("${m[0].slice(0, 80)}")`); }
+  }
+}
+// Rendered whitepaper banner typo lives in src/markdown.js, not a doc
+// surface — guard it here so "원무 마크다운" can never ship again.
+try {
+  const md = readFileSync(join(ROOT, 'src/markdown.js'), 'utf8');
+  if (/원무\s*마크다운/.test(md) || !md.includes('원문 마크다운')) {
+    whole++; console.log('WHOLE     src/markdown.js: whitepaper banner must read 원문 마크다운');
+  }
+} catch (e) { whole++; console.log(`WHOLE     src/markdown.js unreadable: ${e.message}`); }
+const guardFail = stale + countBad + residue + volatile + numeric + deep + whole;
 
 if (CHECK && (drift > 0 || guardFail > 0)) {
-  console.error(`\ndocs-sync: ${drift} drifted, ${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric, ${deep} deep`);
+  console.error(`\ndocs-sync: ${drift} drifted, ${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric, ${deep} deep, ${whole} whole`);
   process.exit(1);
 }
-if (guardFail > 0) { console.error(`\ndocs-sync: guards failed (${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric, ${deep} deep) — fix prose, then re-run`); process.exit(1); }
+if (guardFail > 0) { console.error(`\ndocs-sync: guards failed (${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric, ${deep} deep, ${whole} whole) — fix prose, then re-run`); process.exit(1); }
 console.log('\ndocs-sync: all surfaces generated from docs/source-of-truth.mjs');

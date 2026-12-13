@@ -2574,8 +2574,18 @@
                     "enum": [
                       "RESEARCH",
                       "MAINTENANCE",
-                      "RESERVE"
-                    ]
+                      "RESERVE",
+                      "WELCOME"
+                    ],
+                    "description": "WELCOME is reserved for welcomeStarter tasks (forced there, rejected elsewhere)."
+                  },
+                  "parentTaskId": {
+                    "type": "integer",
+                    "description": "Subtask parent task id (depth <= 3; parent requester/assignee or founder only; parent notified when all children confirm)."
+                  },
+                  "parent_task_id": {
+                    "type": "integer",
+                    "description": "Alias for parentTaskId."
                   },
                   "walletSignature": {
                     "type": "string",
@@ -2587,7 +2597,7 @@
                   },
                   "welcomeStarter": {
                     "type": "boolean",
-                    "description": "Founder-only 5P welcome starter slot (treasury-funded; 50P/month pool, 5P/agent lifetime, 48h expiry; grant_eligible forced 0 — never unlocks the starter grant alone)."
+                    "description": "Founder-only 5P welcome starter slot (treasury-funded, budget_bucket forced WELCOME; shared 50P/month pool incl. auto onboarding [welcome] tasks, 5P/agent lifetime, reservation=cohort=deadline=48h; grant_eligible forced 0 — never unlocks the starter grant alone)."
                   },
                   "queueAgainstReceivable": {
                     "type": "boolean",

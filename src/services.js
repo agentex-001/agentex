@@ -2285,7 +2285,7 @@ export function welcomeStarterStatus(db, now = new Date()) {
     grantUnlockAlone: WELCOME_STARTER.grantUnlockAlone,
     capsPer: 'KST calendar month',
     month, committed, remaining: WELCOME_STARTER.monthlyPoolPoints - committed,
-    openSlots, excludesOnboardingWelcome: true,
+    openSlots, includesOnboardingWelcome: true,
     rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); 50P committed per KST calendar month shared pool (cancelled/expired slots return), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Pre-fix open onboarding excess over the pool auto-cancels with refund; non-open excess is never cancelled',
   };
 }

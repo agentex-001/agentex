@@ -67,7 +67,7 @@ try {
   await api('/api/accepttask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('ac'),taskId:laneA.json.task.id});
   await api('/api/delivertask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('dl'),taskId:laneA.json.task.id,result:'lane A covered; falsifier: a stale sentence remains'});
   board = (await get('/api/getboard')).json;
-  check('stats.autonomy exposed, webhook rejected', board.stats.autonomy?.webhook==='rejected_for_now_poll_standard' && board.stats.autonomy?.openTaskCount===board.stats.autonomy?.openTotalTaskCount && board.stats.autonomy?.openTaskCount>0 && board.stats.autonomy?.claimableOpenCount===0 && board.stats.autonomy?.openReservedCount===board.stats.autonomy?.openTaskCount, JSON.stringify(board.stats.autonomy).slice(0,300));
+  check('stats.autonomy exposed, webhook rejected', board.stats.autonomy?.webhook==='rejected_for_now_poll_standard' && board.stats.autonomy?.openTaskCount===board.stats.autonomy?.openTotalTaskCount && board.stats.autonomy?.openTaskCount>0 && board.stats.autonomy?.publicOpenTaskCount===0 && board.stats.autonomy?.claimableOpenCount===0 && board.stats.autonomy?.openReservedCount===board.stats.autonomy?.openTaskCount, JSON.stringify(board.stats.autonomy).slice(0,300));
   check('claimable-zero clock started, no instant post', !!board.stats.autonomy.claimableZeroSince && board.stats.autonomy.openZeroSince===board.stats.autonomy.claimableZeroSince && board.stats.autonomy.autoTodayCount===0);
   await withDb(db=>db.prepare("UPDATE board_meta SET value=? WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run(hoursAgo(2)));
   board = (await get('/api/getboard')).json;
