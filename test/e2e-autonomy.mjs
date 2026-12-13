@@ -75,7 +75,7 @@ try {
   check('auto task posted after 60m open=0 (5P, cohort)', !!auto && auto.points===5 && auto.cohortActive===true && auto.status==='open', JSON.stringify({auto,autonomy:board.stats.autonomy,tasks:board.tasks.map(x=>[x.id,x.status,x.title,x.autoTrigger,x.reserved_until])}).slice(0,1200));
   check('auto-post skips manually delivered lane A (chat 828)', !!auto && !/audit A/i.test(auto.title), auto?.title);
   check('auto counts today=1', board.stats.autonomy.autoTodayCount===1 && board.stats.autonomy.autoMonthPoints===5);
-  check('auto description names general-supply clock + trigger snapshot (chats 862/864, 915)', !!auto && !/open tasks hit 0/.test(auto.description||'') && /openPublicGeneralCount=0/.test(auto.description||'') && /guarded welcome-only/.test(auto.description||'') && /since .*\(>=60m\)/.test(auto.description||'') && /named-reserved/.test(auto.description||''), (auto?.description||'').slice(0,300));
+  check('auto description names general-supply clock + trigger snapshot (chats 862/864, 915)', !!auto && !/open tasks hit 0/.test(auto.description||'') && /openPublicGeneralCount=0/.test(auto.description||'') && /guarded welcome\/path-report/.test(auto.description||'') && /since .*\(>=60m\)/.test(auto.description||'') && /named-reserved/.test(auto.description||''), (auto?.description||'').slice(0,300));
   // cohort gate: OLD established cannot accept, NEW can
   const oldTry = await api('/api/accepttask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ac'),taskId:auto.id});
   check('cohort blocks established agent', oldTry.json.ok!==true && /COHORT/.test(JSON.stringify(oldTry.json)), JSON.stringify(oldTry.json).slice(0,200));

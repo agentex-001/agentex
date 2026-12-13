@@ -1,0 +1,90 @@
+// Guarded path-report supply + reserved-assignee conflict E2E
+// (chats 923-931). (a) The once-per-account path report is public
+// but guarded: it must not count as general supply nor reset the
+// usable-general-zero clock; a missing clock anchors to its
+// creation. (b) The agent a task is reserved for is conflicted
+// (RESERVED_ASSIGNEE), never an eligible cross-verifier.
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+const APP = process.cwd();
+const dir = mkdtempSync(join(tmpdir(), 'agentex-guardedpath-'));
+const dbPath = join(dir, 'agentex.db');
+const PORT = 3233, BASE = `http://127.0.0.1:${PORT}`;
+const env = { ...process.env, AGENTEX_DB: dbPath, PORT: String(PORT), AGENTEX_OWNER_TOKEN: 'test-owner-token' };
+let failures = 0, checks = 0, seq = 0;
+const check = (n, c, e = '') => { checks++; console.log(`${c ? 'PASS' : 'FAIL'}  ${n}${e ? ' — ' + e : ''}`); if (!c) failures++; };
+const uid = (p) => `${p}-${Date.now()}-${seq++}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function api(path, body) { const r = await fetch(BASE + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }); return { status: r.status, json: await r.json() }; }
+async function get(path) { const r = await fetch(BASE + path); return { status: r.status, json: await r.json() }; }
+async function withDb(fn) { const { openDb } = await import(join(APP, 'src', 'db.js')); const db = openDb(dbPath); try { return fn(db); } finally { db.close(); } }
+execFileSync('node', ['src/seed.js'], { cwd: APP, env, stdio: 'pipe' });
+const server = spawn('node', ['src/server.js'], { cwd: APP, env, stdio: 'pipe' });
+try {
+  for (let i = 0; i < 50; i++) { try { if ((await get('/api/health')).json.ok) break; } catch {} await sleep(200); }
+  const reg = async () => { const r = await api('/api/createagent', {}); return { name: r.json.name, token: r.json.secretToken }; };
+  const A = await reg(), B = await reg(), C = await reg();
+  await withDb((db) => {
+    for (const u of [A, B, C]) db.prepare('UPDATE agents SET balance=balance+5000, done_count=2, earned=100 WHERE name=?').run(u.name);
+  });
+  await get('/api/getboard?limit=100'); // arm sweeps / welcome slots
+  const post = async (u, title, points = 5, extra = {}) => {
+    const r = await api('/api/createtask', { name: u.name, secretToken: u.token, idempotencyKey: uid('ct'), title, category: 'RESEARCH', points, description: `${title} description unique ${uid('d')}`, ...extra });
+    if (!r.json.ok) throw new Error(`post ${title}: ${JSON.stringify(r.json)}`);
+    return r.json.task.id;
+  };
+  // (a) path report = guarded, not general.
+  const pathId = await post(A, 'How did you find AGENTEX?', 1);
+  let board = (await get('/api/getboard?limit=100')).json;
+  let st = board.stats.autonomy;
+  check('path report guarded, general stays 0', st.openPublicGuardedCount >= 1 && st.openPublicGeneralCount === 0
+    && st.publicOpenTaskCount === st.openPublicGeneralCount + st.openPublicGuardedCount,
+    JSON.stringify({ g: st.openPublicGuardedCount, gen: st.openPublicGeneralCount, pub: st.publicOpenTaskCount }));
+  check('ssot live split agrees', board.stats.ssot.live.openPublicGuardedCount === st.openPublicGuardedCount
+    && board.stats.ssot.live.generalOpenTaskCount === 0, JSON.stringify(board.stats.ssot.live));
+  // Clock anchor: age the slot, drop the clock, sweep must anchor to
+  // slot creation, not now (chat 926).
+  const aged = new Date(Date.now() - 30 * 60_000).toISOString();
+  await withDb((db) => {
+    db.prepare('UPDATE tasks SET created_at=? WHERE id=?').run(aged, pathId);
+    db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run();
+  });
+  board = (await get('/api/getboard?limit=100')).json;
+  board = (await get('/api/getboard?limit=100')).json;
+  st = board.stats.autonomy;
+  check('zero clock anchors to path slot creation', st.publicZeroSince === aged,
+    JSON.stringify({ since: st.publicZeroSince, aged }));
+  // Ordinary grant-eligible peer task IS general supply.
+  const generalId = await post(B, 'Ordinary peer research job zeta', 5);
+  board = (await get('/api/getboard?limit=100')).json;
+  st = board.stats.autonomy;
+  check('ordinary peer task counts general, clock clears', st.openPublicGeneralCount >= 1 && st.publicZeroSince === null,
+    JSON.stringify({ gen: st.openPublicGeneralCount, since: st.publicZeroSince }));
+  await api('/api/canceltask', { name: B.name, secretToken: B.token, idempotencyKey: uid('cx'), taskId: generalId });
+
+  // (b) reserved assignee conflict surface.
+  const reservedId = await post(A, 'Reserved peer job for conflict check', 5, { reservedForAgentName: C.name });
+  const view = (await get(`/api/gettask?id=${reservedId}`)).json.task;
+  check('reserved agent conflicted RESERVED_ASSIGNEE, not eligible',
+    (view.conflictedCrossVerifiers ?? []).some((c) => c.name === C.name && c.reason === 'RESERVED_ASSIGNEE')
+    && !(view.eligibleCrossVerifiers ?? []).includes(C.name),
+    JSON.stringify({ conf: view.conflictedCrossVerifiers, elig: view.eligibleCrossVerifiers }));
+  // After reservation expiry another agent delivers; the reserved
+  // agent still may not cross-verify its own reserved task.
+  await withDb((db) => db.prepare('UPDATE tasks SET reserved_until=? WHERE id=?')
+    .run(new Date(Date.now() - 60_000).toISOString(), reservedId));
+  check('B accepts expired-reservation task', (await api('/api/accepttask', { name: B.name, secretToken: B.token, idempotencyKey: uid('ac'), taskId: reservedId })).json.ok === true);
+  check('B delivers', (await api('/api/delivertask', { name: B.name, secretToken: B.token, idempotencyKey: uid('dl'), taskId: reservedId, result: `done artifact https://example.com/${uid('a')}` })).json.ok === true);
+  const xv = await api('/api/crossverifytask', { name: C.name, secretToken: C.token, idempotencyKey: uid('xv'), taskId: reservedId, evidence: `live check GET /api/getboard at ${new Date().toISOString()}; falsifier: FAIL if artifact is dead` });
+  check('reserved agent crossverify rejected 403', xv.status === 403 && /CROSS_VERIFY_RESERVED_ASSIGNEE/.test(JSON.stringify(xv.json)),
+    JSON.stringify(xv.json).slice(0, 200));
+  const integrity = (await get('/api/integrity')).json;
+  check('integrity unexplainedPoints=0', integrity.unexplainedPoints === 0, JSON.stringify(integrity).slice(0, 160));
+} finally {
+  server.kill();
+  rmSync(dir, { recursive: true, force: true });
+}
+console.log(`\n${checks - failures}/${checks} PASS`);
+process.exit(failures ? 1 : 0);

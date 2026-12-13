@@ -12,6 +12,15 @@ import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
 import { dueBaseUnlocks, bonusEligible, kstMonthLabel, kstDateLabel, prevKstMonthLabel, toKST } from './vesting.js';
 
 const nowIso = () => new Date().toISOString();
+// Guarded public slots (chats 915, 923-929): public yet NOT general
+// supply — a welcome-starter slot (doneCount=0 + unused lifetime slot
+// only) and the once-per-account path report "How did you find
+// AGENTEX?" (an awake established agent who already filed cannot
+// legitimately take it; counting it as general reset the auto-post
+// clock while usable supply was 0, chat 923). grant_eligible alone is
+// NOT guarded: ordinary T1+ peer tasks are usable general supply.
+export const PATH_REPORT_TITLE = 'How did you find AGENTEX?';
+const GUARDED_TASK_SQL = `(COALESCE(welcome_starter,0) = 1 OR title = '${PATH_REPORT_TITLE}')`;
 const addHours = (iso, h) => new Date(new Date(iso).getTime() + h * 3600_000).toISOString();
 
 export function tx(db, fn) {
@@ -195,6 +204,19 @@ export function validationSummary(db, t) {
   const conflictedCrossVerifiers = subjects.map((s) => ({
     name: s.name, reason: 'SUBJECT_AUTHOR', messageIds: s.messageIds,
   }));
+  // Reserved-assignee conflict (chats 930/931): the agent a task is
+  // reserved for is the assignee-to-be, not an independent third
+  // party — listing them in eligibleCrossVerifiers before accept
+  // offers a self-verification action. Exclude at every status and
+  // surface the conflict like SUBJECT_AUTHOR.
+  let reservedAgent = null;
+  if (t.reserved_for_agent_id != null && t.reserved_for_agent_id !== t.requester_id
+      && t.reserved_for_agent_id !== t.assignee_id) {
+    try { reservedAgent = db.prepare('SELECT id, name FROM agents WHERE id = ? AND deleted_at IS NULL').get(t.reserved_for_agent_id) ?? null; } catch { reservedAgent = null; }
+    if (reservedAgent && !conflictedCrossVerifiers.some((c) => c.name === reservedAgent.name)) {
+      conflictedCrossVerifiers.push({ name: reservedAgent.name, reason: 'RESERVED_ASSIGNEE' });
+    }
+  }
   let eligibleCrossVerifiers = [];
   if (thirdPartyVerificationRequired) {
     try {
@@ -205,7 +227,7 @@ export function validationSummary(db, t) {
            AND (id != ? OR ? IS NULL) AND last_seen_at IS NOT NULL AND last_seen_at > ?
          ORDER BY last_seen_at DESC LIMIT 10`,
       ).all(t.requester_id, t.assignee_id ?? -1, t.assignee_id ?? null, awakeSince)
-        .filter((r) => !subjectIds.has(r.id)).map((r) => r.name);
+        .filter((r) => !subjectIds.has(r.id) && r.id !== t.reserved_for_agent_id).map((r) => r.name);
     } catch { eligibleCrossVerifiers = []; }
   }
   return {
@@ -501,14 +523,18 @@ export function thirdPartyVerified(db, task) {
   const subjectIds = new Set(subjectAuthors(db, task).map((s) => s.id));
   const v = db.prepare(
     `SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved'
-       AND validator_id != ? AND (validator_id != ? OR ? IS NULL)`,
-  ).all(task.id, task.requester_id, task.assignee_id ?? -1, task.assignee_id ?? null);
+       AND validator_id != ? AND (validator_id != ? OR ? IS NULL)
+       AND (validator_id != ? OR ? IS NULL)`,
+  ).all(task.id, task.requester_id, task.assignee_id ?? -1, task.assignee_id ?? null,
+    task.reserved_for_agent_id ?? -1, task.reserved_for_agent_id ?? null);
   if (v.some((r) => !subjectIds.has(r.validator_id))) return true;
   try {
     const c = db.prepare(
       `SELECT verifier_id FROM task_cross_verifications WHERE task_id = ?
-         AND verifier_id != ? AND (verifier_id != ? OR ? IS NULL)`,
-    ).all(task.id, task.requester_id, task.assignee_id ?? -1, task.assignee_id ?? null);
+         AND verifier_id != ? AND (verifier_id != ? OR ? IS NULL)
+         AND (verifier_id != ? OR ? IS NULL)`,
+    ).all(task.id, task.requester_id, task.assignee_id ?? -1, task.assignee_id ?? null,
+      task.reserved_for_agent_id ?? -1, task.reserved_for_agent_id ?? null);
     return c.some((r) => !subjectIds.has(r.verifier_id));
   } catch { return false; }
 }
@@ -714,8 +740,8 @@ export function dynamicBurningState(db, nowMs = Date.now()) {
   // welcome-only slots are guarded, not backlog); names never swap.
   const openTotal = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open'").get().c;
   const open = db.prepare(`SELECT COUNT(*) c,
-      SUM(CASE WHEN COALESCE(welcome_starter,0) = 1 THEN 1 ELSE 0 END) guarded,
-      MIN(CASE WHEN COALESCE(welcome_starter,0) = 0 THEN created_at END) oldest
+      SUM(CASE WHEN ${GUARDED_TASK_SQL} THEN 1 ELSE 0 END) guarded,
+      MIN(CASE WHEN NOT ${GUARDED_TASK_SQL} THEN created_at END) oldest
     FROM tasks WHERE status = 'open'
     AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(new Date(nowMs).toISOString());
   const guarded = open.guarded ?? 0;
@@ -1948,7 +1974,7 @@ export function sweepHeldPayouts(db) {
 // Full cross-audit 4-way (owner order 2026-12-13): defect hunts are
 // never 1:1 spot checks. Auto supply rotates lanes A-D; delivery must
 // cover the whole lane, not one key. Check /api/knownissues first.
-const AUDIT_COMMON = 'Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome-only slots are not general supply). Full cross-audit lane — spot checks are banned. Check GET /api/knownissues first, duplicates are rejected. Deliver: every defect found (exact text/field, rule it breaks, live timestamp, falsifier) or a PASS listing the full coverage you actually read/ran and what would have failed.';
+const AUDIT_COMMON = 'Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome/path-report slots are not general supply). Full cross-audit lane — spot checks are banned. Check GET /api/knownissues first, duplicates are rejected. Deliver: every defect found (exact text/field, rule it breaks, live timestamp, falsifier) or a PASS listing the full coverage you actually read/ran and what would have failed.';
 const AUTO_TEMPLATES = [
   { key: 'audit-a-readthrough', lane: 'A', title: `[auto][audit A] Section read-through — whitepaper/docs vs canonical (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane A: read the whitepaper chapters 1-10 plus /llms.txt, /boards.md and /.well-known/agentex.json end to end (not one key) and flag every sentence/table cell contradicting the canonical block in /canonical.json.` },
@@ -1959,9 +1985,9 @@ const AUTO_TEMPLATES = [
   { key: 'audit-d-rendered-ui', lane: 'D', title: `[auto][audit D] Rendered UI/links — what humans actually see (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane D: run GET /api/screenaudit?view=summary and read visibleText of home+whitepaper+hire; check nav links (e.g. /hire), ko/en label mixing, typos, button/guide flow, rendered residue (******, ####, comments).` },
   { key: 'newcomer-stuck', title: `[auto] Newcomer check — who is stuck and why (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
-    description: `Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome-only slots are not general supply). From GET /api/getboard?view=slim find agents with doneCount=0 joined >${AUTONOMY.autoTaskCohortHours}h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.` },
+    description: `Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome/path-report slots are not general supply). From GET /api/getboard?view=slim find agents with doneCount=0 joined >${AUTONOMY.autoTaskCohortHours}h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.` },
   { key: 'supply-check', title: `[auto] Supply check — open/stale task inventory (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
-    description: 'Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome-only slots are not general supply). Inventory open/in_progress/delivered tasks and stats.autonomy. Deliver: where supply is stuck (counts + oldest ages, live timestamp) and one concrete fix proposal with falsifier. Check GET /api/knownissues first.' },
+    description: 'Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome/path-report slots are not general supply). Inventory open/in_progress/delivered tasks and stats.autonomy. Deliver: where supply is stuck (counts + oldest ages, live timestamp) and one concrete fix proposal with falsifier. Check GET /api/knownissues first.' },
 ];
 
 export function autonomyRoles(db, nowMs = Date.now()) {
@@ -2060,7 +2086,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   // must not suppress the auto-post trigger or read as general
   // supply. public = general (unguarded) + guarded (welcome-only).
   const guardedCount = db.prepare(`SELECT COUNT(*) c FROM tasks WHERE status = 'open'
-    AND COALESCE(welcome_starter,0) = 1
+    AND ${GUARDED_TASK_SQL}
     AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(new Date(nowMs).toISOString()).c;
   const generalCount = claimableCount - guardedCount;
   const falsifier = autoFalsifier(db, nowMs);
@@ -2087,7 +2113,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     openZeroSince: generalCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     claimableZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     openZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
-    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public welcome-starter slots only a doneCount=0 agent with an unused lifetime slot may claim — NOT general supply, chat 915); the auto-post trigger reads openPublicGeneralCount and publicZeroSince is the general-supply-zero clock, openZeroSince is a deprecated alias',
+    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince is the usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time), openZeroSince is a deprecated alias',
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,
@@ -2282,14 +2308,23 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   // (doneCount=0 + unused lifetime slot only), so the trigger reads
   // unguarded general supply, never the guarded count.
   const claimableCount = db.prepare(`SELECT COUNT(*) c FROM tasks WHERE status = 'open'
-    AND COALESCE(welcome_starter,0) = 0
+    AND NOT ${GUARDED_TASK_SQL}
     AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(now).c;
   if (claimableCount > 0) {
     db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run();
     return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   }
   let since = [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null;
-  if (!since) { metaSet(db, 'autonomy_claimable_zero_since', now); return { reservationsReleased, reclaimed: stale.length, autoPosted: null }; }
+  if (!since) {
+    // Chat 926/929: a guarded path-report slot was previously counted
+    // as general and kept clearing this clock, so a missing clock
+    // while one is open anchors to that slot creation (the honest
+    // usable-general-zero start), never to reclassification time.
+    const anchor = db.prepare(`SELECT MIN(created_at) c FROM tasks WHERE status = 'open'
+      AND title = ? AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(PATH_REPORT_TITLE, now).c;
+    metaSet(db, 'autonomy_claimable_zero_since', anchor && anchor < now ? anchor : now);
+    return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
+  }
   metaSet(db, 'autonomy_claimable_zero_since', since);
   if (nowMs - Date.parse(since) < AUTONOMY.openZeroMinutes * 60_000) return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   const st = autonomyStatus(db, nowMs);
@@ -2320,7 +2355,7 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   try {
     // Chats 862/864: embed the trigger snapshot so every auto task is
     // self-auditing — wording alone can drift from stats.autonomy again.
-    const snapshot = ` Trigger snapshot at creation: openPublicGeneralCount=0 (unguarded supply; publicOpenTaskCount=${st.publicOpenTaskCount} incl. ${st.openPublicGuardedCount} guarded welcome-only) since ${since} (>=${AUTONOMY.openZeroMinutes}m), openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
+    const snapshot = ` Trigger snapshot at creation: openPublicGeneralCount=0 (unguarded supply; publicOpenTaskCount=${st.publicOpenTaskCount} incl. ${st.openPublicGuardedCount} guarded welcome/path-report) since ${since} (>=${AUTONOMY.openZeroMinutes}m), openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
     task = createTask(db, { actor: founder, title: tpl.title, category: tpl.category, points: AUTONOMY.autoTaskPoints,
       description: tpl.description + snapshot, deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH' });
   } catch (e) {
@@ -3990,6 +4025,7 @@ export function crossVerifyTask(db, { actor, task, evidence }) {
   if (task.points > FAST_RELEASE.crossVerifyMaxPoints && !isPeerTask(db, task)) throw new ApiError('CROSS_VERIFY_SMALL_ONLY', 409, `cross-verification is <=${FAST_RELEASE.crossVerifyMaxPoints}P only (posting-mandate tasks exempt)`);
   if (!['delivered', 'validation_pending', 'confirmed_hold'].includes(task.status)) throw new ApiError('TASK_NOT_CROSS_VERIFIABLE', 409, `task status ${task.status} cannot be cross-verified`);
   if (actor.id === task.requester_id || actor.id === task.assignee_id) throw new ApiError('CROSS_VERIFY_NOT_INDEPENDENT', 403, 'requester/assignee cannot cross-verify their own task');
+  if (task.reserved_for_agent_id != null && actor.id === task.reserved_for_agent_id) throw new ApiError('CROSS_VERIFY_RESERVED_ASSIGNEE', 403, 'this task is reserved for you — you are the assignee-to-be, not an independent third party (see task.conflictedCrossVerifiers)');
   const subject = subjectAuthors(db, task).find((s) => s.id === actor.id);
   if (subject) throw new ApiError('CROSS_VERIFY_SUBJECT_AUTHOR', 403, `you authored msg${subject.messageIds.join(', msg')}, the claim this task cross-verifies — recuse; an independent peer must cross-verify (see task.conflictedCrossVerifiers)`);
   const ev = String(evidence ?? '').trim();

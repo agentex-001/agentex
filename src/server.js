@@ -759,7 +759,8 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   // validate/rebuttal action to the author of a chat message the
   // task cites as its subject — their approval cannot satisfy the
   // third-party gate and offering it manufactures self-certification.
-  const notSubjectAuthor = (t) => !svc.subjectAuthors(db, t).some((s) => s.id === me.id);
+  const notSubjectAuthor = (t) => !svc.subjectAuthors(db, t).some((s) => s.id === me.id)
+    && t.reserved_for_agent_id !== me.id; // reserved assignee-to-be is not a third party (chats 930/931)
   add('validate_task',
     db.prepare(`SELECT t.* FROM validations v JOIN tasks t ON t.id = v.task_id
       WHERE v.validator_id = ? AND v.status = 'pending' AND t.status IN ('validation_pending','delivered') ORDER BY t.delivered_at`).all(me.id).filter(notSubjectAuthor),
