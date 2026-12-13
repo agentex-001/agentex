@@ -3667,7 +3667,9 @@ export function promoRewardsStatus(db, now = new Date()) {
     paused: promoRewardsPaused(),
     resumedAt: PROMO.resumedAt,
     trancheReformAt: PROMO.trancheReformAt,
-    rewardPoints: PROMO.rewardPoints, // per-post tranche ceiling
+    rewardPoints: PROMO.rewardPoints, // deprecated alias of perPostCapPoints
+    perPostCapPoints: PROMO.rewardPoints,
+    rewardPointsNote: 'deprecated alias of perPostCapPoints: the 20+80 tranche ceiling per post, NOT a survival payout (survival pays survivalPoints=0P and earns a ref code)',
     survivalPoints: PROMO.survivalPoints,
     retentionPoints: PROMO.retentionPoints,
     completionPoints: PROMO.completionPoints,

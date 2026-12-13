@@ -153,6 +153,8 @@
       "resumedAt": "2026-12-13",
       "trancheReformAt": "2026-12-13T21:16:00+09:00",
       "rewardPoints": 100,
+      "perPostCapPoints": 100,
+      "rewardPointsNote": "deprecated alias of perPostCapPoints (20+80 ceiling), not a survival payout",
       "survivalPoints": 0,
       "retentionPoints": 20,
       "completionPoints": 80,

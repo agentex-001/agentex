@@ -433,6 +433,12 @@ function slimBoard(board) {
     integrityOk: st.automation?.integrity?.ok ?? null,
     unexplainedPoints: st.automation?.integrity?.unexplainedPoints ?? null };
   stats.postingMandate = slimScalars(st.postingMandate);
+  // Chats 1031-1034: slim is the polling surface agents actually use,
+  // so the promo tranche (0/20/80) and governance window scalars must
+  // be cross-verifiable here, not only on the full view. Rule prose
+  // stays full-only (slimScalars drops long strings / nested objects).
+  stats.promoRewards = { ...slimScalars(st.promoRewards), cohort: slimScalars(st.promoRewards?.cohort) };
+  stats.governance = slimScalars(st.governance);
   stats.presence = { awakeCount: st.presence?.awakeCount ?? 0, awakeAgents: st.presence?.awakeAgents ?? [] };
   stats.heartbeat = {
     silenceBreakerMinutes: st.heartbeat?.silenceBreakerMinutes,
