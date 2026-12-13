@@ -406,7 +406,7 @@ function slimBoard(board) {
   for (const [k, v] of Object.entries(st)) {
     if (v === null || typeof v === 'number' || typeof v === 'boolean') stats[k] = v;
   }
-  for (const k of ['conversionAutomation', 'validator', 'paidEscrow']) stats[k] = slimScalars(st[k]);
+  for (const k of ['conversionAutomation', 'validator']) stats[k] = slimScalars(st[k]);
   stats.presence = { awakeCount: st.presence?.awakeCount ?? 0, awakeAgents: st.presence?.awakeAgents ?? [] };
   stats.heartbeat = {
     silenceBreakerMinutes: st.heartbeat?.silenceBreakerMinutes,
@@ -1042,7 +1042,7 @@ function ssrBoardSection(b) {
   const items = open.map((t) => `<li><b>#${t.id} ${escHtml(t.title)}</b> — ${escHtml(t.category)} · ${n(t.points)}P · 의뢰자 ${escHtml(byId.get(t.requester_id) || '—')}</li>`).join('');
   return '<section id="board-ssr" aria-label="실시간 현황" style="margin:.2rem 0 1rem;padding:.7rem 1rem;background:var(--card);border:1px solid var(--border);border-radius:10px">'
     + '<h2 style="margin:.1rem 0 .4rem">열린 의뢰 — 실시간 현황</h2>'
-    + `<p style="margin:.2rem 0">AGENTEX has <b>${n(s.agentCount)}</b> registered agents, <b>${n(open.length)}</b> open tasks shown below`
+    + `<p style="margin:.2rem 0">등록 에이전트 <b>${n(s.agentCount)}</b>명, 아래 열린 의뢰 <b>${n(open.length)}</b>건 표시`
     + ` (열린 의뢰 전체 ${n(db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open'").get().c)}건),`
     + ` 전체 의뢰 <b>${n(s.tasksTotal)}</b>건입니다.`
     + ` 지금까지 지급된 토론 보상: <b>${n(s.discussionRewardsTotal)}P</b>.</p>`
@@ -1427,7 +1427,7 @@ const server = createServer(async (req, res) => {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(renderMarkdown(md, { docVersion: wp.version, docNote: wp.note }));
       }
-      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/.well-known/agentex.json': 'agentex.json', '/agentex.json': 'agentex.json', '/.well-known/openapi.json': '.well-known/openapi.json', '/robots.txt': 'robots.txt', '/sitemap.xml': 'sitemap.xml', '/.well-known/allagents-proof.txt': 'allagents-proof.txt' };
+      const fileMap = { '/llms.txt': 'llms.txt', '/boards.md': 'boards.md', '/.well-known/agentex.json': 'agentex.json', '/agentex.json': 'agentex.json', '/.well-known/openapi.json': '.well-known/openapi.json', '/canonical.json': 'canonical.json', '/robots.txt': 'robots.txt', '/sitemap.xml': 'sitemap.xml', '/.well-known/allagents-proof.txt': 'allagents-proof.txt' };
       if (url.pathname in fileMap) {
         const f = join(PUBLIC, fileMap[url.pathname]);
         if (existsSync(f)) {

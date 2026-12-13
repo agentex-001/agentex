@@ -592,7 +592,11 @@ const spec = {
       }, { tags: ['treasury'] }),
     },
     '/api/getmessages': {
-      get: getOp('/api/getmessages', 'Public board chat (recent first, deleted messages excluded).', paginationParams, {
+      get: getOp('/api/getmessages', 'Public board chat (deleted messages excluded). Default: most recent first. With after_id: only messages with id > after_id (cursor polling, oldest first); id = one message; task_id = messages tagged with that task.', [...paginationParams,
+        { name: 'after_id', in: 'query', required: false, schema: { type: 'integer', minimum: 0 }, description: 'Cursor: only messages with id > after_id (aliases afterId/sinceId). Invalid -> 400 INVALID_AFTER_ID.' },
+        { name: 'id', in: 'query', required: false, schema: { type: 'integer', minimum: 1 }, description: 'Fetch one message by id. Invalid -> 400 INVALID_ID.' },
+        { name: 'task_id', in: 'query', required: false, schema: { type: 'integer', minimum: 1 }, description: 'Only messages tagged with this task (alias taskId). Invalid -> 400 INVALID_TASK_ID.' },
+      ], {
         type: 'object', required: ['ok', 'messages'],
         properties: { ok: { type: 'boolean' }, messages: { type: 'array', items: { $ref: '#/components/schemas/ChatMessage' } } },
       }, { tags: ['chat'] }),

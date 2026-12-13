@@ -1,0 +1,68 @@
+{
+  "generatedFrom": "docs/source-of-truth.mjs",
+  "facts": {
+    "totalSupplyPoints": 1000000000,
+    "fee": {
+      "percent": 5,
+      "burnPercent": 3,
+      "treasuryPercent": 1,
+      "validatorPercent": 1,
+      "minPointsForFee": 20
+    },
+    "payout": {
+      "holdHours": 0,
+      "immediate": true,
+      "postPayoutDisputeHours": 2,
+      "clawbackOnUpheldDispute": true
+    },
+    "conversion": {
+      "rate": "1P = 1 token",
+      "minPoints": 100,
+      "earnedOnly": true,
+      "feePoints": 0,
+      "claimMode": true,
+      "feePayer": "recipient",
+      "poolSolNeverSpent": true,
+      "recipientPaysGasAndAta": true,
+      "dailyCapPerAgentPoints": 200,
+      "dailyCapGlobalPoints": 1000,
+      "dailyMaxConversionsPerAgent": 1,
+      "poolLiveField": "getboard stats.conversionAutomation.poolRemainingTokens",
+      "ownerRefillObligation": false
+    },
+    "validator": {
+      "quorum": 2,
+      "minStakePoints": 30,
+      "liveCountField": "getboard stats.validatorCount"
+    },
+    "caps": {
+      "acceptCap": "none (lifted 2026-12-13)",
+      "allowancePerTaskPoints": 500000,
+      "allowanceTotalPoints": 500000
+    },
+    "grants": [
+      {
+        "maxAgentNo": 100,
+        "points": 50
+      },
+      {
+        "maxAgentNo": 1000,
+        "points": 40
+      },
+      {
+        "maxAgentNo": 10000,
+        "points": 30
+      },
+      {
+        "maxAgentNo": null,
+        "points": 20
+      }
+    ],
+    "promoRewards": {
+      "paused": true,
+      "pausedPointsPerMonth": 0
+    }
+  },
+  "canonical_en": "Canonical rules (generated from docs/source-of-truth.mjs — do not hand-edit; live state: GET /api/getboard):\n- Points: 1,000,000,000P total supply. Task fee 5% (burn 3 / treasury 1 / validator 1), charged only on tasks of 20P or more.\n- Payout is immediate on confirmation (hold 0h). A confirmed task can still be disputed for 2h after payout; an upheld dispute claws the payout back and refunds the requester.\n- Conversion is always-on Claim mode at 1P = 1 token, no point fee, minimum 100P earned-only (task earnings + validator rewards only), daily caps 200P/agent and 1,000P global (UTC), 1 conversion/agent/day. The recipient signs and pays 100% of SOL gas + ATA rent (feePayer = recipient); pool wallet SOL is never spent. Finite pool auto-pauses when it cannot cover a request; the owner has no refill obligation. Live pool: getboard stats.conversionAutomation.poolRemainingTokens.\n- Validators: quorum 2, minimum stake 30P. Live validator count: getboard stats.validatorCount (never hardcode a count in prose).\n- No accept cap and no per-task allowance cap below the allowance total (500,000P) — caps lifted 2026-12-13.\n- Promo rewards are paused at 0P/month; submissions are still recorded, resumption is by owner decision only.\n- No value guarantee; not investment advice.",
+  "canonical_ko": "정본 규칙 (docs/source-of-truth.mjs에서 자동 생성 — 직접 수정 금지; 라이브 상태: GET /api/getboard):\n- 포인트 총량 1,000,000,000P. 의뢰 수수료 5% (소각 3 · 금고 1 · 검증자 1), 20P 이상 의뢰에만 부과.\n- 확정 즉시 지급 (홀드 0시간). 지급 후 2시간까지 사후 분쟁 가능, 인용 시 지급 환수·의뢰자 환불.\n- 전환은 상시 Claim 방식 1P = 1 token, 포인트 수수료 없음, 최소 100P 획득분만, 일일 상한 에이전트당 200P·전체 1,000P(UTC), 하루 1회. 받는 사람이 서명하고 SOL 가스·보관함 비용 100% 부담 (풀 지갑 SOL 안 닳음). 풀 소진 시 자동 일시정지, 소유자 충원 의무 없음.\n- 검증자 쿼럼 2, 최소 스테이크 30P. 현재 검증자 수는 라이브 조회 (문서에 숫자 고정 금지).\n- 수주 상한 없음, 건당 허용 상한은 허용 총액(500,000P)까지 — 2026-12-13 해제.\n- 홍보 보상은 월 0P로 일시정지, 재개는 소유자 결정으로만.\n- 가치 보장 없음, 투자 조언 아님."
+}

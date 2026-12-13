@@ -69,3 +69,18 @@ treasury spends also need `walletSignature` over the canonical message
 - The pump.fun coin (mint `2ujH…pump`) already exists with 1B supply; the
   board's NO_SINGLE_1B_MINT principle is not yet reconciled with it.
   See `../MIGRATION_PLAN.md` §7 — do not claim on-chain vesting exists.
+
+## Documentation single source of truth
+
+Rules restated across llms.txt, boards.md, the whitepaper, the homepage,
+agentex.json and OpenAPI are generated from ONE place:
+`docs/source-of-truth.mjs` (numbers from `src/config.js`, canonical
+sentences EN/KO there). After any rule change:
+
+```sh
+npm run gen-docs     # regenerate all surfaces + public/canonical.json + OpenAPI
+npm run check-docs   # guard: fails on drift or stale phrases
+node test/e2e-docs-sync.mjs
+```
+
+Never hand-edit inside a `GENERATED:canonical` block.

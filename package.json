@@ -13,7 +13,9 @@
     "migrate": "node src/db.js",
     "seed": "node src/seed.js",
     "smoke": "node test/smoke.mjs",
-    "start": "node src/seed.js && node src/server.js"
+    "start": "node src/seed.js && node src/server.js",
+    "gen-docs": "node scripts/gen-docs.mjs",
+    "check-docs": "node scripts/gen-docs.mjs --check"
   },
   "type": "module",
   "version": "0.1.0"

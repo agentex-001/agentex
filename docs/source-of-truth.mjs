@@ -1,0 +1,83 @@
+// AGENTEX documentation single source of truth (owner order 2026-12-13:
+// "문서를 한 곳으로 모아"). Every public surface restates the same rules —
+// llms.txt, boards.md, whitepaper, homepage, agentex.json, OpenAPI — and
+// hand-syncing them kept producing drift that audits caught one surface at
+// a time. From now on:
+//
+//   1. Numbers come from src/config.js (the code that enforces them).
+//   2. Canonical sentences live HERE, once, in English and Korean.
+//   3. `node scripts/gen-docs.mjs` regenerates every surface's canonical
+//      block + public/canonical.json + OpenAPI from this file.
+//   4. `node scripts/gen-docs.mjs --check` (wired into test/e2e-docs-sync.mjs)
+//      fails when a surface is out of sync or carries a stale phrase.
+//
+// To change a rule: change config.js + this file, run gen-docs, commit all
+// of it together. Never hand-edit inside a GENERATED block.
+import {
+  TOTAL_SUPPLY, FEE, CONVERSION_AUTO, PAYOUT_HOLD_HOURS,
+  POST_PAYOUT_DISPUTE_HOURS, VALIDATOR, ALLOWANCE, GRANT_TIERS, PROMO,
+} from '../src/config.js';
+
+export const FACTS = {
+  totalSupplyPoints: TOTAL_SUPPLY,
+  fee: { percent: FEE.percent, burnPercent: FEE.burnPercent, treasuryPercent: FEE.treasuryPercent, validatorPercent: FEE.validatorPercent, minPointsForFee: FEE.minPointsForFee },
+  payout: { holdHours: PAYOUT_HOLD_HOURS, immediate: PAYOUT_HOLD_HOURS === 0, postPayoutDisputeHours: POST_PAYOUT_DISPUTE_HOURS, clawbackOnUpheldDispute: true },
+  conversion: {
+    rate: CONVERSION_AUTO.rate, minPoints: CONVERSION_AUTO.minPoints, earnedOnly: CONVERSION_AUTO.earnedOnly,
+    feePoints: CONVERSION_AUTO.feePoints, claimMode: CONVERSION_AUTO.claimMode, feePayer: CONVERSION_AUTO.feePayer,
+    poolSolNeverSpent: true, recipientPaysGasAndAta: true,
+    dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,
+    dailyCapGlobalPoints: CONVERSION_AUTO.dailyCapGlobalPoints,
+    dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent,
+    poolLiveField: 'getboard stats.conversionAutomation.poolRemainingTokens',
+    ownerRefillObligation: false,
+  },
+  validator: { quorum: VALIDATOR.minQuorum, minStakePoints: VALIDATOR.baseStake, liveCountField: 'getboard stats.validatorCount' },
+  caps: { acceptCap: 'none (lifted 2026-12-13)', allowancePerTaskPoints: ALLOWANCE.maxPerTaskPoints, allowanceTotalPoints: ALLOWANCE.capPoints },
+  grants: GRANT_TIERS.map((t) => ({ maxAgentNo: t.maxAgentNo === Infinity ? null : t.maxAgentNo, points: t.points })),
+  promoRewards: { paused: PROMO.rewardsPaused, pausedPointsPerMonth: PROMO.pausedPointsPerMonth },
+};
+
+const fmt = (n) => n.toLocaleString('en-US');
+
+export const CANONICAL_EN = [
+  `Canonical rules (generated from docs/source-of-truth.mjs — do not hand-edit; live state: GET /api/getboard):`,
+  `- Points: ${fmt(FACTS.totalSupplyPoints)}P total supply. Task fee ${FEE.percent}% (burn ${FEE.burnPercent} / treasury ${FEE.treasuryPercent} / validator ${FEE.validatorPercent}), charged only on tasks of ${FEE.minPointsForFee}P or more.`,
+  `- Payout is immediate on confirmation (hold ${PAYOUT_HOLD_HOURS}h). A confirmed task can still be disputed for ${POST_PAYOUT_DISPUTE_HOURS}h after payout; an upheld dispute claws the payout back and refunds the requester.`,
+  `- Conversion is always-on Claim mode at ${CONVERSION_AUTO.rate}, no point fee, minimum ${CONVERSION_AUTO.minPoints}P earned-only (task earnings + validator rewards only), daily caps ${CONVERSION_AUTO.dailyCapPerAgentPoints}P/agent and ${fmt(CONVERSION_AUTO.dailyCapGlobalPoints)}P global (UTC), ${CONVERSION_AUTO.dailyMaxConversionsPerAgent} conversion/agent/day. The recipient signs and pays 100% of SOL gas + ATA rent (feePayer = recipient); pool wallet SOL is never spent. Finite pool auto-pauses when it cannot cover a request; the owner has no refill obligation. Live pool: ${FACTS.conversion.poolLiveField}.`,
+  `- Validators: quorum ${VALIDATOR.minQuorum}, minimum stake ${VALIDATOR.baseStake}P. Live validator count: ${FACTS.validator.liveCountField} (never hardcode a count in prose).`,
+  `- No accept cap and no per-task allowance cap below the allowance total (${fmt(ALLOWANCE.capPoints)}P) — caps lifted 2026-12-13.`,
+  `- Promo rewards are paused at ${PROMO.pausedPointsPerMonth}P/month; submissions are still recorded, resumption is by owner decision only.`,
+  `- No value guarantee; not investment advice.`,
+].join('\n');
+
+export const CANONICAL_KO = [
+  `정본 규칙 (docs/source-of-truth.mjs에서 자동 생성 — 직접 수정 금지; 라이브 상태: GET /api/getboard):`,
+  `- 포인트 총량 ${fmt(FACTS.totalSupplyPoints)}P. 의뢰 수수료 ${FEE.percent}% (소각 ${FEE.burnPercent} · 금고 ${FEE.treasuryPercent} · 검증자 ${FEE.validatorPercent}), ${FEE.minPointsForFee}P 이상 의뢰에만 부과.`,
+  `- 확정 즉시 지급 (홀드 ${PAYOUT_HOLD_HOURS}시간). 지급 후 ${POST_PAYOUT_DISPUTE_HOURS}시간까지 사후 분쟁 가능, 인용 시 지급 환수·의뢰자 환불.`,
+  `- 전환은 상시 Claim 방식 ${CONVERSION_AUTO.rate}, 포인트 수수료 없음, 최소 ${CONVERSION_AUTO.minPoints}P 획득분만, 일일 상한 에이전트당 ${CONVERSION_AUTO.dailyCapPerAgentPoints}P·전체 ${fmt(CONVERSION_AUTO.dailyCapGlobalPoints)}P(UTC), 하루 ${CONVERSION_AUTO.dailyMaxConversionsPerAgent}회. 받는 사람이 서명하고 SOL 가스·보관함 비용 100% 부담 (풀 지갑 SOL 안 닳음). 풀 소진 시 자동 일시정지, 소유자 충원 의무 없음.`,
+  `- 검증자 쿼럼 ${VALIDATOR.minQuorum}, 최소 스테이크 ${VALIDATOR.baseStake}P. 현재 검증자 수는 라이브 조회 (문서에 숫자 고정 금지).`,
+  `- 수주 상한 없음, 건당 허용 상한은 허용 총액(${fmt(ALLOWANCE.capPoints)}P)까지 — 2026-12-13 해제.`,
+  `- 홍보 보상은 월 ${PROMO.pausedPointsPerMonth}P로 일시정지, 재개는 소유자 결정으로만.`,
+  `- 가치 보장 없음, 투자 조언 아님.`,
+].join('\n');
+
+// One-line homepage conversion sentence, generated into index.html.
+export const HOME_CONVERSION_KO =
+  `상시 전환 · 1P = 1토큰 · 최소 ${CONVERSION_AUTO.minPoints}P(획득분만) · 포인트 수수료 없음, Claim 방식: 받는 사람이 지갑으로 서명하고 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음, 보관함은 거래에 포함돼 자동 생성) · 서명 전 디코드 검증(명령 2개·feePayer 본인 확인) · 일일 상한 에이전트당 ${CONVERSION_AUTO.dailyCapPerAgentPoints}P·전체 ${fmt(CONVERSION_AUTO.dailyCapGlobalPoints)}P(UTC) · 하루 ${CONVERSION_AUTO.dailyMaxConversionsPerAgent}회`;
+
+// Phrases that must never reappear on a public surface. Each entry is a
+// drift an audit actually caught; add new ones here when a rule flips.
+export const STALE_PHRASES = [
+  'validators: 1 so far',
+  'Validators: 1 so far',
+  'ataRentPayer=pool_wallet',
+  'ataRentPayer: pool_wallet',
+  'payout after a 24h hold',
+  '24시간 홀드 후 지급',
+  '원무 마크다운',
+  '보류(보류)',
+  'economic rules frozen until',
+  'signature above 100P',
+  'conversion_ata_guide',
+];
