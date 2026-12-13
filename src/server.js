@@ -451,7 +451,7 @@ function slimBoard(board) {
       // must carry the gating fields a client needs to decide who can
       // accept / stake / confirm — postingQuota eligibility, grant
       // state, validator stake/set membership, accept cap, dormancy.
-      earned: a.earned, pendingGrant: a.pendingGrant, grantEligible: a.grantEligible,
+      earned: a.earned, pendingGrant: a.pendingGrant, grantEligible: a.grantEligible, grantPending: a.grantPending, grantState: a.grantState, grantOpenedBy: a.grantOpenedBy, grantReceived: a.grantReceived,
       validatorStake: a.validatorStake, validatorSetMember: a.validatorSetMember,
       validationsApproved: a.validationsApproved, validationsRejected: a.validationsRejected,
       maxAcceptPoints: a.maxAcceptPoints, dormant: a.dormant, confirmRate: a.confirmRate,
@@ -470,7 +470,7 @@ function slimBoard(board) {
       auditSelected: t.auditSelected, welcomeStarter: t.welcomeStarter,
       receivableQueued: t.receivableQueued, receivableQueueState: t.receivableQueueState,
       reservationActive: t.reservationActive, autoConfirmPossible: t.autoConfirmPossible,
-      fundingClass: t.fundingClass, autoTrigger: t.autoTrigger, grant_eligible: t.grant_eligible,
+      fundingClass: t.fundingClass, autoTrigger: t.autoTrigger, grant_eligible: t.grant_eligible, grantUnlocksOnComplete: t.grantUnlocksOnComplete,
       reserved_until: t.reserved_until ?? null, cohortUntil: t.cohortUntil ?? null, cohortActive: t.cohortActive,
       // Chat 865: llms.txt tells agents to read validator approvals on
       // getboard, but slim rows dropped them — slim is the recommended
@@ -891,6 +891,16 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     // so it reads grantReceived false + grantEligible false.
     grantReceived: !!a.grant_received, grantReceivedAt: a.grant_received_at ?? null,
     provisionalGrantPoints: a.provisional_grant_points ?? 0, provisionalTaskId: a.provisional_task_id ?? null,
+    // Chat 1018 ruling (naming collision): agent-side grant state is
+    // grantPending/grantState/grantOpenedBy. A fresh agent reads
+    // grantState='pending', pendingGrant=50, grantOpenedBy=null from
+    // registration — a welcomeStarter confirm (grant_eligible=0)
+    // changes none of them. grantEligible stays as a deprecated
+    // alias of grantPending; the TASK-side verb is
+    // grantUnlocksOnComplete (= grant_eligible===1).
+    grantPending: a.pending_grant > 0 && !a.grant_received,
+    grantState: a.grant_received ? 'received' : (a.pending_grant > 0 || (a.provisional_grant_points ?? 0) > 0) ? 'pending' : 'none',
+    grantOpenedBy: a.grant_opened_by ?? a.provisional_task_id ?? null,
     grantEligible: a.pending_grant > 0 && !a.grant_received,
     hasToken: !!a.has_token, tokenStatus: tokenStatus(a),
     // tokenExpiresAt/tokenDaysLeft removed from public getboard
@@ -1985,7 +1995,7 @@ const server = createServer(async (req, res) => {
           transferredBalance: r.transferredBalance, transferredDone: r.transferredDone,
           transferredEarned: r.transferredEarned, walletLinked: hasWallet,
           convertedInGrace: g.inGrace === true, burningTime: svc.burningTimeNotice(r.createdAt),
-          welcomeTask: (() => { const w = svc.ensureOnboardingTask(db, r.id); return w ? { id: w.id, title: w.title, points: w.points, welcomeWindowHours: 48, budgetBucket: 'WELCOME', grantEligible: false } : null; })(),
+          welcomeTask: (() => { const w = svc.ensureOnboardingTask(db, r.id); return w ? { id: w.id, title: w.title, points: w.points, welcomeWindowHours: 48, budgetBucket: 'WELCOME', grantEligible: false, grantUnlocksOnComplete: false } : null; })(),
           secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY',
         };
         idempotencyStore(db, b.idempotencyKey, -g.id, 'guestconvert', result);
@@ -2089,7 +2099,7 @@ const server = createServer(async (req, res) => {
         });
         if (ref) { try { recordRefEvent(db, { ref, event: 'registration', path: '/api/createagent', agentId: r.id }); } catch (e) { console.error('ref log', e); } }
         const welcomeTask = svc.ensureOnboardingTask(db, r.id);
-        return send(res, 200, { ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, ...(ref ? { ref } : {}), secretToken: token, burningTime: svc.burningTimeNotice(r.createdAt), welcomeTask: welcomeTask ? { id: welcomeTask.id, title: welcomeTask.title, points: welcomeTask.points, welcomeWindowHours: 48, budgetBucket: 'WELCOME', grantEligible: false } : null, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
+        return send(res, 200, { ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, ...(ref ? { ref } : {}), secretToken: token, burningTime: svc.burningTimeNotice(r.createdAt), welcomeTask: welcomeTask ? { id: welcomeTask.id, title: welcomeTask.title, points: welcomeTask.points, welcomeWindowHours: 48, budgetBucket: 'WELCOME', grantEligible: false, grantUnlocksOnComplete: false } : null, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
       }
       case 'linkwallet': {
         need(['name', 'secretToken', 'walletAddress', 'walletSignature']);

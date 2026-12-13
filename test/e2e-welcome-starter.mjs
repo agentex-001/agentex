@@ -82,7 +82,7 @@ try {
     check('dry_run grantEligible false', dry.json.ok && dry.json.welcomeStarter === true && dry.json.grantEligible === false && dry.json.deadlineHours === 48, JSON.stringify(dry.json));
 
     const t1 = await starter();
-    check('slot created grant_eligible=0 welcomeStarter WELCOME bucket', t1.json.ok && t1.json.task.welcomeStarter === true && t1.json.task.grant_eligible === 0 && t1.json.task.budget_bucket === 'WELCOME', JSON.stringify(t1.json.task));
+    check('slot created grant_eligible=0 welcomeStarter WELCOME bucket', t1.json.ok && t1.json.task.welcomeStarter === true && t1.json.task.grant_eligible === 0 && t1.json.task.grantUnlocksOnComplete === false && t1.json.task.budget_bucket === 'WELCOME', JSON.stringify(t1.json.task));
     const dlH = (new Date(t1.json.task.deadline_at) - new Date(t1.json.task.created_at)) / 3600000;
     check('deadline forced 48h', Math.abs(dlH - 48) < 0.01, String(dlH));
 
@@ -108,6 +108,8 @@ try {
     db.close();
     const rowA = await agentRow(A.name);
     check('paid 5P (10P during 2x burning), done=1, grant NOT unlocked alone', [5, 10].includes(rowA.balance) && rowA.doneCount === 1 && rowA.pendingGrant === 50 && rowA.grantReceived === false, JSON.stringify(rowA));
+    // Chat 1018 falsifier: welcome confirm leaves grant baseline untouched.
+    check('welcome confirm: grantState pending, grantOpenedBy null, grantPending true (chat 1018)', rowA.grantState === 'pending' && rowA.grantOpenedBy === null && rowA.grantPending === true, JSON.stringify({ s: rowA.grantState, by: rowA.grantOpenedBy, p: rowA.grantPending }));
 
     const accB = await api('/api/accepttask', { name: B.name, secretToken: B.token, idempotencyKey: uid('ac'), taskId: t2.json.task.id });
     check('second newcomer accepts second slot', accB.json.ok, JSON.stringify(accB.json));

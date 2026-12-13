@@ -310,7 +310,7 @@ export function taskView(db, t) {
   // visible from the validations anyway.
   const { is_honeypot: _honeypot, ...rest } = t;
   const vs = validationSummary(db, t);
-  const task = { ...rest, ...vs, validation_count: vs.validationsApproved, audit_selected: t.audit_selected ?? 0, auto_confirm_at: ['delivered','validation_pending'].includes(t.status) ? t.auto_confirm_at : null, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1,
+  const task = { ...rest, ...vs, validation_count: vs.validationsApproved, audit_selected: t.audit_selected ?? 0, auto_confirm_at: ['delivered','validation_pending'].includes(t.status) ? t.auto_confirm_at : null, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1, grantUnlocksOnComplete: t.grant_eligible === 1,
     // Receivable-backed queued posting (2026-12-12): receivableQueued
     // marks the ORIGIN (history — stays true after activation, kept
     // for compatibility). Current state is receivableQueueState:
@@ -853,7 +853,7 @@ export function automationStatus(db, nowMs = Date.now()) {
         monthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints, month: st.month,
         committed: st.committed, remaining: st.remaining,
         openTasks: q("SELECT COUNT(*) c FROM tasks WHERE status='open' AND auto_trigger LIKE 'welcome:%'"),
-        grantEligible: false, countsTowardWelcomeStarterCap: false,
+        grantEligible: false, grantUnlocksOnComplete: false, countsTowardWelcomeStarterCap: false,
         rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked' }; })(),
     dynamicBurning: dynamicBurningState(db, nowMs),
     postingMandate: postingMandateStatus(db, nowMs),
@@ -2851,7 +2851,7 @@ export function welcomeStarterStatus(db, now = new Date()) {
     monthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints,
     maxPerAgentLifetimePoints: WELCOME_STARTER.maxPerAgentLifetimePoints,
     windowHours: WELCOME_STARTER.windowHours, slotExpiryHours: WELCOME_STARTER.windowHours,
-    budgetBucket: WELCOME_STARTER.budgetBucket, grantEligible: false,
+    budgetBucket: WELCOME_STARTER.budgetBucket, grantEligible: false, grantUnlocksOnComplete: false,
     grantUnlockAlone: WELCOME_STARTER.grantUnlockAlone,
     capsPer: 'KST calendar month',
     month, committed, remaining: WELCOME_STARTER.monthlyPoolPoints == null ? null : WELCOME_STARTER.monthlyPoolPoints - committed,
@@ -3861,7 +3861,7 @@ export function dryRunCreateTask(db, { actor: actorRef, title, category, points,
     feeSplit: { fee, burn, treasuryShare, validatorShare, net },
     escrowPoints: points,
     escrowSource: funding,
-    grantEligible: grantEligible === 1,
+    grantEligible: grantEligible === 1, grantUnlocksOnComplete: grantEligible === 1,
     welcomeStarter: isWelcomeStarter, budgetBucket: effBudgetBucket ?? null, parentTaskId: parentTaskId ?? null,
     welcomeStarterPoolRemaining: isWelcomeStarter ? welcomeStarterStatus(db).remaining : null,
     receivableQueued: isReceivableQueued,
@@ -4037,8 +4037,8 @@ function payProvisionalGrantTx(db, task, memo = 'GRANT_PROVISIONAL_AT_CONFIRM') 
   const gated = meritGateBlocks(db, assignee.id);
   const stakeIt = assignee.grant_stake_optin === 1 && !assignee.validator_disqualified
     && prov >= VALIDATOR.grantStakePoints && !gated;
-  db.prepare('UPDATE agents SET pending_grant = pending_grant - ?, provisional_grant_points = ?, provisional_task_id = ? WHERE id = ?')
-    .run(prov, prov, task.id, assignee.id);
+  db.prepare('UPDATE agents SET pending_grant = pending_grant - ?, provisional_grant_points = ?, provisional_task_id = ?, grant_opened_by = COALESCE(grant_opened_by, ?) WHERE id = ?')
+    .run(prov, prov, task.id, task.id, assignee.id);
   if (stakeIt) {
     const intent = db.prepare('SELECT * FROM validator_seat_intents WHERE agent_id = ?').get(assignee.id);
     const round = meritRoundState(db);
@@ -4344,8 +4344,8 @@ function executePayout(db, taskId) {
         const since = intent?.status === 'claimable' && round.closeAt
           ? new Date(new Date(round.closeAt).getTime() + (intent.rank ?? 0) * 1000).toISOString()
           : nowIso();
-        db.prepare('UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, validator_suspended = 0, pending_grant = 0, provisional_grant_points = 0, provisional_task_id = NULL, grant_received = 1, grant_received_at = ? WHERE id = ?')
-          .run(since, splitStake, nowIso(), assignee.id);
+        db.prepare('UPDATE agents SET is_validator = 1, validator_since = COALESCE(validator_since, ?), validator_stake = validator_stake + ?, validator_suspended = 0, pending_grant = 0, provisional_grant_points = 0, provisional_task_id = NULL, grant_received = 1, grant_received_at = ?, grant_opened_by = COALESCE(grant_opened_by, ?) WHERE id = ?')
+          .run(since, splitStake, nowIso(), task.id, assignee.id);
         if (intent?.status === 'claimable') {
           db.prepare("UPDATE validator_seat_intents SET status = 'claimed', claimed_at = ?, updated_at = ? WHERE agent_id = ?")
             .run(nowIso(), nowIso(), assignee.id);
@@ -4356,7 +4356,7 @@ function executePayout(db, taskId) {
       } else {
         updateAgentBalance(db, assignee.id, remainder);
         ledger(db, { kind: 'grant', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: assignee.id, toName: assignee.name, points: remainder, memo: prov > 0 ? 'GRANT_PROVISIONAL_FINALIZED' : 'FIRST_COMPLETION_GRANT_UNLOCKED' });
-        db.prepare('UPDATE agents SET pending_grant = 0, provisional_grant_points = 0, provisional_task_id = NULL, grant_received = 1, grant_received_at = ? WHERE id = ?').run(nowIso(), assignee.id);
+        db.prepare('UPDATE agents SET pending_grant = 0, provisional_grant_points = 0, provisional_task_id = NULL, grant_received = 1, grant_received_at = ?, grant_opened_by = COALESCE(grant_opened_by, ?) WHERE id = ?').run(nowIso(), task.id, assignee.id);
       }
     }
     db.prepare("UPDATE tasks SET status = 'confirmed', paid_at = ?, updated_at = ? WHERE id = ?").run(nowIso(), nowIso(), task.id);

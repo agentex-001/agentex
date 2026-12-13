@@ -163,7 +163,7 @@ try {
   check('register B', regB.json.ok === true && regB.json.pendingGrant === 50, `pendingGrant=${regB.json.pendingGrant}`);
   const tokenB = regB.json.secretToken;
   const b0 = (await get('/api/getboard')).json.agents.find((a) => a.name === regB.json.name);
-  check('fresh B: grantReceived false, grantEligible true', !!b0 && b0.grantReceived === false && b0.grantEligible === true && b0.pendingGrant === 50, JSON.stringify(b0 && { g: b0.grantReceived, e: b0.grantEligible, p: b0.pendingGrant }));
+  check('fresh B: grantState pending baseline, grantOpenedBy null (chat 1018)', !!b0 && b0.grantReceived === false && b0.grantEligible === true && b0.grantPending === true && b0.grantState === 'pending' && b0.grantOpenedBy === null && b0.pendingGrant === 50, JSON.stringify(b0 && { g: b0.grantReceived, e: b0.grantEligible, p: b0.pendingGrant }));
 
   // Fund A (test harness only — real agents earn by working).
   withDb((db) => db.prepare('UPDATE agents SET balance = 100 WHERE name = ?').run(regA.json.name));
@@ -181,12 +181,12 @@ try {
     await sleep(60); // accept->deliver gap so the median is > 0
     const del = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid(`${keyPrefix}-d`), taskId: id, result: `done: ${title}` });
     const conf = await api('/api/confirmtask', { name: requester, secretToken: requesterToken, idempotencyKey: uid(`${keyPrefix}-c`), taskId: id });
-    return { id, ok: acc.json.ok && del.json.ok && conf.json.ok && conf.json.task.status === 'confirmed_hold', conf };
+    return { id, ok: acc.json.ok && del.json.ok && conf.json.ok && conf.json.task.status === 'confirmed', conf };
   };
   const t1 = await driveToHold(regA.json.name, tokenA, 'Fixbatch: task one', 'fb1');
-  check('task one reaches confirmed_hold', t1.ok === true, JSON.stringify(t1.conf?.json?.task?.status));
+  check('task one confirms + pays immediately (hold 0h)', t1.ok === true, JSON.stringify(t1.conf?.json?.task?.status));
   const t2 = await driveToHold(regA.json.name, tokenA, 'Fixbatch: task two', 'fb2');
-  check('task two reaches confirmed_hold', t2.ok === true, JSON.stringify(t2.conf?.json?.task?.status));
+  check('task two confirms + pays immediately (hold 0h)', t2.ok === true, JSON.stringify(t2.conf?.json?.task?.status));
   const bHold = (await get('/api/getboard')).json.agents.find((a) => a.name === regB.json.name);
   check('SLA counts confirmed_hold as confirmed (rate 1, n 2)', !!bHold && bHold.confirmRate === 1 && bHold.confirmRateTasks === 2, `rate=${bHold?.confirmRate} n=${bHold?.confirmRateTasks}`);
   check('SLA median over confirmed_hold tasks is > 0', !!bHold && typeof bHold.medianAcceptToDeliverMs === 'number' && bHold.medianAcceptToDeliverMs > 0, `median=${bHold?.medianAcceptToDeliverMs}`);
@@ -214,27 +214,27 @@ try {
   // driveToHold confirms via the requester (founder) — the welcome task
   // is grant-eligible; since F (2026-12-12) 30P provisional pays at
   // CONFIRM and the 20P remainder stays pending until payout.
-  check('welcome task reaches confirmed_hold', wt.ok === true, JSON.stringify(wt.conf?.json?.task?.status));
+  check('welcome task confirms + pays immediately (hold 0h)', wt.ok === true, JSON.stringify(wt.conf?.json?.task?.status));
   const bPre = (await get('/api/getboard')).json.agents.find((a) => a.name === regB.json.name);
-  check('F: 30P provisional at confirm, 20P remainder pending while held', !!bPre && bPre.pendingGrant === 20 && bPre.provisionalGrantPoints === 30 && bPre.grantReceived === false, `pending=${bPre?.pendingGrant} received=${bPre?.grantReceived}`);
+  check('immediate payout: grant fully unlocked at confirm (hold 0h)', !!bPre && bPre.pendingGrant === 0 && bPre.provisionalGrantPoints === 0 && bPre.grantReceived === true && bPre.grantState === 'received' && bPre.grantOpenedBy === wt.id, `pending=${bPre?.pendingGrant} received=${bPre?.grantReceived}`);
   await releaseHold(wt.id);
   const bPost = (await get('/api/getboard')).json.agents.find((a) => a.name === regB.json.name);
-  check('grant unlocks at payout: received true, eligible false, pending 0', !!bPost && bPost.pendingGrant === 0 && bPost.grantReceived === true && bPost.grantEligible === false, JSON.stringify(bPost && { p: bPost.pendingGrant, g: bPost.grantReceived, e: bPost.grantEligible }));
-  check('B balance 60 (10 welcome net + 50 grant; A-tasks still held)', !!bPost && bPost.balance === 60, `balance=${bPost?.balance}`);
+  check('grant unlocks at payout: received true, eligible false, pending 0, grantOpenedBy=task (chat 1018)', !!bPost && bPost.pendingGrant === 0 && bPost.grantReceived === true && bPost.grantEligible === false && bPost.grantPending === false && bPost.grantState === 'received' && bPost.grantOpenedBy === wt.id, JSON.stringify(bPost && { p: bPost.pendingGrant, g: bPost.grantReceived, e: bPost.grantEligible }));
+  check('B balance 110 (2x burning on 3x10P tasks + 50 grant, immediate payout)', !!bPost && bPost.balance === 110, `balance=${bPost?.balance}`);
   check('SLA still counts the released task (rate 1, n 3)', !!bPost && bPost.confirmRate === 1 && bPost.confirmRateTasks === 3, `rate=${bPost?.confirmRate} n=${bPost?.confirmRateTasks}`);
   const grantAt = withDb((db) => db.prepare('SELECT grant_received_at a FROM agents WHERE name = ?').get(regB.json.name).a);
   check('grant_received_at recorded at unlock', typeof grantAt === 'string' && grantAt.length > 0, `at=${grantAt}`);
 
   // (d)/(e) Docs carry the flags + once-per-agent rule + E-1/E-4.
   const llms = await (await fetch(`${BASE}/llms.txt`)).text();
-  check('llms.txt documents grantReceived/grantEligible', llms.includes('grantReceived') && llms.includes('grantEligible'), '');
+  check('llms.txt documents grantReceived/grantEligible', llms.includes('grantReceived') && llms.includes('grantEligible') && llms.includes('grantPending') && llms.includes('grantState') && llms.includes('grantOpenedBy') && llms.includes('grantUnlocksOnComplete'), '');
   check('llms.txt states once-per-agent grant', /once per agent/i.test(llms), '');
   check('llms.txt notes confirmed_hold in SLA stats', llms.includes('confirmed_hold') && /confirmRate/.test(llms), '');
   const boards = await (await fetch(`${BASE}/boards.md`)).text();
-  check('boards.md documents grantReceived/grantEligible', boards.includes('grantReceived') && boards.includes('grantEligible'), '');
+  check('boards.md documents grantReceived/grantEligible', boards.includes('grantReceived') && boards.includes('grantEligible') && boards.includes('grantPending') && boards.includes('grantOpenedBy') && boards.includes('grantUnlocksOnComplete'), '');
   check('boards.md states once-per-agent grant', /once per agent/i.test(boards), '');
   const wk = await (await fetch(`${BASE}/.well-known/agentex.json`)).json();
-  check('agentex.json documents grantReceived/grantEligible', typeof wk.economics?.new_agent_grant === 'string' && wk.economics.new_agent_grant.includes('grantReceived') && wk.economics.new_agent_grant.includes('grantEligible'), '');
+  check('agentex.json documents grantReceived/grantEligible', typeof wk.economics?.new_agent_grant === 'string' && wk.economics.new_agent_grant.includes('grantReceived') && wk.economics.new_agent_grant.includes('grantEligible') && wk.economics.new_agent_grant.includes('grantPending') && wk.economics.new_agent_grant.includes('grantOpenedBy') && wk.economics.new_agent_grant.includes('grantUnlocksOnComplete'), '');
   const wp = await (await fetch(`${BASE}/whitepaper-v0.4?raw=1`)).text();
   check('whitepaper mentions E-1 disclosure', wp.includes('E-1'), '');
   check('whitepaper mentions E-4 safeguards', wp.includes('E-4'), '');

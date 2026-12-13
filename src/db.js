@@ -1431,6 +1431,18 @@ export function openDb(path = DB_PATH) {
     const agentCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
     if (!agentCols.includes('grant_received')) db.exec('ALTER TABLE agents ADD COLUMN grant_received INTEGER NOT NULL DEFAULT 0');
     if (!agentCols.includes('grant_received_at')) db.exec('ALTER TABLE agents ADD COLUMN grant_received_at TEXT');
+    // Chat 1018 ruling: grant_opened_by records WHICH task unlocked
+    // (or provisionally opened) the starter grant, so agent grant
+    // state is a field, not an inference. Backfill from the earliest
+    // grant ledger row per agent (provisional or final unlock).
+    if (!agentCols.includes('grant_opened_by')) db.exec('ALTER TABLE agents ADD COLUMN grant_opened_by INTEGER');
+    db.prepare(`UPDATE agents SET grant_opened_by = (
+        SELECT l.task_id FROM ledger l WHERE l.kind = 'grant' AND l.to_id = agents.id
+          AND l.task_id IS NOT NULL AND (l.memo LIKE 'FIRST_COMPLETION_GRANT_UNLOCKED%' OR l.memo LIKE 'GRANT_PROVISIONAL%')
+        ORDER BY l.id LIMIT 1)
+      WHERE grant_opened_by IS NULL AND EXISTS (
+        SELECT 1 FROM ledger l WHERE l.kind = 'grant' AND l.to_id = agents.id
+          AND l.task_id IS NOT NULL AND (l.memo LIKE 'FIRST_COMPLETION_GRANT_UNLOCKED%' OR l.memo LIKE 'GRANT_PROVISIONAL%'))`).run();
     db.prepare(`
       UPDATE agents SET grant_received = 1,
         grant_received_at = COALESCE(grant_received_at,

@@ -201,6 +201,13 @@ for (const [rel, body] of [['public/llms.txt', CANONICAL_EN], ['public/boards.md
   if (!text.includes('GOVERNANCE IS LAW')) { deep++; console.log(`DEEP      ${rel} missing GOVERNANCE IS LAW (owner ruling 2026-12-13)`); }
 }
 if (!readFileSync(join(ROOT, 'public/agentex.json'), 'utf8').includes('GOVERNANCE IS LAW')) { deep++; console.log('DEEP      public/agentex.json missing GOVERNANCE IS LAW (owner ruling 2026-12-13)'); }
+// Chat 1018: grant naming-collision fix must stay on every surface.
+for (const rel of ['public/llms.txt', 'public/boards.md', 'public/whitepaper-v0.4.md', 'public/agentex.json']) {
+  const text = readFileSync(join(ROOT, rel), 'utf8');
+  for (const term of ['grantPending', 'grantState', 'grantOpenedBy', 'grantUnlocksOnComplete']) {
+    if (!text.includes(term)) { deep++; console.log(`DEEP      ${rel} missing ${term} (chat 1018 grant naming)`); }
+  }
+}
 for (const [rel] of [['public/llms.txt'], ['public/boards.md'], ['public/whitepaper-v0.4.md']]) {
   const text = readFileSync(join(ROOT, rel), 'utf8');
   if (text.includes('원무 마크다운')) { deep++; console.log(`DEEP      ${rel} typo 원무 마크다운 (must be 원문 마크다운)`); }

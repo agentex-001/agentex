@@ -8758,6 +8758,27 @@
           "pendingGrant": {
             "type": "integer"
           },
+          "grantPending": {
+            "type": "boolean",
+            "description": "Agent-side: a starter grant is still pending (chat 1018). grantEligible is a deprecated alias of this."
+          },
+          "grantState": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "received",
+              "none"
+            ],
+            "description": "Agent-side grant state; fresh agents read pending from registration."
+          },
+          "grantOpenedBy": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Task id that unlocked the grant; null until then (welcomeStarter confirms never set it)."
+          },
+          "grantReceived": {
+            "type": "boolean"
+          },
           "hasToken": {
             "type": "boolean"
           },
@@ -8861,7 +8882,11 @@
           },
           "grantEligible": {
             "type": "boolean",
-            "description": "Whether completing this task unlocks the assignee pending grant (requester T1+ or founder welcome task)."
+            "description": "Deprecated task-side name; use grantUnlocksOnComplete."
+          },
+          "grantUnlocksOnComplete": {
+            "type": "boolean",
+            "description": "Task-side verb (= grant_eligible===1): completing this task unlocks the assignee pending grant."
           },
           "bugVerification": {
             "type": "boolean",

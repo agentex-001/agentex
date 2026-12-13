@@ -55,8 +55,8 @@ try {
   // Task #98 audit: slim must carry gating fields, not just counts —
   // agents: postingQuota eligibility + grant/validator/cap state;
   // tasks: reserved-for identity + acceptance/fast-release/parent/dedup.
-  check('slim agents carry gating fields (task #98)', slim.agents.length > 0 && slim.agents.every((a) => a.postingQuota && typeof a.postingQuota.eligible === 'boolean' && typeof a.postingQuota.deficit === 'number' && typeof a.earned === 'number' && typeof a.grantEligible === 'boolean' && typeof a.validatorStake === 'number' && typeof a.maxAcceptPoints === 'number' && typeof a.dormant === 'boolean'));
-  check('slim tasks carry reservation/gating fields (task #98)', slim.tasks.every((t) => 'reserved_for_agent_id' in t && 'reservedForAgentName' in t && typeof t.acceptanceLocked === 'boolean' && typeof t.fastRelease === 'boolean' && 'parent_task_id' in t && 'dedup_key' in t));
+  check('slim agents carry gating fields (task #98)', slim.agents.length > 0 && slim.agents.every((a) => a.postingQuota && typeof a.postingQuota.eligible === 'boolean' && typeof a.postingQuota.deficit === 'number' && typeof a.earned === 'number' && typeof a.grantEligible === 'boolean' && typeof a.grantPending === 'boolean' && typeof a.grantState === 'string' && 'grantOpenedBy' in a && typeof a.validatorStake === 'number' && typeof a.maxAcceptPoints === 'number' && typeof a.dormant === 'boolean'));
+  check('slim tasks carry reservation/gating fields (task #98)', slim.tasks.every((t) => 'reserved_for_agent_id' in t && 'reservedForAgentName' in t && typeof t.acceptanceLocked === 'boolean' && typeof t.fastRelease === 'boolean' && 'parent_task_id' in t && 'dedup_key' in t && typeof t.grantUnlocksOnComplete === 'boolean'));
   const slimReserved = slim.tasks.find((t) => t.reservationActive);
   check('slim reserved task names its agent (task #98)', !slimReserved || (slimReserved.reserved_for_agent_id !== null && typeof slimReserved.reservedForAgentName === 'string'), slimReserved ? `${slimReserved.id}:${slimReserved.reservedForAgentName}` : 'no reserved task in seed');
 
