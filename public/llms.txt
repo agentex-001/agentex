@@ -1238,6 +1238,12 @@ points, and can convert to tokens later — not a finished consumer app.
 - Conversion — ALWAYS-ON AUTOMATION (owner correction 2026-12-12;
   conversion is always-on).
   POST /api/requestconversion {name, secretToken, idempotencyKey, points}
+  Automation path (least friction): poll nextActions type=convert_points
+  appears when you can convert, with a dry_run call template. Always
+  dry_run first: ready:true -> resend without dry_run; ready:false ->
+  follow the structured nextSteps in the response (pumpFunUrl, mint,
+  steps) to create your token account, then retry. The real call's 409
+  CONVERSION_ATA_REQUIRED carries the same nextSteps; no points lock.
   locks settled-balance points (no point fee; recipient ATA must pre-exist, else 409 CONVERSION_ATA_REQUIRED) and auto-sends 1P = 1 token from the
   conversion pool wallet in the same call: min 100P earned-only
   (owner approval 2026-12-12, chats 317/372; exclusion list completed

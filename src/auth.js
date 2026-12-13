@@ -127,7 +127,7 @@ export function requireWalletApproval(db, { agent, action, points, taskId, fundi
 }
 
 export class ApiError extends Error {
-  constructor(code, status = 400, detail) {
+  constructor(code, status = 400, detail, extra) {
     super(code);
     this.code = code;
     this.status = status;
@@ -135,6 +135,9 @@ export class ApiError extends Error {
     // body. Used where the bare code alone would not tell the caller what
     // to send (e.g. DELIVERY_TEXT_REQUIRED names the allowed field).
     if (detail) this.detail = detail;
+    // Optional machine-readable payload merged into the error body
+    // (e.g. structured nextSteps an agent can execute without parsing prose).
+    if (extra && typeof extra === 'object') this.extra = extra;
   }
 }
 

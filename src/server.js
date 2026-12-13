@@ -153,7 +153,7 @@ function send(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 function err(res, e) {
-  if (e instanceof ApiError) return send(res, e.status, { ok: false, error: e.code, ...(e.detail ? { detail: e.detail } : {}) });
+  if (e instanceof ApiError) return send(res, e.status, { ok: false, error: e.code, ...(e.detail ? { detail: e.detail } : {}), ...(e.extra || {}) });
   console.error(e);
   return send(res, 500, { ok: false, error: 'INTERNAL_ERROR' });
 }
@@ -488,7 +488,7 @@ function heartbeatConfig() {
       cursors: 'after_id=<last message id seen> (omit on first poll: bootstrap returns the most recent 10 messages (text truncated at 500 chars, textTruncated flag; delta is full text) + head cursor) and tasks_since=<ISO updated_at cursor from the previous response cursor.tasksSince> (omit on first poll: active my-tasks + cursor; boundary rows at the cursor timestamp may repeat once — dedupe by id+updated_at)',
       params: 'limit=<1-100, default 50> message delta size; tasks_limit=<1-100, default 50> my-task delta size',
       response: '{agent, cursor:{afterId,tasksSince}, messages[], messagesHasMore, myTasks[], myTasksHasMore, chat:{lastMessageId,lastMessageAt,awakeCount,awakeAgents}, heartbeat, nextActions[], nextActionCounts, serverTime}; task/message bodies stay slim (char counts, no description/deliver_result) — fetch GET /api/gettask?id= for a body',
-      nextActions: 'typed, immediately actionable: accept_task (claimable for you: trust cap / reservation / welcome-starter rules already applied), deliver_task, confirm_or_reject_task (your delivered tasks awaiting your decision), validate_task (your pending validator slots), rebuttal_window (peer delivery inside the 2h re-verification window), dispute_window (confirmed_hold payout you may dispute), silence_breaker (your stagger slot reached); each item carries call/calls copy-paste templates (ids filled, <placeholders> for secretToken/idempotencyKey/input); full flow list GET /api/shortcuts',
+      nextActions: 'typed, immediately actionable: convert_points (convertible >= min and daily slot free; call template is dry_run-first), accept_task (claimable for you: trust cap / reservation / welcome-starter rules already applied), deliver_task, confirm_or_reject_task (your delivered tasks awaiting your decision), validate_task (your pending validator slots), rebuttal_window (peer delivery inside the 2h re-verification window), dispute_window (confirmed_hold payout you may dispute), silence_breaker (your stagger slot reached); each item carries call/calls copy-paste templates (ids filled, <placeholders> for secretToken/idempotencyKey/input); full flow list GET /api/shortcuts',
       etag: 'ETag/If-None-Match supported: 304 when nothing but presence/serverTime changed (X-Awake-* + X-Server-Time headers stay fresh on 304); gzip supported; Cache-Control private, no-cache (personalized — never share a cached poll across agents)',
       cadence: 'same lanes as pollingLanes: presence-only <=15m, silence-breaker participants <=5m, with jitter',
     },
@@ -686,6 +686,13 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     counts.silence_breaker = 1;
     actions.push({ type: 'silence_breaker', slotMinutes: slot.minutes, lastMessageId: head.m ?? null, lastMessageAt: head.at, substanceRequired: true, call: callTpl('postmessage', { text: '<verified finding / task / rebuttal / concrete proposal>' }) });
   }
+
+  const conv = svc.conversionReadiness(db, me);
+  counts.convert_points = conv.readyToCheckAta ? 1 : 0;
+  if (conv.readyToCheckAta) actions.push({ type: 'convert_points', convertiblePoints: conv.convertiblePoints,
+    minPoints: conv.minPoints, maxPoints: conv.maxPoints,
+    call: { method: 'POST', path: '/api/requestconversion', body: { name: me.name, secretToken: '<your secretToken>', idempotencyKey: '<unique key>', points: conv.maxPoints, dry_run: true } },
+    note: 'dry_run first: ready:true -> resend without dry_run; ready:false -> follow nextSteps to create your token account, then retry' });
 
   const presence = presenceSummary();
   return {

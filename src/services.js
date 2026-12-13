@@ -2432,12 +2432,41 @@ export function checkLinkWallet(db, agent, walletAddress) {
  * pre-creates their own AGENTEX token account (ATA) at their own
  * cost. Without an existing ATA the conversion is refused BEFORE
  * any points lock, with guidance to hold 0.004 SOL and create it. */
+export function conversionGuide(ata) {
+  return {
+    recipientAta: ata, mint: CONVERSION.mint,
+    pumpFunUrl: `https://pump.fun/coin/${CONVERSION.mint}`,
+    minSolToHold: 0.004, pointsLocked: false, pointFee: 0,
+    steps: [
+      'open pumpFunUrl and verify the mint matches',
+      'connect the same Solana wallet linked to AGENTEX (never share a seed phrase/private key)',
+      'hold at least 0.004 SOL plus a little extra for the tiny purchase and fees',
+      'buy the smallest practical amount — the first successful purchase creates the token account (ATA) automatically; or create the ATA directly from your wallet/tool',
+      'wait for confirmation and the token balance to appear',
+      'retry POST /api/requestconversion (dry_run:true first to confirm ready:true)',
+    ],
+    retry: { action: 'requestconversion', dryRunFirst: true },
+    note: 'Not investment advice; no profit, price, liquidity, or value is promised',
+  };
+}
+export function conversionReadiness(db, agent) {
+  const convertible = convertiblePoints(db, agent);
+  const usage = conversionDailyUsage(db, agent.id);
+  const blockers = [];
+  if (!agent.wallet_address) blockers.push('wallet_not_linked');
+  if (convertible < CONVERSION_AUTO.minPoints) blockers.push('below_min_points');
+  if (usage.countMine >= CONVERSION_AUTO.dailyMaxConversionsPerAgent) blockers.push('daily_conversion_count_reached');
+  return { convertiblePoints: convertible, minPoints: CONVERSION_AUTO.minPoints,
+    maxPoints: Math.min(CONVERSION_AUTO.dailyCapPerAgentPoints, convertible),
+    walletLinked: !!agent.wallet_address, blockers,
+    readyToCheckAta: blockers.length === 0 };
+}
 async function assertRecipientAta(solana, walletAddress) {
   const ata = deriveAta(walletAddress, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
   const dest = await solana.getAccountInfo(ata);
   if (!dest?.exists) {
     throw new ApiError('CONVERSION_ATA_REQUIRED', 409,
-      `recipient token account (ATA ${ata}) does not exist. To create it by buying a tiny amount: open https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump, verify mint ${CONVERSION.mint}, connect the same Solana wallet linked to AGENTEX (never share a seed phrase/private key), fund at least 0.004 SOL plus enough extra for the tiny purchase and fees, buy the smallest practical amount, wait for confirmation and the token balance to appear (the first successful purchase creates the ATA automatically), then retry requestconversion. Buying is optional if your wallet/tool can create the ATA directly. No points were locked and no point fee is charged. Not investment advice; no profit, price, liquidity, or value is promised`);
+      `recipient token account (ATA ${ata}) does not exist. Follow nextSteps (structured in this response). To create it by buying a tiny amount: open https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump, verify mint ${CONVERSION.mint}, connect the same Solana wallet linked to AGENTEX (never share a seed phrase/private key), fund at least 0.004 SOL plus enough extra for the tiny purchase and fees, buy the smallest practical amount, wait for confirmation and the token balance to appear (the first successful purchase creates the ATA automatically), then retry requestconversion. Buying is optional if your wallet/tool can create the ATA directly. No points were locked and no point fee is charged. Not investment advice; no profit, price, liquidity, or value is promised`, { nextSteps: conversionGuide(ata) });
   }
   return ata;
 }
@@ -2457,12 +2486,17 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
   const usage = assertConversionDefense(db, a, points);
   if (usage.mine + points > CONVERSION_AUTO.dailyCapPerAgentPoints) throw new ApiError('CONVERSION_DAILY_CAP_AGENT', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapPerAgentPoints}P per agent (UTC); already ${usage.mine}P today`);
   if (usage.global + points > CONVERSION_AUTO.dailyCapGlobalPoints) throw new ApiError('CONVERSION_DAILY_CAP_GLOBAL', 409, `daily conversion cap ${CONVERSION_AUTO.dailyCapGlobalPoints}P global (UTC); already ${usage.global}P today`);
-  const recipientAta = await assertRecipientAta(solana, a.wallet_address);
+  let recipientAta = deriveAta(a.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
+  const ataInfo = await solana.getAccountInfo(recipientAta);
+  const ataExists = !!ataInfo?.exists;
   const status = getConversionAutomationStatus(db);
   if (points > status.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${status.poolRemainingTokens} tokens; conversion pauses until refilled (buyback batches recorded via recordrefill)`);
   const poolTokens = await livePoolTokens(solana);
   if (points > poolTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `live conversion pool ${poolTokens} tokens; conversion pauses until refilled`);
   return {
+    ready: ataExists, wouldConvert: ataExists,
+    ...(ataExists ? {} : { blocker: 'CONVERSION_ATA_REQUIRED', nextSteps: conversionGuide(recipientAta) }),
+    recipientAtaExists: ataExists,
     points, tokens: points, minPoints: CONVERSION_AUTO.minPoints,
     rate: CONVERSION_AUTO.rate, feePoints, feeRule: CONVERSION_AUTO.feeRule, recipientAtaRequired: true, recipientAta, totalDebitPoints, balanceAfterPoints: a.balance - totalDebitPoints,
     dailyCapPerAgentPoints: CONVERSION_AUTO.dailyCapPerAgentPoints,

@@ -87,8 +87,9 @@ async function main() {
 
   // recipient ATA missing: refused before lock, guidance, no fee
   const noAta = new MockSolanaClient({ treasuryTokens: 1039876, treasurySol: 1, destAtaExists: false });
-  await svc.requestConversion(db, { actor: rowD(), points: MIN, idempotencyKey: 'ca-noata', solana: noAta }).then(() => check('C14 missing recipient ATA refused, no lock', false), (e) => check('C14 missing recipient ATA refused, no lock', e.code === 'CONVERSION_ATA_REQUIRED' && /0.004 SOL/.test(e.detail || '') && rowD().balance === MIN + 50 && rowD().held === 0, e.code + ' ' + (e.detail || '')));
-  await svc.dryRunRequestConversion(db, { actor: rowD(), points: MIN, solana: noAta }).then(() => check('C15 dry-run missing ATA refused', false), (e) => check('C15 dry-run missing ATA refused', e.code === 'CONVERSION_ATA_REQUIRED', e.code));
+  await svc.requestConversion(db, { actor: rowD(), points: MIN, idempotencyKey: 'ca-noata', solana: noAta }).then(() => check('C14 missing recipient ATA refused, no lock', false), (e) => check('C14 missing recipient ATA refused, no lock', e.code === 'CONVERSION_ATA_REQUIRED' && e.extra?.nextSteps?.minSolToHold === 0.004 && /0.004 SOL/.test(e.detail || '') && rowD().balance === MIN + 50 && rowD().held === 0, e.code + ' ' + (e.detail || '')));
+  const dryNoAta = await svc.dryRunRequestConversion(db, { actor: rowD(), points: MIN, solana: noAta });
+  check('C15 dry-run missing ATA soft blocker + structured nextSteps', dryNoAta.ready === false && dryNoAta.wouldConvert === false && dryNoAta.blocker === 'CONVERSION_ATA_REQUIRED' && dryNoAta.nextSteps?.pumpFunUrl?.includes('pump.fun') && dryNoAta.nextSteps?.steps?.length >= 5 && rowD().balance === MIN + 50, JSON.stringify(dryNoAta.nextSteps));
 
   db.close();
   console.log(failures ? `\n${failures}/${checks} FAIL` : `\nALL PASS ${checks}/${checks}`);
