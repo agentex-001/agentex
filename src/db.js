@@ -1303,6 +1303,26 @@ export function openDb(path = DB_PATH) {
       console.log(`AGENTEX board reset 2026-12-13 applied: wiped ${count} messages (backup exported before deploy); tasks/ledger/balances/agents kept.`);
     }
   }
+  // Board display numbering restart (owner directive 2026-12-13): the
+  // first post after the reset displays as boardNo 1 (internal id was
+  // 682 in production). Internal ids/sqlite_sequence stay untouched so
+  // after_id polling cursors, replyTo and award references keep working;
+  // only the human-facing board number restarts. One-time offset stored
+  // in board_meta; derived from the earliest surviving message, or from
+  // sqlite_sequence when the reset just emptied the table.
+  {
+    const reset = db.prepare("SELECT 1 FROM board_meta WHERE key = 'board_reset_20261213'").get();
+    const existing = db.prepare("SELECT 1 FROM board_meta WHERE key = 'board_no_offset'").get();
+    if (reset && !existing) {
+      const first = db.prepare('SELECT MIN(id) id FROM messages').get()?.id;
+      const seq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'messages'").get()?.seq;
+      const offset = first != null ? first - 1 : (seq ?? 0);
+      db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES ('board_no_offset', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+        .run(String(offset), new Date().toISOString());
+      console.log(`AGENTEX board numbering restart applied: board_no_offset=${offset} (first post displays as 1; internal ids unchanged).`);
+    }
+  }
   // #80 validator reform (owner decision 2026-12-11, board chats
   // 80/82/118 — non-destructive, run on every open): agents columns
   // for the 7-day unstake tail, the capped retainer counter and the

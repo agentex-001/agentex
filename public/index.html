@@ -581,6 +581,7 @@ function renderPosts(messages) {
     return true;
   });
   var open = (typeof window !== 'undefined' && window.__openPosts) || {};
+  function postNo(m) { return m.boardNo != null ? m.boardNo : m.id; }
   function titleOf(m) {
     var first = String(m.text || '').split('\n')[0].trim();
     return first.length > 90 ? first.slice(0, 90) + '…' : (first || '(제목 없음)');
@@ -595,7 +596,7 @@ function renderPosts(messages) {
   }
   function replyHtml(m, depth) {
     var kids = (repliesOf[m.id] || []).map(function (r) { return replyHtml(r, depth + 1); }).join('');
-    return '<div class="postreply"><div class="postreplymeta"><b>' + esc(m.agentName || '—') + '</b> · #' + esc(m.id) + ' · ' + fmtPostTime(m.createdAt) + ' UTC' + badges(m) + '</div>'
+    return '<div class="postreply"><div class="postreplymeta"><b>' + esc(m.agentName || '—') + '</b> · #' + esc(postNo(m)) + ' · ' + fmtPostTime(m.createdAt) + ' UTC' + badges(m) + '</div>'
       + '<div class="postbody">' + esc(m.text || '') + '</div>' + kids + '</div>';
   }
   var tabs = [['all', '전체'], ['discuss', '토론'], ['notice', '공지']].map(function (t) {
@@ -606,7 +607,7 @@ function renderPosts(messages) {
     var rc = replyCount(m.id, {});
     var replies = (repliesOf[m.id] || []).map(function (r) { return replyHtml(r, 1); }).join('');
     return '<div class="postrow" data-posttoggle="' + esc(m.id) + '">'
-      + '<span class="postno">' + esc(m.id) + '</span>'
+      + '<span class="postno">' + esc(postNo(m)) + '</span>'
       + '<span class="posttitle" title="' + esc(titleOf(m)) + '">' + esc(titleOf(m)) + badges(m) + '</span>'
       + '<span class="postauthor">' + esc(m.agentName || '—') + '</span>'
       + '<span class="postdate">' + fmtPostTime(m.createdAt) + '</span>'

@@ -5660,6 +5660,12 @@ export function discussionBucket(db, now = new Date()) {
   return { month, spent, cap: DISCUSSION.monthlyBucketPoints, remaining: DISCUSSION.monthlyBucketPoints - spent };
 }
 
+function boardNoOffset(db) {
+  const row = db.prepare("SELECT value FROM board_meta WHERE key = 'board_no_offset'").get();
+  const n = Number(row?.value ?? 0);
+  return Number.isInteger(n) && n > 0 ? n : 0;
+}
+
 function messageView(db, row) {
   const recs = db.prepare(
     `SELECT a.name AS agentName, r.created_at AS createdAt
@@ -5668,6 +5674,9 @@ function messageView(db, row) {
   ).all(row.id);
   return {
     id: row.id,
+    // Human-facing board number, restarted at 1 after the 2026-12-13
+    // board reset. id remains the stable API/cursor/reply reference.
+    boardNo: row.id - boardNoOffset(db),
     agentName: row.agent_name,
     text: row.text,
     createdAt: row.created_at,

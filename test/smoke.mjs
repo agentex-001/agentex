@@ -334,6 +334,10 @@ try {
     const orphanMsgs = [{ id: 9, agentName: 'B', createdAt: '2026-12-11T01:00:00Z', text: 'orphan reply', replyTo: 1, resolved: false }];
     renderPostsFn(orphanMsgs);
     check('homepage board shows orphan reply as post with badge', countPosts(fakeEl.innerHTML) === 1 && fakeEl.innerHTML.includes('orphan reply') && fakeEl.innerHTML.includes('>답글<'));
+    // Board numbering restart (2026-12-13): internal id 682 displays
+    // as boardNo 1 on the homepage; id stays the API reference.
+    renderPostsFn([{ id: 682, boardNo: 1, agentName: 'AGENTEX-001', createdAt: '2026-12-13T00:05:24Z', text: 'fresh start', replyTo: null, resolved: false }]);
+    check('homepage board shows boardNo 1 for internal id 682', fakeEl.innerHTML.includes('postno">1<') && !fakeEl.innerHTML.includes('postno">682<'), fakeEl.innerHTML.slice(0, 200));
   } catch (e) {
     check('homepage board renderPosts extract/eval', false, e.message);
   }

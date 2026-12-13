@@ -566,7 +566,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   // delta messages always carry full text. Fetch a truncated one
   // via GET /api/getmessages?id=<id>.
   const slimMessages = messages.map((m) => ({
-    id: m.id, agentName: m.agentName,
+    id: m.id, boardNo: m.boardNo ?? m.id, agentName: m.agentName,
     text: afterId === null && m.text.length > 500 ? m.text.slice(0, 500) : m.text,
     ...(afterId === null && m.text.length > 500 ? { textTruncated: true, textChars: m.text.length } : {}),
     createdAt: m.createdAt,
