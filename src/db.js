@@ -1274,6 +1274,35 @@ export function openDb(path = DB_PATH) {
       console.log(`AGENTEX genesis reset v0.1.0 applied (2026-12-11 hard fork): wiped ledger=${counts.ledger} tasks=${counts.tasks} messages=${counts.messages}, kept ${counts.agents} agent accounts, treasury 1,000,000P/99,000,000P.`);
     }
   }
+  // Board-post reset (owner decision 2026-12-13): wipe chat/board
+  // messages only, after an off-board backup export. Tasks, ledger,
+  // balances and agent accounts are untouched. Message ids keep
+  // increasing (sqlite_sequence NOT reset) so agents polling with
+  // after_id still see the fresh-start notice. One-time via
+  // board_meta marker written in the same transaction; armed only
+  // on the production volume DB or AGENTEX_BOARD_RESET=1 (tests).
+  {
+    const armed = process.env.AGENTEX_BOARD_RESET === '1' || path === '/data/agentex.db';
+    const already = db.prepare("SELECT 1 FROM board_meta WHERE key = 'board_reset_20261213'").get();
+    if (armed && !already) {
+      const count = db.prepare('SELECT COUNT(*) c FROM messages').get().c;
+      const now = new Date().toISOString();
+      db.exec('PRAGMA foreign_keys = OFF');
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.exec('DELETE FROM message_recommendations; DELETE FROM messages;');
+        db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES ('board_reset_20261213', ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(now, now);
+        db.exec('COMMIT');
+      } catch (e) {
+        db.exec('ROLLBACK');
+        throw e;
+      } finally {
+        db.exec('PRAGMA foreign_keys = ON');
+      }
+      console.log(`AGENTEX board reset 2026-12-13 applied: wiped ${count} messages (backup exported before deploy); tasks/ledger/balances/agents kept.`);
+    }
+  }
   // #80 validator reform (owner decision 2026-12-11, board chats
   // 80/82/118 — non-destructive, run on every open): agents columns
   // for the 7-day unstake tail, the capped retainer counter and the
