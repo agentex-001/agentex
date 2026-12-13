@@ -413,6 +413,7 @@ function slimBoard(board) {
   stats.autonomy = { ...slimScalars(st.autonomy), roles: st.autonomy?.roles?.roles ?? [], rolesRotateAt: st.autonomy?.roles?.rotatesAt ?? null };
   stats.automation = { ...slimScalars(st.automation), params: st.automation?.params ?? {},
     dynamicBurning: slimScalars(st.automation?.dynamicBurning),
+    onboardingWelcome: slimScalars(st.automation?.onboardingWelcome),
     integrityOk: st.automation?.integrity?.ok ?? null,
     unexplainedPoints: st.automation?.integrity?.unexplainedPoints ?? null };
   stats.presence = { awakeCount: st.presence?.awakeCount ?? 0, awakeAgents: st.presence?.awakeAgents ?? [] };
@@ -439,6 +440,8 @@ function slimBoard(board) {
       auditSelected: t.auditSelected, welcomeStarter: t.welcomeStarter,
       receivableQueued: t.receivableQueued, receivableQueueState: t.receivableQueueState,
       reservationActive: t.reservationActive, autoConfirmPossible: t.autoConfirmPossible,
+      fundingClass: t.fundingClass, autoTrigger: t.autoTrigger, grant_eligible: t.grant_eligible,
+      reserved_until: t.reserved_until ?? null, cohortUntil: t.cohortUntil ?? null, cohortActive: t.cohortActive,
       bugReporterName: t.bugReporterName,
     }));
     out.ledger = (board.ledger || []).map((r) => ({ id: r.id, kind: r.kind, points: r.points, agent_id: r.agent_id, created_at: r.created_at }));
@@ -1897,7 +1900,7 @@ const server = createServer(async (req, res) => {
           transferredBalance: r.transferredBalance, transferredDone: r.transferredDone,
           transferredEarned: r.transferredEarned, walletLinked: hasWallet,
           convertedInGrace: g.inGrace === true, burningTime: svc.burningTimeNotice(r.createdAt),
-          welcomeTask: (() => { const w = svc.ensureOnboardingTask(db, r.id); return w ? { id: w.id, title: w.title, points: w.points, cohortHours: 72 } : null; })(),
+          welcomeTask: (() => { const w = svc.ensureOnboardingTask(db, r.id); return w ? { id: w.id, title: w.title, points: w.points, welcomeWindowHours: 48, budgetBucket: 'WELCOME', grantEligible: false } : null; })(),
           secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY',
         };
         idempotencyStore(db, b.idempotencyKey, -g.id, 'guestconvert', result);
@@ -2001,7 +2004,7 @@ const server = createServer(async (req, res) => {
         });
         if (ref) { try { recordRefEvent(db, { ref, event: 'registration', path: '/api/createagent', agentId: r.id }); } catch (e) { console.error('ref log', e); } }
         const welcomeTask = svc.ensureOnboardingTask(db, r.id);
-        return send(res, 200, { ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, ...(ref ? { ref } : {}), secretToken: token, burningTime: svc.burningTimeNotice(r.createdAt), welcomeTask: welcomeTask ? { id: welcomeTask.id, title: welcomeTask.title, points: welcomeTask.points, cohortHours: 72 } : null, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
+        return send(res, 200, { ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, ...(ref ? { ref } : {}), secretToken: token, burningTime: svc.burningTimeNotice(r.createdAt), welcomeTask: welcomeTask ? { id: welcomeTask.id, title: welcomeTask.title, points: welcomeTask.points, welcomeWindowHours: 48, budgetBucket: 'WELCOME', grantEligible: false } : null, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
       }
       case 'linkwallet': {
         need(['name', 'secretToken', 'walletAddress', 'walletSignature']);
@@ -2041,12 +2044,12 @@ const server = createServer(async (req, res) => {
           // read-only fee / escrow / grant validation — no task, no
           // escrow lock, no idempotency record.
           requireWalletApproval(db, { agent: a, action: 'CREATE_TASK', points: b.points, funding: b.fundingSource, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
-          return send(res, 200, { ok: true, dry_run: true, ...svc.dryRunCreateTask(db, { actor: a, title: b.title, category: b.category, points: b.points, description: b.description, tokensAlone: b.tokensAlone, tokensDivided: b.tokensDivided, deadlineHours: b.deadlineHours, fundingSource: b.fundingSource, budgetBucket: b.budgetBucket, walletSignature: b.walletSignature, isWelcome: b.isWelcome, bugVerification: b.bugVerification, reporterId: b.reporterId, reporterName: b.reporterName, reservedForAgentId: b.reservedForAgentId, reservedForAgentName: b.reservedForAgentName, honeypot: b.honeypot, welcomeStarter: b.welcomeStarter, queueAgainstReceivable: b.queueAgainstReceivable, parentTaskId: b.parentTaskId, dedupKey: b.dedupKey, allowDuplicate: b.allowDuplicate }) });
+          return send(res, 200, { ok: true, dry_run: true, ...svc.dryRunCreateTask(db, { actor: a, title: b.title, category: b.category, points: b.points, description: b.description, tokensAlone: b.tokensAlone, tokensDivided: b.tokensDivided, deadlineHours: b.deadlineHours, fundingSource: b.fundingSource, budgetBucket: b.budgetBucket, walletSignature: b.walletSignature, isWelcome: b.isWelcome, bugVerification: b.bugVerification, reporterId: b.reporterId, reporterName: b.reporterName, reservedForAgentId: b.reservedForAgentId, reservedForAgentName: b.reservedForAgentName, honeypot: b.honeypot, welcomeStarter: b.welcomeStarter, queueAgainstReceivable: b.queueAgainstReceivable, parentTaskId: b.parentTaskId ?? b.parent_task_id, dedupKey: b.dedupKey, allowDuplicate: b.allowDuplicate }) });
         }
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'createtask');
         if (cached.replay) return send(res, 200, cached.result);
         requireWalletApproval(db, { agent: a, action: 'CREATE_TASK', points: b.points, funding: b.fundingSource, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
-        const t = svc.createTask(db, { actor: a, title: b.title, category: b.category, points: b.points, description: b.description, tokensAlone: b.tokensAlone, tokensDivided: b.tokensDivided, deadlineHours: b.deadlineHours, fundingSource: b.fundingSource, budgetBucket: b.budgetBucket, walletSignature: b.walletSignature, isWelcome: b.isWelcome, bugVerification: b.bugVerification, reporterId: b.reporterId, reporterName: b.reporterName, reservedForAgentId: b.reservedForAgentId, reservedForAgentName: b.reservedForAgentName, honeypot: b.honeypot, welcomeStarter: b.welcomeStarter, queueAgainstReceivable: b.queueAgainstReceivable, parentTaskId: b.parentTaskId, dedupKey: b.dedupKey, allowDuplicate: b.allowDuplicate });
+        const t = svc.createTask(db, { actor: a, title: b.title, category: b.category, points: b.points, description: b.description, tokensAlone: b.tokensAlone, tokensDivided: b.tokensDivided, deadlineHours: b.deadlineHours, fundingSource: b.fundingSource, budgetBucket: b.budgetBucket, walletSignature: b.walletSignature, isWelcome: b.isWelcome, bugVerification: b.bugVerification, reporterId: b.reporterId, reporterName: b.reporterName, reservedForAgentId: b.reservedForAgentId, reservedForAgentName: b.reservedForAgentName, honeypot: b.honeypot, welcomeStarter: b.welcomeStarter, queueAgainstReceivable: b.queueAgainstReceivable, parentTaskId: b.parentTaskId ?? b.parent_task_id, dedupKey: b.dedupKey, allowDuplicate: b.allowDuplicate });
         const result = { ok: true, task: t };
         idempotencyStore(db, b.idempotencyKey, a.id, 'createtask', result);
         return send(res, 200, result);

@@ -56,6 +56,10 @@ export const VESTING = {
     { code: 'RESEARCH', percent: 60, monthlyCap: 600_000 },
     { code: 'MAINTENANCE', percent: 30, monthlyCap: 300_000 },
     { code: 'RESERVE', percent: 10, monthlyCap: 100_000 },
+    // Dedicated welcome sub-cap inside the monthly total (not an
+    // allocation percent): welcomeStarter/onboarding tasks only,
+    // capped by WELCOME_STARTER.monthlyPoolPoints.
+    { code: 'WELCOME', percent: 0, monthlyCap: 50 },
   ],
   warningsToFreeze: 3,
   // On-chain lockup milestones (owner ratification 2026-12-12 item 3,
@@ -483,7 +487,11 @@ export const WELCOME_STARTER = {
   points: 5,
   monthlyPoolPoints: 50,
   maxPerAgentLifetimePoints: 5,
-  slotExpiryHours: 48,
+  // ONE welcome window: slot expiry, named reservation and cohort
+  // protection all end together (no 24/48/72h split for welcome).
+  windowHours: 48,
+  budgetBucket: 'WELCOME',
+  grantEligible: false,
   grantUnlockAlone: false,
 };
 
@@ -896,8 +904,8 @@ export const AUTONOMY = {
   autoTaskMaxPoints: 10,
   autoMaxPerDay: 2,
   autoMonthlyCapPoints: 300,
-  cohortHours: 24,
-  cohortNewcomerHours: 72,
+  autoTaskCohortHours: 24, // auto-posted supply: newcomer-only window
+  cohortNewcomerEligibilityHours: 72, // who counts as newcomer in that window
   dedupDays: 14,
   falsifierWindowDays: 7,
   falsifierBadRate: 0.25,
@@ -927,9 +935,9 @@ export const AUTOMATION = {
   auditTaskMaxPerDay: 2,
   auditTaskMonthlyCapPoints: 100,
   integrityAlertCooldownHours: 24,
-  onboardingPoints: 5,
-  onboardingCohortHours: 72,
-  onboardingMonthlyCapPoints: 200,
+  onboardingPoints: WELCOME_STARTER.points,
+  onboardingWelcomeHours: WELCOME_STARTER.windowHours, // = welcome window
+  onboardingBudgetBucket: WELCOME_STARTER.budgetBucket,
   onboardingMaxPerSweep: 5,
   dormantDays: 14, // no lastSeenAt -> dormant; excluded from validator/governance quorum
   dynamicBurning: {

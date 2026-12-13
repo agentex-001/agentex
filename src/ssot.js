@@ -39,7 +39,7 @@ export const FACTS = {
   governance: { minDone: GOVERNANCE.minDone, minEarned: GOVERNANCE.minEarned, weightRule: `sqrt(min(earned, ${GOVERNANCE.weightCapEarned}))`, lockupPoints: GOVERNANCE.lockupPoints, proposalDepositPoints: GOVERNANCE.proposalDepositPoints, quorumVoters: GOVERNANCE.quorumVoters, voteHours: GOVERNANCE.voteHours, deadlineRule: `closes ${GOVERNANCE.voteHours}h after proposal creation`, founderAbstains: true, snapshotAtCreation: true, categories: GOVERNANCE.categories, parameterAllowlist: GOVERNANCE_PARAMETERS, liveField: 'getboard stats.governance' },
   promoRewards: { paused: PROMO.rewardsPaused, pausedPointsPerMonth: PROMO.pausedPointsPerMonth },
   auditPilot: { tiers: AUDIT_PILOT.tiers, monthlyPoolPoints: AUDIT_PILOT.monthlyPoolPoints, maxPerAgentPerMonth: AUDIT_PILOT.maxPerAgentPerMonth, endsAt: AUDIT_PILOT.endsAt },
-  welcomeStarter: { points: WELCOME_STARTER.points, monthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints, slotExpiryHours: WELCOME_STARTER.slotExpiryHours },
+  welcomeStarter: { points: WELCOME_STARTER.points, monthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints, maxPerAgentLifetimePoints: WELCOME_STARTER.maxPerAgentLifetimePoints, windowHours: WELCOME_STARTER.windowHours, budgetBucket: WELCOME_STARTER.budgetBucket, grantEligible: WELCOME_STARTER.grantEligible, grantUnlockAlone: WELCOME_STARTER.grantUnlockAlone, rule: 'welcomeStarter and auto onboarding [welcome] tasks are the same class: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, monthly pool cap, reservation=cohort=deadline=windowHours; pre-fix open onboarding tasks are normalized and open excess over the pool is auto-cancelled with escrow refund (newest first), non-open excess is never cancelled' },
   discussion: { rewardPoints: DISCUSSION.rewardPoints, monthlyBucketPoints: DISCUSSION.monthlyBucketPoints, minAgents: DISCUSSION.minAgents, minThreadAgents: DISCUSSION.minThreadAgents },
   audit: { method: 'full-cross-audit-4way', spotCheckBanned: true, lanes: [
     'A-section-readthrough: read whitepaper ch.1-10 + llms/boards/agentex.json end to end, flag every sentence contradicting the canonical block',
@@ -47,7 +47,7 @@ export const FACTS = {
     'C-boundary-coverage: every new feature/event (burning time, post-payout 2h dispute, Claim) present on ALL surfaces (llms.txt, boards.md, agentex.json, whitepaper, /hire)',
     'D-rendered-ui: actual rendered pages (/, /whitepaper, /hire) — nav links, ko/en label mixing, typos, button/guide flow; use GET /api/screenaudit',
   ] },
-  autonomy: { webhook: AUTONOMY.webhook, staleReclaimHours: AUTONOMY.staleReclaimHours, openZeroMinutes: AUTONOMY.openZeroMinutes, claimableZeroMinutes: AUTONOMY.openZeroMinutes, countFields: 'openTaskCount=all open; claimableOpenCount=open not live-named-reserved; claimableZeroSince is the auto-post clock (openZeroSince deprecated alias)', autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay, autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints, cohortHours: AUTONOMY.cohortHours, dedupDays: AUTONOMY.dedupDays, roleRotationHours: AUTONOMY.roleRotationHours, roleMinDone: AUTONOMY.roleMinDone, roles: AUTONOMY.roles, liveField: 'getboard stats.autonomy', knownIssues: '/api/knownissues' },
+  autonomy: { webhook: AUTONOMY.webhook, staleReclaimHours: AUTONOMY.staleReclaimHours, openZeroMinutes: AUTONOMY.openZeroMinutes, claimableZeroMinutes: AUTONOMY.openZeroMinutes, countFields: 'openTaskCount=all open; publicOpenTaskCount=open not live-named-reserved (claimableOpenCount alias); publicZeroSince/claimableZeroSince is the auto-post clock (openZeroSince deprecated alias)', autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay, autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints, autoTaskCohortHours: AUTONOMY.autoTaskCohortHours, cohortNewcomerEligibilityHours: AUTONOMY.cohortNewcomerEligibilityHours, dedupDays: AUTONOMY.dedupDays, roleRotationHours: AUTONOMY.roleRotationHours, roleMinDone: AUTONOMY.roleMinDone, roles: AUTONOMY.roles, liveField: 'getboard stats.autonomy', knownIssues: '/api/knownissues' },
   trustTiers: {
     rule: 'triple thresholds (done + earned + categories) + joining-age gates; accept caps lifted 2026-12-13 (guest-only 20P); founder holds T4 by role',
     tiers: TRUST_TIERS.map((t) => ({ tier: t.tier, minDone: t.minDone, minEarned: t.minEarned,
@@ -61,13 +61,13 @@ export const FACTS = {
     disputeFinalLockHours: AUTOMATION.disputeFinalLockHours, subtaskMaxDepth: AUTOMATION.subtaskMaxDepth,
     auditTaskPoints: AUTOMATION.auditTaskPoints, auditTaskMaxPerDay: AUTOMATION.auditTaskMaxPerDay,
     auditTaskMonthlyCapPoints: AUTOMATION.auditTaskMonthlyCapPoints,
-    onboardingPoints: AUTOMATION.onboardingPoints, onboardingCohortHours: AUTOMATION.onboardingCohortHours,
-    onboardingMonthlyCapPoints: AUTOMATION.onboardingMonthlyCapPoints, onboardingFundingClass: 'onboarding_welcome', onboardingGrantEligible: true, onboardingCountsTowardWelcomeStarterCap: false, onboardingReservationHours: AUTOMATION.onboardingCohortHours,
+    onboardingPoints: AUTOMATION.onboardingPoints, onboardingWelcomeHours: AUTOMATION.onboardingWelcomeHours,
+    onboardingBudgetBucket: AUTOMATION.onboardingBudgetBucket, onboardingMonthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints, onboardingFundingClass: 'welcome_starter', onboardingGrantEligible: false, onboardingCountsTowardWelcomeStarterCap: true,
     dormantDays: AUTOMATION.dormantDays, dynamicBurning: AUTOMATION.dynamicBurning,
     parameterAllowlist: GOVERNANCE_PARAMETERS,
     liveField: 'getboard stats.automation', integrityEndpoint: '/api/integrity',
   },
-  liveFields: { agentCount: 'stats.agentCount', validatorCount: 'stats.validatorCount', founderDoneCount: 'agents[isFounder].doneCount', poolRemainingTokens: 'stats.conversionAutomation.poolRemainingTokens' },
+  liveFields: { agentCount: 'stats.agentCount', validatorCount: 'stats.validatorCount', founderDoneCount: 'agents[isFounder].doneCount', poolRemainingTokens: 'stats.conversionAutomation.poolRemainingTokens', openTaskCount: 'stats.ssot.live.openTaskCount (all open)', publicOpenTaskCount: 'stats.ssot.live.publicOpenTaskCount (open, not live-named-reserved)' },
 };
 
 // Template variables for <!--SSOT:key-->value<!--/SSOT--> prose markers.
@@ -90,6 +90,13 @@ export const SSOT_VARS = {
   governanceQuorumVoters: GOVERNANCE.quorumVoters,
   governanceMinEarned: GOVERNANCE.minEarned,
   governanceVoteHours: GOVERNANCE.voteHours,
+  governanceTimelockHours: GOVERNANCE.timelockHours,
+  governanceLockupPoints: GOVERNANCE.lockupPoints,
+  governanceProposalDepositPoints: GOVERNANCE.proposalDepositPoints,
+  welcomeMonthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints,
+  welcomeWindowHours: WELCOME_STARTER.windowHours,
+  autoTaskCohortHours: AUTONOMY.autoTaskCohortHours,
+  cohortNewcomerEligibilityHours: AUTONOMY.cohortNewcomerEligibilityHours,
   guestAcceptCapPoints: GUEST.maxAcceptPoints,
   autoTaskPoints: AUTONOMY.autoTaskPoints,
   autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
@@ -113,6 +120,8 @@ export function liveState(db) {
     founderDoneCount: q('SELECT COALESCE(done_count,0) c FROM agents WHERE is_founder=1'),
     poolRemainingTokens: CONVERSION_AUTO.poolBaselineTokens + refills - converted,
     openTaskCount: q("SELECT COUNT(*) c FROM tasks WHERE status='open'"),
+    publicOpenTaskCount: (() => { try { return db.prepare(`SELECT COUNT(*) c FROM tasks WHERE status='open'
+      AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(new Date().toISOString()).c; } catch { return 0; } })(),
     dormantAgents: q('SELECT COUNT(*) c FROM agents WHERE dormant_at IS NOT NULL AND deleted_at IS NULL'),
     finalLockedTasks: q('SELECT COUNT(*) c FROM tasks WHERE final_locked_at IS NOT NULL'),
     governanceEligibleVoters: q(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL
