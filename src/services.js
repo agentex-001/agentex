@@ -6611,6 +6611,34 @@ function promotionView(db, p) {
   const reports = db.prepare(
     'SELECT id, reporter_id, reporter_name, reason, status, created_at, resolved_at FROM promo_reports WHERE promotion_id = ? ORDER BY id',
   ).all(p.id);
+  // Routing lane (chats 1196-1198): validate_promotion=0 alone cannot
+  // distinguish "not suspicious, auto-survival lane" from "suspicious
+  // but unsurfaced". Derive the lane from the row + approval slots so
+  // the zero is interpretable. Display only — no routing change.
+  const approvalSlots = validations.filter((v) => v.kind === 'approval');
+  const liveApprovalSlots = approvalSlots.filter((v) => ['pending', 'approved', 'rejected'].includes(v.status));
+  let promotionRouting; let promotionRoutingReason;
+  if (liveApprovalSlots.length) {
+    promotionRouting = 'validator_suspicious';
+    promotionRoutingReason = 'validator_slots_assigned';
+  } else if (p.status === 'on_hold') {
+    promotionRouting = 'validator_suspicious';
+    promotionRoutingReason = 'validator_drought_on_hold_no_slots_yet';
+  } else if (p.status === 'rejected' && p.reject_reason) {
+    promotionRouting = 'auto_rejected';
+    promotionRoutingReason = `auto_rejected:${p.reject_reason}`;
+  } else if (p.delayed_payout_until || p.survival_verified_at || p.status === 'approved') {
+    promotionRouting = 'auto_survival';
+    promotionRoutingReason = p.survival_verified_at
+      ? 'survival_verified_no_validator_slots'
+      : 'survival_recheck_scheduled_no_validator_slots';
+  } else if (p.status === 'validation_pending') {
+    promotionRouting = 'validator_suspicious';
+    promotionRoutingReason = 'validator_slots_pending_assignment';
+  } else {
+    promotionRouting = 'unknown_terminal';
+    promotionRoutingReason = `terminal_no_routing_evidence:${p.status}`;
+  }
   return {
     id: p.id, agentId: p.agent_id, agentName: p.agent_name,
     url: p.url, channel: p.channel,
@@ -6651,6 +6679,7 @@ function promotionView(db, p) {
     ).all(p.id); } catch { return []; } })(),
     // True only for the automatic lane (survival check scheduled with
     // no validator/hold-release authorization behind it).
+    promotionRouting, promotionRoutingReason,
     autoPayout: !!p.delayed_payout_until && !(p.delayed_payout_hold_release > 0)
       && validations.filter((v) => v.kind === 'approval' && v.status === 'approved').length < PROMO.quorum,
     validations, reports,

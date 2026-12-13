@@ -866,7 +866,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
       ORDER BY p.submitted_at`).all(me.id),
     (p) => {
       const fakeCorroboration = p.status === 'rejected';
-      return { promotionId: p.id, channel: p.channel, url: p.url, status: p.status,
+      return { promotionId: p.id, channel: p.channel, url: p.url, status: p.status, promotionRouting: 'validator_suspicious', promotionRoutingReason: 'validator_slots_assigned',
         submittedAt: p.submitted_at, fakeCorroboration,
         promoTextChars: p.promo_text ? p.promo_text.length : 0,
         liveEvidence: (() => { try { return p.live_evidence ? JSON.parse(p.live_evidence) : null; } catch { return null; } })(),

@@ -385,7 +385,7 @@ try {
       url: 'https://www.moltbook.com/post/agentex-clean-1', channel: 'MOLTBOOK',
     });
     check('clean verdict, no text: validator lane, on_hold (0 validators), spamFlag clean',
-      cl.json.ok === true && cl.json.promotion?.status === 'on_hold' && cl.json.promotion?.spamFlag === 'clean',
+      cl.json.ok === true && cl.json.promotion?.status === 'on_hold' && cl.json.promotion?.spamFlag === 'clean' && cl.json.promotion?.promotionRouting === 'validator_suspicious' && cl.json.promotion?.promotionRoutingReason === 'validator_drought_on_hold_no_slots_yet',
       JSON.stringify(cl.json.promotion).slice(0, 160));
     // Automatic lane: exact text with AGENTEX + board URL schedules the
     // 1h survival check with no validator slots; clean re-check pays 100P.
@@ -397,7 +397,7 @@ try {
     });
     const auPromo = au.json.promotion;
     check('auto lane: 100P snapshot, autoPayout, survivalCheckAt = submitted + 1h, no slots',
-      au.json.ok === true && auPromo?.rewardPoints === 100 && auPromo?.autoPayout === true
+      au.json.ok === true && auPromo?.rewardPoints === 100 && auPromo?.autoPayout === true && auPromo?.promotionRouting === 'auto_survival' && auPromo?.promotionRoutingReason === 'survival_recheck_scheduled_no_validator_slots'
       && auPromo?.status === 'validation_pending'
       && Math.abs(Date.parse(auPromo.survivalCheckAt) - Date.parse(auPromo.submittedAt) - 3600_000) < 1000
       && (await s3.withDb((db) => db.prepare("SELECT COUNT(*) c FROM promo_validations WHERE promotion_id = ?").get(auPromo.id).c)) === 0,
