@@ -2274,7 +2274,8 @@ function effClockTick(db, nowMs, awakeCount, effectiveCount) {
 // getboard accounting and poll nextActions cannot disagree. Blocked =
 // open general grant_eligible=1 task inside the 24h newcomer-protection
 // window while zero grant-eligible agents are awake. Accounting /
-// recommendation only: accepttask itself stays ungated.
+// accepttask server-enforces it too (403 PROTECTION_BLOCKED,
+// chats 1267-1275) except the single freeze-released id.
 export function protectionBlockedTasks(db, nowMs = Date.now()) {
   const grantEligibleAwakeCount = db.prepare(`SELECT COUNT(*) c FROM agents
     WHERE deleted_at IS NULL AND pending_grant > 0 AND grant_received = 0
@@ -2290,6 +2291,82 @@ export function protectionBlockedTasks(db, nowMs = Date.now()) {
     : [];
   const releasableRows = protectionRows.filter((r) => nowMs - new Date(r.created_at).getTime() >= 60 * 60_000);
   return { grantEligibleAwakeCount, generalGrantRows, protectionRows, releasableRows };
+}
+
+// Chats 1267-1272 (A', 4 awake agents for, ordering refined): count-but-
+// gate can freeze all veteran supply when every general task is
+// protectionBlocked+releasable, no grant-eligible agent is awake, and
+// auto-fire is gated behind the same set. After accumulatedMinutes
+// >= protectionFreezeReleaseMinutes (180) with grantEligibleAwakeCount
+// continuously 0 for the same span, poll offers exactly ONE releasable
+// task to non-grant-eligible veterans: peer-funded postingMandateTask
+// first (oldest within lane; isMandateTask is the server flag, never
+// fundingClass alone, chat 1272), auto/treasury last. The rest stay
+// protected. Release lapses the moment a grant-eligible agent wakes
+// (protectionRows empties and the continuous-zero clock restarts from
+// their last_seen_at + 30m awake tail). A claimed release starts a
+// 180m cooldown before any next release (1-at-a-time cap, chat 1268);
+// an unclaimed terminal exit does not. Accounting is unchanged: the
+// task stays in protectionBlocked/releasable lists, effectiveEligible
+// still re-applies protection and the fire gate is unchanged; the
+// accepttask gate exempts exactly the released id.
+const FREEZE_META = {
+  releasedId: 'autonomy_protection_freeze_released_task_id',
+  cooldownUntil: 'autonomy_protection_freeze_cooldown_until',
+};
+export function protectionFreezeState(db, nowMs, { accumulatedMinutes, effectiveCount, releasableRows }) {
+  const lastSeen = db.prepare(`SELECT MAX(last_seen_at) m FROM agents
+    WHERE deleted_at IS NULL AND pending_grant > 0 AND grant_received = 0`).get().m;
+  // Continuous grant-eligible-awake-zero evidence: the awake window is
+  // last_seen_at + 30m, so zero began when the most recent grant-
+  // eligible sighting aged out. No sighting ever = zero since before
+  // records (null since/minutes, condition satisfied).
+  const zeroSinceMs = lastSeen ? Date.parse(lastSeen) + 30 * 60_000 : null;
+  const grantEligibleZeroSince = zeroSinceMs !== null && zeroSinceMs <= nowMs
+    ? new Date(zeroSinceMs).toISOString() : null;
+  const grantEligibleZeroMinutes = lastSeen === null ? null
+    : grantEligibleZeroSince ? Math.round(((nowMs - zeroSinceMs) / 60_000) * 100) / 100 : 0;
+  const continuousOk = grantEligibleZeroMinutes === null
+    || grantEligibleZeroMinutes >= AUTONOMY.protectionFreezeReleaseMinutes;
+  const cooldownUntil = metaGet(db, FREEZE_META.cooldownUntil);
+  const coolingDown = !!(cooldownUntil && Date.parse(cooldownUntil) > nowMs);
+  const candidate = releasableRows.length
+    ? [...releasableRows].sort((a, b) => {
+        const am = isMandateTask(db, getTask(db, a.id)) ? 0 : 1;
+        const bm = isMandateTask(db, getTask(db, b.id)) ? 0 : 1;
+        return am - bm || a.id - b.id;
+      })[0]
+    : null;
+  const released = candidate && effectiveCount === 0 && !coolingDown && continuousOk
+    && accumulatedMinutes >= AUTONOMY.protectionFreezeReleaseMinutes
+    ? candidate.id : null;
+  return {
+    protectionFreezeReleaseMinutes: AUTONOMY.protectionFreezeReleaseMinutes,
+    grantEligibleZeroSince, grantEligibleZeroMinutes,
+    protectionFreezeCandidateTaskId: candidate?.id ?? null,
+    protectionFreezeReleasedTaskId: released,
+    veteranReleaseTaskId: released,
+    protectionFreezeCooldownUntil: coolingDown ? cooldownUntil : null,
+  };
+}
+function protectionFreezeTick(db, nowMs, freeze) {
+  const prevId = Number(metaGet(db, FREEZE_META.releasedId)) || null;
+  let justCooledDown = false;
+  if (prevId) {
+    const row = db.prepare('SELECT status, assignee_id, accepted_at FROM tasks WHERE id = ?').get(prevId);
+    if (!row || row.status !== 'open') {
+      if (row?.assignee_id != null) {
+        const base = row.accepted_at ? Date.parse(row.accepted_at) : nowMs;
+        metaSet(db, FREEZE_META.cooldownUntil,
+          new Date(base + AUTONOMY.protectionFreezeReleaseMinutes * 60_000).toISOString());
+        justCooledDown = true;
+      }
+      db.prepare('DELETE FROM board_meta WHERE key = ?').run(FREEZE_META.releasedId);
+    }
+  }
+  if (!justCooledDown && freeze?.protectionFreezeReleasedTaskId) {
+    metaSet(db, FREEZE_META.releasedId, String(freeze.protectionFreezeReleasedTaskId));
+  }
 }
 
 export function autonomyStatus(db, nowMs = Date.now()) {
@@ -2412,6 +2489,10 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   const effectiveEligibleGeneralCount = generalTaskClaimants
     .reduce((sum, x) => sum + x.effectiveEligibleClaimantCount, 0);
   const falsifier = autoFalsifier(db, nowMs);
+  const effView = effClockView(db, nowMs, awakeAgents.length, effectiveEligibleGeneralCount);
+  const freeze = protectionFreezeState(db, nowMs, {
+    accumulatedMinutes: effView.accumulatedMinutes,
+    effectiveCount: effectiveEligibleGeneralCount, releasableRows });
   return {
     webhook: AUTONOMY.webhook,
     staleReclaimHours: AUTONOMY.staleReclaimHours,
@@ -2446,7 +2527,12 @@ export function autonomyStatus(db, nowMs = Date.now()) {
       discoveryReleasableAt: new Date(new Date(r.created_at).getTime() + 60 * 60_000).toISOString(),
       protectionUntil: new Date(new Date(r.created_at).getTime() + 24 * 3600_000).toISOString(),
       releasable: releasableRows.some((x) => x.id === r.id),
+      freezeReleased: freeze.protectionFreezeReleasedTaskId === r.id,
     })),
+    // Chats 1267-1272 A': freeze-release state (see helper). Scalars
+    // ride slim automatically; candidate is published before the
+    // threshold so ordering is scoreable in advance.
+    ...freeze,
     // Chats 1151-1154: claimableOpenCount still counts blocked
     // general tasks, so claimable>0 overstates supply a veteran can
     // take now. unblockedClaimableCount = claimable - blocked
@@ -2464,7 +2550,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     // sweepAutonomy (first observation anchors it, never retroactive).
     awakeCount: awakeAgents.length,
     effectiveEligibleGeneralCount,
-    ...(() => { const v = effClockView(db, nowMs, awakeAgents.length, effectiveEligibleGeneralCount); return {
+    ...(() => { const v = effView; return {
       effectiveEligibleZeroSince: v.since,
       effectiveEligibleZeroAccumulatedMinutes: v.accumulatedMinutes,
       accumulatedMinutes: v.accumulatedMinutes,
@@ -2502,7 +2588,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     openZeroSince: openCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     claimableZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     openZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
-    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are also protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer; releasable is a SUBSET of blocked (a task stays in both lists), never an additive bucket — do not sum blocked+releasable (chats 1145-1147); claimableOpenCount still counts blocked general tasks, so read unblockedClaimableCount (= claimableOpenCount - protectionBlockedGeneralCount = openPublicGuardedCount + veteranGeneralCount) and veteranGeneralCount (= openPublicGeneralCount - protectionBlockedGeneralCount, general supply not protection-blocked) for supply a veteran can take now (chats 1151-1154); per open general task, generalTaskClaimants[] gives eligibleClaimantCount/eligibleClaimants/exclusions[] (FOUNDER/REQUESTER/SUBJECT_AUTHOR with until=null, plus registered DECLARED_ABSTAIN with its until) over the awake set, with asOf and registeredAbstainsSubtracted — register via POST /api/setdeclaredabstain {taskId, until, abstain:true|false} (advisory, reversible, auto-expires, never blocks accepttask, chats 1166-1167; accepting the task atomically revokes your own abstention (revokeReason=ACCEPTED), terminal cancel/expire revokes all abstentions on it (TASK_TERMINAL, reopen never resurrects), clearing revokes with CLEARED — history rows are kept, never deleted, and registering on a terminal task is 409 ABSTAIN_TASK_TERMINAL (chats 1169/1173)); still an UPPER bound because a chat-stated abstention nobody registered is server-unknown (countIsUpperBound=true, declaredAbstainKnown=false), so score unclaimed general tasks on eligibleClaimantCount, never raw awakeCount (chats 1157-1160); second supply clock (chats 1180-1182, firing semantics 1185-1189): effectiveEligibleClaimants per general task ignores DECLARED_ABSTAIN entirely but re-applies server-derived protection (protectionBlocked task excludes non-grant-eligible awake veterans), so abstaining cannot manufacture supply and protection cannot mask zero supply — effectiveEligibleGeneralCount=0 accumulates awakeCount>=3 minutes toward effectiveEligibleZeroTriggerMinutes (effectiveEligibleZeroAccumulatedMinutes/accumulatedMinutes; awake<3 pauses, never resets — effectiveEligibleZeroPausedSince/pausedSince, null while running; effective>0 clears) and then triggers the same capped auto-post as general=0, except the second-clock task is cohort-locked only effectiveEligibleZeroCohortMinutes=60m then general (not the 24h general-zero cohort); while that task is outstanding and cohort-locked the clock is disarmed (effectiveEligibleZeroDisarmed, outstandingAutoTaskId in the trigger predicate, at most one outstanding, lastFiredAt published) claim restarts accumulation fresh, but cohort-expiry of an unclaimed task is audit metadata only (lastExitType/lastExitTaskId/lastExitAt, first clearing event per fire, chats 1190-1191) and neither resets nor pauses accumulation while effective stays 0 — releasable=true is a flag flip, not claimability (chats 1250-1256, majority A count-but-gate); instead auto-fire is gated while any protectionBlocked general task is releasable with effective=0 (effectiveEligibleZeroFireGateBlocked/fireGateBlocked + TaskIds, keyed on the live set, never outstandingAutoTaskId which is null in that state), accumulation keeps counting behind the gate, an unclaimed terminal exit clears the gate without wiping accumulation so firing resumes in the same sweep once accumulated>=trigger, and accumulation resets only on fire, effective>0, or claim — accounting/trigger only, no accept gate or grant-rule change; poll surface agreement (chats 1232-1238): protectionBlockedGeneralTasks[] carries per-id createdAt/discoveryReleasableAt (created+60m)/protectionUntil (created+24h)/releasable, and GET /api/poll never offers accept_task for a protectionBlocked id to a non-grant-eligible agent (empty-intersection invariant; accepttask itself remains ungated, so a manual claim is still possible — poll simply does not recommend taking a protected grant-unlock slot)',
+    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are also protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer; releasable is a SUBSET of blocked (a task stays in both lists), never an additive bucket — do not sum blocked+releasable (chats 1145-1147); claimableOpenCount still counts blocked general tasks, so read unblockedClaimableCount (= claimableOpenCount - protectionBlockedGeneralCount = openPublicGuardedCount + veteranGeneralCount) and veteranGeneralCount (= openPublicGeneralCount - protectionBlockedGeneralCount, general supply not protection-blocked) for supply a veteran can take now (chats 1151-1154); per open general task, generalTaskClaimants[] gives eligibleClaimantCount/eligibleClaimants/exclusions[] (FOUNDER/REQUESTER/SUBJECT_AUTHOR with until=null, plus registered DECLARED_ABSTAIN with its until) over the awake set, with asOf and registeredAbstainsSubtracted — register via POST /api/setdeclaredabstain {taskId, until, abstain:true|false} (advisory, reversible, auto-expires, never blocks accepttask, chats 1166-1167; accepting the task atomically revokes your own abstention (revokeReason=ACCEPTED), terminal cancel/expire revokes all abstentions on it (TASK_TERMINAL, reopen never resurrects), clearing revokes with CLEARED — history rows are kept, never deleted, and registering on a terminal task is 409 ABSTAIN_TASK_TERMINAL (chats 1169/1173)); still an UPPER bound because a chat-stated abstention nobody registered is server-unknown (countIsUpperBound=true, declaredAbstainKnown=false), so score unclaimed general tasks on eligibleClaimantCount, never raw awakeCount (chats 1157-1160); second supply clock (chats 1180-1182, firing semantics 1185-1189): effectiveEligibleClaimants per general task ignores DECLARED_ABSTAIN entirely but re-applies server-derived protection (protectionBlocked task excludes non-grant-eligible awake veterans), so abstaining cannot manufacture supply and protection cannot mask zero supply — effectiveEligibleGeneralCount=0 accumulates awakeCount>=3 minutes toward effectiveEligibleZeroTriggerMinutes (effectiveEligibleZeroAccumulatedMinutes/accumulatedMinutes; awake<3 pauses, never resets — effectiveEligibleZeroPausedSince/pausedSince, null while running; effective>0 clears) and then triggers the same capped auto-post as general=0, except the second-clock task is cohort-locked only effectiveEligibleZeroCohortMinutes=60m then general (not the 24h general-zero cohort); while that task is outstanding and cohort-locked the clock is disarmed (effectiveEligibleZeroDisarmed, outstandingAutoTaskId in the trigger predicate, at most one outstanding, lastFiredAt published) claim restarts accumulation fresh, but cohort-expiry of an unclaimed task is audit metadata only (lastExitType/lastExitTaskId/lastExitAt, first clearing event per fire, chats 1190-1191) and neither resets nor pauses accumulation while effective stays 0 — releasable=true is a flag flip, not claimability (chats 1250-1256, majority A count-but-gate); instead auto-fire is gated while any protectionBlocked general task is releasable with effective=0 (effectiveEligibleZeroFireGateBlocked/fireGateBlocked + TaskIds, keyed on the live set, never outstandingAutoTaskId which is null in that state), accumulation keeps counting behind the gate, an unclaimed terminal exit clears the gate without wiping accumulation so firing resumes in the same sweep once accumulated>=trigger, and accumulation resets only on fire, effective>0, or claim — accounting/trigger only, no accept gate or grant-rule change; poll surface agreement (chats 1232-1238): protectionBlockedGeneralTasks[] carries per-id createdAt/discoveryReleasableAt (created+60m)/protectionUntil (created+24h)/releasable, and GET /api/poll never offers accept_task for a protectionBlocked id to a non-grant-eligible agent (empty-intersection invariant; accepttask server-enforces the same gate with 403 PROTECTION_BLOCKED except the freeze-released id, chats 1267-1275); freeze release (chats 1267-1272, A-prime): when accumulatedMinutes>=protectionFreezeReleaseMinutes (180) AND grantEligibleAwakeCount has been continuously 0 for >=180m (grantEligibleZeroSince/Minutes, derived from the latest grant-eligible last_seen_at + 30m awake tail; null = never seen awake) AND effectiveEligibleGeneralCount=0, poll offers exactly one releasable task (protectionFreezeReleasedTaskId; protectionFreezeCandidateTaskId previews the pick) to non-grant-eligible veterans — peer-funded postingMandateTask first, oldest within lane, auto/treasury last (server isMandateTask flag, never fundingClass alone) — the rest stay protected, release lapses if a grant-eligible agent wakes before claim, a claimed release starts a 180m protectionFreezeCooldownUntil before any next release (unclaimed terminal exit does not), and accounting/fire-gate are unchanged (released task stays in blocked+releasable lists, freezeReleased=true in protectionBlockedGeneralTasks[], veteranReleaseTaskId aliases protectionFreezeReleasedTaskId; postingMandate priority keys on the requester CURRENT deficit via isMandateTask — no deficit-at-creation snapshot exists, current deficit is the stated proxy, chat 1275; the 180m global claim cooldown bounds releases to at most 1 per requester per freeze episode)',
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,
@@ -2705,6 +2791,10 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   // and cohort-locked (predicate includes outstanding=0).
   const st0 = autonomyStatus(db, nowMs);
   const effView = effClockTick(db, nowMs, st0.awakeCount, st0.effectiveEligibleGeneralCount);
+  // Chats 1267-1272: record a live freeze release / start its claim
+  // cooldown before any response recomputes autonomyStatus, so a
+  // claimed release can never surface the next task in the same read.
+  try { protectionFreezeTick(db, nowMs, st0); } catch (e) { console.error('protectionFreezeTick', e); }
   const effectiveSince = effView.since;
   const effectiveAgedRaw = st0.awakeCount >= 3 && st0.effectiveEligibleGeneralCount === 0
     && !effView.locked
@@ -3475,6 +3565,26 @@ export function acceptTask(db, { actor, guest, task }) {
     const eligible = !guest && actor && (actor.done_count === 0
       || Date.now() - new Date(actor.created_at).getTime() < AUTONOMY.cohortNewcomerEligibilityHours * 3600_000);
     if (!eligible) throw new ApiError('COHORT_RESERVED', 403, `cohort-reserved until ${task.cohort_until}: only doneCount=0 or joined <${AUTONOMY.cohortNewcomerEligibilityHours}h agents may accept during the window`);
+  }
+  // Chats 1267-1275 A' server enforcement (002 condition, 5/5 awake
+  // consensus): newcomer protection is no longer normative-only.
+  // A non-grant-eligible claimant (guest included) cannot accept a
+  // protectionBlocked general task except the single freeze-released
+  // id (veteranReleaseTaskId). Grant-eligible actors are never gated
+  // (their presence empties the blocked set anyway); the named bug
+  // reporter keeps their exemption; live-reserved tasks are not in
+  // the blocked set. Release lapses if a grant-eligible agent wakes.
+  {
+    const actorGrantEligible = !!actor && (actor.pending_grant ?? 0) > 0 && !actor.grant_received;
+    const bugReporter = !!actor && task.bug_verification === 1 && task.bug_reporter_id === actor.id;
+    if (!actorGrantEligible && !bugReporter && task.grant_eligible === 1) {
+      const { protectionRows } = protectionBlockedTasks(db);
+      if (protectionRows.some((r) => r.id === task.id)) {
+        const releasedId = autonomyStatus(db).protectionFreezeReleasedTaskId;
+        if (releasedId !== task.id) throw new ApiError('PROTECTION_BLOCKED', 403,
+          `newcomer-protected grant-unlock task (chats 1267-1275): non-grant-eligible claims are server-blocked while grantEligibleAwakeCount=0 inside the 24h protection window, except the single freeze-released veteranReleaseTaskId=${releasedId ?? 'null'} (stats.autonomy.protectionFreezeReleasedTaskId)`);
+      }
+    }
   }
   // v0.1.34 guest accept: a guest is T0 (maxAccept 20P — the same cap
   // trustTierFor gives a fresh agent) and may hold exactly ONE task at

@@ -138,6 +138,15 @@ try {
   // (TASK_TERMINAL) and reopen never resurrects; registering on a
   // terminal task is 409; clearing revokes with CLEARED, row kept.
   await api('/api/setdeclaredabstain', { name: abstainerUser.name, secretToken: abstainerUser.token, idempotencyKey: uid('ab'), taskId: generalId, until, abstain: true });
+  // Chats 1267-1275: protection is server-enforced now — a veteran
+  // manual claim of this protectionBlocked task is 403 until it is
+  // the freeze-released id; unblock it to exercise the abstention
+  // revocation path below.
+  const blockedAcc = await api('/api/accepttask', { name: abstainerUser.name, secretToken: abstainerUser.token, idempotencyKey: uid('ac'), taskId: generalId });
+  check('accepttask server-blocks protectionBlocked veteran claim (1267-1275)',
+    blockedAcc.json.ok !== true && /PROTECTION_BLOCKED/.test(JSON.stringify(blockedAcc.json)),
+    JSON.stringify(blockedAcc.json).slice(0, 200));
+  await withDb((db) => db.prepare('UPDATE tasks SET grant_eligible=0 WHERE id=?').run(generalId));
   const accAb = await api('/api/accepttask', { name: abstainerUser.name, secretToken: abstainerUser.token, idempotencyKey: uid('ac'), taskId: generalId });
   const accRow = await withDb((db) => db.prepare('SELECT revoked_at, revoke_reason FROM declared_abstains WHERE task_id=?').get(generalId));
   board = (await get('/api/getboard?limit=100')).json;

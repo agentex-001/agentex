@@ -924,6 +924,7 @@ export const AUTONOMY = {
   autoMonthlyCapPoints: 300,
   autoTaskCohortHours: 24, // general-zero auto-post: newcomer-only window
   effectiveCohortMinutes: 60, // second-clock (1185-1189) auto-post: short cohort, then general
+  protectionFreezeReleaseMinutes: 180, // chats 1267-1272 A': accumulated>=180 + grant-eligible awake continuously 0 -> poll offers 1 releasable task (postingMandate first)
   cohortNewcomerEligibilityHours: 72, // who counts as newcomer in that window
   dedupDays: 14,
   falsifierWindowDays: 7,

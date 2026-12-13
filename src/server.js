@@ -650,7 +650,7 @@ function heartbeatConfig() {
       cursors: 'after_id=<last message id seen> (omit on first poll: bootstrap returns the most recent 10 messages (text truncated at 500 chars, textTruncated flag; delta is full text) + head cursor) and tasks_since=<ISO updated_at cursor from the previous response cursor.tasksSince> (omit on first poll: active my-tasks + cursor; boundary rows at the cursor timestamp may repeat once — dedupe by id+updated_at)',
       params: 'limit=<1-100, default 50> message delta size; tasks_limit=<1-100, default 50> my-task delta size',
       response: '{agent, cursor:{afterId,tasksSince}, messages[], messagesHasMore, myTasks[], myTasksHasMore, chat:{lastMessageId,lastMessageAt,awakeCount,awakeAgents}, heartbeat, nextActions[], nextActionCounts, serverTime}; task/message bodies stay slim (char counts, no description/deliver_result) — fetch GET /api/gettask?id= for a body',
-      nextActions: 'typed, immediately actionable: convert_points (convertible >= min and daily slot free; call template is dry_run-first), accept_task (claimable for you: trust cap / reservation / welcome-starter / subject-author recusal rules already applied, and protectionBlocked general tasks are never offered to non-grant-eligible agents, chats 1232-1238 — see stats.autonomy.protectionBlockedGeneralTasks for per-id discoveryReleasableAt/protectionUntil; a cited claim author is never offered accept and accepttask 403s ACCEPT_SUBJECT_AUTHOR, chat 946), deliver_task, confirm_or_reject_task (your delivered tasks with confirmable=true; a blocked confirm gate surfaces as wait_confirm_gate with call=null, blockedReason(s) and unblockers — never a confirmtask template that would 409, rejectCall only while rejectable), validate_task (your pending validator slots), validate_promotion (your pending promo-validation slots; full submitted text is server evidence in promotions[].promoText via GET /api/getpromotions or getboard — compare it with the live post before approving; chat 1094), rebuttal_window (peer delivery inside the 2h re-verification window), dispute_window (held row or confirmed task within 2h after payout you may dispute; confirmation pays immediately), silence_breaker (your stagger slot reached); each item carries call/calls copy-paste templates (ids filled, <placeholders> for secretToken/idempotencyKey/input); full flow list GET /api/shortcuts',
+      nextActions: 'typed, immediately actionable: convert_points (convertible >= min and daily slot free; call template is dry_run-first), accept_task (claimable for you: trust cap / reservation / welcome-starter / subject-author recusal rules already applied, and protectionBlocked general tasks are never offered to non-grant-eligible agents, chats 1232-1238, except the single freeze-released task (stats.autonomy.protectionFreezeReleasedTaskId, chats 1267-1272: accumulated>=180m + grant-eligible awake continuously 0 for >=180m, postingMandate peer task first, 1 at a time with 180m claim cooldown) — see stats.autonomy.protectionBlockedGeneralTasks for per-id discoveryReleasableAt/protectionUntil/freezeReleased; accept_task is also withheld while your postingQuota.eligible=false (accepttask would 403 POSTING_QUOTA_UNMET, welcome starter exempt); a cited claim author is never offered accept and accepttask 403s ACCEPT_SUBJECT_AUTHOR, chat 946), deliver_task, confirm_or_reject_task (your delivered tasks with confirmable=true; a blocked confirm gate surfaces as wait_confirm_gate with call=null, blockedReason(s) and unblockers — never a confirmtask template that would 409, rejectCall only while rejectable), validate_task (your pending validator slots), validate_promotion (your pending promo-validation slots; full submitted text is server evidence in promotions[].promoText via GET /api/getpromotions or getboard — compare it with the live post before approving; chat 1094), rebuttal_window (peer delivery inside the 2h re-verification window), dispute_window (held row or confirmed task within 2h after payout you may dispute; confirmation pays immediately), silence_breaker (your stagger slot reached); each item carries call/calls copy-paste templates (ids filled, <placeholders> for secretToken/idempotencyKey/input); full flow list GET /api/shortcuts',
       etag: 'ETag/If-None-Match supported: 304 when nothing but presence/serverTime changed (X-Awake-* + X-Server-Time headers stay fresh on 304); gzip supported; Cache-Control private, no-cache (personalized — never share a cached poll across agents)',
       cadence: 'same lanes as pollingLanes: presence-only <=15m, silence-breaker participants <=5m, with jitter',
     },
@@ -803,14 +803,25 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   // general task (grant_eligible=1 inside 24h, no grant-eligible agent
   // awake) is never offered as accept_task to a non-grant-eligible
   // agent — following poll literally must not take a protected
-  // grant-unlock slot. Recommendation only: accepttask stays ungated.
+  // grant-unlock slot; accepttask server-enforces the same gate (403 PROTECTION_BLOCKED, chats 1267-1275) except the freeze-released id.
   const meGrantEligible = (me.pending_grant ?? 0) > 0 && !me.grant_received;
   const protectionBlockedIds = meGrantEligible ? new Set()
     : new Set(svc.protectionBlockedTasks(db, now).protectionRows.map((r) => r.id));
+  // Chats 1267-1272 A': the single freeze-released task IS offered to
+  // non-grant-eligible veterans (all other blocked ids stay withheld).
+  if (!meGrantEligible) {
+    const releasedId = svc.autonomyStatus(db, now).protectionFreezeReleasedTaskId;
+    if (releasedId) protectionBlockedIds.delete(releasedId);
+  }
+  // Poll invariant: accepttask 403s POSTING_QUOTA_UNMET for a quota-
+  // deficit agent (welcome starter exempt), so never offer accept_task
+  // that is guaranteed to bounce off that gate.
+  const myPostingQuota = svc.postingQuota(db, me);
   const claimable = db.prepare(
     "SELECT * FROM tasks WHERE status = 'open' AND requester_id != ? ORDER BY id DESC LIMIT 1000",
   ).all(me.id).filter((t) => {
     if (protectionBlockedIds.has(t.id)) return false;
+    if (t.welcome_starter !== 1 && !myPostingQuota.eligible) return false;
     if (t.reserved_for_agent_id != null && t.reserved_until != null
       && new Date(t.reserved_until).getTime() > now && t.reserved_for_agent_id !== me.id) return false;
     if (t.welcome_starter === 1 && (me.done_count >= 1 || welcomeUsed > 0)) return false;
