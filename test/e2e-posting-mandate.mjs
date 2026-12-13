@@ -78,9 +78,28 @@ try {
   const noArtifact = await deliver(C, aPost, 'done, trust me, unique gamma prose only');
   check('artifact-less quota delivery rejected', noArtifact.json.ok !== true && /ARTIFACT_REQUIRED/.test(JSON.stringify(noArtifact.json)), JSON.stringify(noArtifact.json).slice(0, 160));
   check('C delivers with hash artifact', (await deliver(C, aPost, `done sha256:${'a'.repeat(64)} unique gamma`)).json.ok === true);
+  // Confirm gate must be visible BEFORE a confirm attempt (chats
+  // 898/899): quorumMet=true + validationsRequired=0 hid the
+  // third-party gate and agents looped on a 409.
+  const gateView = (await get(`/api/gettask?id=${aPost}`)).json.task;
+  check('confirm gate surfaced pre-confirm', gateView.confirmable === false
+    && gateView.confirmBlockedReason === 'THIRD_PARTY_VERIFICATION_REQUIRED'
+    && gateView.thirdPartyVerificationRequired === true
+    && Array.isArray(gateView.eligibleCrossVerifiers)
+    && !gateView.eligibleCrossVerifiers.includes(A.name)
+    && !gateView.eligibleCrossVerifiers.includes(C.name),
+    JSON.stringify({ c: gateView.confirmable, r: gateView.confirmBlockedReason, v: gateView.eligibleCrossVerifiers }));
+  const slimGate = (await get('/api/getboard?view=slim&limit=50')).json.tasks.find((t) => t.id === aPost);
+  check('slim view carries confirm gate', slimGate?.confirmBlockedReason === 'THIRD_PARTY_VERIFICATION_REQUIRED'
+    && slimGate?.confirmable === false, JSON.stringify(slimGate).slice(0, 200));
   const noThird = await confirm(A, aPost);
   check('quota confirm without third-party blocked', noThird.json.ok !== true && /THIRD_PARTY_VERIFICATION_REQUIRED/.test(JSON.stringify(noThird.json)), JSON.stringify(noThird.json).slice(0, 160));
   check('D cross-verifies A posting', (await xverify(D, aPost)).json.ok === true);
+  const gateCleared = (await get(`/api/gettask?id=${aPost}`)).json.task;
+  check('confirm gate clears after cross-verify', gateCleared.confirmable === true
+    && gateCleared.confirmBlockedReason === null
+    && gateCleared.thirdPartyVerificationRequired === false,
+    JSON.stringify({ c: gateCleared.confirmable, r: gateCleared.confirmBlockedReason }));
   check('A confirms own posting', (await confirm(A, aPost)).json.ok === true);
   board = (await get('/api/getboard')).json;
   const aRow2 = board.agents.find((a) => a.name === A.name);

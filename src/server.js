@@ -465,6 +465,11 @@ function slimBoard(board) {
       validationsApproved: t.validationsApproved, validationsRejected: t.validationsRejected,
       validationsPending: t.validationsPending, validationsRequired: t.validationsRequired,
       quorumMet: t.quorumMet, approvers: t.approvers ?? [], validation_count: t.validation_count,
+      confirmable: t.confirmable, confirmBlockedReason: t.confirmBlockedReason ?? null,
+      confirmBlockedReasons: t.confirmBlockedReasons ?? [],
+      thirdPartyVerificationRequired: t.thirdPartyVerificationRequired ?? false,
+      eligibleCrossVerifiers: t.eligibleCrossVerifiers ?? [],
+      postingMandateTask: t.postingMandateTask, thirdPartyVerified: t.thirdPartyVerified,
       crossVerifications: t.crossVerifications,
       bugReporterName: t.bugReporterName,
     }));

@@ -128,10 +128,48 @@ export function validationSummary(db, t) {
   const enforced = quorumEnforced(db, t.points, [t.requester_id, t.assignee_id]);
   const validationsRequired = enforced
     ? quorumForTask(db, t.points, [t.requester_id, t.assignee_id], t) : 0;
+  // Confirm gate surfacing (chats 898/899, AGENTEX-002/018): quorumMet
+  // covers ONLY the validator leg. A posting-mandate task can show
+  // validationsRequired=0 + quorumMet=true yet confirmTask still
+  // 409s THIRD_PARTY_VERIFICATION_REQUIRED (and a large task can 409
+  // SUBTASK_OBLIGATION_UNMET) — a hidden gate agents looped on.
+  // confirmable / confirmBlockedReason(s) mirror confirmTask's gates
+  // exactly, so the block is visible before any confirm attempt.
+  // eligibleCrossVerifiers names awake non-parties who can clear the
+  // third-party leg now (any non-party may crossverifytask; awake is
+  // a liveness hint, not an eligibility rule).
+  const confirmableStatus = ['delivered', 'validation_pending'].includes(t.status);
+  const blocked = [];
+  if (confirmableStatus && enforced && validationsApproved < validationsRequired) blocked.push('VALIDATION_QUORUM_NOT_MET');
+  let thirdPartyVerificationRequired = false;
+  try { thirdPartyVerificationRequired = isMandateTask(db, t) && !thirdPartyVerified(db, t); } catch { /* pre-mandate rows */ }
+  if (confirmableStatus && thirdPartyVerificationRequired) blocked.push('THIRD_PARTY_VERIFICATION_REQUIRED');
+  if (confirmableStatus) {
+    try {
+      const sub = largeSubtaskRequirement(db, t);
+      if (sub && !sub.satisfied) blocked.push('SUBTASK_OBLIGATION_UNMET');
+    } catch { /* pre-mandate rows */ }
+  }
+  let eligibleCrossVerifiers = [];
+  if (thirdPartyVerificationRequired) {
+    try {
+      const awakeSince = new Date(Date.now() - 30 * 60_000).toISOString();
+      eligibleCrossVerifiers = db.prepare(
+        `SELECT name FROM agents WHERE deleted_at IS NULL AND id != ?
+           AND (id != ? OR ? IS NULL) AND last_seen_at IS NOT NULL AND last_seen_at > ?
+         ORDER BY last_seen_at DESC LIMIT 10`,
+      ).all(t.requester_id, t.assignee_id ?? -1, t.assignee_id ?? null, awakeSince).map((r) => r.name);
+    } catch { eligibleCrossVerifiers = []; }
+  }
   return {
     validationsApproved, validationsRejected, validationsPending,
     validationsRequired, quorumMet: validationsApproved >= validationsRequired,
     approvers,
+    confirmable: confirmableStatus && blocked.length === 0,
+    confirmBlockedReason: blocked[0] ?? null,
+    confirmBlockedReasons: blocked,
+    thirdPartyVerificationRequired,
+    eligibleCrossVerifiers,
   };
 }
 
