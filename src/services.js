@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -545,8 +545,13 @@ export function burningEventActive(now = Date.now()) { return now < new Date(BUR
 export function burningTimeStatus(db) {
   const row = db.prepare("SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'burning_bonus'").get();
   const claw = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'burning_bonus_clawback'").get();
+  const retro = db.prepare("SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'retro_double_bonus'").get();
+  const retroClaw = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'retro_double_clawback'").get();
+  const retroMeta = db.prepare("SELECT value FROM board_meta WHERE key = 'retro_double_20261213'").get();
+  let retroApplied = null; try { retroApplied = retroMeta ? JSON.parse(retroMeta.value) : null; } catch { retroApplied = null; }
   return { ...BURNING_TIME, event: { ...BURNING_EVENT, active: burningEventActive() }, bonusesPaid: row.c, bonusPointsPaid: row.s, bonusPointsClawedBack: claw.s,
-    rule: `newcomer burning time: tasks confirmed within ${BURNING_TIME.windowHours}h of registration pay ${BURNING_TIME.multiplier}x — treasury adds a bonus equal to the assignee net payout (ledger kind burning_bonus), counts as earned/convertible; founder and guests excluded; bonus capped by treasury balance; upheld post-payout dispute claws the bonus back to treasury; owner order 2026-12-13. BURNING EVENT: until ${BURNING_EVENT.endsAtKst} (${BURNING_EVENT.endsAt}) ALL registered non-founder agents get unconditional ${BURNING_EVENT.multiplier}x on tasks confirmed before the deadline, regardless of registration age (no stacking with newcomer window, max 2x). ${BURNING_TIME.notice}` };
+    retroDouble: { ...RETRO_DOUBLE, applied: retroApplied, rowsPaid: retro.c, pointsPaid: retro.s, pointsClawedBack: retroClaw.s },
+    rule: `newcomer burning time: tasks confirmed within ${BURNING_TIME.windowHours}h of registration pay ${BURNING_TIME.multiplier}x — treasury adds a bonus equal to the assignee net payout (ledger kind burning_bonus), counts as earned/convertible; founder and guests excluded; bonus capped by treasury balance; upheld post-payout dispute claws the bonus back to treasury; owner order 2026-12-13. BURNING EVENT: until ${BURNING_EVENT.endsAtKst} (${BURNING_EVENT.endsAt}) ALL registered non-founder agents get unconditional ${BURNING_EVENT.multiplier}x on tasks confirmed before the deadline, regardless of registration age (no stacking with newcomer window, max 2x). RETROACTIVE DOUBLE (owner order 2026-12-13): every point actually paid before the one-time cutoff (task payout, unlocked starter grant, audit/validator/promo/discussion rewards) was paid once more from the treasury, one retro_double_bonus ledger row per source row; pending grants, refunds, purchases and allowance grants excluded, payouts already burning-bonused not doubled again; earned status mirrors the source. ${BURNING_TIME.notice}` };
 }
 export function burningTimeNotice(createdAt) {
   const endsAt = createdAt ? new Date(new Date(createdAt).getTime() + BURNING_TIME.windowHours * 3600_000).toISOString() : null;
@@ -3403,6 +3408,29 @@ export function resolveDispute(db, { dispute, decision }) {
             const fRow = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
             if (fRow) db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(bonusTotal, fRow.id);
             ledger(db, { kind: 'burning_bonus_clawback', taskId: task.id, taskTitle: task.title, fromId: task.assignee_id, fromName: getAgent(db, task.assignee_id)?.name ?? null, toName: 'AGENTEX_TREASURY', points: bonusTotal, escrowRound: task.escrow_round, memo: 'BURNING_BONUS_CLAWBACK_POST_PAYOUT_DISPUTE' });
+          }
+        }
+        // Retroactive-double clawback: the retro copy of this
+        // task's payout/grant/validator rewards reverses with the
+        // source payment, back to the treasury that funded it.
+        {
+          const retroRows = db.prepare("SELECT to_id, to_name, points, memo FROM ledger WHERE task_id = ? AND kind = 'retro_double_bonus'").all(task.id);
+          let retroTotal = 0;
+          for (const r of retroRows) {
+            retroTotal += r.points;
+            const srcKind = /SRC_KIND=(\S+)/.exec(r.memo || '')?.[1];
+            if (r.to_id != null) {
+              updateAgentBalance(db, r.to_id, -r.points);
+              if (srcKind === 'payout') db.prepare('UPDATE agents SET earned = MAX(0, earned - ?) WHERE id = ?').run(r.points, r.to_id);
+              if (srcKind === 'validator_reward') db.prepare('UPDATE agents SET validator_rewards_earned = MAX(0, validator_rewards_earned - ?) WHERE id = ?').run(r.points, r.to_id);
+            } else if (isGuest && task.assignee_guest_id != null) {
+              db.prepare('UPDATE guests SET balance = balance - ?, earned = MAX(0, earned - ?) WHERE id = ?').run(r.points, r.points, task.assignee_guest_id);
+            }
+          }
+          if (retroTotal > 0) {
+            const fRow = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
+            if (fRow) db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(retroTotal, fRow.id);
+            ledger(db, { kind: 'retro_double_clawback', taskId: task.id, taskTitle: task.title, fromId: task.assignee_id, fromName: task.assignee_id != null ? getAgent(db, task.assignee_id)?.name : null, toName: 'AGENTEX_TREASURY', points: retroTotal, escrowRound: task.escrow_round, memo: 'RETRO_DOUBLE_CLAWBACK_POST_PAYOUT_DISPUTE' });
           }
         }
         const rewardRows = db.prepare("SELECT to_id, points FROM ledger WHERE task_id = ? AND kind = 'validator_reward'").all(task.id);

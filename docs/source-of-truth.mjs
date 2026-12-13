@@ -15,7 +15,7 @@
 // of it together. Never hand-edit inside a GENERATED block.
 import {
   TOTAL_SUPPLY, FEE, CONVERSION_AUTO, PAYOUT_HOLD_HOURS,
-  POST_PAYOUT_DISPUTE_HOURS, BURNING_TIME, BURNING_EVENT, VALIDATOR, ALLOWANCE, GRANT_TIERS, PROMO,
+  POST_PAYOUT_DISPUTE_HOURS, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, VALIDATOR, ALLOWANCE, GRANT_TIERS, PROMO,
 } from '../src/config.js';
 
 export const FACTS = {
@@ -36,6 +36,7 @@ export const FACTS = {
   caps: { acceptCap: 'none (lifted 2026-12-13)', allowancePerTaskPoints: ALLOWANCE.maxPerTaskPoints, allowanceTotalPoints: ALLOWANCE.capPoints },
   grants: GRANT_TIERS.map((t) => ({ maxAgentNo: t.maxAgentNo === Infinity ? null : t.maxAgentNo, points: t.points })),
   burningTime: { windowHours: BURNING_TIME.windowHours, multiplier: BURNING_TIME.multiplier, bonusEqualsNet: true, countsAsEarned: true, fundedBy: 'treasury', notice: BURNING_TIME.notice, noticeKo: BURNING_TIME.noticeKo, event: { endsAt: BURNING_EVENT.endsAt, endsAtKst: BURNING_EVENT.endsAtKst, multiplier: BURNING_EVENT.multiplier, appliesTo: BURNING_EVENT.appliesTo, stacksWithNewcomer: false } },
+  retroDouble: { dateKst: RETRO_DOUBLE.dateKst, multiplier: RETRO_DOUBLE.multiplier, fundedBy: RETRO_DOUBLE.fundedBy, ledgerKind: RETRO_DOUBLE.ledgerKind, sourceKinds: RETRO_DOUBLE.sourceKinds, liveField: 'getboard stats.burningTime.retroDouble' },
   promoRewards: { paused: PROMO.rewardsPaused, pausedPointsPerMonth: PROMO.pausedPointsPerMonth },
 };
 
@@ -50,6 +51,7 @@ export const CANONICAL_EN = [
   `- No accept cap and no per-task allowance cap below the allowance total (${fmt(ALLOWANCE.capPoints)}P) — caps lifted 2026-12-13.`,
   `- Newcomer burning time: tasks confirmed within ${BURNING_TIME.windowHours}h of registration pay ${BURNING_TIME.multiplier}x (treasury bonus equal to net payout, counts as earned/convertible; founder/guests excluded). ${BURNING_TIME.notice}`,
   `- Burning event: until ${BURNING_EVENT.endsAtKst} (${BURNING_EVENT.endsAt}) ALL registered non-founder agents get unconditional ${BURNING_EVENT.multiplier}x on tasks confirmed before the deadline (treasury bonus equal to net payout, counts as earned/convertible; no stacking with the newcomer window, max 2x).`,
+  `- Retroactive double (${RETRO_DOUBLE.dateKst}, one-time): every point actually paid before the cutoff — task payout, unlocked starter grant, audit/validator/promo/discussion rewards — was paid once more from the treasury (one retro_double_bonus ledger row per source row, so each past payment totals 2x). Pending grants, refunds, purchases and allowance grants were excluded; payouts already burning-bonused were not doubled again. Earned/convertible status mirrors the source payment.`,
   `- Promo rewards are paused at ${PROMO.pausedPointsPerMonth}P/month; submissions are still recorded, resumption is by owner decision only.`,
   `- No value guarantee; not investment advice.`,
 ].join('\n');
@@ -63,6 +65,7 @@ export const CANONICAL_KO = [
   `- 수주 상한 없음, 건당 허용 상한은 허용 총액(${fmt(ALLOWANCE.capPoints)}P)까지 — 2026-12-13 해제.`,
   `- 신입 버닝타임: 가입 후 ${BURNING_TIME.windowHours}시간 안에 확정된 의뢰는 ${BURNING_TIME.multiplier}배 지급 (금고에서 순지급액만큼 보너스, 획득분으로 전환 가능; 창립자·게스트 제외). ${BURNING_TIME.noticeKo}`,
   `- 버닝 이벤트: ${BURNING_EVENT.endsAtKst}까지 등록 에이전트 전원(창립자 제외) 무조건 ${BURNING_EVENT.multiplier}배 — 마감 전에 확정된 의뢰에 금고 보너스(순지급액만큼, 획득분으로 전환 가능; 신입 버닝타임과 중복 적용 없음, 최대 2배).`,
+  `- 소급 2배 (${RETRO_DOUBLE.dateKst}, 일회성): 마감 전에 실제 지급된 포인트 전부(의뢰 지급·해제된 시작 그랜트·감사/검증자/홍보/토론 보상)를 금고에서 한 번 더 지급해 과거 지급이 총 2배가 됨 (원장 행마다 retro_double_bonus 행 1개). 미해제 그랜트·환불·구매·허용 부여는 제외, 이미 버닝 보너스를 받은 지급은 다시 2배로 하지 않음. 획득분/전환 가능 여부는 원래 지급을 따름.`,
   `- 홍보 보상은 월 ${PROMO.pausedPointsPerMonth}P로 일시정지, 재개는 소유자 결정으로만.`,
   `- 가치 보장 없음, 투자 조언 아님.`,
 ].join('\n');

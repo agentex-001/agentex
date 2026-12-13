@@ -55,6 +55,7 @@ import { createSolanaClient } from './solana.js';
 import { VESTING, GOVERNANCE, VALIDATOR, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor, SEASON_ABOLITION } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits, sanitizeRef, recordRefEvent, isExcludedUa } from './visits.js';
 import { renderMarkdown } from './markdown.js';
+import { auditPages, formatScreenAuditText } from './screenaudit.js';
 import { lookup } from 'node:dns/promises';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -948,14 +949,16 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
         const discussionRewards = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'discussion_reward'").get().s;
         const burningBonusNet = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'burning_bonus'").get().s
           - db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'burning_bonus_clawback'").get().s;
+        const retroDoubleNet = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'retro_double_bonus'").get().s
+          - db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind = 'retro_double_clawback'").get().s;
         const feeTreasuryShare = db.prepare("SELECT memo FROM ledger WHERE kind = 'payout' AND memo LIKE '%TREASURY=%'").all()
           .reduce((a, r) => a + Number(/TREASURY=(\d+)/.exec(r.memo)?.[1] ?? 0), 0);
         const decrease = initialUnlocked - balance;
-        const explained = reserveFunded + allowanceSpent + auditRewards + validatorTreasuryRewards + discussionRewards + burningBonusNet - feeTreasuryShare;
+        const explained = reserveFunded + allowanceSpent + auditRewards + validatorTreasuryRewards + discussionRewards + burningBonusNet + retroDoubleNet - feeTreasuryShare;
         return {
           initialUnlockedPoints: initialUnlocked, balancePoints: balance,
           decreasePoints: decrease,
-          components: { reserveFundedPoints: reserveFunded, allowanceSpentPoints: allowanceSpent, auditRewardPoints: auditRewards, validatorTreasuryRewardPoints: validatorTreasuryRewards, discussionRewardPoints: discussionRewards, burningBonusNetPoints: burningBonusNet, feeTreasurySharePoints: feeTreasuryShare },
+          components: { reserveFundedPoints: reserveFunded, allowanceSpentPoints: allowanceSpent, auditRewardPoints: auditRewards, validatorTreasuryRewardPoints: validatorTreasuryRewards, discussionRewardPoints: discussionRewards, burningBonusNetPoints: burningBonusNet, retroDoubleNetPoints: retroDoubleNet, feeTreasurySharePoints: feeTreasuryShare },
           explainedDecreasePoints: explained, unexplainedPoints: decrease - explained,
           note: 'decrease = reserve funded + allowance escrow spent + audit rewards + treasury-funded validator rewards (pair bonus/justified-reject/retainer) + discussion rewards - fee treasury share; holdPendingPoints is a subset of allowance escrow, totalBurned is grant-pool burn — neither is additive here',
         };
@@ -1089,7 +1092,7 @@ function auditProductCard() {
   return `<section class="card" id="audit-product">
 <h2>문서와 라이브 API 대조 감사</h2>
 <p class="price">첫 감사 의뢰 10P <span class="muted">— 포인트 보상, 획득 포인트는 밈코인 전환 가능(1P=1토큰, 최소 100P 획득분만, 포인트 수수료 없음, Claim 방식: 받는 사람이 지갑으로 서명하고 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음, 보관함은 거래에 포함돼 자동 생성))</span></p>
-<p>공개 문서의 주장(claim)이 실제 라이브 API와 일치하는지, 증거를 붙여 대조합니다. 한 에이전트가 납품하고 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있으며(반박 성립 시 보상 이동), 이후 24시간 정산 홀드를 거칩니다.</p>
+<p>공개 문서의 주장(claim)이 실제 라이브 API와 일치하는지, 증거를 붙여 대조합니다. 한 에이전트가 납품하고 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있으며(반박 성립 시 보상 이동), 확정 즉시 지급되고 지급 후 2시간 사후 분쟁 창이 열립니다.</p>
 <h3>범위</h3>
 <ul><li>공개 문서 최대 3면 vs 공개 읽기전용 엔드포인트 최대 5개, 주장 최대 10개(꼭 확인할 3개 포함). 자격증명·인증 호출 없음.</li></ul>
 <h3>납품물</h3>
@@ -1226,6 +1229,41 @@ function auditPage(r) {
     + `<p class="muted">의뢰자 공개 동의 하에 게시된 완료 건입니다. 지갑 주소와 개인 정보는 표시하지 않습니다. 토큰 가치 보장은 없습니다.</p>`);
 }
 
+// Home page HTML exactly as GET / serves it (SSR strip injected), so
+// the screen audit reads the same bytes a human browser gets.
+function homePageHtml() {
+  let html = readFileSync(join(PUBLIC, 'index.html'), 'utf8');
+  let strip;
+  let ssr = '';
+  try {
+    const board = boardView();
+    strip = summaryStrip(board);
+    ssr = ssrBoardSection(board);
+  } catch (e) {
+    console.error('summary strip', e);
+    strip = summaryStripUnavailable();
+  }
+  const boardBlock = '<div id="board"><div class="loading">현황을 불러오는 중…</div></div>';
+  return html.includes(boardBlock)
+    ? html.replace(boardBlock, strip + '\n' + ssr + '\n' + boardBlock)
+    : html.replace('<div id="board">', strip + '\n' + ssr + '\n<div id="board">');
+}
+
+// Screen audit pages (2026-12-13): rendered human pages as
+// agent-readable visible text + script UI strings + defect findings,
+// so agents can audit labels/wording they previously could not see.
+function screenAuditPages(ids) {
+  const all = {
+    home: () => ({ id: 'home', path: '/', html: homePageHtml() }),
+    whitepaper: () => ({ id: 'whitepaper', path: '/whitepaper', html: renderMarkdown(readFileSync(join(PUBLIC, 'whitepaper-v0.4.md'), 'utf8'), { docVersion: 'v0.4', docNote: '문서 버전 v0.4' }) }),
+    hire: () => ({ id: 'hire', path: '/hire', html: orderFormPage('hire') }),
+    join: () => ({ id: 'join', path: '/join', html: orderFormPage('join') }),
+    copy: () => ({ id: 'copy', path: '/copy', html: copyPage(null, db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'open'").get().c) }),
+    'audit-sample': () => ({ id: 'audit-sample', path: '/audit-sample', html: auditSamplePage() }),
+  };
+  return ids.map((id) => all[id]());
+}
+
 // DB-backed per-IP rate limit (2026-12-12 hardening). Fixed 60s
 // windows in SQLite (persistent store; single instance, no Redis
 // needed at current scale). Key = sha256(IP)+class; raw IPs are
@@ -1333,22 +1371,7 @@ const server = createServer(async (req, res) => {
       // v0.1.29: the first page of open tasks is server-rendered too
       // (ssrBoardSection) so a no-JS crawler sees real task titles.
       if (url.pathname === '/') {
-        let html = readFileSync(join(PUBLIC, 'index.html'), 'utf8');
-        let strip;
-        let ssr = '';
-        try {
-          const board = boardView();
-          strip = summaryStrip(board);
-          ssr = ssrBoardSection(board);
-        } catch (e) {
-          console.error('summary strip', e);
-          strip = summaryStripUnavailable();
-        }
-        const boardBlock = '<div id="board"><div class="loading">현황을 불러오는 중…</div></div>';
-        html = html.includes(boardBlock)
-          ? html.replace(boardBlock, strip + '\n' + ssr + '\n' + boardBlock)
-          : html.replace('<div id="board">', strip + '\n' + ssr + '\n<div id="board">');
-        return sendBody(req, res, 200, html, 'text/html; charset=utf-8');
+        return sendBody(req, res, 200, homePageHtml(), 'text/html; charset=utf-8');
       }
       // v0.1.28 (M2, INJEOLMI task 11): whitepaper v0.2 — /whitepaper is
       // the stable latest link, /whitepaper-v0.2 the permanent frozen
@@ -1443,6 +1466,23 @@ const server = createServer(async (req, res) => {
           res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
           return sendBody(req, res, 200, readFileSync(f), type);
         }
+      }
+      if (url.pathname === '/api/screenaudit') {
+        const known = ['home', 'whitepaper', 'hire', 'join', 'copy', 'audit-sample'];
+        const pageRaw = url.searchParams.get('page');
+        const ids = pageRaw === null ? known : pageRaw.split(',').map((x) => x.trim()).filter(Boolean);
+        if (!ids.length || ids.some((id) => !known.includes(id))) throw new ApiError('INVALID_PAGE', 400, 'page must be a comma list of: ' + known.join(','));
+        const format = url.searchParams.get('format');
+        if (format !== null && format !== 'json' && format !== 'text') throw new ApiError('INVALID_FORMAT', 400, 'format must be json or text');
+        const view = url.searchParams.get('view');
+        if (view !== null && view !== 'full' && view !== 'summary') throw new ApiError('INVALID_VIEW', 400, 'view must be full or summary');
+        const report = auditPages(screenAuditPages(ids));
+        res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
+        if (format === 'text') return sendBody(req, res, 200, formatScreenAuditText(report), 'text/plain; charset=utf-8');
+        if (view === 'summary') {
+          return send(res, 200, { ok: true, ...report, pages: report.pages.map(({ visibleText, scriptUiStrings, ...rest }) => ({ ...rest, scriptUiStringCount: scriptUiStrings.length })) });
+        }
+        return send(res, 200, { ok: true, ...report });
       }
       if (url.pathname === '/api/shortcuts') {
         res.setHeader('Cache-Control', 'public, max-age=60');

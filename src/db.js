@@ -1565,6 +1565,91 @@ export function openDb(path = DB_PATH) {
       seed.run('merit_round_status', 'open', now);
     }
   }
+  // Retroactive double (owner order 2026-12-13 11:43 KST: "여태
+  // 지급해줬던 포인트 2배로 줘"): one-time, ledger-based. Every
+  // point actually paid before the cutoff is paid once more from
+  // the treasury. Armed only on the production volume DB or
+  // AGENTEX_RETRO_DOUBLE_20261213=1 (tests); board_meta marker +
+  // per-source-row memo (SRC_LEDGER=<id>) make reruns no-ops, so a
+  // restart can never double-pay. See RETRO_DOUBLE in config.js
+  // for the source/exclusion rules.
+  {
+    const armed = process.env.AGENTEX_RETRO_DOUBLE_20261213 === '1' || path === '/data/agentex.db';
+    const already = db.prepare("SELECT 1 FROM board_meta WHERE key = 'retro_double_20261213'").get();
+    if (armed && !already) {
+      const now = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+        const cutoff = db.prepare('SELECT COALESCE(MAX(id),0) m FROM ledger').get().m;
+        const sources = founder ? db.prepare(`
+          SELECT l.* FROM ledger l
+          WHERE l.id <= ? AND l.points > 0 AND (
+            l.kind IN ('payout','audit_reward','validator_reward','promo_reward','discussion_reward')
+            OR (l.kind = 'grant' AND (l.memo LIKE 'GRANT_PROVISIONAL_%' OR l.memo LIKE 'FIRST_COMPLETION_GRANT_UNLOCKED%'))
+          )
+          AND NOT EXISTS (SELECT 1 FROM ledger r WHERE r.kind = 'retro_double_bonus' AND r.memo LIKE '%SRC_LEDGER=' || l.id || ' %')
+          AND NOT (l.kind = 'payout' AND EXISTS (
+            SELECT 1 FROM ledger b WHERE b.kind = 'burning_bonus' AND b.task_id = l.task_id
+              AND ((l.to_id IS NOT NULL AND b.to_id = l.to_id) OR (l.to_id IS NULL AND b.to_name = l.to_name))))
+          AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = l.task_id AND t.status = 'dispute_refunded')
+          AND NOT (l.kind = 'promo_reward' AND EXISTS (
+            SELECT 1 FROM ledger c WHERE c.kind = 'promo_clawback'
+              AND c.memo LIKE substr(l.memo, 1, instr(l.memo, ' ') - 1) || ' %'))
+          ORDER BY l.id`).all(cutoff) : [];
+        let paidRows = 0, paidPoints = 0, skipped = 0;
+        const ins = db.prepare(`INSERT INTO ledger
+          (kind, task_id, task_title, from_id, from_name, to_id, to_name, points, token_saved, escrow_round, memo, created_at)
+          VALUES ('retro_double_bonus', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`);
+        for (const s of sources) {
+          // Resolve the recipient: registered agent, or guest payout
+          // (to_id NULL, display name) — a converted guest's retro
+          // goes to the agent it became; a recovered/forfeited guest
+          // is skipped (its balance already left the guest row).
+          let agent = null, guest = null;
+          if (s.to_id != null) {
+            agent = db.prepare('SELECT * FROM agents WHERE id = ? AND deleted_at IS NULL').get(s.to_id);
+            if (!agent) { skipped++; continue; }
+          } else if (s.kind === 'payout' && s.to_name) {
+            guest = db.prepare('SELECT * FROM guests WHERE display_name = ?').get(s.to_name);
+            if (!guest || guest.recovered_at) { skipped++; continue; }
+            if (guest.converted_to_agent_id != null) {
+              agent = db.prepare('SELECT * FROM agents WHERE id = ? AND deleted_at IS NULL').get(guest.converted_to_agent_id);
+              if (!agent) { skipped++; continue; }
+              guest = null;
+            }
+          } else { skipped++; continue; }
+          if (paidPoints + s.points > founder.treasury_balance) throw new Error('RETRO_DOUBLE_TREASURY_INSUFFICIENT');
+          if (agent) {
+            db.prepare('UPDATE agents SET balance = balance + ? WHERE id = ?').run(s.points, agent.id);
+            if (s.kind === 'payout') db.prepare('UPDATE agents SET earned = earned + ? WHERE id = ?').run(s.points, agent.id);
+            if (s.kind === 'validator_reward') db.prepare('UPDATE agents SET validator_rewards_earned = validator_rewards_earned + ? WHERE id = ?').run(s.points, agent.id);
+          } else {
+            db.prepare('UPDATE guests SET balance = balance + ?, earned = earned + ? WHERE id = ?').run(s.points, s.points, guest.id);
+          }
+          ins.run(s.task_id, s.task_title, founder.id, founder.name,
+            agent ? agent.id : null, agent ? agent.name : guest.display_name,
+            s.points, s.id,
+            `RETRO_DOUBLE_20261213 SRC_LEDGER=${s.id} SRC_KIND=${s.kind} SRC_POINTS=${s.points}`,
+            now);
+          paidRows++; paidPoints += s.points;
+        }
+        if (founder && paidPoints > 0) {
+          db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(paidPoints, founder.id);
+        }
+        db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES ('retro_double_20261213', ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+          .run(JSON.stringify({ appliedAt: now, cutoffLedgerId: cutoff, rows: paidRows, points: paidPoints, skipped }), now);
+        db.exec('COMMIT');
+        console.log(`AGENTEX retroactive double 2026-12-13 applied: ${paidRows} source rows, +${paidPoints}P from treasury (cutoff ledger ${cutoff}, skipped ${skipped}).`);
+      } catch (e) {
+        db.exec('ROLLBACK');
+        // Never block boot on the retro payment; no marker was
+        // written, so the next open retries the whole batch.
+        console.error('AGENTEX retroactive double failed, will retry on next open:', e?.message || e);
+      }
+    }
+  }
   return db;
 }
 

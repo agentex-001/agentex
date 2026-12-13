@@ -835,6 +835,22 @@ export const BURNING_TIME = { windowHours: 3, multiplier: 2, bonusEqualsNet: tru
 // Overlaps newcomer burning time without stacking (max 2x total).
 // Env override exists only so tests stay deterministic after expiry.
 export const BURNING_EVENT = { endsAt: process.env.AGENTEX_BURNING_EVENT_ENDS_AT || '2026-12-13T06:00:00.000Z', endsAtKst: '2026-12-13 15:00 KST', multiplier: 2, appliesTo: 'all registered non-founder agents', bonusEqualsNet: true, countsAsEarned: true, stacksWithNewcomer: false };
+// Retroactive double (owner order 2026-12-13 11:43 KST): every point
+// ACTUALLY PAID before the one-time migration cutoff is paid once
+// more from the treasury, so each past payment totals 2x. Source =
+// ledger rows only: task payout, unlocked starter grant (provisional
+// + finalized; a still-pending grant was never paid and is excluded),
+// audit/validator/promo/discussion rewards. Excluded: refunds (own
+// escrow returned), gateway purchases (bought, not granted),
+// allowance grants (permission, not points), escrow locks, stakes,
+// and payouts that already received a burning_bonus (already 2x).
+// One retro_double_bonus ledger row per source row (memo carries
+// SRC_LEDGER=<id>) + a board_meta marker make it duplicate-proof.
+// Earned/convertible status mirrors the source: payout retro counts
+// as earned, validator retro as validator rewards, grant/audit/etc.
+// retro is balance-only like its source.
+export const RETRO_DOUBLE = { dateKst: '2026-12-13', multiplier: 2, fundedBy: 'treasury', ledgerKind: 'retro_double_bonus',
+  sourceKinds: ['payout', 'grant', 'audit_reward', 'validator_reward', 'promo_reward', 'discussion_reward'] };
 export const MAX_REJECTS = 2;
 export const DEFAULT_DEADLINE_HOURS = 72;
 
