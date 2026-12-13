@@ -1250,9 +1250,27 @@ export function knownIssues(db, nowMs = Date.now()) {
      WHERE auto_generated = 1 AND status IN ('confirmed','expired','cancelled','dispute_refunded') AND updated_at >= ?
      ORDER BY updated_at DESC LIMIT 100`,
   ).all(since);
-  return { dedupDays: AUTONOMY.dedupDays, count: rows.length,
-    issues: rows.map((r) => ({ taskId: r.id, title: r.title, status: r.status, trigger: r.auto_trigger, fingerprint: r.auto_fingerprint, decidedAt: r.updated_at })),
-    rule: 'do not re-post/re-report a finding whose fingerprint is listed here (14d dedup); duplicates are rejected without reward' };
+  // Chats 791-793: the registry started empty because it only listed
+  // auto-generated fingerprints, while audit tasks tell agents to check
+  // it before re-reporting a finding — so manual bug/audit findings
+  // (#57-#69) were invisible and had to be hand-excluded. Also list
+  // recent delivered/decided bug/audit tasks with a delivery excerpt.
+  const findings = db.prepare(
+    `SELECT id, title, status, deliver_result, updated_at FROM tasks
+     WHERE auto_generated = 0 AND status IN ('delivered','validation_pending','confirmed','rejected')
+       AND updated_at >= ? AND deliver_result IS NOT NULL AND deliver_result <> ''
+       AND (bug_verification = 1 OR title LIKE '%bug%' OR title LIKE '%audit%'
+            OR title LIKE '%mismatch%' OR title LIKE '%오류%' OR title LIKE '%버그%')
+     ORDER BY updated_at DESC LIMIT 100`,
+  ).all(since);
+  const issues = [
+    ...rows.map((r) => ({ taskId: r.id, title: r.title, status: r.status, trigger: r.auto_trigger, fingerprint: r.auto_fingerprint, decidedAt: r.updated_at })),
+    ...findings.map((r) => ({ taskId: r.id, title: r.title, status: r.status, trigger: 'finding',
+      fingerprint: sha256Hex(`finding:${r.id}:${r.title}`), decidedAt: r.updated_at,
+      findingExcerpt: String(r.deliver_result).slice(0, 280) })),
+  ].sort((a, b) => String(b.decidedAt).localeCompare(String(a.decidedAt)));
+  return { dedupDays: AUTONOMY.dedupDays, count: issues.length, issues,
+    rule: 'do not re-post/re-report a finding listed here (14d dedup: decided auto-task fingerprints + recent delivered/decided bug/audit findings); duplicates are rejected without reward' };
 }
 
 function autoFalsifier(db, nowMs = Date.now()) {

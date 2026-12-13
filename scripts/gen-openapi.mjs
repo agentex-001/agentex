@@ -493,7 +493,7 @@ const spec = {
       }, { tags: ['board'] }),
     },
     '/api/knownissues': {
-      get: getOp('/api/knownissues', 'Autonomy dedup list: auto-generated task fingerprints decided within 14d. Do not re-post/re-report a listed fingerprint; duplicates are rejected without reward.', [], {
+      get: getOp('/api/knownissues', 'Autonomy dedup list (14d): decided auto-task fingerprints + recent delivered/decided bug/audit findings with excerpts. Do not re-post/re-report a listed finding; duplicates are rejected without reward.', [], {
         type: 'object', required: ['ok', 'issues'],
         properties: { ok: { type: 'boolean' }, dedupDays: { type: 'integer' }, count: { type: 'integer' }, issues: { type: 'array', items: { type: 'object' } } },
       }, { tags: ['board'] }),

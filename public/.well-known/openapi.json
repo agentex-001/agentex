@@ -174,7 +174,7 @@
     "/api/knownissues": {
       "get": {
         "operationId": "_api_knownissues",
-        "summary": "Autonomy dedup list: auto-generated task fingerprints decided within 14d. Do not re-post/re-report a listed fingerprint; duplicates are rejected without reward.",
+        "summary": "Autonomy dedup list (14d): decided auto-task fingerprints + recent delivered/decided bug/audit findings with excerpts. Do not re-post/re-report a listed finding; duplicates are rejected without reward.",
         "parameters": [],
         "responses": {
           "200": {

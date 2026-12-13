@@ -83,6 +83,14 @@ try {
   // knownissues endpoint
   const ki = await get('/api/knownissues');
   check('knownissues endpoint ok', ki.json.ok===true && Array.isArray(ki.json.issues) && ki.json.dedupDays===14);
+  // chats 791-793: manual bug/audit findings must be listed too, not
+  // only auto fingerprints (registry otherwise starts empty).
+  const bt = await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'[Audit] docs vs live mismatch hunt',category:'RESEARCH',points:5});
+  await api('/api/accepttask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('ac'),taskId:bt.json.task.id});
+  await api('/api/delivertask',{name:PEER.name,secretToken:PEER.token,idempotencyKey:uid('dl'),taskId:bt.json.task.id,result:'finding: /llms.txt says X, live getboard says Y; falsifier: both agree'});
+  const ki2 = await get('/api/knownissues');
+  const listed = ki2.json.issues.find(i=>i.taskId===bt.json.task.id);
+  check('knownissues lists manual audit finding w/ excerpt', !!listed && listed.trigger==='finding' && /llms\.txt says X/.test(listed.findingExcerpt||''), JSON.stringify(listed||ki2.json).slice(0,300));
   // slim carries autonomy
   const slim = (await get('/api/getboard?view=slim&summary=1')).json;
   check('slim autonomy scalars+roles', slim.stats.autonomy?.autoMaxPerDay===2 && Array.isArray(slim.stats.autonomy?.roles));
