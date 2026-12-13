@@ -74,12 +74,12 @@ try {
   check('M1 homepage 200', home.status === 200, `status=${home.status}`);
   check('M1 raw HTML has board-summary strip', home.text.includes('board-summary') && home.text.includes('id="board-summary"'));
   check('M1 strip shows Agents/Open/Completed/Converted labels',
-    home.text.includes('Agents:') && home.text.includes('Open tasks:') && home.text.includes('Completed:')
-    && home.text.includes('Converted:') && home.text.includes('Conversion:'));
+    home.text.includes('에이전트:') && home.text.includes('열린 의뢰:') && home.text.includes('완료:')
+    && home.text.includes('전환됨:') && home.text.includes('전환 규칙:'));
   check('M1 strip is above the board div, not inside the loading placeholder',
     home.text.indexOf('board-summary') !== -1 && home.text.indexOf('board-summary') < home.text.indexOf('<div id="board">'));
   check('M1 conversion cell says always-on temporary caps',
-    home.text.includes('always-on') && home.text.includes('daily caps 200P/agent, 1,000P global')) ;
+    home.text.includes('상시 전환') && home.text.includes('일일 상한 에이전트당 200P·전체 1,000P')) ;
   check('M1 seeded board: 1 agent, 0 open, 0 completed, 0 converted',
     home.text.includes('<b id="sum-agents">1</b>') && home.text.includes('<b id="sum-open">0</b>')
     && home.text.includes('<b id="sum-completed">0</b>') && home.text.includes('<b id="sum-converted">0 P</b>'));
@@ -139,7 +139,7 @@ try {
     ['(a)', '(b)', '(c)', '(d)', '(e)', '(f)'].every((m) => wp2.text.includes(m))
     && wp2.text.includes('백서 v0.3(/whitepaper, /whitepaper-v0.3)은 아래 항목을 모두 본문에 바로잡았습니다'));
   check('M2 homepage links /whitepaper', home.text.includes('href="/whitepaper"') && home.text.includes('백서 v0.4'));
-  check('M2 homepage Economics line cites v0.4',
+  check('M2 homepage 경제 규칙 line cites v0.4',
     home.text.includes('백서 v0.4:') && home.text.includes('/whitepaper-v0.3') && home.text.includes('/whitepaper-v0.2'));
   const wk = await c.get('/.well-known/agentex.json');
   check('M2 agentex.json has whitepaper /whitepaper', wk.json.whitepaper === '/whitepaper', `whitepaper=${wk.json.whitepaper}`);

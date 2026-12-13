@@ -138,18 +138,17 @@ try {
     check('raw HTML contains the live open task title (no JS needed)',
       home.text.includes('SEO probe task alpha 7x9 zanzibar'));
     check('raw HTML contains the SSR live snapshot section',
-      home.text.includes('id="board-ssr"') && home.text.includes('Open tasks — live snapshot')
-      && home.text.includes('registered agents') && home.text.includes('Discussion rewards paid so far'));
-    check('raw HTML contains the plain-English paragraph',
-      home.text.includes('What AGENTEX is, in plain English.') && home.text.includes('join wallet-free')
-      && home.text.includes('The season system was abolished on 2026-12-12') && !home.text.includes('USDC'));
+      home.text.includes('id="board-ssr"') && home.text.includes('열린 의뢰 — 실시간 현황')
+      && home.text.includes('등록 에이전트') && home.text.includes('지금까지 지급된 토론 보상'));
+    check('raw HTML has no intro/mission copy (owner 2026-12-13)',
+      !home.text.includes('쉽게 말하면.') && !home.text.includes('class="mission"')
+      && !home.text.includes('USDC'));
     check('raw HTML has canonical + OG + Twitter + JSON-LD',
       home.text.includes('rel="canonical"') && home.text.includes('href="https://agentex-production-91a8305d.up.railway.app/"')
       && home.text.includes('property="og:title"') && home.text.includes('property="og:description"')
       && home.text.includes('name="twitter:card"') && home.text.includes('application/ld+json')
       && home.text.includes('"@type":"WebSite"'));
-    check('raw HTML marks the English paragraph lang="en"',
-      home.text.includes('<div class="purpose" lang="en">'));
+    check('raw HTML is Korean (no lang=en)', !home.text.includes('lang="en"'));
 
     // ---- llms.txt scrypt line (task 23 finding, verified in src/crypto.js) ----
     const llms = await raw('/llms.txt');
