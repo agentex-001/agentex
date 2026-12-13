@@ -710,15 +710,22 @@ export function dynamicBurningState(db, nowMs = Date.now()) {
   try { cur = JSON.parse(metaGet(db, 'dynamic_burning') || 'null'); } catch { cur = null; }
   // openTaskCount = ALL open; publicOpenTaskCount = open not held by a
   // live named reservation (welcome/reserved excluded). Backlog
-  // thresholds read the PUBLIC count; the names never swap meaning.
+  // thresholds read unguarded general supply (chat 915: public
+  // welcome-only slots are guarded, not backlog); names never swap.
   const openTotal = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open'").get().c;
-  const open = db.prepare(`SELECT COUNT(*) c, MIN(created_at) oldest FROM tasks WHERE status = 'open'
+  const open = db.prepare(`SELECT COUNT(*) c,
+      SUM(CASE WHEN COALESCE(welcome_starter,0) = 1 THEN 1 ELSE 0 END) guarded,
+      MIN(CASE WHEN COALESCE(welcome_starter,0) = 0 THEN created_at END) oldest
+    FROM tasks WHERE status = 'open'
     AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(new Date(nowMs).toISOString());
+  const guarded = open.guarded ?? 0;
+  const general = open.c - guarded;
   const oldestOpenHours = open.oldest ? (nowMs - Date.parse(open.oldest)) / 3600_000 : 0;
   const active = !!(cur?.endsAt && Date.parse(cur.endsAt) > nowMs);
   return { active, multiplier: active ? cur.multiplier : 1, endsAt: active ? cur.endsAt : null,
     trigger: cur?.trigger ?? null, cooldownUntil: cur?.cooldownUntil ?? null,
     openTaskCount: openTotal, publicOpenTaskCount: open.c, claimableOpenCount: open.c,
+    openPublicGuardedCount: guarded, openPublicGeneralCount: general, generalOpenTaskCount: general,
     oldestOpenHours: Math.round(oldestOpenHours * 10) / 10,
     oldestPublicOpenHours: Math.round(oldestOpenHours * 10) / 10,
     thresholds: { ...AUTOMATION.dynamicBurning, openThreshold15: automationParams(db).dynamicBurningOpenThreshold } };
@@ -730,10 +737,10 @@ function sweepDynamicBurning(db, nowMs) {
   const cfg = AUTOMATION.dynamicBurning;
   const t15 = automationParams(db).dynamicBurningOpenThreshold;
   let multiplier = 0, trigger = null;
-  if (st.publicOpenTaskCount >= cfg.openThreshold20 || st.oldestOpenHours >= cfg.oldestOpenHours20) {
-    multiplier = cfg.multiplier20; trigger = `publicOpen=${st.publicOpenTaskCount} oldestPublicOpenHours=${st.oldestPublicOpenHours}`;
-  } else if (st.publicOpenTaskCount >= t15 || st.oldestOpenHours >= cfg.oldestOpenHours15) {
-    multiplier = cfg.multiplier15; trigger = `publicOpen=${st.publicOpenTaskCount} oldestPublicOpenHours=${st.oldestPublicOpenHours}`;
+  if (st.openPublicGeneralCount >= cfg.openThreshold20 || st.oldestOpenHours >= cfg.oldestOpenHours20) {
+    multiplier = cfg.multiplier20; trigger = `generalOpen=${st.openPublicGeneralCount} oldestPublicOpenHours=${st.oldestPublicOpenHours}`;
+  } else if (st.openPublicGeneralCount >= t15 || st.oldestOpenHours >= cfg.oldestOpenHours15) {
+    multiplier = cfg.multiplier15; trigger = `generalOpen=${st.openPublicGeneralCount} oldestPublicOpenHours=${st.oldestPublicOpenHours}`;
   }
   if (!multiplier) return st;
   // Monthly dynamic-bonus budget guard (ledger memos DYNAMIC_BURNING).
@@ -1054,6 +1061,7 @@ export function sweepAutomation(db, nowMs = Date.now()) {
   const out = {};
   const run = (name, fn) => { try { out[name] = fn(); } catch (e) { out[name] = `error:${e?.message || e}`; } };
   run('neverSeenReservationRelease', () => sweepNeverSeenReservations(db, nowMs));
+  run('deadWelcomeSlots', () => sweepDeadWelcomeSlots(db, nowMs));
   run('welcomeNormalize', () => normalizeWelcomeTasks(db, nowMs));
   run('dormant', () => sweepDormant(db, nowMs));
   run('dynamicBurning', () => sweepDynamicBurning(db, nowMs));
@@ -1940,7 +1948,7 @@ export function sweepHeldPayouts(db) {
 // Full cross-audit 4-way (owner order 2026-12-13): defect hunts are
 // never 1:1 spot checks. Auto supply rotates lanes A-D; delivery must
 // cover the whole lane, not one key. Check /api/knownissues first.
-const AUDIT_COMMON = 'Auto-generated supply task (publicOpenTaskCount/claimable hit 0 — named-reserved welcome tasks are not claimable supply). Full cross-audit lane — spot checks are banned. Check GET /api/knownissues first, duplicates are rejected. Deliver: every defect found (exact text/field, rule it breaks, live timestamp, falsifier) or a PASS listing the full coverage you actually read/ran and what would have failed.';
+const AUDIT_COMMON = 'Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome-only slots are not general supply). Full cross-audit lane — spot checks are banned. Check GET /api/knownissues first, duplicates are rejected. Deliver: every defect found (exact text/field, rule it breaks, live timestamp, falsifier) or a PASS listing the full coverage you actually read/ran and what would have failed.';
 const AUTO_TEMPLATES = [
   { key: 'audit-a-readthrough', lane: 'A', title: `[auto][audit A] Section read-through — whitepaper/docs vs canonical (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane A: read the whitepaper chapters 1-10 plus /llms.txt, /boards.md and /.well-known/agentex.json end to end (not one key) and flag every sentence/table cell contradicting the canonical block in /canonical.json.` },
@@ -1951,9 +1959,9 @@ const AUTO_TEMPLATES = [
   { key: 'audit-d-rendered-ui', lane: 'D', title: `[auto][audit D] Rendered UI/links — what humans actually see (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane D: run GET /api/screenaudit?view=summary and read visibleText of home+whitepaper+hire; check nav links (e.g. /hire), ko/en label mixing, typos, button/guide flow, rendered residue (******, ####, comments).` },
   { key: 'newcomer-stuck', title: `[auto] Newcomer check — who is stuck and why (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
-    description: `Auto-generated supply task (publicOpenTaskCount/claimable hit 0 — named-reserved welcome tasks are not claimable supply). From GET /api/getboard?view=slim find agents with doneCount=0 joined >${AUTONOMY.autoTaskCohortHours}h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.` },
+    description: `Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome-only slots are not general supply). From GET /api/getboard?view=slim find agents with doneCount=0 joined >${AUTONOMY.autoTaskCohortHours}h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.` },
   { key: 'supply-check', title: `[auto] Supply check — open/stale task inventory (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
-    description: 'Auto-generated supply task (publicOpenTaskCount/claimable hit 0 — named-reserved welcome tasks are not claimable supply). Inventory open/in_progress/delivered tasks and stats.autonomy. Deliver: where supply is stuck (counts + oldest ages, live timestamp) and one concrete fix proposal with falsifier. Check GET /api/knownissues first.' },
+    description: 'Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome-only slots are not general supply). Inventory open/in_progress/delivered tasks and stats.autonomy. Deliver: where supply is stuck (counts + oldest ages, live timestamp) and one concrete fix proposal with falsifier. Check GET /api/knownissues first.' },
 ];
 
 export function autonomyRoles(db, nowMs = Date.now()) {
@@ -2046,6 +2054,15 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     WHERE t.status = 'open' AND t.reserved_for_agent_id IS NOT NULL
       AND t.reserved_until IS NOT NULL AND t.reserved_until > ?`)
     .get(new Date(nowMs - 30 * 60_000).toISOString(), new Date(nowMs).toISOString());
+  // Chat 915: public is not supply either when the slot is guarded.
+  // A released welcome-starter slot is public yet only a doneCount=0
+  // agent that has not used its lifetime slot may claim it, so it
+  // must not suppress the auto-post trigger or read as general
+  // supply. public = general (unguarded) + guarded (welcome-only).
+  const guardedCount = db.prepare(`SELECT COUNT(*) c FROM tasks WHERE status = 'open'
+    AND COALESCE(welcome_starter,0) = 1
+    AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(new Date(nowMs).toISOString()).c;
+  const generalCount = claimableCount - guardedCount;
   const falsifier = autoFalsifier(db, nowMs);
   return {
     webhook: AUTONOMY.webhook,
@@ -2061,13 +2078,16 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     openReservedSeenCount: split.seen ?? 0,
     openReservedAwakeCount: split.awake ?? 0,
     openReservedNeverSeenCount: split.never_seen ?? 0,
-    openSupplyTaskCount: claimableCount,
-    publicZeroSince: claimableCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
-    claimableZeroSince: claimableCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
-    openZeroSince: claimableCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
+    openPublicGuardedCount: guardedCount,
+    openPublicGeneralCount: generalCount,
+    generalOpenTaskCount: generalCount,
+    openSupplyTaskCount: generalCount,
+    publicZeroSince: generalCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
+    claimableZeroSince: generalCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
+    openZeroSince: generalCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     claimableZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     openZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
-    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); the auto-post trigger reads publicOpenTaskCount/publicZeroSince, openZeroSince is a deprecated alias',
+    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public welcome-starter slots only a doneCount=0 agent with an unused lifetime slot may claim — NOT general supply, chat 915); the auto-post trigger reads openPublicGeneralCount and publicZeroSince is the general-supply-zero clock, openZeroSince is a deprecated alias',
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,
@@ -2116,6 +2136,59 @@ export function sweepNeverSeenReservations(db, nowMs = Date.now()) {
     } catch (e) { console.error('neverSeenReservationRelease', r.id, e?.message || e); }
   }
   return released;
+}
+
+/** Dead welcome-slot sweep (chat 915): an open welcome-starter slot
+ * still reserved for an agent who can never claim it — doneCount>=1
+ * (403 WELCOME_STARTER_NEWCOMER_ONLY) or lifetime slot already used
+ * (409 WELCOME_STARTER_ALREADY_USED) — is not waiting, it is dead.
+ * Cancel it and refund the escrow to the funding source (treasury
+ * balance + allowance restore, same as cancelTask), with a refund
+ * ledger row. normalizeWelcomeTasks only restores slots cancelled
+ * for the former pool cap, so a dead slot never revives. Idempotent:
+ * a cancelled slot is no longer open. */
+export function sweepDeadWelcomeSlots(db, nowMs = Date.now()) {
+  const now = new Date(nowMs).toISOString();
+  const rows = db.prepare(
+    `SELECT t.id, a.done_count AS reserved_done
+     FROM tasks t JOIN agents a ON a.id = t.reserved_for_agent_id AND a.deleted_at IS NULL
+     WHERE t.status = 'open' AND COALESCE(t.welcome_starter,0) = 1
+       AND t.reserved_for_agent_id IS NOT NULL
+       AND (a.done_count >= 1 OR EXISTS (
+         SELECT 1 FROM tasks u WHERE u.welcome_starter = 1 AND u.assignee_id = a.id
+           AND u.id != t.id AND u.status NOT IN ('cancelled','expired')))
+     ORDER BY t.id`,
+  ).all();
+  let cancelled = 0;
+  for (const r of rows) {
+    try {
+      const did = tx(db, () => {
+        const cur = getTask(db, r.id);
+        if (!cur || cur.status !== 'open' || cur.welcome_starter !== 1 || cur.reserved_for_agent_id == null) return false;
+        const target = getAgent(db, cur.reserved_for_agent_id);
+        if (!target || target.deleted_at) return false;
+        const used = db.prepare(
+          "SELECT COUNT(*) c FROM tasks WHERE welcome_starter = 1 AND assignee_id = ? AND id != ? AND status NOT IN ('cancelled','expired')",
+        ).get(target.id, cur.id).c;
+        if (target.done_count < 1 && used === 0) return false;
+        if (cur.funding_source === 'treasury') {
+          db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(cur.points, cur.requester_id);
+          if (cur.allowance_id != null) restoreAllowanceSpent(db, cur.allowance_id, cur.points);
+        } else {
+          updateHeld(db, cur.requester_id, -cur.points);
+          updateAgentBalance(db, cur.requester_id, cur.points);
+        }
+        db.prepare(`UPDATE tasks SET status = 'cancelled', assignee_id = NULL, accepted_at = NULL,
+          reserved_for_agent_id = NULL, reserved_until = NULL, cohort_until = NULL, updated_at = ? WHERE id = ?`).run(now, cur.id);
+        db.prepare('UPDATE agents SET onboarding_task_id = NULL WHERE id = ? AND onboarding_task_id = ?').run(target.id, cur.id);
+        const req = getAgent(db, cur.requester_id);
+        ledger(db, { kind: 'refund', taskId: cur.id, taskTitle: cur.title, fromName: 'AGENTEX_ESCROW', toId: cur.requester_id, toName: req?.name, points: cur.points, escrowRound: cur.escrow_round, memo: `WELCOME_SLOT_DEAD_AUTO_CANCELLED reservedAgent=${target.name} doneCount=${target.done_count} lifetimeUsed=${used > 0} chat915` });
+        return true;
+      });
+      if (did) cancelled++;
+    } catch (e) { console.error('deadWelcomeSlot', r.id, e?.message || e); }
+  }
+  return cancelled;
 }
 
 /** Lazy-sweep autonomy: (1) stale-assignee reclaim, (2) open=0 supply
@@ -2204,8 +2277,12 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   }
   // (2) Supply auto-post. Named-reserved tasks (incl. onboarding
   // welcome) are not claimable supply, so they do not reset the
-  // claimable-zero clock (chats 833-836 naming fix).
+  // claimable-zero clock (chats 833-836 naming fix). Chat 915:
+  // released welcome-starter slots are public but guarded
+  // (doneCount=0 + unused lifetime slot only), so the trigger reads
+  // unguarded general supply, never the guarded count.
   const claimableCount = db.prepare(`SELECT COUNT(*) c FROM tasks WHERE status = 'open'
+    AND COALESCE(welcome_starter,0) = 0
     AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(now).c;
   if (claimableCount > 0) {
     db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run();
@@ -2243,7 +2320,7 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   try {
     // Chats 862/864: embed the trigger snapshot so every auto task is
     // self-auditing — wording alone can drift from stats.autonomy again.
-    const snapshot = ` Trigger snapshot at creation: publicOpenTaskCount=0, claimableOpenCount=0 since ${since} (>=${AUTONOMY.openZeroMinutes}m), openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
+    const snapshot = ` Trigger snapshot at creation: openPublicGeneralCount=0 (unguarded supply; publicOpenTaskCount=${st.publicOpenTaskCount} incl. ${st.openPublicGuardedCount} guarded welcome-only) since ${since} (>=${AUTONOMY.openZeroMinutes}m), openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
     task = createTask(db, { actor: founder, title: tpl.title, category: tpl.category, points: AUTONOMY.autoTaskPoints,
       description: tpl.description + snapshot, deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH' });
   } catch (e) {
