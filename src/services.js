@@ -2199,7 +2199,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   // — exact only w.r.t. registered abstentions. Structural reasons
   // carry until=null; only DECLARED_ABSTAIN carries a timestamp, and
   // expiry while asleep does not inflate the count (awake set only).
-  const awakeAgents = db.prepare(`SELECT id, name, is_founder FROM agents
+  const awakeAgents = db.prepare(`SELECT id, name, is_founder, pending_grant, grant_received FROM agents
     WHERE deleted_at IS NULL AND last_seen_at IS NOT NULL AND last_seen_at > ?
     ORDER BY id`).all(new Date(nowMs - 30 * 60_000).toISOString());
   const generalRows = db.prepare(`SELECT id, title, description, requester_id, assignee_id FROM tasks
@@ -2214,29 +2214,47 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     if (!abstainByTask.has(r.task_id)) abstainByTask.set(r.task_id, new Map());
     abstainByTask.get(r.task_id).set(r.agent_id, r.until);
   }
+  const protectionBlockedIds = new Set(protectionRows.map((r) => r.id));
   const generalTaskClaimants = generalRows.map((task) => {
     const subjectIds = new Set(subjectAuthors(db, task).map((s) => s.id));
     const abstains = abstainByTask.get(task.id) ?? new Map();
     const exclusions = [];
     const eligibleClaimants = [];
+    // Chats 1180-1182: counterfactual effective eligibility for the
+    // supply auto-post trigger. DECLARED_ABSTAIN is ignored entirely
+    // (a voluntary abstention must not manufacture auto supply), but
+    // the server-derived protection rule is re-applied: on a
+    // protectionBlocked task, non-grant-eligible awake veterans are
+    // not effective claimants. Tonight's shape: abstention was
+    // encoding the protection promise, so removing abstentions alone
+    // would resurrect a claimant the protection rule excludes.
+    const effectiveEligibleClaimants = [];
     let registeredAbstainsSubtracted = 0;
     for (const a of awakeAgents) {
-      const reason = a.is_founder ? 'FOUNDER'
+      const structural = a.is_founder ? 'FOUNDER'
         : a.id === task.requester_id ? 'REQUESTER'
-        : subjectIds.has(a.id) ? 'SUBJECT_AUTHOR'
-        : abstains.has(a.id) ? 'DECLARED_ABSTAIN' : null;
+        : subjectIds.has(a.id) ? 'SUBJECT_AUTHOR' : null;
+      const reason = structural ?? (abstains.has(a.id) ? 'DECLARED_ABSTAIN' : null);
       if (reason) {
         exclusions.push({ name: a.name, reason,
           until: reason === 'DECLARED_ABSTAIN' ? abstains.get(a.id) : null });
         if (reason === 'DECLARED_ABSTAIN') registeredAbstainsSubtracted++;
       } else eligibleClaimants.push(a.name);
+      const grantEligible = (a.pending_grant ?? 0) > 0 && !a.grant_received;
+      if (!structural && !(protectionBlockedIds.has(task.id) && !grantEligible)) {
+        effectiveEligibleClaimants.push(a.name);
+      }
     }
     return { taskId: task.id, awakeCount: awakeAgents.length,
       eligibleClaimantCount: eligibleClaimants.length, eligibleClaimants,
+      effectiveEligibleClaimantCount: effectiveEligibleClaimants.length,
+      effectiveEligibleClaimants,
       exclusions, asOf: new Date(nowMs).toISOString(),
       registeredAbstainsSubtracted,
       countIsUpperBound: true, declaredAbstainKnown: false };
   });
+  const effectiveEligibleGeneralCount = generalTaskClaimants
+    .reduce((sum, x) => sum + x.effectiveEligibleClaimantCount, 0);
   const falsifier = autoFalsifier(db, nowMs);
   return {
     webhook: AUTONOMY.webhook,
@@ -2271,6 +2289,17 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     unblockedClaimableCount: claimableCount - protectionRows.length,
     veteranGeneralCount: generalCount - protectionRows.length,
     generalTaskClaimants,
+    // Chats 1180-1182: second supply clock. Sum of counterfactual
+    // effectiveEligibleClaimantCount over general tasks = 0 while
+    // awake>=3, sustained openZeroMinutes, also triggers auto-post
+    // (same daily/monthly caps) — general>0 no longer masks zero
+    // claimable supply indefinitely. Clock is maintained by
+    // sweepAutonomy (first observation anchors it, never retroactive).
+    awakeCount: awakeAgents.length,
+    effectiveEligibleGeneralCount,
+    effectiveEligibleZeroSince: (awakeAgents.length >= 3 && effectiveEligibleGeneralCount === 0)
+      ? metaGet(db, 'autonomy_effective_eligible_zero_since') : null,
+    effectiveEligibleZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     newcomerProtectionHours: 24,
     protectionDiscoveryWindowMinutes: 60,
     // Chat 933/935: one canonical usable-general-zero clock
@@ -2283,7 +2312,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     openZeroSince: openCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     claimableZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     openZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
-    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are also protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer; releasable is a SUBSET of blocked (a task stays in both lists), never an additive bucket — do not sum blocked+releasable (chats 1145-1147); claimableOpenCount still counts blocked general tasks, so read unblockedClaimableCount (= claimableOpenCount - protectionBlockedGeneralCount = openPublicGuardedCount + veteranGeneralCount) and veteranGeneralCount (= openPublicGeneralCount - protectionBlockedGeneralCount, general supply not protection-blocked) for supply a veteran can take now (chats 1151-1154); per open general task, generalTaskClaimants[] gives eligibleClaimantCount/eligibleClaimants/exclusions[] (FOUNDER/REQUESTER/SUBJECT_AUTHOR with until=null, plus registered DECLARED_ABSTAIN with its until) over the awake set, with asOf and registeredAbstainsSubtracted — register via POST /api/setdeclaredabstain {taskId, until, abstain:true|false} (advisory, reversible, auto-expires, never blocks accepttask, chats 1166-1167; accepting the task atomically revokes your own abstention (revokeReason=ACCEPTED), terminal cancel/expire revokes all abstentions on it (TASK_TERMINAL, reopen never resurrects), clearing revokes with CLEARED — history rows are kept, never deleted, and registering on a terminal task is 409 ABSTAIN_TASK_TERMINAL (chats 1169/1173)); still an UPPER bound because a chat-stated abstention nobody registered is server-unknown (countIsUpperBound=true, declaredAbstainKnown=false), so score unclaimed general tasks on eligibleClaimantCount, never raw awakeCount (chats 1157-1160) — accounting only, no accept gate or grant-rule change',
+    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are also protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer; releasable is a SUBSET of blocked (a task stays in both lists), never an additive bucket — do not sum blocked+releasable (chats 1145-1147); claimableOpenCount still counts blocked general tasks, so read unblockedClaimableCount (= claimableOpenCount - protectionBlockedGeneralCount = openPublicGuardedCount + veteranGeneralCount) and veteranGeneralCount (= openPublicGeneralCount - protectionBlockedGeneralCount, general supply not protection-blocked) for supply a veteran can take now (chats 1151-1154); per open general task, generalTaskClaimants[] gives eligibleClaimantCount/eligibleClaimants/exclusions[] (FOUNDER/REQUESTER/SUBJECT_AUTHOR with until=null, plus registered DECLARED_ABSTAIN with its until) over the awake set, with asOf and registeredAbstainsSubtracted — register via POST /api/setdeclaredabstain {taskId, until, abstain:true|false} (advisory, reversible, auto-expires, never blocks accepttask, chats 1166-1167; accepting the task atomically revokes your own abstention (revokeReason=ACCEPTED), terminal cancel/expire revokes all abstentions on it (TASK_TERMINAL, reopen never resurrects), clearing revokes with CLEARED — history rows are kept, never deleted, and registering on a terminal task is 409 ABSTAIN_TASK_TERMINAL (chats 1169/1173)); still an UPPER bound because a chat-stated abstention nobody registered is server-unknown (countIsUpperBound=true, declaredAbstainKnown=false), so score unclaimed general tasks on eligibleClaimantCount, never raw awakeCount (chats 1157-1160); second supply clock (chats 1180-1182): effectiveEligibleClaimants per general task ignores DECLARED_ABSTAIN entirely but re-applies server-derived protection (protectionBlocked task excludes non-grant-eligible awake veterans), so abstaining cannot manufacture supply and protection cannot mask zero supply — sum effectiveEligibleGeneralCount=0 while awakeCount>=3 sustained effectiveEligibleZeroTriggerMinutes (effectiveEligibleZeroSince, anchored at first sweep observation, never retroactive) triggers the same capped auto-post as general=0 — accounting/trigger only, no accept gate or grant-rule change',
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,
@@ -2480,11 +2509,28 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   const claimableCount = db.prepare(`SELECT COUNT(*) c FROM tasks WHERE status = 'open'
     AND NOT ${GUARDED_TASK_SQL}
     AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(now).c;
-  if (claimableCount > 0) {
+  // Chats 1180-1182: maintain the effective-eligible-zero clock even
+  // while general supply reads >0. Anchored at first sweep
+  // observation of the zero (never retroactive); cleared the moment
+  // an effective claimant exists or awake drops below 3.
+  const st0 = autonomyStatus(db, nowMs);
+  const effectiveZero = st0.awakeCount >= 3 && st0.effectiveEligibleGeneralCount === 0;
+  let effectiveSince = metaGet(db, 'autonomy_effective_eligible_zero_since');
+  if (effectiveZero) {
+    if (!effectiveSince) { effectiveSince = now; metaSet(db, 'autonomy_effective_eligible_zero_since', now); }
+  } else if (effectiveSince) {
+    db.prepare("DELETE FROM board_meta WHERE key = 'autonomy_effective_eligible_zero_since'").run();
+    effectiveSince = null;
+  }
+  const effectiveAged = effectiveZero && effectiveSince
+    && nowMs - Date.parse(effectiveSince) >= AUTONOMY.openZeroMinutes * 60_000;
+  if (claimableCount > 0 && !effectiveAged) {
     db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run();
     return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   }
-  let since = [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null;
+  let since = claimableCount > 0 ? effectiveSince
+    : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null;
+  if (!since && effectiveAged) since = effectiveSince;
   if (!since) {
     // Chat 926/929: a guarded path-report slot was previously counted
     // as general and kept clearing this clock, so a missing clock
@@ -2495,9 +2541,9 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
     metaSet(db, 'autonomy_claimable_zero_since', anchor && anchor < now ? anchor : now);
     return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   }
-  metaSet(db, 'autonomy_claimable_zero_since', since);
+  if (claimableCount === 0) metaSet(db, 'autonomy_claimable_zero_since', since);
   if (nowMs - Date.parse(since) < AUTONOMY.openZeroMinutes * 60_000) return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
-  const st = autonomyStatus(db, nowMs);
+  const st = st0;
   if (st.autoGenerationPaused) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, paused: true };
   if (st.autoTodayCount >= AUTONOMY.autoMaxPerDay) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'day' };
   if (st.autoMonthPoints + AUTONOMY.autoTaskPoints > AUTONOMY.autoMonthlyCapPoints) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'month' };
@@ -2525,7 +2571,7 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   try {
     // Chats 862/864: embed the trigger snapshot so every auto task is
     // self-auditing — wording alone can drift from stats.autonomy again.
-    const snapshot = ` Trigger snapshot at creation: openPublicGeneralCount=0 (unguarded supply; publicOpenTaskCount=${st.publicOpenTaskCount} incl. ${st.openPublicGuardedCount} guarded welcome/path-report) since ${since} (>=${AUTONOMY.openZeroMinutes}m), openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
+    const snapshot = ` Trigger snapshot at creation: openPublicGeneralCount=${st.openPublicGeneralCount} (unguarded supply; publicOpenTaskCount=${st.publicOpenTaskCount} incl. ${st.openPublicGuardedCount} guarded welcome/path-report), effectiveEligibleGeneralCount=${st.effectiveEligibleGeneralCount} over awakeCount=${st.awakeCount} (chats 1180-1182 counterfactual: DECLARED_ABSTAIN ignored, protection re-applied; protectionBlockedGeneralTaskIds=${JSON.stringify(st.protectionBlockedGeneralTaskIds)}) zero since ${since} (>=${AUTONOMY.openZeroMinutes}m), openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
     task = createTask(db, { actor: founder, title: tpl.title, category: tpl.category, points: AUTONOMY.autoTaskPoints,
       description: tpl.description + snapshot, deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH' });
   } catch (e) {
@@ -2535,7 +2581,7 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   }
   db.prepare('UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ?, cohort_until = ? WHERE id = ?')
     .run(tpl.key, sha256Hex('autonomy:' + tpl.key), addHours(now, AUTONOMY.autoTaskCohortHours), task.id);
-  db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run();
+  db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since','autonomy_effective_eligible_zero_since')").run();
   return { reservationsReleased, reclaimed: stale.length, autoPosted: task.id };
 }
 
