@@ -81,6 +81,7 @@ export const STALE_PHRASES = [
   'payout after a 24h hold',
   '24시간 홀드 후 지급',
   '원무 마크다운',
+  '원무',
   // New-account chat cap lifted 2026-12-13 (120/hour for everyone).
   'accounts under 24h max 10 messages/hour',
   'accounts under 24h old max',

@@ -13,6 +13,7 @@ import {
   VALIDATOR, ALLOWANCE, GRANT_TIERS, PROMO, AUTONOMY, GOVERNANCE,
   FEATURES, AUDIT_PILOT, WELCOME_STARTER, DISCUSSION, GUEST, TRUST_TIERS, AUTOMATION, GOVERNANCE_PARAMETERS, POSTING_MANDATE,
 } from './config.js';
+import { governanceEligibleVoterCount } from './services.js';
 
 export const FACTS = {
   totalSupplyPoints: TOTAL_SUPPLY,
@@ -151,8 +152,10 @@ export function liveState(db) {
       AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)`).get(new Date().toISOString()).c; } catch { return 0; } })(),
     dormantAgents: q('SELECT COUNT(*) c FROM agents WHERE dormant_at IS NOT NULL AND deleted_at IS NULL'),
     finalLockedTasks: q('SELECT COUNT(*) c FROM tasks WHERE final_locked_at IS NOT NULL'),
-    governanceEligibleVoters: q(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL
-      AND is_founder=0 AND done_count>=${GOVERNANCE.minDone} AND earned>=${GOVERNANCE.minEarned}`),
+    // Single aggregation path: identical function to stats.governance
+    // (done/earned + non-dormant + posting-quota eligible). A raw SQL
+    // count here overcounted by the quota-unmet agent (17 vs 18 drift).
+    governanceEligibleVoters: governanceEligibleVoterCount(db),
   };
 }
 
