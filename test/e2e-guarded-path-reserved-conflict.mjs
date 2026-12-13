@@ -84,7 +84,11 @@ try {
     && st.protectionBlockedGeneralCount === st.protectionBlockedGeneralTaskIds.length
     && st.newcomerProtectionHours === 24 && st.protectionDiscoveryWindowMinutes === 60
     && st.protectionReleasableGeneralTaskIds.every((id) => st.protectionBlockedGeneralTaskIds.includes(id))
-    && /SUBSET of blocked/.test(st.countRule) && /do not sum blocked\+releasable/.test(st.countRule),
+    && /SUBSET of blocked/.test(st.countRule) && /do not sum blocked\+releasable/.test(st.countRule)
+    && st.unblockedClaimableCount === st.claimableOpenCount - st.protectionBlockedGeneralCount
+    && st.veteranGeneralCount === st.openPublicGeneralCount - st.protectionBlockedGeneralCount
+    && st.unblockedClaimableCount === st.openPublicGuardedCount + st.veteranGeneralCount
+    && /unblockedClaimableCount/.test(st.countRule),
     JSON.stringify({ awake: st.grantEligibleAwakeCount, blocked: st.protectionBlockedGeneralTaskIds, releasable: st.protectionReleasableGeneralTaskIds }));
   await api('/api/canceltask', { name: B.name, secretToken: B.token, idempotencyKey: uid('cx'), taskId: generalId });
 

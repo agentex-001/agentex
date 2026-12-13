@@ -974,7 +974,11 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
   const conversions = summary ? [] : db.prepare('SELECT * FROM conversions ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
   const promotions = summary ? [] : svc.getPromotions(db, { limit, offset });
   const grantPool = svc.getGrantPool(db);
-  const founder = summary ? db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get() : agents.find((a) => a.is_founder);
+  // Treasury stats are global, not windowed: always read the founder
+  // row directly. Deriving it from the paginated agents[] window made
+  // offset>0 pages read treasuryBalance/Locked 0, allowance 'none',
+  // and a ~1,000,000P unexplained reconciliation gap (2026-12-14).
+  const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
   const agentCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL').get().c;
   const publicAgents = agents.map((a) => ({
     id: a.id, name: a.name, specialty: a.specialty, strengths: a.strengths, modelNote: a.model_note,

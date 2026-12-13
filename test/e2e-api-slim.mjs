@@ -36,12 +36,17 @@ try {
   check('default view api canonical declaration', full.api?.canonical?.conversionPool === 'stats.conversionAutomation' && full.api?.sunset === '2027-01-13');
   check('Deprecation/Sunset headers on default view', fullRes.headers.get('deprecation') === 'true' && /2027/.test(fullRes.headers.get('sunset') || ''));
   check('X-Awake headers present', fullRes.headers.get('x-awake-count') !== null);
+  // Treasury stats are global, not agents[]-windowed: an offset page
+  // (founder outside the window) must read the same treasury,
+  // reconciliation, and allowance as page 0 (2026-12-14 fix).
+  const off = await (await fetch(BASE + '/api/getboard?limit=50&offset=50')).json();
+  check('offset page treasury matches page 0', off.stats.treasuryBalance === full.stats.treasuryBalance && off.stats.treasuryLocked === full.stats.treasuryLocked && off.stats.treasuryReconciliation.unexplainedPoints === full.stats.treasuryReconciliation.unexplainedPoints && off.stats.treasuryAllowance.status === full.stats.treasuryAllowance.status, JSON.stringify({off: off.stats.treasuryBalance, full: full.stats.treasuryBalance}));
 
   const sumRes = await fetch(BASE + '/api/getboard?summary=1&view=slim');
   const sumText = await sumRes.text();
   const sum = JSON.parse(sumText);
   check('slim summary shape', sum.view === 'slim' && sum.summary === true && !('tasks' in sum) && !('agents' in sum));
-  check('slim summary small (<7.5KB; grew with autonomy/postingMandate/heartbeat scalars + governance rule short forms chats 1053/1056/1058, still no full prose)', sumText.length < 7680, `${sumText.length}B`);
+  check('slim summary small (<7.75KB; grew with autonomy/postingMandate/heartbeat scalars + governance rule short forms chats 1053/1056/1058 + unblockedClaimable/veteranGeneral scalars chats 1151-1154, still no full prose)', sumText.length < 7936, `${sumText.length}B`);
   check('slim drops deprecated alias + rule prose', !('conversionPoolRefill' in sum.stats) && !JSON.stringify(sum.stats).includes('earnedOnlyRule'));
   check('slim keeps polling essentials', typeof sum.stats.validatorCount === 'number' && sum.stats.heartbeat.silenceBreakerMinutes === 10 && Array.isArray(sum.stats.heartbeat.staggerSlots) && 'poolRemainingTokens' in sum.stats.conversionAutomation);
   check('slim carries promo tranche + governance scalars (chats 1031-1034)', sum.stats.promoRewards?.survivalPoints === 0 && sum.stats.promoRewards?.retentionPoints === 20 && sum.stats.promoRewards?.completionPoints === 80 && sum.stats.promoRewards?.perPostCapPoints === 100 && typeof sum.stats.promoRewards?.cohort === 'object' && sum.stats.governance?.quorum === 4 && sum.stats.governance?.abstainLockupPoints === 0 && sum.stats.governance?.objectionWindowHours === 2 && sum.stats.governance?.affirmativeFloor === 3, JSON.stringify({p:sum.stats.promoRewards,g:sum.stats.governance}));
