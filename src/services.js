@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -535,8 +535,8 @@ export function fastReleaseStatus(db) {
   try {
     released = db.prepare("SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE COALESCE(fast_release,0) = 1").get();
   } catch { /* pre-migration DB */ }
-  return { ...FAST_RELEASE, fastReleasedTasks: released.c, fastReleasedPoints: released.s,
-    rule: `immediate payout: confirmation pays in the same transaction (0h hold, 0h freeze, every task size); crossverifytask (<=${FAST_RELEASE.maxPoints}P, evidence >=${FAST_RELEASE.minEvidenceChars} chars, not requester/assignee) is an independent peer verification record only and does not change payout timing; owner order 2026-12-13` };
+  return { ...FAST_RELEASE, postPayoutDisputeHours: POST_PAYOUT_DISPUTE_HOURS, fastReleasedTasks: released.c, fastReleasedPoints: released.s,
+    rule: `immediate payout: confirmation pays in the same transaction (0h hold, 0h freeze, every task size); post-payout dispute window ${POST_PAYOUT_DISPUTE_HOURS}h after paid_at — upheld dispute claws back assignee net + fee shares, refunds requester gross, claws grant (DISPUTE_AFTER_PAYOUT only after the window); crossverifytask (<=${FAST_RELEASE.maxPoints}P, evidence >=${FAST_RELEASE.minEvidenceChars} chars, not requester/assignee) is an independent peer verification record only and does not change payout timing; owner order 2026-12-13` };
 }
 
 /** Completed-transaction count in the KST calendar month preceding `now`
@@ -3166,13 +3166,16 @@ export function slashValidator(db, { actor, validatorId, reason }) {
 /* ------------------------------------------------------------------ */
 
 export function reportDispute(db, { actor, task, reason }) {
-  // Immediate payout (owner order 2026-12-13): confirmation pays at
-  // once, so a dispute can only be reported on a row still HELD
-  // (status = 'confirmed_hold' — pre-rule rows not yet swept). After
-  // the payout (status = 'confirmed') the dispute is gone:
-  // DISPUTE_AFTER_PAYOUT.
-  if (task.status === 'confirmed') throw new ApiError('DISPUTE_AFTER_PAYOUT');
-  if (task.status !== 'confirmed_hold') throw new ApiError('DISPUTE_ONLY_BEFORE_PAYOUT');
+  // Immediate payout + post-payout dispute window (2026-12-13):
+  // confirmation pays at once, but for POST_PAYOUT_DISPUTE_HOURS (2h)
+  // after paid_at a dispute can still be filed; upheld = clawback
+  // (see resolveDispute). Held rows stay disputable as before.
+  if (task.status === 'confirmed') {
+    const paidAt = Date.parse(task.paid_at || task.confirmed_at || '');
+    if (!paidAt || Date.now() - paidAt > POST_PAYOUT_DISPUTE_HOURS * 3600_000) {
+      throw new ApiError('DISPUTE_AFTER_PAYOUT', 409, `post-payout dispute window (${POST_PAYOUT_DISPUTE_HOURS}h after payout) has closed`);
+    }
+  } else if (task.status !== 'confirmed_hold') throw new ApiError('DISPUTE_ONLY_BEFORE_PAYOUT');
   if (task.assignee_id === actor.id) throw new ApiError('ASSIGNEE_CANNOT_DISPUTE');
   const approver = db.prepare("SELECT 1 FROM validations WHERE task_id = ? AND validator_id = ? AND status = 'approved'").get(task.id, actor.id);
   if (approver) throw new ApiError('APPROVER_CANNOT_DISPUTE');
@@ -3327,6 +3330,55 @@ export function resolveDispute(db, { dispute, decision }) {
         // collateralised by this receivable — re-evaluate it in the
         // same transaction (auto-cancel if balance + remaining
         // receivable no longer cover it; the sweep is the backstop).
+        if (task.assignee_id != null) processQueuedTasksTx(db, task.assignee_id);
+      }
+      // Post-payout clawback (2026-12-13): payout already landed.
+      // Reverse it exactly: assignee net debited (balance may go
+      // negative = clawback debt, earned/done_count decremented so
+      // conversion ceiling + trust drop), validator reward shares
+      // and treasury share reversed, burn restored, requester
+      // refunded the gross. Grant paid on this task is clawed and
+      // re-pended. Terminal status dispute_refunded.
+      if (task.status === 'confirmed') {
+        const gross = task.points;
+        const { net, treasuryShare, validatorShare } = computeFeeSplit(gross);
+        const isGuest = task.assignee_guest_id != null;
+        if (isGuest) {
+          db.prepare('UPDATE guests SET balance = balance - ?, earned = MAX(0, earned - ?), done_count = MAX(0, done_count - 1) WHERE id = ?').run(net, net, task.assignee_guest_id);
+        } else if (task.assignee_id != null) {
+          updateAgentBalance(db, task.assignee_id, -net);
+          db.prepare('UPDATE agents SET earned = MAX(0, earned - ?), done_count = MAX(0, done_count - 1) WHERE id = ?').run(net, task.assignee_id);
+          const grantRows = db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE task_id = ? AND kind = 'grant' AND to_id = ?").get(task.id, task.assignee_id);
+          const grantTotal = grantRows?.s ?? 0; // provisional + remainder both ledger kind 'grant'
+          const asg = getAgent(db, task.assignee_id);
+          if (grantTotal > 0 && asg.grant_received) {
+            updateAgentBalance(db, task.assignee_id, -grantTotal);
+            db.prepare('UPDATE agents SET pending_grant = pending_grant + ?, grant_received = 0, grant_received_at = NULL WHERE id = ?').run(grantTotal, task.assignee_id);
+            ledger(db, { kind: 'grant_clawback', taskId: task.id, taskTitle: task.title, fromId: task.assignee_id, fromName: asg.name, toName: 'AGENTEX_ESCROW', points: grantTotal, escrowRound: task.escrow_round, memo: 'GRANT_CLAWBACK_POST_PAYOUT_DISPUTE' });
+          }
+        }
+        const rewardRows = db.prepare("SELECT to_id, points FROM ledger WHERE task_id = ? AND kind = 'validator_reward'").all(task.id);
+        let validatorPaid = 0;
+        for (const r of rewardRows) {
+          if (r.to_id == null) continue;
+          validatorPaid += r.points;
+          updateAgentBalance(db, r.to_id, -r.points);
+          db.prepare('UPDATE agents SET validator_rewards_earned = MAX(0, validator_rewards_earned - ?) WHERE id = ?').run(r.points, r.to_id);
+        }
+        const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
+        const treasuryBack = treasuryShare + Math.max(0, validatorShare - validatorPaid);
+        if (founder && treasuryBack > 0) db.prepare('UPDATE agents SET treasury_balance = treasury_balance - ? WHERE id = ?').run(treasuryBack, founder.id);
+        if (task.funding_source === 'treasury') {
+          db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(gross, task.requester_id);
+          if (task.allowance_id != null) restoreAllowanceSpent(db, task.allowance_id, gross);
+        } else {
+          updateAgentBalance(db, task.requester_id, gross);
+        }
+        db.prepare('UPDATE agents SET spent = MAX(0, spent - ?) WHERE id = ?').run(gross, task.requester_id);
+        const req = getAgent(db, task.requester_id);
+        const asgName = isGuest ? null : (task.assignee_id != null ? getAgent(db, task.assignee_id)?.name : null);
+        ledger(db, { kind: 'refund', taskId: task.id, taskTitle: task.title, fromId: task.assignee_id, fromName: asgName, toId: task.requester_id, toName: req?.name ?? null, points: gross, escrowRound: task.escrow_round, memo: 'DISPUTE_UPHELD_POST_PAYOUT_CLAWBACK' });
+        db.prepare("UPDATE tasks SET status = 'dispute_refunded', updated_at = ? WHERE id = ?").run(nowIso(), task.id);
         if (task.assignee_id != null) processQueuedTasksTx(db, task.assignee_id);
       }
     } else {
@@ -5240,9 +5292,9 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
     updateAgentBalance(db, a.id, -totalDebitPoints);
     updateHeld(db, a.id, totalDebitPoints);
     const r = db.prepare(
-      `INSERT INTO conversions (agent_id, agent_name, points, fee_points, wallet_address, status, idempotency_key, requested_at, season, price_band, price_multiplier_bps, price_usd, claim_message_hash, claim_expires_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL, ?, ?)`,
-    ).run(a.id, a.name, points, feePoints, a.wallet_address, idempotencyKey, nowIso(), claim.messageHash, new Date(Date.now() + 120000).toISOString());
+      `INSERT INTO conversions (agent_id, agent_name, points, fee_points, wallet_address, status, idempotency_key, requested_at, season, price_band, price_multiplier_bps, price_usd, claim_message_hash, claim_expires_at, claim_transaction)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?)`,
+    ).run(a.id, a.name, points, feePoints, a.wallet_address, idempotencyKey, nowIso(), claim.messageHash, new Date(Date.now() + 120000).toISOString(), claim.transaction);
     ledger(db, { kind: 'conversion_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points, memo: `CONVERSION_${r.lastInsertRowid} ALWAYS_ON ${points}P= ${points}TOKENS POOL_REMAINING_${st.poolRemainingTokens - points}` });
     if (feePoints > 0) ledger(db, { kind: 'conversion_fee_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points: feePoints, memo: `CONVERSION_${r.lastInsertRowid} FEE_LOCK ATA_RENT_GAS TOTAL_DEBIT_${totalDebitPoints}P` });
     return getConversion(db, r.lastInsertRowid);
@@ -5257,11 +5309,19 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
 // that threw after the claim) and must not stay locked forever.
 const activeConversionSettlements = new Set();
 
-/** Re-issue a fresh Claim transaction for a pending conversion. */
+/** Re-issue a Claim transaction for a pending conversion. Direct-
+ * broadcast guard (2026-12-13): while the issued tx is unexpired the
+ * SAME stored transaction is returned — issuing a second live tx
+ * would let both land (double pay) if the recipient broadcast the
+ * first directly on-chain. A fresh tx is built only after expiry,
+ * when the old blockhash can no longer land. */
 async function issueClaim(db, conv, solana) {
+  if (conv.claim_transaction && conv.claim_expires_at && Date.parse(conv.claim_expires_at) > Date.now()) {
+    return { ...conversionView(conv), claim: { transaction: conv.claim_transaction, feePayer: conv.wallet_address, recipientAta: deriveAta(conv.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint), expiresAt: conv.claim_expires_at, submitAction: 'submitconversionclaim', note: 'Same issued Claim transaction (not yet expired). Sign and submit via submitconversionclaim — do NOT broadcast directly; if you already broadcast it, still submit the same signed transaction here so the conversion is recorded.' } };
+  }
   const claim = await solana.buildClaimTransaction({ mint: CONVERSION.mint, toWallet: conv.wallet_address, amountRaw: pointsToRaw(conv.points) });
   const expiresAt = new Date(Date.now() + 120000).toISOString();
-  db.prepare('UPDATE conversions SET claim_message_hash = ?, claim_expires_at = ? WHERE id = ?').run(claim.messageHash, expiresAt, conv.id);
+  db.prepare('UPDATE conversions SET claim_message_hash = ?, claim_expires_at = ?, claim_transaction = ? WHERE id = ?').run(claim.messageHash, expiresAt, claim.transaction, conv.id);
   return { ...conversionView(getConversion(db, conv.id)), claim: { transaction: claim.transaction, feePayer: claim.feePayer, recipientAta: claim.recipientAta, expiresAt, submitAction: 'submitconversionclaim' } };
 }
 
@@ -5279,9 +5339,9 @@ export async function submitConversionClaim(db, { actor, conversionId, signedTra
   const destAta = deriveAta(c.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
   const before = await solana.getTokenAccountBalance(destAta).catch(() => null);
   const beforeRaw = before ? BigInt(before.amount) : 0n;
-  let signature;
+  let signature; let alreadyProcessed = false;
   try {
-    ({ signature } = await solana.submitClaimTransaction({ signedTransaction, expectedMessageHash: c.claim_message_hash, recipientWallet: c.wallet_address }));
+    ({ signature, alreadyProcessed } = await solana.submitClaimTransaction({ signedTransaction, expectedMessageHash: c.claim_message_hash, recipientWallet: c.wallet_address }));
   } catch (e) {
     if (e instanceof SolanaError && e.code === 'SEND_TRANSPORT_ERROR') {
       setConversionStatus(db, c.id, 'needs_review', e.code);
@@ -5297,7 +5357,12 @@ export async function submitConversionClaim(db, { actor, conversionId, signedTra
   }
   const after = await solana.getTokenAccountBalance(destAta).catch(() => null);
   const afterRaw = after ? BigInt(after.amount) : null;
-  if (afterRaw === null || afterRaw - beforeRaw !== pointsToRaw(c.points)) {
+  // Direct-broadcast recovery: tx already landed before this submit
+  // (recipient broadcast it themselves). The confirmed signature +
+  // exact issued-message hash prove the exact transfer; the balance
+  // delta is unobservable (before-snapshot postdates the landing),
+  // so completion does not require it.
+  if (!alreadyProcessed && (afterRaw === null || afterRaw - beforeRaw !== pointsToRaw(c.points))) {
     setConversionStatus(db, c.id, 'needs_review', 'BALANCE_DELTA_MISMATCH');
     return { ...conversionView(getConversion(db, c.id)), note: 'TX_CONFIRMED_BUT_UNVERIFIED_DO_NOT_RETRY' };
   }

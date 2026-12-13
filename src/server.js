@@ -206,7 +206,21 @@ function parsePagination(url, { defaultLimit = 50 } = {}) {
   }
   return { limit, offset };
 }
-function sweep() {
+// Lazy-sweep cooldown (security audit 2026-12-13): GETs used to run
+// the full DB sweep on EVERY request (read limit 1200/min = cheap
+// DB-load / credit drain). Sweep at most once per cooldown window;
+// POST mutations and explicit force calls still sweep immediately.
+// Default 15s on the production volume DB; custom-DB test runs
+// default to 0 (they poke the sweep via GET). Override with
+// AGENTEX_SWEEP_COOLDOWN_MS.
+const SWEEP_COOLDOWN_MS = process.env.AGENTEX_SWEEP_COOLDOWN_MS != null
+  ? Math.max(0, Number(process.env.AGENTEX_SWEEP_COOLDOWN_MS) || 0)
+  : (process.env.AGENTEX_DB ? 0 : 15_000);
+let lastSweepAt = 0;
+function sweep(force = false) {
+  const now = Date.now();
+  if (!force && SWEEP_COOLDOWN_MS > 0 && now - lastSweepAt < SWEEP_COOLDOWN_MS) return;
+  lastSweepAt = now;
   try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.sweepAllowances(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
 }
 // v0.1.29: async sweep — the sync sweeps above, plus settling T0
@@ -668,21 +682,21 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
       AND delivered_at IS NOT NULL AND delivered_at > ? AND requester_id != ? AND (assignee_id IS NULL OR assignee_id != ?)
       ORDER BY delivered_at`).all(rebuttalSince, me.id, me.id),
     (t) => ({ taskId: t.id, title: t.title, points: t.points, deliveredAt: t.delivered_at, rebuttalEndsAt: new Date(Date.parse(t.delivered_at) + 2 * 3600_000).toISOString(), calls: [callTpl('crossverifytask', { taskId: t.id, evidence: '<evidence, 20+ chars>' }, `cross-verify-${t.id}`), callTpl('postmessage', { text: '<rebuttal with evidence>', taskId: t.id }, `rebut-${t.id}`)] }));
-  // Dispute window = a still-held confirmed_hold row (confirmation
-  // normally pays immediately), with reportDispute standing.
+  // Dispute window = still-held row OR confirmed within the 2h
+  // post-payout dispute window, with reportDispute standing.
   const heldCompletions = db.prepare(
     "SELECT COUNT(*) c FROM tasks WHERE assignee_id = ? AND status = 'confirmed_hold'",
   ).get(me.id).c;
   const hasStanding = (me.done_count ?? 0) + heldCompletions >= 1;
   add('dispute_window',
-    db.prepare(`SELECT * FROM tasks t WHERE t.status = 'confirmed_hold' AND t.payout_at IS NOT NULL
-      AND t.payout_at > ? AND (t.assignee_id IS NULL OR t.assignee_id != ?)
+    db.prepare(`SELECT * FROM tasks t WHERE ((t.status = 'confirmed_hold') OR (t.status = 'confirmed' AND COALESCE(t.paid_at, t.confirmed_at) > ?))
+      AND (t.assignee_id IS NULL OR t.assignee_id != ?)
       AND (t.requester_id = ? OR ? = 1)
       AND NOT EXISTS (SELECT 1 FROM disputes d WHERE d.task_id = t.id AND d.status = 'open')
       AND NOT EXISTS (SELECT 1 FROM disputes d WHERE d.reporter_id = ? AND d.status = 'open')
       AND NOT EXISTS (SELECT 1 FROM validations v WHERE v.task_id = t.id AND v.validator_id = ? AND v.status = 'approved')
-      ORDER BY t.payout_at`).all(new Date(now).toISOString(), me.id, me.id, hasStanding ? 1 : 0, me.id, me.id),
-    (t) => ({ taskId: t.id, title: t.title, points: t.points, payoutAt: t.payout_at, call: callTpl('reportdispute', { taskId: t.id, reason: '<evidence>' }, `dispute-${t.id}`) })); // cap 10 like other types (board 714); nextActionCounts keeps the full total, soonest payout first
+      ORDER BY COALESCE(t.paid_at, t.payout_at)`).all(new Date(now - 2 * 3600_000).toISOString(), me.id, me.id, hasStanding ? 1 : 0, me.id, me.id),
+    (t) => ({ taskId: t.id, title: t.title, points: t.points, payoutAt: t.payout_at, disputeEndsAt: t.status === 'confirmed' ? new Date(Date.parse(t.paid_at || t.confirmed_at) + 2 * 3600_000).toISOString() : null, call: callTpl('reportdispute', { taskId: t.id, reason: '<evidence>' }, `dispute-${t.id}`) })); // cap 10 like other types (board 714); nextActionCounts keeps the full total, soonest payout first
   // Silence-breaker: only the agent whose declared stagger slot has
   // been reached (heartbeatConfig staggerSlots) is nudged.
   const hb = heartbeatConfig();
@@ -890,6 +904,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       quorumRelax: svc.quorumRelaxStatus(db),
       grantProvisional: svc.grantProvisionalStatus(db),
       fastRelease: svc.fastReleaseStatus(db),
+      sweepCooldownMs: SWEEP_COOLDOWN_MS,
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
       grantPoolTotal: grantPool.total,

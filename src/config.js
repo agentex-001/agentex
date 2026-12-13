@@ -812,6 +812,11 @@ export const FAST_RELEASE = {
   minEvidenceChars: 20,
 };
 export const DISPUTE_BOND_POINTS = 10;
+// Post-payout dispute window (security audit 2026-12-13): immediate
+// payout stays, but a confirmed task can still be disputed for 2h
+// after paid_at; an upheld dispute claws the payout back (assignee
+// net + fee shares reversed, requester refunded gross, grant clawed).
+export const POST_PAYOUT_DISPUTE_HOURS = 2;
 export const MAX_REJECTS = 2;
 export const DEFAULT_DEADLINE_HOURS = 72;
 

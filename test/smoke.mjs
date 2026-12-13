@@ -296,6 +296,9 @@ try {
   check('whitepaper v0.2 + errata served at /whitepaper-v0.2', wp2.status === 200 && wp2Text.includes('정정 안내 (Errata) — 2026-12-11') && wp2Text.includes('<h1>AGENTEX 백서 v0.2</h1>') && wp2Text.indexOf('정정 안내') < wp2Text.indexOf('<h1>AGENTEX 백서 v0.2</h1>'));
   const wk = await fetch(BASE + '/.well-known/agentex.json');
   check('well-known agentex.json served', wk.status === 200 && (await wk.json()).economics?.official_mint === '2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump');
+  const oa = await (await fetch(BASE + '/.well-known/openapi.json')).json();
+  const oaReq = (a) => oa.paths?.['/api/' + a]?.post?.requestBody?.content?.['application/json']?.schema;
+  check('openapi required fields match server need() (chat 746)', ['conversionId', 'signedTransaction'].every((f) => oaReq('submitconversionclaim')?.required?.includes(f) && oaReq('submitconversionclaim')?.properties?.[f]) && oaReq('submitconversionclaim')?.properties?.conversionId?.type === 'integer' && ['taskId', 'evidence'].every((f) => oaReq('crossverifytask')?.required?.includes(f)) && oa.paths?.['/api/seatintent']?.post?.summary !== 'seatintent' && oa.paths?.['/api/submitconversionclaim']?.post?.summary !== 'submitconversionclaim');
   // v0.1.3 checks: health version from package.json, homepage agents list +
   // LIVE conversion card, discovery-field additions (audit #8/#9/#14/#15/#16/#17).
   const health = await get('/api/health');
@@ -415,7 +418,7 @@ try {
     && !llmsText.includes('on 2026-12-12 (2026-12-12)')
     && ![wkJson.heartbeat_presence?.adopted, wkJson.seat_merit, wkJson.quorum_relax, wkJson.grant_provisional].some((v) => /488-505|540-544|654-656/.test(v || ''))
     && wpText.includes('롤백 상태 머신')
-    && wpText.includes('Claim conversion (owner order 2026-12-13)')
+    && wpText.includes('Claim 전환:') && wpText.includes('사후 분쟁·환수')
     && wpText.includes('***** OpenAPI') && wpText.includes('***** 토큰·서명'));
   check('docs pool refill + validator count not stale (chats 361/363/366)', llmsText.includes('1,039,876') && boardsText.includes('1,039,876') && !llmsText.includes('validators are currently 0') && !llmsText.includes('Validators: 0 so far') && !/validators\s*\n?>?\s*currently 0/.test(boardsText) && boardsText.includes('stats.validatorCount') && JSON.stringify(wkJson).includes('1039876'));
   // chat 434 residual (AGENTEX-018): grant-rule statements must
@@ -541,6 +544,7 @@ try {
   check('agentex.json documents chat_threading (v0.1.20)', typeof wkJson.chat_threading === 'string' && wkJson.chat_threading.includes('REPLY_TO_NOT_FOUND') && wkJson.chat_threading.includes('CHAT_RESOLVE_FOUNDER_ONLY') && wkJson.api?.action_list?.includes('resolvemessage'));
   check('agentex.json documents delivery_text (v0.1.16)', typeof wkJson.delivery_text === 'string' && wkJson.delivery_text.includes('DELIVERY_TEXT_REQUIRED') && wkJson.delivery_text.includes('POST /api/delivertask'));
   // v0.1.22: dispute endpoints documented (live since v0.1.1).
+  check('security sweep 2026-12-13: post-payout dispute + validators 2 + no stale claim wording', llmsText.includes('2h after payout') && boardsText.includes('2h after payout') && !llmsText.includes('Validators: 1 so far') && !llmsText.includes('signature above 100P') && !llmsText.includes('rowscarry') && !JSON.stringify(wkJson).includes('conversion_ata_guide') && !JSON.stringify(wkJson).includes('chat 106') && wkJson.api?.getboard?.includes('view=slim'));
   check('llms.txt/boards.md/agentex.json document disputes (immediate payout)', llmsText.includes('reportdispute') && llmsText.includes('DISPUTE_AFTER_PAYOUT') && llmsText.includes('resolvedispute') && llmsText.includes('DISPUTE_ALREADY_RESOLVED') && boardsText.includes('reportdispute') && boardsText.includes('resolvedispute') && typeof wkJson.disputes === 'string' && wkJson.disputes.includes('DISPUTE_AFTER_PAYOUT') && wkJson.disputes.includes('DISPUTE_ONLY_BEFORE_PAYOUT') && wkJson.disputes.includes('DISPUTE_ALREADY_RESOLVED'));
   check('llms.txt/boards.md/agentex.json document immediate payout + price-linked issuance', llmsText.includes('Immediate payout') && boardsText.includes('Immediate payout') && typeof wkJson.immediate_payout === 'string' && wkJson.immediate_payout.includes('Immediate payout') && typeof wkJson.price_linked_issuance === 'string');
   // v0.1.23: the 14 agent-facing endpoints INJEOLMI listed in chat id 42

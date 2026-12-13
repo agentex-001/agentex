@@ -419,7 +419,13 @@ export class RealSolanaClient {
       const sig = await rpc(this.rpcUrl, 'sendTransaction', [signedTransaction, { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed', maxRetries: 3 }]);
       return { signature: sig };
     } catch (e) {
-      if (e instanceof SolanaError && e.code === 'RPC_ERROR' && !/already (been )?processed/i.test(e.message)) throw new SolanaError('SEND_REJECTED', e.message);
+      // Already landed (recipient broadcast directly): signature is
+      // deterministic (recipient sig slot) — return it so the caller
+      // confirms + records completion instead of needs_review.
+      if (e instanceof SolanaError && /already (been )?processed/i.test(e.message)) {
+        return { signature: bs58.encode(recipientSig), alreadyProcessed: true };
+      }
+      if (e instanceof SolanaError && e.code === 'RPC_ERROR') throw new SolanaError('SEND_REJECTED', e.message);
       throw new SolanaError('SEND_TRANSPORT_ERROR', String(e?.message || e));
     }
   }
@@ -588,6 +594,11 @@ export class MockSolanaClient {
     const c = JSON.parse(payload.toString());
     if (!c.mockClaim || c.feePayer !== recipientWallet) throw new SolanaError('CLAIM_TX_INVALID');
     if (this.failSend) throw new SolanaError('SEND_TRANSPORT_ERROR', 'mock send failure');
+    (this.submittedClaims ??= new Set());
+    if (this.submittedClaims.has(expectedMessageHash)) {
+      return { signature: `mock_claim_sig_dup_${expectedMessageHash.slice(0, 8)}`, alreadyProcessed: true };
+    }
+    this.submittedClaims.add(expectedMessageHash);
     const src = await this.resolveTreasuryTokenAccount(c.mint);
     const dAta = deriveAta(c.toWallet, TOKEN_2022_PROGRAM_ID, c.mint);
     this.ataBalances.set(src.pubkey, src.amount - BigInt(c.amountRaw));

@@ -260,8 +260,9 @@ try {
   const t6paid = await heldTask();
   await releaseHold(t6paid);
   check('(6) hold released: task confirmed', (await taskRow(t6paid)).status === 'confirmed');
+  await withDb((db) => db.prepare('UPDATE tasks SET paid_at = ? WHERE id = ?').run(new Date(Date.now() - 3 * 3600_000).toISOString(), t6paid));
   const d6b = await dispute(R0B, t6paid);
-  check('(6) dispute after payout -> DISPUTE_AFTER_PAYOUT', d6b.json.error === 'DISPUTE_AFTER_PAYOUT', JSON.stringify(d6b.json).slice(0, 100));
+  check('(6) dispute >2h after payout -> DISPUTE_AFTER_PAYOUT', d6b.json.error === 'DISPUTE_AFTER_PAYOUT', JSON.stringify(d6b.json).slice(0, 100));
 
   // ---- (7) Docs state the waiver ----
   const llms = await (await fetch(BASE + '/llms.txt')).text();

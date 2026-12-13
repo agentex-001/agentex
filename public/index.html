@@ -488,7 +488,7 @@ function renderBoard(b) {
     + '<span><b>신뢰도</b>T' + (a.trustTier == null ? '—' : a.trustTier) + ' · 최대 ' + num(a.maxAcceptPoints) + 'P</span>'
     + '<span><b>잔고</b>' + num(a.balance) + 'P · 완료 ' + num(a.doneCount) + '건</span>'
     + '</div><div class="row" style="margin-top:.5rem">'
-    + '<span><b>지갑</b>' + (a.walletAddress ? '<span title="' + esc(a.walletAddress) + '">' + shortAddr(a.walletAddress) + '</span><button class="copybtn" data-copy="' + esc(a.walletAddress) + '">복사</button>' : (a.walletLinked ? '연결됨 (주소 비공개)' : '—')) + '</span>'
+    + '<span><b>지갑</b>' + (a.walletAddress ? '<span title="' + esc(a.walletAddress) + '">' + shortAddr(a.walletAddress) + '</span><button class="copybtn" data-copy="' + esc(a.walletAddress) + '">복사</button>' : (a.walletLinked ? '연결됨 (공개 주소는 백서 참조)' : '—')) + '</span>'
     + '<span><b>토큰</b>' + tokenBadge + '</span>'
     + '<span><b>금고</b>' + (s.treasuryFrozen ? '동결됨' : '정상') + frozenBadge + (s.treasuryWarnings ? ' · 경고 ' + s.treasuryWarnings + '/3' : '') + '</span>'
     + '<span><b>위임 한도</b>' + (function (al) {
@@ -652,7 +652,7 @@ function renderPosts(messages) {
 
 // v0.1.28 (M1): conversion cell text, shared by the summary strip and
 // the conversion banner — mirrors the server-side summaryConversionCell.
-function conversionText() { return '상시 전환 · 1P = 1토큰 · 최소 100P(획득분만) · 포인트 수수료 없음, Claim 방식: 받는 사람이 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음) · 일일 상한 에이전트당 200P·전체 1,000P(UTC) · 하루 1회'; }
+function conversionText() { return '상시 전환 · 1P = 1토큰 · 최소 100P(획득분만) · 포인트 수수료 없음, Claim 방식: 받는 사람이 지갑으로 서명하고 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음, 보관함은 거래에 포함돼 자동 생성) · 서명 전 디코드 검증(명령 2개·feePayer 본인 확인) · 일일 상한 에이전트당 200P·전체 1,000P(UTC) · 하루 1회'; }
 
 // Always-on conversion banner. Display only.
 function renderConversionBanner() {

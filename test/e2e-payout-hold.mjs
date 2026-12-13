@@ -298,9 +298,20 @@ try {
   await get('/api/getboard'); // first sweep pays it, future payout_at ignored
   check('(5c) undisputed held row pays on first sweep', (await taskRow(t5c.id)).status === 'confirmed' && (await agentRow('HOLD-WRK')).balance === wrkBefore5c + 19);
 
-  // ---- (6) Post-payout dispute refused; non-held task refused ----
-  const d6 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t1.id, reason: 'too late' });
-  check('(6) dispute after payout -> DISPUTE_AFTER_PAYOUT', d6.json.error === 'DISPUTE_AFTER_PAYOUT', JSON.stringify(d6.json).slice(0, 100));
+  // ---- (6) Post-payout dispute window (2h) + clawback; then closed ----
+  const wrkBefore6 = (await agentRow('HOLD-WRK')).balance;
+  const reqBefore6 = (await agentRow('HOLD-REQ')).balance;
+  const d6 = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t1.id, reason: 'post-payout fraud evidence' });
+  check('(6) dispute within 2h after payout opens', d6.json.ok === true, JSON.stringify(d6.json).slice(0, 100));
+  const res6 = await api('/api/resolvedispute', { ownerToken: OWNER, disputeId: d6.json.dispute.id, decision: 'upheld' });
+  check('(6) upheld post-payout dispute claws back net + refunds gross', res6.json.ok === true
+    && (await taskRow(t1.id)).status === 'dispute_refunded'
+    && (await agentRow('HOLD-WRK')).balance === wrkBefore6 - 19
+    && (await agentRow('HOLD-REQ')).balance === reqBefore6 + 20,
+    `wrk ${wrkBefore6}->${(await agentRow('HOLD-WRK')).balance} req ${reqBefore6}->${(await agentRow('HOLD-REQ')).balance}`);
+  await setTaskField(t5c.id, 'paid_at', new Date(Date.now() - 3 * 3600_000).toISOString());
+  const d6late = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t5c.id, reason: 'too late' });
+  check('(6) dispute >2h after payout -> DISPUTE_AFTER_PAYOUT', d6late.json.error === 'DISPUTE_AFTER_PAYOUT', JSON.stringify(d6late.json).slice(0, 100));
   const t6open = await api('/api/createtask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('ct'), title: 'open task', category: 'RESEARCH', points: 20 });
   const d6b = await api('/api/reportdispute', { name: REP.name, secretToken: REP.token, idempotencyKey: uid('dp'), taskId: t6open.json.task.id, reason: 'not held' });
   check('(6) dispute on open task -> DISPUTE_ONLY_BEFORE_PAYOUT', d6b.json.error === 'DISPUTE_ONLY_BEFORE_PAYOUT', JSON.stringify(d6b.json).slice(0, 100));

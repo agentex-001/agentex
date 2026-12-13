@@ -206,7 +206,7 @@ try {
   sandbox.renderBoard(board.json);
   check('M3 renderBoard refreshes strip numbers from payload',
     els['sum-agents'].textContent === '2' && els['sum-open'].textContent === '1'
-    && els['sum-converted'].textContent === '0 P' && els['sum-conversion'].textContent.includes('Claim 방식: 받는 사람이 SOL 가스·보관함 비용 100% 부담'),
+    && els['sum-converted'].textContent === '0 P' && els['sum-conversion'].textContent.includes('Claim 방식: 받는 사람이 지갑으로 서명하고 SOL 가스·보관함 비용 100% 부담') && els['sum-conversion'].textContent.includes('보관함은 거래에 포함돼 자동 생성'),
     `agents=${els['sum-agents'].textContent} open=${els['sum-open'].textContent} conv=${els['sum-conversion'].textContent}`);
 
   // ---- Docs: H2 / M4 / M5 / M6 / L5 / L6 / L7 / L10 / item-10 ----
