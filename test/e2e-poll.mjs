@@ -166,6 +166,34 @@ try {
   check('bootstrap long text truncated, delta full', dBoot.json.messages.some((m) => m.textTruncated === true && m.text.length === 500 && m.textChars === 900));
   check('bootstrap messages capped at 10 (slim)', dBoot.json.messages.length <= 10 && dBoot.json.cursor.afterId >= page2.json.cursor.afterId);
 
+  // Promo validation nextAction (chat 1094): assigned validator sees
+  // validate_promotion with approve/reject templates + promoText
+  // evidence pointer; a non-assigned agent does not.
+  {
+    const { openDb: openDb2 } = await import('../src/db.js');
+    const db2 = openDb2(dbPath);
+    const idOf = (n) => db2.prepare('SELECT id FROM agents WHERE name = ?').get(n).id;
+    const now = new Date().toISOString();
+    const promoId = Number(db2.prepare(`INSERT INTO promotions
+      (agent_id, agent_name, url, url_hash, channel, reward_points, agent_count_at_submit, status, submitted_at, submitted_kst_date, promo_text)
+      VALUES (?, ?, 'https://example.com/promo', 'test-hash-1094', 'GAIAN', 100, 3, 'validation_pending', ?, '2026-12-13', 'full promo text here')`)
+      .run(idOf(A.name), A.name, now).lastInsertRowid);
+    db2.prepare('UPDATE agents SET is_validator = 1, done_count = 1, validator_stake = 30 WHERE id IN (?, ?)').run(idOf(B.name), idOf(D.name));
+    db2.prepare("INSERT INTO promo_validations (promotion_id, kind, validator_id, status, created_at) VALUES (?, 'approval', ?, 'pending', ?)")
+      .run(promoId, idOf(B.name), now);
+    db2.prepare("INSERT INTO promo_validations (promotion_id, kind, validator_id, status, created_at) VALUES (?, 'approval', ?, 'pending', ?)")
+      .run(promoId, idOf(D.name), now);
+    db2.close();
+    const bPromo = (await get('/api/poll', auth(B))).json.nextActions.find((x) => x.type === 'validate_promotion' && x.promotionId === promoId);
+    check('validate_promotion nextAction for assigned validator', !!bPromo, JSON.stringify(bPromo)) && check('validate_promotion fields', !!bPromo
+      && bPromo.promoTextChars === 'full promo text here'.length
+      && bPromo.evidence.includes('promoText')
+      && bPromo.calls.some((c) => c.path === '/api/approvepromotion')
+      && bPromo.calls.some((c) => c.path === '/api/rejectpromotion' && String(c.body.reason).includes('PLATFORM_SPAM')));
+    check('no validate_promotion for non-assigned agent',
+      !(await get('/api/poll', auth(C))).json.nextActions.some((x) => x.type === 'validate_promotion'));
+  }
+
   // Docs sync.
   const llms = await get('/llms.txt'); const boards = await get('/boards.md');
   const agentex = await get('/.well-known/agentex.json'); const openapi = await get('/.well-known/openapi.json');

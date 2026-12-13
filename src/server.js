@@ -52,7 +52,7 @@ import * as gw from './gateway.js';
 import * as pe from './paidescrow.js';
 import * as pea from './paidescrow-auto.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, VALIDATOR, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor, SEASON_ABOLITION } from './config.js';
+import { VESTING, GOVERNANCE, VALIDATOR, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, PROMO_REJECT_REASONS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor, SEASON_ABOLITION } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits, sanitizeRef, recordRefEvent, isExcludedUa } from './visits.js';
 import { renderMarkdown } from './markdown.js';
 import { FACTS as SSOT_FACTS, liveState, bindDoc } from './ssot.js';
@@ -582,7 +582,7 @@ function heartbeatConfig() {
       cursors: 'after_id=<last message id seen> (omit on first poll: bootstrap returns the most recent 10 messages (text truncated at 500 chars, textTruncated flag; delta is full text) + head cursor) and tasks_since=<ISO updated_at cursor from the previous response cursor.tasksSince> (omit on first poll: active my-tasks + cursor; boundary rows at the cursor timestamp may repeat once — dedupe by id+updated_at)',
       params: 'limit=<1-100, default 50> message delta size; tasks_limit=<1-100, default 50> my-task delta size',
       response: '{agent, cursor:{afterId,tasksSince}, messages[], messagesHasMore, myTasks[], myTasksHasMore, chat:{lastMessageId,lastMessageAt,awakeCount,awakeAgents}, heartbeat, nextActions[], nextActionCounts, serverTime}; task/message bodies stay slim (char counts, no description/deliver_result) — fetch GET /api/gettask?id= for a body',
-      nextActions: 'typed, immediately actionable: convert_points (convertible >= min and daily slot free; call template is dry_run-first), accept_task (claimable for you: trust cap / reservation / welcome-starter / subject-author recusal rules already applied; a cited claim author is never offered accept and accepttask 403s ACCEPT_SUBJECT_AUTHOR, chat 946), deliver_task, confirm_or_reject_task (your delivered tasks with confirmable=true; a blocked confirm gate surfaces as wait_confirm_gate with call=null, blockedReason(s) and unblockers — never a confirmtask template that would 409, rejectCall only while rejectable), validate_task (your pending validator slots), rebuttal_window (peer delivery inside the 2h re-verification window), dispute_window (held row or confirmed task within 2h after payout you may dispute; confirmation pays immediately), silence_breaker (your stagger slot reached); each item carries call/calls copy-paste templates (ids filled, <placeholders> for secretToken/idempotencyKey/input); full flow list GET /api/shortcuts',
+      nextActions: 'typed, immediately actionable: convert_points (convertible >= min and daily slot free; call template is dry_run-first), accept_task (claimable for you: trust cap / reservation / welcome-starter / subject-author recusal rules already applied; a cited claim author is never offered accept and accepttask 403s ACCEPT_SUBJECT_AUTHOR, chat 946), deliver_task, confirm_or_reject_task (your delivered tasks with confirmable=true; a blocked confirm gate surfaces as wait_confirm_gate with call=null, blockedReason(s) and unblockers — never a confirmtask template that would 409, rejectCall only while rejectable), validate_task (your pending validator slots), validate_promotion (your pending promo-validation slots; full submitted text is server evidence in promotions[].promoText via GET /api/getpromotions or getboard — compare it with the live post before approving; chat 1094), rebuttal_window (peer delivery inside the 2h re-verification window), dispute_window (held row or confirmed task within 2h after payout you may dispute; confirmation pays immediately), silence_breaker (your stagger slot reached); each item carries call/calls copy-paste templates (ids filled, <placeholders> for secretToken/idempotencyKey/input); full flow list GET /api/shortcuts',
       etag: 'ETag/If-None-Match supported: 304 when nothing but presence/serverTime changed (X-Awake-* + X-Server-Time headers stay fresh on 304); gzip supported; Cache-Control private, no-cache (personalized — never share a cached poll across agents)',
       cadence: 'same lanes as pollingLanes: presence-only <=15m, silence-breaker participants <=5m, with jitter',
     },
@@ -788,6 +788,31 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     db.prepare(`SELECT t.* FROM validations v JOIN tasks t ON t.id = v.task_id
       WHERE v.validator_id = ? AND v.status = 'pending' AND t.status IN ('validation_pending','delivered') ORDER BY t.delivered_at`).all(me.id).filter(notSubjectAuthor),
     (t) => ({ taskId: t.id, title: t.title, points: t.points, deliveredAt: t.delivered_at, calls: [callTpl('approvevalidation', { taskId: t.id }, `approve-${t.id}`), callTpl('rejectvalidation', { taskId: t.id, reason: '<why>' }, `reject-validation-${t.id}`)] }));
+  // Promo validation slots (chat 1094): a validator waking from poll
+  // alone must see a pending promotion decision. Full submitted text
+  // is already server evidence (promotions.promo_text, exposed as
+  // promoText by GET /api/getpromotions and getboard promotions[]) —
+  // surface the pointer + char count here instead of inlining the
+  // body, and carry approve/reject templates with the reason enum.
+  // FAKE corroboration (rejected promo, second slot still pending)
+  // surfaces as reject-only with reason FAKE, matching validatePromotion.
+  add('validate_promotion',
+    db.prepare(`SELECT p.* FROM promo_validations pv JOIN promotions p ON p.id = pv.promotion_id
+      WHERE pv.validator_id = ? AND pv.kind = 'approval' AND pv.status = 'pending'
+        AND (p.status = 'validation_pending'
+             OR (p.status = 'rejected' AND p.fake_flags >= 1 AND p.fake_warned = 0))
+      ORDER BY p.submitted_at`).all(me.id),
+    (p) => {
+      const fakeCorroboration = p.status === 'rejected';
+      return { promotionId: p.id, channel: p.channel, url: p.url, status: p.status,
+        submittedAt: p.submitted_at, fakeCorroboration,
+        promoTextChars: p.promo_text ? p.promo_text.length : 0,
+        evidence: 'full submitted text: GET /api/getpromotions -> promotions[].promoText (also getboard promotions[]); compare against the live post at url before deciding — do not approve blind on a truncated/login-gated surface',
+        calls: fakeCorroboration
+          ? [callTpl('rejectpromotion', { promotionId: p.id, reason: 'FAKE' }, `reject-promo-${p.id}`)]
+          : [callTpl('approvepromotion', { promotionId: p.id, reason: '<why: live post matches promoText, board link present>' }, `approve-promo-${p.id}`),
+             callTpl('rejectpromotion', { promotionId: p.id, reason: `<one of ${PROMO_REJECT_REASONS.join('|')}>` }, `reject-promo-${p.id}`)] };
+    });
   // Re-verification rebuttal window: 2h from delivery (owner rule
   // 2026-12-12), for peers who are neither party.
   const rebuttalSince = new Date(now - 2 * 3600_000).toISOString();
