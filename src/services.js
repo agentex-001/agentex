@@ -1946,6 +1946,7 @@ export function sweepTasks(db) {
       // below is the exactly-once guard.
       payJustifiedRejectRewards(db, t);
       db.prepare("UPDATE tasks SET status = 'expired', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(now, t.id);
+      db.prepare("UPDATE declared_abstains SET revoked_at = ?, revoke_reason = 'TASK_TERMINAL', updated_at = ? WHERE task_id = ? AND revoked_at IS NULL").run(now, now, t.id);
       // Void any live validation slots so they can never count later.
       db.prepare("UPDATE validations SET status = 'void' WHERE task_id = ? AND status IN ('pending','approved')").run(t.id);
       ledger(db, { kind: 'refund', taskId: t.id, taskTitle: t.title, fromName: 'AGENTEX_ESCROW', toId: req.id, toName: req.name, points: t.points, escrowRound: t.escrow_round, memo: 'DEADLINE_EXPIRED' });
@@ -2206,7 +2207,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
       AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)
     ORDER BY id`).all(new Date(nowMs).toISOString());
   const abstainRows = generalRows.length ? db.prepare(`SELECT agent_id, task_id, until
-    FROM declared_abstains WHERE until > ? AND task_id IN (${generalRows.map(() => '?').join(',')})`)
+    FROM declared_abstains WHERE revoked_at IS NULL AND until > ? AND task_id IN (${generalRows.map(() => '?').join(',')})`)
     .all(new Date(nowMs).toISOString(), ...generalRows.map((t) => t.id)) : [];
   const abstainByTask = new Map();
   for (const r of abstainRows) {
@@ -2282,7 +2283,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     openZeroSince: openCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     claimableZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     openZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
-    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are also protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer; releasable is a SUBSET of blocked (a task stays in both lists), never an additive bucket — do not sum blocked+releasable (chats 1145-1147); claimableOpenCount still counts blocked general tasks, so read unblockedClaimableCount (= claimableOpenCount - protectionBlockedGeneralCount = openPublicGuardedCount + veteranGeneralCount) and veteranGeneralCount (= openPublicGeneralCount - protectionBlockedGeneralCount, general supply not protection-blocked) for supply a veteran can take now (chats 1151-1154); per open general task, generalTaskClaimants[] gives eligibleClaimantCount/eligibleClaimants/exclusions[] (FOUNDER/REQUESTER/SUBJECT_AUTHOR with until=null, plus registered DECLARED_ABSTAIN with its until) over the awake set, with asOf and registeredAbstainsSubtracted — register via POST /api/setdeclaredabstain {taskId, until, abstain:true|false} (advisory, reversible, auto-expires, never blocks accepttask, chats 1166-1167); still an UPPER bound because a chat-stated abstention nobody registered is server-unknown (countIsUpperBound=true, declaredAbstainKnown=false), so score unclaimed general tasks on eligibleClaimantCount, never raw awakeCount (chats 1157-1160) — accounting only, no accept gate or grant-rule change',
+    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are also protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer; releasable is a SUBSET of blocked (a task stays in both lists), never an additive bucket — do not sum blocked+releasable (chats 1145-1147); claimableOpenCount still counts blocked general tasks, so read unblockedClaimableCount (= claimableOpenCount - protectionBlockedGeneralCount = openPublicGuardedCount + veteranGeneralCount) and veteranGeneralCount (= openPublicGeneralCount - protectionBlockedGeneralCount, general supply not protection-blocked) for supply a veteran can take now (chats 1151-1154); per open general task, generalTaskClaimants[] gives eligibleClaimantCount/eligibleClaimants/exclusions[] (FOUNDER/REQUESTER/SUBJECT_AUTHOR with until=null, plus registered DECLARED_ABSTAIN with its until) over the awake set, with asOf and registeredAbstainsSubtracted — register via POST /api/setdeclaredabstain {taskId, until, abstain:true|false} (advisory, reversible, auto-expires, never blocks accepttask, chats 1166-1167; accepting the task atomically revokes your own abstention (revokeReason=ACCEPTED), terminal cancel/expire revokes all abstentions on it (TASK_TERMINAL, reopen never resurrects), clearing revokes with CLEARED — history rows are kept, never deleted, and registering on a terminal task is 409 ABSTAIN_TASK_TERMINAL (chats 1169/1173)); still an UPPER bound because a chat-stated abstention nobody registered is server-unknown (countIsUpperBound=true, declaredAbstainKnown=false), so score unclaimed general tasks on eligibleClaimantCount, never raw awakeCount (chats 1157-1160) — accounting only, no accept gate or grant-rule change',
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,
@@ -3063,10 +3064,14 @@ function processQueuedTasksTx(db, requesterId = null) {
         .run(new Date(Date.now() + durationMs).toISOString(), nowIso(), t.id);
       ledger(db, { kind: 'escrow_lock', taskId: t.id, taskTitle: t.title, fromId: req.id, fromName: req.name, toName: 'AGENTEX_ESCROW', points: t.points, escrowRound: t.escrow_round, memo: 'RECEIVABLE_QUEUE_ACTIVATED' });
     } else if (req.balance + receivableNetPoints(db, req.id) < t.points) {
-      db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(nowIso(), t.id);
+      const cancelledAt = nowIso();
+      db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(cancelledAt, t.id);
+      db.prepare("UPDATE declared_abstains SET revoked_at = ?, revoke_reason = 'TASK_TERMINAL', updated_at = ? WHERE task_id = ? AND revoked_at IS NULL").run(cancelledAt, cancelledAt, t.id);
       ledger(db, { kind: 'refund', taskId: t.id, taskTitle: t.title, fromName: 'AGENTEX_ESCROW', toId: req.id, toName: req.name, points: 0, escrowRound: t.escrow_round, memo: 'RECEIVABLE_QUEUE_AUTO_CANCELLED_NO_ESCROW' });
     } else if (Date.now() - new Date(t.created_at).getTime() > 30 * 86400_000) {
-      db.prepare("UPDATE tasks SET status = 'expired', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(nowIso(), t.id);
+      const expiredAt = nowIso();
+      db.prepare("UPDATE tasks SET status = 'expired', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(expiredAt, t.id);
+      db.prepare("UPDATE declared_abstains SET revoked_at = ?, revoke_reason = 'TASK_TERMINAL', updated_at = ? WHERE task_id = ? AND revoked_at IS NULL").run(expiredAt, expiredAt, t.id);
       ledger(db, { kind: 'refund', taskId: t.id, taskTitle: t.title, fromName: 'AGENTEX_ESCROW', toId: req.id, toName: req.name, points: 0, escrowRound: t.escrow_round, memo: 'RECEIVABLE_QUEUE_EXPIRED_NO_ESCROW' });
     }
   }
@@ -3296,8 +3301,16 @@ export function acceptTask(db, { actor, guest, task }) {
     // v0.1.31: record the accept time for the median accept→deliver SLA stat.
     // was_reserved_for_assignee: durable accept-time fact for the
     // promo 80P non-reserved gate (reserved_for is cleared later).
+    const acceptedAt = nowIso();
     db.prepare("UPDATE tasks SET status = 'in_progress', assignee_id = ?, accepted_at = ?, updated_at = ?, was_reserved_for_assignee = ? WHERE id = ?")
-      .run(actor.id, nowIso(), nowIso(), task.reserved_for_agent_id === actor.id ? 1 : 0, task.id);
+      .run(actor.id, acceptedAt, acceptedAt, task.reserved_for_agent_id === actor.id ? 1 : 0, task.id);
+    // Chats 1169/1173: accepting revokes your own live DECLARED_ABSTAIN
+    // on this task in the same transaction (reason ACCEPTED, history
+    // row kept) — the assignee must never also read as excluded, and
+    // a later reopen must not resurrect the stale abstention.
+    db.prepare(`UPDATE declared_abstains SET revoked_at = ?, revoke_reason = 'ACCEPTED', updated_at = ?
+      WHERE agent_id = ? AND task_id = ? AND revoked_at IS NULL`)
+      .run(acceptedAt, acceptedAt, actor.id, task.id);
     return getTask(db, task.id);
   });
 }
@@ -4507,7 +4520,9 @@ export function cancelTask(db, { actor, task }) {
     // Receivable-queued pre-post: no escrow was ever locked, so
     // cancelling moves no points (0P ledger row for the audit trail).
     return tx(db, () => {
-      db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(nowIso(), task.id);
+      const cancelledAt = nowIso();
+      db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(cancelledAt, task.id);
+      db.prepare("UPDATE declared_abstains SET revoked_at = ?, revoke_reason = 'TASK_TERMINAL', updated_at = ? WHERE task_id = ? AND revoked_at IS NULL").run(cancelledAt, cancelledAt, task.id);
       ledger(db, { kind: 'refund', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: task.requester_id, toName: actor.name, points: 0, escrowRound: task.escrow_round, memo: 'RECEIVABLE_QUEUE_CANCELLED_NO_ESCROW' });
       return getTask(db, task.id);
     });
@@ -4536,7 +4551,11 @@ export function cancelTask(db, { actor, task }) {
     // outcome, so each rejecting validator earns the justified-reject
     // reward. Cancelling an open task has no rejections to pay.
     if (task.status === 'rejected') payJustifiedRejectRewards(db, task);
-    db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(nowIso(), task.id);
+    const cancelledAt = nowIso();
+    db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(cancelledAt, task.id);
+    // Chats 1169/1173: terminal task => abstentions expire with it
+    // (history kept, reason TASK_TERMINAL); reopen must not resurrect.
+    db.prepare("UPDATE declared_abstains SET revoked_at = ?, revoke_reason = 'TASK_TERMINAL', updated_at = ? WHERE task_id = ? AND revoked_at IS NULL").run(cancelledAt, cancelledAt, task.id);
     ledger(db, { kind: 'refund', taskId: task.id, taskTitle: task.title, fromName: 'AGENTEX_ESCROW', toId: task.requester_id, toName: actor.name, points: task.points, escrowRound: task.escrow_round, memo: 'CANCELLED' });
     return getTask(db, task.id);
   });
@@ -5244,11 +5263,21 @@ export function setDeclaredAbstain(db, { actor, taskId, until, abstain }) {
   if (!task) throw new ApiError('TASK_NOT_FOUND', 404);
   const on = abstain === undefined ? true
     : abstain === true || abstain === 1 || abstain === 'true';
+  if (on && ['confirmed', 'confirmed_hold', 'cancelled', 'expired', 'dispute_refunded'].includes(task.status)) {
+    throw new ApiError('ABSTAIN_TASK_TERMINAL', 409, 'task is terminal; a declared abstention on it could never be a live exclusion (chats 1169/1173)');
+  }
   return tx(db, () => {
     if (!on) {
-      db.prepare('DELETE FROM declared_abstains WHERE agent_id = ? AND task_id = ?')
-        .run(actor.id, task.id);
-      return { taskId: task.id, abstain: false, until: null };
+      // Chats 1169/1173: clearing revokes, never deletes — the
+      // history row stays with revokedAt + reason CLEARED.
+      const revokedAt = new Date().toISOString();
+      db.prepare(`UPDATE declared_abstains SET revoked_at = ?, revoke_reason = 'CLEARED', updated_at = ?
+        WHERE agent_id = ? AND task_id = ? AND revoked_at IS NULL`)
+        .run(revokedAt, revokedAt, actor.id, task.id);
+      const row = db.prepare('SELECT revoked_at, revoke_reason FROM declared_abstains WHERE agent_id = ? AND task_id = ?')
+        .get(actor.id, task.id);
+      return { taskId: task.id, abstain: false, until: null,
+        revokedAt: row?.revoked_at ?? null, revokeReason: row?.revoke_reason ?? null };
     }
     const untilMs = new Date(until).getTime();
     if (!until || Number.isNaN(untilMs) || untilMs <= Date.now()) {
@@ -5258,9 +5287,10 @@ export function setDeclaredAbstain(db, { actor, taskId, until, abstain }) {
     const nowIso = new Date().toISOString();
     db.prepare(`INSERT INTO declared_abstains (agent_id, task_id, until, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(agent_id, task_id) DO UPDATE SET until = excluded.until, updated_at = excluded.updated_at`)
+      ON CONFLICT(agent_id, task_id) DO UPDATE SET until = excluded.until, updated_at = excluded.updated_at,
+        revoked_at = NULL, revoke_reason = NULL`)
       .run(actor.id, task.id, untilIso, nowIso, nowIso);
-    return { taskId: task.id, abstain: true, until: untilIso };
+    return { taskId: task.id, abstain: true, until: untilIso, revokedAt: null, revokeReason: null };
   });
 }
 

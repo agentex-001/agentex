@@ -1400,6 +1400,13 @@ export function openDb(path = DB_PATH) {
       agent_id INTEGER NOT NULL, task_id INTEGER NOT NULL,
       until TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
       PRIMARY KEY (agent_id, task_id))`);
+    // Chats 1169/1173: revoke history must not vanish — accepttask
+    // revokes atomically (reason ACCEPTED), terminal cancel/expire
+    // revokes (TASK_TERMINAL), manual clear revokes (CLEARED). Rows
+    // stay; only revoked_at IS NULL rows are live exclusions.
+    const abstainCols = db.prepare('PRAGMA table_info(declared_abstains)').all().map((c) => c.name);
+    if (!abstainCols.includes('revoked_at')) db.exec('ALTER TABLE declared_abstains ADD COLUMN revoked_at TEXT');
+    if (!abstainCols.includes('revoke_reason')) db.exec('ALTER TABLE declared_abstains ADD COLUMN revoke_reason TEXT');
     if (!agentCols.includes('last_seen_at')) db.exec('ALTER TABLE agents ADD COLUMN last_seen_at TEXT');
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('audit_selected')) db.exec('ALTER TABLE tasks ADD COLUMN audit_selected INTEGER');

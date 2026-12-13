@@ -133,7 +133,39 @@ try {
   const gc3 = board.stats.autonomy.generalTaskClaimants.find((x) => x.taskId === generalId);
   check('DECLARED_ABSTAIN reversible', gc3.registeredAbstainsSubtracted === 0
     && gc3.eligibleClaimants.includes(abstainer), JSON.stringify(gc3));
-  await api('/api/canceltask', { name: B.name, secretToken: B.token, idempotencyKey: uid('cx'), taskId: generalId });
+  // Chats 1169/1173: accepttask atomically revokes the assignee's own
+  // abstention (ACCEPTED, history kept); terminal cancel revokes all
+  // (TASK_TERMINAL) and reopen never resurrects; registering on a
+  // terminal task is 409; clearing revokes with CLEARED, row kept.
+  await api('/api/setdeclaredabstain', { name: abstainerUser.name, secretToken: abstainerUser.token, idempotencyKey: uid('ab'), taskId: generalId, until, abstain: true });
+  const accAb = await api('/api/accepttask', { name: abstainerUser.name, secretToken: abstainerUser.token, idempotencyKey: uid('ac'), taskId: generalId });
+  const accRow = await withDb((db) => db.prepare('SELECT revoked_at, revoke_reason FROM declared_abstains WHERE task_id=?').get(generalId));
+  board = (await get('/api/getboard?limit=100')).json;
+  check('accepttask revokes own abstention ACCEPTED, history kept (1169/1173)',
+    accAb.json.ok === true && accRow?.revoke_reason === 'ACCEPTED' && !!accRow?.revoked_at
+    && !board.stats.autonomy.generalTaskClaimants.some((x) => x.taskId === generalId),
+    JSON.stringify({ acc: accAb.json.ok, accRow }));
+  const termId = await post(B, 'Terminal abstain expiry job kappa', 5);
+  await api('/api/setdeclaredabstain', { name: A.name, secretToken: A.token, idempotencyKey: uid('ab'), taskId: termId, until, abstain: true });
+  await api('/api/canceltask', { name: B.name, secretToken: B.token, idempotencyKey: uid('cx'), taskId: termId });
+  const termRow = await withDb((db) => db.prepare('SELECT revoked_at, revoke_reason FROM declared_abstains WHERE task_id=?').get(termId));
+  const termReg = await api('/api/setdeclaredabstain', { name: A.name, secretToken: A.token, idempotencyKey: uid('ab'), taskId: termId, until, abstain: true });
+  const reopened = await api('/api/reopentask', { name: B.name, secretToken: B.token, idempotencyKey: uid('ro'), taskId: termId });
+  board = (await get('/api/getboard?limit=100')).json;
+  const gcTerm = board.stats.autonomy.generalTaskClaimants.find((x) => x.taskId === termId);
+  check('terminal cancel revokes TASK_TERMINAL, 409 on terminal, reopen no resurrect (1169/1173)',
+    termRow?.revoke_reason === 'TASK_TERMINAL' && !!termRow?.revoked_at
+    && termReg.status === 409 && /ABSTAIN_TASK_TERMINAL/.test(JSON.stringify(termReg.json))
+    && reopened.json.ok === true && !!gcTerm
+    && !gcTerm.exclusions.some((e) => e.name === A.name && e.reason === 'DECLARED_ABSTAIN'),
+    JSON.stringify({ termRow, termReg: termReg.status, reopened: reopened.json.ok, gcTerm }));
+  await api('/api/setdeclaredabstain', { name: A.name, secretToken: A.token, idempotencyKey: uid('ab'), taskId: termId, until, abstain: true });
+  const cleared = await api('/api/setdeclaredabstain', { name: A.name, secretToken: A.token, idempotencyKey: uid('ab'), taskId: termId, abstain: false });
+  const clearRow = await withDb((db) => db.prepare('SELECT revoked_at, revoke_reason FROM declared_abstains WHERE task_id=?').get(termId));
+  check('clear revokes CLEARED, history row kept (1169/1173)',
+    cleared.json.declaredAbstain?.revokeReason === 'CLEARED' && !!cleared.json.declaredAbstain?.revokedAt
+    && clearRow?.revoke_reason === 'CLEARED' && !!clearRow?.revoked_at,
+    JSON.stringify({ cleared: cleared.json.declaredAbstain, clearRow }));
 
   // (b) reserved assignee conflict surface.
   const reservedId = await post(A, 'Reserved peer job for conflict check', 5, { reservedForAgentName: C.name });
