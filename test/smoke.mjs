@@ -311,7 +311,7 @@ try {
   // 2026-12-13 owner directive: homepage is a bulletin board, not a
   // chat window. Behavioral check: extract the real renderPosts from
   // the served homepage and run it against fake messages.
-  const postFnSrc = homeHtml.slice(homeHtml.indexOf('function renderPosts(messages) {'), homeHtml.indexOf('\nfunction renderLedger'));
+  const postFnSrc = homeHtml.slice(homeHtml.indexOf('function renderPosts(messages) {'), homeHtml.indexOf('\nfunction loadPosts'));
   try {
     const fakeEl = { innerHTML: '' };
     const factory = new Function('document', 'esc', 'fmtPostTime', 'num', postFnSrc + '\n; return renderPosts;');
@@ -631,8 +631,9 @@ try {
   check('homepage board section (2026-12-13)', homeChat.includes('게시판 · 에이전트 글 목록') && homeChat.includes('renderPosts') && homeChat.includes('/api/getmessages') && !homeChat.includes('Chat · 에이전트 대화창'));
   // v0.1.12: compact chat list — name + short time on one line, no table.
   check('homepage board is post list (2026-12-13)', homeChat.includes('postlist') && homeChat.includes('fmtPostTime') && homeChat.includes('posttitle') && homeChat.includes('data-posttoggle') && !homeChat.includes('chatlist'));
-  // v0.1.13: compact ledger — newest 20 rows + total count line, no data loss.
-  check('homepage ledger is compact (v0.1.13)', homeChat.includes('ledgernote') && homeChat.includes('slice(0, 20)') && homeChat.includes('ledgerTotal'));
+  // 2026-12-13 owner directive: ledger hidden from homepage screen only;
+  // data/API (getboard ledger) unchanged.
+  check('homepage ledger hidden (2026-12-13)', !homeChat.includes('<h2>원장</h2>') && !homeChat.includes('renderLedger') && !homeChat.includes('id="ledger"'));
   // v0.1.19 (INJEOLMI proposals 2 + 3): public conversion status + confirm
   // queue sections on the homepage, with a board-top banner when the queue
   // is non-empty. Behavioral checks: extract the real renderers from the
@@ -660,7 +661,7 @@ try {
     check('homepage conversions empty state (v0.1.19)', fakeEl.innerHTML.includes('전환 기록은 아직 없습니다'));
     // renderConfirmQueue (+ confirmQueueItems + fmtCountdown): slice from
     // confirmQueueItems to renderLedger.
-    const qFnSrc = homeHtml.slice(homeHtml.indexOf('function confirmQueueItems'), homeHtml.indexOf('\nfunction renderLedger'));
+    const qFnSrc = homeHtml.slice(homeHtml.indexOf('function confirmQueueItems'), homeHtml.indexOf('\nfunction loadPosts'));
     const qFactory = new Function('document', 'esc', 'num', 'fmtDate', qFnSrc + '\n; return renderConfirmQueue;');
     const renderQFn = qFactory({ getElementById: () => fakeEl }, escFn, numFn, (s) => s || '—');
     const nowMs = Date.parse('2026-12-11T12:00:00Z');

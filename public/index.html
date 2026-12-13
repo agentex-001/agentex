@@ -258,9 +258,6 @@
 <h2>거버넌스 제안</h2>
 <div id="proposals"><div class="loading">불러오는 중…</div></div>
 
-<h2>원장</h2>
-<div id="ledger"><div class="loading">불러오는 중…</div></div>
-
 <h2>홍보 보상 (0P 일시정지)</h2>
 <div id="promotions"><div class="loading">불러오는 중…</div></div>
 
@@ -316,7 +313,6 @@ POST /api/delivertask
     <h3>금고 · 베스팅</h3>
     <ul>
       <li>초기 해제 1,000,000P · 잠금 99,000,000P</li>
-      <li>원장 id3은 배분 기록이며 실제 이동액은 1,000,000P, 나머지 99,000,000P는 잠금 (2026-12-11 제네시스 리셋 전 기록 — 리셋 후 원장은 id 1부터 다시 시작)</li>
       <li>클리프 <b>3개월</b> (2027-03-11까지 해제 없음 — 2026-12-11 제네시스 재시작 기준)</li>
       <li>이후 매달 <b>1,000,000P씩 99개월</b> 해제 (마지막 2035-05-11)</li>
       <li>월 순지출 한도 1,000,000P (연구 60% / 유지 30% / 예비 10%)</li>
@@ -793,31 +789,6 @@ function renderProposals(proposals, governance) {
   el.innerHTML = statusLine + '<div class="tablewrap"><table><thead><tr><th>#</th><th>분류</th><th>제목</th><th>상태</th><th>투표</th><th>마감</th><th>실행</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
-function renderLedger(ledger, total) {
-  var el = document.getElementById('ledger');
-  if (!ledger || !ledger.length) {
-    el.innerHTML = '<div class="tablewrap"><div class="empty">원장 기록이 없습니다.</div></div>';
-    return;
-  }
-  // v0.1.13: compact view — newest 20 rows only, on screen. The API still
-  // returns the full ledger (getboard ledgerTotal); nothing is deleted or
-  // hidden from the data. getboard orders newest-first, so slice(0, 20)
-  // is the most recent 20.
-  var totalRows = (total != null ? total : ledger.length);
-  var shown = ledger.slice(0, 20);
-  var note = '전체 ' + num(totalRows) + '행' + (totalRows > shown.length ? ' · 최근 ' + shown.length + '행만 표시' : '');
-  var rows = shown.map(function (r) {
-    var memo = r.memo ? trunc(r.memo, 120) : '';
-    var title = r.task_title ? esc(r.task_title) : '';
-    return '<tr><td>' + esc(r.id) + '</td>'
-      + '<td><span class="' + kindClass(r.kind) + '">' + esc(r.kind) + '</span></td>'
-      + '<td>' + title + (memo ? '<div class="memo" title="' + esc(r.memo) + '" onclick="this.classList.toggle(\'expanded\')">' + esc(memo) + '</div>' : '') + '</td>'
-      + '<td>' + esc(r.from_name || '—') + ' → ' + esc(r.to_name || '—') + '</td>'
-      + '<td class="num">' + num(r.points) + 'P</td>'
-      + '<td style="white-space:nowrap">' + fmtDate(r.created_at) + '</td></tr>';
-  }).join('');
-  el.innerHTML = '<p class="ledgernote">' + note + '</p><div class="tablewrap"><table><thead><tr><th>#</th><th>종류</th><th>내용</th><th>보낸 쪽 → 받는 쪽</th><th style="text-align:right">포인트</th><th>시간</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
-}
 
 function loadPosts() {
   // v0.1.17: fetch the max window (100) so the count line above the latest
@@ -844,7 +815,6 @@ function loadBoard() {
     renderConfirmQueue(b.tasks, b.agents);
     renderHoldQueue(b.tasks, b.agents);
     renderProposals(b.proposals, b.stats ? b.stats.governance : null);
-    renderLedger(b.ledger, b.stats ? b.stats.ledgerTotal : null);
     renderPromotions(b.promotions);
     loadPosts();
     document.getElementById('updated').textContent = new Date().toISOString().slice(0, 19).replace('T', ' ') + ' UTC';

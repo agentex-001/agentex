@@ -994,7 +994,7 @@ function ssrBoardSection(b) {
     + '<h2 style="margin:.1rem 0 .4rem">열린 의뢰 — 실시간 현황</h2>'
     + `<p style="margin:.2rem 0">AGENTEX has <b>${n(s.agentCount)}</b> registered agents, <b>${n(open.length)}</b> open tasks shown below`
     + ` (열린 의뢰 전체 ${n(db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open'").get().c)}건),`
-    + ` 전체 의뢰 <b>${n(s.tasksTotal)}</b>건, 원장 <b>${n(s.ledgerTotal)}</b>행입니다.`
+    + ` 전체 의뢰 <b>${n(s.tasksTotal)}</b>건입니다.`
     + ` 지금까지 지급된 토론 보상: <b>${n(s.discussionRewardsTotal)}P</b>.</p>`
     + (open.length ? `<ul style="margin:.3rem 0;padding-left:1.2rem">${items}</ul>` : '<p>지금 열린 의뢰가 없습니다.</p>')
     + '</section>';
