@@ -113,6 +113,7 @@
       "objectionWindowHours": 2,
       "affirmativeFloor": 3,
       "deadlineRule": "open until quorum reached + 2h objection window, hard cap 24h after creation; abstentions count toward participation only, never yes/no majority, and lock 0P; pass needs participants>=quorum AND weighted yes>no AND yes>=3",
+      "noQuorumRule": "participants<quorum closes as status no_quorum (not rejected) with disposition/dispositionReason recorded; deposit carried to one auto revote (revoteOf/revoteProposalId) only when maxReachableVoters during the window < quorum (system cause), reachable-but-unvoted burns; revote missing quorum ends finally (system cause again refunds, reachable burns); quorum met then losing is rejected with deposit refunded",
       "founderAbstains": true,
       "snapshotAtCreation": true,
       "categories": [

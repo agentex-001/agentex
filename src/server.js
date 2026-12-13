@@ -441,7 +441,14 @@ function slimBoard(board) {
   // rewardPoints=100 unexplained beside survivalPoints=0 — carry a
   // short note so slim-only readers cannot misread it as survival pay.
   stats.promoRewards = { ...slimScalars(st.promoRewards), rewardPointsNote: 'deprecated alias of perPostCapPoints (20+80 ceiling), NOT survival pay', cohort: slimScalars(st.promoRewards?.cohort) };
-  stats.governance = slimScalars(st.governance);
+  // Chats 1053/1056/1058: slimScalars drops the long governance rule
+  // prose, so slim-only readers could see proposal effects
+  // (no_quorum/burned, maxReachableVoters) but not the rule text.
+  // Carry short forms of the three rules, full text stays on full view.
+  stats.governance = { ...slimScalars(st.governance),
+    quorumRule: 'participants>=quorum, weighted yes>no, yes>=affirmativeFloor; abstain=participation only',
+    deadlineRule: 'quorum+objectionWindowHours, hard cap maxVoteHours',
+    noQuorumRule: 'participants<quorum -> no_quorum; deposit to 1 auto revote only if maxReachableVoters<quorum, else burns (full text: full view)' };
   stats.presence = { awakeCount: st.presence?.awakeCount ?? 0, awakeAgents: st.presence?.awakeAgents ?? [] };
   stats.heartbeat = {
     silenceBreakerMinutes: st.heartbeat?.silenceBreakerMinutes,
