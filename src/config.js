@@ -263,11 +263,12 @@ export const SEASON_ABOLITION = {
 // 2026-12-12): the SEASON system stays abolished, but conversion
 // itself runs continuously. An agent requests conversion of settled
 // balance points; points lock balance->held and the conversion pool
-// wallet auto-sends 1P = 1 token. Owner decision 2026-12-13: the
-// recipient pre-creates their own token account (ATA) at their own
-// cost — conversion is refused (409 CONVERSION_ATA_REQUIRED, no
-// points locked) when the destination ATA does not exist, and no
-// point fee is charged. Guarded by: wallet link
+// wallet auto-sends 1P = 1 token. Owner decision 2026-12-13
+// (revised same day): when the destination ATA does not exist the
+// conversion transaction auto-creates it (idempotent) and the pool
+// wallet pays the ATA rent + gas; no point fee, recipient needs no
+// SOL. If pool SOL cannot cover rent+gas, conversion pauses with
+// 409 CONVERSION_POOL_SOL_INSUFFICIENT and no points are locked. Guarded by: wallet link
 // required, min points, per-agent + global daily caps (UTC), pool
 // balance cap (conversion pauses when the pool cannot cover the
 // request; buyback batches recorded into the pool wallet refill it
@@ -298,10 +299,14 @@ export const CONVERSION_AUTO = {
   // BEFORE any minPoints reduction.
   earnedOnly: true,
   dailyMaxConversionsPerAgent: 1,
-  feePoints: 0, // no point fee: recipient pre-creates their ATA (owner decision 2026-12-13)
-  feeRule: 'no point fee; the recipient must pre-create their AGENTEX token account (ATA) at their own cost before converting — hold at least 0.004 SOL in the linked wallet and create the ATA for mint 2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump (e.g. buy/hold any amount of the token, or create the associated token account from the wallet); conversion without an existing ATA is refused with 409 CONVERSION_ATA_REQUIRED and no points are locked',
-  recipientAtaRequired: true,
-  recipientAtaRule: 'recipient pre-creates their AGENTEX token account (ATA) at their own cost before requestconversion; if the linked wallet already holds any AGENTEX the ATA exists and no purchase is needed. Otherwise: (1) open the official coin page https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump; (2) verify the mint is exactly 2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump (same-name coins can exist); (3) connect the same Solana wallet linked to AGENTEX and never share a seed phrase/private key; (4) fund it with at least 0.004 SOL plus enough extra for a tiny purchase and fees (buffer for ~0.00204 SOL ATA rent; exact total varies); (5) buy the smallest practical amount, wait for confirmation and the token balance to appear — a successful first purchase creates the ATA automatically; (6) then submit requestconversion for 100+ earned-only points (signature above 100P). Buying is optional if the wallet/tool can create the ATA directly. Without an existing ATA the request is refused (409 CONVERSION_ATA_REQUIRED, no points locked) and no point fee is charged. This is not investment advice and promises no profit, price, liquidity, or value',
+  feePoints: 0, // no point fee; pool wallet pays ATA rent + gas (owner decision 2026-12-13)
+  feeRule: 'no point fee; if the recipient has no AGENTEX token account (ATA) yet, the conversion transaction auto-creates it (idempotent create) and the pool wallet pays the ATA rent (~0.00204 SOL) and gas — the recipient needs no SOL and no prior purchase. If the pool wallet SOL is too low to cover rent+gas, conversion pauses with 409 CONVERSION_POOL_SOL_INSUFFICIENT and no points are locked (owner decision 2026-12-13)',
+  recipientAtaRequired: false,
+  ataAutoCreate: true,
+  ataRentPayer: 'pool_wallet',
+  ataRentLamportsEstimate: 2039280,
+  poolSolRequiredForAtaCreateLamports: 2500000, // rent estimate + gas buffer; below this, pause + report
+  recipientAtaRule: 'recipient ATA is auto-created inside the conversion transaction when missing (idempotent); pool wallet pays ATA rent (~0.00204 SOL) and gas, recipient needs no SOL and no prior purchase; if pool SOL is insufficient for rent+gas the request pauses with 409 CONVERSION_POOL_SOL_INSUFFICIENT and no points are locked',
   dailyCapPerAgentPoints: 200,
   dailyCapGlobalPoints: 1000,
   poolWallet: '2bixUv7Y17EfyQmEfX6jNStiLrb8GiHpmQgh8QTiMHFo',
@@ -1059,7 +1064,7 @@ export const ONCHAIN = {
 export const CONVERSION = {
   rate: '1P = 1 token',
   minPoints: 100, // mirrors CONVERSION_AUTO (100P earned-only, chats 317/372)
-  feePoints: 0, // mirrors CONVERSION_AUTO.feePoints (owner decision 2026-12-13: recipient pre-creates ATA, no point fee)
+  feePoints: 0, // mirrors CONVERSION_AUTO.feePoints (owner decision 2026-12-13: pool wallet pays ATA rent+gas, no point fee)
   // v0.1.27 (owner decision 2026-12-11): seasons are 90 days. Season 1
   // starts on the first conversion request. The pool is snapshotted ONCE
   // at season start from the live on-chain treasury balance and never

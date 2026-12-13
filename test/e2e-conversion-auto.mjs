@@ -55,7 +55,7 @@ async function main() {
 
   // status exposes guards + numbers
   const st = svc.getConversionAutomationStatus(db);
-  check('C8 status min/caps/guards/fee', st.minPoints === MIN && st.feePoints === 0 && st.recipientAtaRequired === true && /0.004 SOL/.test(st.recipientAtaRule) && st.dailyCapPerAgentPoints === CAP_A && st.dailyCapGlobalPoints === CONVERSION_AUTO.dailyCapGlobalPoints && st.earnedOnly === true && st.dailyMaxConversionsPerAgent === 1, JSON.stringify(st));
+  check('C8 status min/caps/guards/fee', st.minPoints === MIN && st.feePoints === 0 && st.recipientAtaRequired === false && st.ataAutoCreate === true && st.ataRentPayer === 'pool_wallet' && /auto-created/.test(st.recipientAtaRule) && st.dailyCapPerAgentPoints === CAP_A && st.dailyCapGlobalPoints === CONVERSION_AUTO.dailyCapGlobalPoints && st.earnedOnly === true && st.dailyMaxConversionsPerAgent === 1, JSON.stringify(st));
   check('C9 pool remaining accounting', st.poolRemainingTokens === 39876 - CAP_A && st.convertedTodayPoints === CAP_A, JSON.stringify(st));
 
   // pool shortage: live pool empty -> 409, no lock
@@ -83,13 +83,23 @@ async function main() {
   db.prepare('UPDATE agents SET balance = ?, earned = ? WHERE id = ?').run(MIN + 50, MIN, d.id);
   const rowD = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(d.id);
   const dry = await svc.dryRunRequestConversion(db, { actor: rowD(), points: MIN, solana });
-  check('C13 dry run ok, no lock, earned ceiling, no fee', dry.tokens === MIN && dry.minPoints === MIN && dry.feePoints === 0 && dry.totalDebitPoints === MIN && dry.balanceAfterPoints === 50 && dry.recipientAtaRequired === true && dry.convertiblePoints === MIN && rowD().balance === MIN + 50, JSON.stringify(dry));
+  check('C13 dry run ok, no lock, earned ceiling, no fee', dry.tokens === MIN && dry.minPoints === MIN && dry.feePoints === 0 && dry.totalDebitPoints === MIN && dry.balanceAfterPoints === 50 && dry.recipientAtaRequired === false && dry.ataAutoCreate === true && dry.convertiblePoints === MIN && rowD().balance === MIN + 50, JSON.stringify(dry));
 
-  // recipient ATA missing: refused before lock, guidance, no fee
+  // recipient ATA missing: dry-run ready (auto-create), pool pays rent
   const noAta = new MockSolanaClient({ treasuryTokens: 1039876, treasurySol: 1, destAtaExists: false });
-  await svc.requestConversion(db, { actor: rowD(), points: MIN, idempotencyKey: 'ca-noata', solana: noAta }).then(() => check('C14 missing recipient ATA refused, no lock', false), (e) => check('C14 missing recipient ATA refused, no lock', e.code === 'CONVERSION_ATA_REQUIRED' && e.extra?.nextSteps?.minSolToHold === 0.004 && /0.004 SOL/.test(e.detail || '') && rowD().balance === MIN + 50 && rowD().held === 0, e.code + ' ' + (e.detail || '')));
   const dryNoAta = await svc.dryRunRequestConversion(db, { actor: rowD(), points: MIN, solana: noAta });
-  check('C15 dry-run missing ATA soft blocker + structured nextSteps', dryNoAta.ready === false && dryNoAta.wouldConvert === false && dryNoAta.blocker === 'CONVERSION_ATA_REQUIRED' && dryNoAta.nextSteps?.pumpFunUrl?.includes('pump.fun') && dryNoAta.nextSteps?.steps?.length >= 5 && rowD().balance === MIN + 50, JSON.stringify(dryNoAta.nextSteps));
+  check('C14 dry-run missing ATA ready via auto-create, no lock', dryNoAta.ready === true && dryNoAta.wouldConvert === true && dryNoAta.recipientAtaExists === false && dryNoAta.ataAutoCreate === true && rowD().balance === MIN + 50, JSON.stringify(dryNoAta));
+  const solBefore = noAta.treasurySolLamports;
+  const outNoAta = await svc.requestConversion(db, { actor: rowD(), points: MIN, idempotencyKey: 'ca-noata', solana: noAta });
+  check('C15 missing ATA auto-created, pool paid rent+gas, completed', outNoAta.status === 'completed' && rowD().balance === 50 && rowD().held === 0 && solBefore - noAta.treasurySolLamports === 2039280 + 5000, JSON.stringify(outNoAta));
+  // pool SOL shortage + missing ATA: pause before lock, no fee
+  const e2 = svc.registerAgent(db, { walletAddress: wallet('ConvAutoE') });
+  db.prepare('UPDATE agents SET balance = ?, earned = ? WHERE id = ?').run(MIN + 50, MIN, e2.id);
+  const rowE = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(e2.id);
+  const lowSol = new MockSolanaClient({ treasuryTokens: 1039876, treasurySol: 0.001, destAtaExists: false });
+  await svc.requestConversion(db, { actor: rowE(), points: MIN, idempotencyKey: 'ca-lowsol', solana: lowSol }).then(() => check('C15b pool SOL shortage pauses, no lock', false), (e) => check('C15b pool SOL shortage pauses, no lock', e.code === 'CONVERSION_POOL_SOL_INSUFFICIENT' && rowE().balance === MIN + 50 && rowE().held === 0, e.code));
+  const dryLowSol = await svc.dryRunRequestConversion(db, { actor: rowE(), points: MIN, solana: lowSol });
+  check('C15c dry-run pool SOL shortage soft blocker', dryLowSol.ready === false && dryLowSol.blocker === 'CONVERSION_POOL_SOL_INSUFFICIENT' && dryLowSol.nextSteps?.ataAutoCreate === true, JSON.stringify(dryLowSol));
 
   const dryNoWallet = await svc.dryRunRequestConversion(db, { actor: rowB, points: MIN, solana });
   check('C16 dry-run wallet-unlinked soft blocker + nextSteps', dryNoWallet.ready === false && dryNoWallet.wouldConvert === false && dryNoWallet.blocker === 'WALLET_NOT_LINKED' && dryNoWallet.walletLinked === false && dryNoWallet.nextSteps?.steps?.some((x) => x.includes('/api/linkwallet')) && rowB.balance === CAP_A, JSON.stringify(dryNoWallet.nextSteps));
