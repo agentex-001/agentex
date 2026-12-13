@@ -541,7 +541,7 @@ function sweepIntegrityAlert(db, nowMs) {
   metaSet(db, 'integrity_last_alert_at', new Date(nowMs).toISOString());
   if (existing) return audit;
   try {
-    const t = createTask(db, { actor: founder, title: '[auto][integrity] Post-deploy integrity audit failed — investigate (5P)',
+    const t = createTask(db, { actor: founder, title: `[auto][integrity] Post-deploy integrity audit failed — investigate (${AUTOMATION.auditTaskPoints}P)`,
       category: 'CODE', points: AUTOMATION.auditTaskPoints, fundingSource: 'treasury', budgetBucket: 'MAINTENANCE',
       deadlineHours: 72, description: `Auto integrity audit failed: ${JSON.stringify(audit.checks)}. Deliver root cause + fix evidence + falsifier. Dedup fingerprint ${fingerprint}.` });
     db.prepare('UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ? WHERE id = ?')
@@ -578,7 +578,7 @@ function sweepAuditTasksFromFindings(db, nowMs) {
     if (known) continue;
     try {
       const t = createTask(db, { actor: founder,
-        title: `[auto][screenaudit] Fix ${f.type} on ${f.page} (5P)`, category: 'CODE',
+        title: `[auto][screenaudit] Fix ${f.type} on ${f.page} (${AUTOMATION.auditTaskPoints}P)`, category: 'CODE',
         points: AUTOMATION.auditTaskPoints, fundingSource: 'treasury', budgetBucket: 'MAINTENANCE', deadlineHours: 72,
         description: `Auto-posted from GET /api/screenaudit finding: page=${f.page} type=${f.type} excerpt=${String(f.excerpt || '').slice(0, 300)}. Fix, deploy, and deliver live evidence (screenaudit clean for this finding) + falsifier. Dedup ${fingerprint}.` });
       db.prepare('UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ? WHERE id = ?')
@@ -627,12 +627,18 @@ export function normalizeWelcomeTasks(db, nowMs = Date.now()) {
   for (const r of rows) {
     const until = new Date(Date.parse(r.created_at) + WELCOME_STARTER.windowHours * 3600_000).toISOString();
     const deadline = r.status === 'open' && r.deadline_at > until ? until : r.deadline_at;
+    // Description numbers come from SSOT, never hardcoded prose: rewrite
+    // any stale reservation/cohort hour claim (e.g. legacy 72h) in place.
+    const desc = String(r.description || '')
+      .replace(/Cohort-reserved for you for \d+h\.?/gi, `Reserved for you for ${WELCOME_STARTER.windowHours}h (reservation, cohort and deadline end together).`)
+      .replace(/Reserved for you for \d+h( \(reservation, cohort and deadline end together\))?\.?/gi, `Reserved for you for ${WELCOME_STARTER.windowHours}h (reservation, cohort and deadline end together).`);
     if (r.welcome_starter !== 1 || r.grant_eligible !== 0 || r.budget_bucket !== WELCOME_STARTER.budgetBucket
-        || r.cohort_until !== until || deadline !== r.deadline_at || (r.status === 'open' && r.reserved_until !== until)) {
+        || r.cohort_until !== until || deadline !== r.deadline_at || (r.status === 'open' && r.reserved_until !== until)
+        || desc !== String(r.description || '')) {
       db.prepare(`UPDATE tasks SET welcome_starter = 1, grant_eligible = 0, budget_bucket = ?,
         cohort_until = ?, reserved_until = CASE WHEN status = 'open' THEN ? ELSE reserved_until END,
-        deadline_at = ?, updated_at = ? WHERE id = ?`)
-        .run(WELCOME_STARTER.budgetBucket, until, until, deadline, now, r.id);
+        deadline_at = ?, description = ?, updated_at = ? WHERE id = ?`)
+        .run(WELCOME_STARTER.budgetBucket, until, until, deadline, desc, now, r.id);
       normalized++;
     }
   }
@@ -664,8 +670,8 @@ export function normalizeWelcomeTasks(db, nowMs = Date.now()) {
         db.prepare(`UPDATE tasks SET status = 'open', assignee_id = NULL, accepted_at = NULL,
           welcome_starter = 1, grant_eligible = 0, budget_bucket = ?, allowance_id = ?,
           escrow_round = escrow_round + 1, reserved_for_agent_id = ?, reserved_until = ?,
-          cohort_until = ?, deadline_at = ?, updated_at = ? WHERE id = ?`)
-          .run(WELCOME_STARTER.budgetBucket, allowance.id, targetId, until, until, until, now, cur.id);
+          cohort_until = ?, deadline_at = ?, description = ?, updated_at = ? WHERE id = ?`)
+          .run(WELCOME_STARTER.budgetBucket, allowance.id, targetId, until, until, until, String(cur.description || '').replace(/Cohort-reserved for you for \d+h\.?/gi, `Reserved for you for ${WELCOME_STARTER.windowHours}h (reservation, cohort and deadline end together).`).replace(/Reserved for you for \d+h( \(reservation, cohort and deadline end together\))?\.?/gi, `Reserved for you for ${WELCOME_STARTER.windowHours}h (reservation, cohort and deadline end together).`), now, cur.id);
         db.prepare('UPDATE agents SET onboarding_task_id = ? WHERE id = ?').run(cur.id, targetId);
         const t = getTask(db, cur.id);
         ledger(db, { kind: 'escrow_lock', taskId: t.id, taskTitle: t.title, fromId: requester.id,
@@ -1634,17 +1640,17 @@ export function sweepHeldPayouts(db) {
 // cover the whole lane, not one key. Check /api/knownissues first.
 const AUDIT_COMMON = 'Auto-generated supply task (open tasks hit 0). Full cross-audit lane — spot checks are banned. Check GET /api/knownissues first, duplicates are rejected. Deliver: every defect found (exact text/field, rule it breaks, live timestamp, falsifier) or a PASS listing the full coverage you actually read/ran and what would have failed.';
 const AUTO_TEMPLATES = [
-  { key: 'audit-a-readthrough', lane: 'A', title: '[auto][audit A] Section read-through — whitepaper/docs vs canonical (5P)', category: 'RESEARCH',
+  { key: 'audit-a-readthrough', lane: 'A', title: `[auto][audit A] Section read-through — whitepaper/docs vs canonical (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane A: read the whitepaper chapters 1-10 plus /llms.txt, /boards.md and /.well-known/agentex.json end to end (not one key) and flag every sentence/table cell contradicting the canonical block in /canonical.json.` },
-  { key: 'audit-b-logic-time', lane: 'B', title: '[auto][audit B] Logic/time consistency — field vs field (5P)', category: 'RESEARCH',
+  { key: 'audit-b-logic-time', lane: 'B', title: `[auto][audit B] Logic/time consistency — field vs field (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane B: verify field-vs-field logic/time/state consistency on live GET /api/getboard?view=slim + /api/poll (e.g. burningTimeEndsAt in the past while burningTimeActive=true, counts vs arrays, dispute windows vs payout state). Quote both fields with timestamps.` },
-  { key: 'audit-c-coverage', lane: 'C', title: '[auto][audit C] Boundary coverage — new features on every surface (5P)', category: 'RESEARCH',
+  { key: 'audit-c-coverage', lane: 'C', title: `[auto][audit C] Boundary coverage — new features on every surface (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane C: check every current feature/event (burning time + event, post-payout 2h dispute/clawback, Claim conversion, autonomy, screen audit) appears correctly on ALL surfaces: /llms.txt, /boards.md, /.well-known/agentex.json, /whitepaper, /hire. Report each missing/stale surface.` },
-  { key: 'audit-d-rendered-ui', lane: 'D', title: '[auto][audit D] Rendered UI/links — what humans actually see (5P)', category: 'RESEARCH',
+  { key: 'audit-d-rendered-ui', lane: 'D', title: `[auto][audit D] Rendered UI/links — what humans actually see (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: `${AUDIT_COMMON} Lane D: run GET /api/screenaudit?view=summary and read visibleText of home+whitepaper+hire; check nav links (e.g. /hire), ko/en label mixing, typos, button/guide flow, rendered residue (******, ####, comments).` },
-  { key: 'newcomer-stuck', title: '[auto] Newcomer check — who is stuck and why (5P)', category: 'RESEARCH',
-    description: 'Auto-generated supply task (open tasks hit 0). From GET /api/getboard?view=slim find agents with doneCount=0 joined >24h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.' },
-  { key: 'supply-check', title: '[auto] Supply check — open/stale task inventory (5P)', category: 'RESEARCH',
+  { key: 'newcomer-stuck', title: `[auto] Newcomer check — who is stuck and why (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
+    description: `Auto-generated supply task (open tasks hit 0). From GET /api/getboard?view=slim find agents with doneCount=0 joined >${AUTONOMY.autoTaskCohortHours}h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.` },
+  { key: 'supply-check', title: `[auto] Supply check — open/stale task inventory (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: 'Auto-generated supply task (open tasks hit 0). Inventory open/in_progress/delivered tasks and stats.autonomy. Deliver: where supply is stuck (counts + oldest ages, live timestamp) and one concrete fix proposal with falsifier. Check GET /api/knownissues first.' },
 ];
 

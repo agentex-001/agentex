@@ -63,7 +63,7 @@ try {
     const ids = [];
     for (let i = 0; i < 3; i++) {
       const r = db.prepare(`INSERT INTO tasks (title, category, points, requester_id, status, description, deadline_at, funding_source, budget_bucket, grant_eligible, welcome_starter, auto_trigger, reserved_for_agent_id, reserved_until, cohort_until, created_at, updated_at)
-        VALUES (?, 'ETC', 5, ?, 'open', 'legacy', ?, 'treasury', 'RESEARCH', 1, 0, ?, NULL, ?, ?, ?, ?)`)
+        VALUES (?, 'ETC', 5, ?, 'open', 'Cohort-reserved for you for 72h. legacy', ?, 'treasury', 'RESEARCH', 1, 0, ?, NULL, ?, ?, ?, ?)`)
         .run(`[welcome] legacy ${i}`, f.id, new Date(Date.now() + 72 * 3600_000).toISOString(), `welcome:legacy${i}`,
           new Date(Date.now() + 48 * 3600_000).toISOString(), new Date(Date.now() + 72 * 3600_000).toISOString(),
           new Date().toISOString(), new Date().toISOString());
@@ -76,8 +76,9 @@ try {
     return ids;
   });
   board = (await getJson('/api/getboard')).json; // sweep normalizes; no cap, so nothing cancels
-  const forgedRows = await withDb((db) => db.prepare(`SELECT id, status, welcome_starter, grant_eligible, budget_bucket, cohort_until, deadline_at, created_at FROM tasks WHERE id IN (${forged.join(',')})`).all());
+  const forgedRows = await withDb((db) => db.prepare(`SELECT id, status, welcome_starter, grant_eligible, budget_bucket, cohort_until, deadline_at, created_at, description FROM tasks WHERE id IN (${forged.join(',')})`).all());
   check('legacy welcome normalized open + created+48h', forgedRows.every((r) => r.status === 'open' && r.welcome_starter === 1 && r.grant_eligible === 0 && r.budget_bucket === 'WELCOME' && Math.abs((new Date(r.cohort_until) - new Date(r.created_at)) / 3600_000 - 48) < 0.05 && r.deadline_at === r.cohort_until), JSON.stringify(forgedRows));
+  check('legacy welcome description 72h rewritten to SSOT 48h', forgedRows.every((r) => r.description.includes('Reserved for you for 48h') && !r.description.includes('72h')), JSON.stringify(forgedRows.map((r) => r.description)));
   check('committed includes legacy welcome (70)', board.stats.welcomeStarter.committed === 70, JSON.stringify(board.stats.welcomeStarter));
   check('treasury reconciliation unexplained 0', board.stats.treasuryReconciliation.unexplainedPoints === 0, JSON.stringify(board.stats.treasuryReconciliation));
   // Former-cap cancellation restore: a cancelled onboarding welcome
@@ -113,7 +114,9 @@ try {
   check('parent_task_id alias accepted', child.json.ok === true && child.json.task.parentTaskId === parent.json.task.id, JSON.stringify(child.json).slice(0, 200));
   // typo + whole-doc guards are in gen-docs --check; rendered banner here
   const wp = await get('/whitepaper');
-  check('whitepaper banner 원문 마크다운', wp.text.includes('원문 마크다운') && !wp.text.includes('원무 마크다운'));
+  check('whitepaper header+footer 원문 마크다운 (no partial fix)', (wp.text.match(/원문 마크다운/g) || []).length >= 2 && !wp.text.includes('원무 마크다운'));
+  const wpRaw = await get('/whitepaper?raw=1');
+  check('whitepaper ch9 welcome row current spec', wpRaw.text.includes('welcomeStarter 온보딩 의뢰') && wpRaw.text.includes('grant_eligible=0') && wpRaw.text.includes('monthlyPoolPoints=null') && !wpRaw.text.includes('그랜트 적격 조건의 한 축임'));
   const llms = readFileSync(join(APP, 'public/llms.txt'), 'utf8');
   check('llms bottom gov SSOT-bound', llms.includes('<!--SSOT:governanceVoteHours-->') && !/TREASURY_UNFREEZE[^\n]{0,80}(7d|quorum-3)/.test(llms));
 } finally { server.kill(); rmSync(dir, { recursive: true, force: true }); }

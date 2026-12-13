@@ -6,7 +6,7 @@
 // (machine-readable facts), and OpenAPI (via scripts/gen-openapi.mjs,
 // which builds from agentex.json). agentex.json itself only carries a
 // pointer to /canonical.json so its hand-maintained action list stays put.
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -225,11 +225,51 @@ try {
     whole++; console.log('WHOLE     src/markdown.js: whitepaper banner must read 원문 마크다운');
   }
 } catch (e) { whole++; console.log(`WHOLE     src/markdown.js unreadable: ${e.message}`); }
-const guardFail = stale + countBad + residue + volatile + numeric + deep + whole;
+// Guard 8: no partial fixes (owner order 2026-12-13) — a typo/stale
+// phrase fixed in ONE place (footer) survived in another (header).
+// Scan the WHOLE rendered HTML, header AND footer, every doc surface,
+// and the whole repo tree; one hit anywhere fails the deploy gate.
+// Guard-definition files are exempt (they must name the banned text).
+let globalScan = 0;
+const BANNED_WHOLE = [
+  ['typo 원무', /원무\s*마크다운/],
+  ['stale welcome isWelcome spec', /환영 의뢰는 코드상 존재하며\(창립자 지정 `isWelcome`\) 그랜트 적격 조건의 한 축임/],
+  ['stale welcome cohort 72h', /[Cc]ohort-reserved for you for 72h/],
+  ['governance vote period 7d', /투표 기간은 7일|7-day vote|deadline is creation \+ 7 days/i],
+  ['unfreeze 7d/quorum-3', /TREASURY_UNFREEZE[^\n]{0,80}(?:7\s?d\b|quorum-3)/i],
+];
+for (const [label, re] of BANNED_WHOLE) {
+  if (re.test(rendered)) { globalScan++; console.log(`GLOBAL    whitepaper rendered HTML: ${label}`); }
+}
+{
+  const md = readFileSync(join(ROOT, 'src/markdown.js'), 'utf8');
+  const n = (md.match(/원문 마크다운/g) || []).length;
+  if (n < 2) { globalScan++; console.log(`GLOBAL    src/markdown.js: 원문 마크다운 x${n} — header AND footer required`); }
+  const rn = (rendered.match(/원문 마크다운/g) || []).length;
+  if (rn < 2) { globalScan++; console.log(`GLOBAL    whitepaper rendered: 원문 마크다운 x${rn} — header AND footer required`); }
+}
+{
+  const exempt = new Set(['scripts/gen-docs.mjs', 'docs/source-of-truth.mjs', 'src/screenaudit.js']);
+  const walk = (dir) => readdirSync(join(ROOT, dir), { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? walk(`${dir}/${e.name}`) : [`${dir}/${e.name}`]);
+  for (const rel of [...walk('src'), ...walk('public'), ...walk('docs'), ...walk('scripts')]) {
+    if (exempt.has(rel) || !/\.(js|mjs|md|txt|json|html)$/.test(rel)) continue;
+    const text = readFileSync(join(ROOT, rel), 'utf8');
+    for (const [label, re] of BANNED_WHOLE) {
+      if (re.test(text)) { globalScan++; console.log(`GLOBAL    ${rel}: ${label} (partial-fix residue)`); }
+    }
+  }
+  // Auto/welcome task text must interpolate SSOT numbers, never hardcode.
+  const svc = readFileSync(join(ROOT, 'src/services.js'), 'utf8');
+  for (const m of svc.matchAll(/title: [^\n]*\(\d+P\)|description: [^\n]*for \d+h/g)) {
+    globalScan++; console.log(`GLOBAL    src/services.js: hardcoded task number "${m[0].slice(0, 80)}" — interpolate SSOT config`);
+  }
+}
+const guardFail = stale + countBad + residue + volatile + numeric + deep + whole + globalScan;
 
 if (CHECK && (drift > 0 || guardFail > 0)) {
-  console.error(`\ndocs-sync: ${drift} drifted, ${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric, ${deep} deep, ${whole} whole`);
+  console.error(`\ndocs-sync: ${drift} drifted, ${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric, ${deep} deep, ${whole} whole, ${globalScan} global`);
   process.exit(1);
 }
-if (guardFail > 0) { console.error(`\ndocs-sync: guards failed (${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric, ${deep} deep, ${whole} whole) — fix prose, then re-run`); process.exit(1); }
+if (guardFail > 0) { console.error(`\ndocs-sync: guards failed (${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric, ${deep} deep, ${whole} whole, ${globalScan} global) — fix prose, then re-run`); process.exit(1); }
 console.log('\ndocs-sync: all surfaces generated from docs/source-of-truth.mjs');

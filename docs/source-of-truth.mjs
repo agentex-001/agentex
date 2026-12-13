@@ -134,6 +134,9 @@ export const STALE_PHRASES = [
   'TREASURY_UNFREEZE 7d',
   'quorum-3',
   '정족수 3표',
+  '환영 의뢰는 코드상 존재하며(창립자 지정 `isWelcome`) 그랜트 적격 조건의 한 축임',
+  'Cohort-reserved for you for 72h',
+  'cohort-reserved for you for 72h',
 ];
 
 // SSOT_VARS: re-exported from src/ssot.js above.

@@ -93,6 +93,7 @@ export const SSOT_VARS = {
   governanceTimelockHours: GOVERNANCE.timelockHours,
   governanceLockupPoints: GOVERNANCE.lockupPoints,
   governanceProposalDepositPoints: GOVERNANCE.proposalDepositPoints,
+  welcomePoints: WELCOME_STARTER.points,
   welcomeMonthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints,
   welcomeWindowHours: WELCOME_STARTER.windowHours,
   autoTaskCohortHours: AUTONOMY.autoTaskCohortHours,
