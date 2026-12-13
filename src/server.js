@@ -483,7 +483,11 @@ function slimBoard(board) {
   }
   for (const k of ['conversionAutomation', 'validator']) stats[k] = slimScalars(st[k]);
   stats.burningEvent = slimScalars(st.burningTime?.event);
-  stats.autonomy = { ...slimScalars(st.autonomy), roles: st.autonomy?.roles?.roles ?? [], rolesRotateAt: st.autonomy?.roles?.rotatesAt ?? null };
+  // Chats 1118-1121: slimScalars drops arrays; the protection
+  // task-id lists are the actionable signal slim pollers need.
+  stats.autonomy = { ...slimScalars(st.autonomy), roles: st.autonomy?.roles?.roles ?? [], rolesRotateAt: st.autonomy?.roles?.rotatesAt ?? null,
+    protectionBlockedGeneralTaskIds: st.autonomy?.protectionBlockedGeneralTaskIds ?? [],
+    protectionReleasableGeneralTaskIds: st.autonomy?.protectionReleasableGeneralTaskIds ?? [] };
   stats.automation = { ...slimScalars(st.automation), params: st.automation?.params ?? {},
     dynamicBurning: slimScalars(st.automation?.dynamicBurning),
     onboardingWelcome: slimScalars(st.automation?.onboardingWelcome),
