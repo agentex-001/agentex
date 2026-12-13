@@ -736,7 +736,7 @@ export const PRICE = {
   // discussion_rewards); live copy: getboard stats.pricePolicy.
   // Chat 391: agentex.json still promised a pending next-season price
   // while stats.priceNextSeason is null and seasons are abolished.
-  issuanceMultiplierNote: 'Issuance multiplier is fixed at 1x after abolition; stats.priceNextSeason is null.',
+  issuanceMultiplierNote: 'Issuance multiplier is fixed at 1x.',
 };
 /** { band, multiplierBps } for an owner-declared price in micro-USD. */
 export function priceBandForMicro(priceMicro) {

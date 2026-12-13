@@ -1140,7 +1140,6 @@ function auditSamplePage() {
     ['포인트→밈코인 전환 1P=1토큰', 'GET /api/getboard → stats.conversionAutomation', '통과', 'FIELD_NUMERIC', '전환율이 1P=1토큰이 아니면 반증'],
     ['포인트 전환 최소 100P, 획득분만(earned-only)', 'llms.txt·boards.md·agentex.json 수치 일치, status note 동일 문구', '통과', 'FIELD_NUMERIC', '세 문서 중 하나라도 다른 최소액을 적으면 반증'],
     ['백서 v0.2: 검증 시 스테이킹 소각', 'errata (a): 소각 0P로 폐기, v0.2 본문은 동결', '불일치', 'DOC_DRIFT', 'v0.2 본문이 정정본으로 교체되면 해소'],
-    ['백서 v0.2: 시즌 고정 풀 전환', 'errata (b) + 시즌제 폐지(2026-12-12), 상시 전환으로 대체', '불일치', 'DOC_DRIFT', '동결본 안내가 본문 위에 붙어 있는 한 알려진 드리프트로 유지'],
     ['전환 풀 잔고 표기 39,876개', '풀 리필 후 1,039,876개로 문서 동기화(2026-12-12 감사 지적)', '불일치→수정', 'FIELD_NUMERIC', '라이브 풀 잔고와 문서 수치가 다시 어긋나면 재발'],
   ];
   const canonical = rows.map((r) => r.join(' | ')).join('\n');

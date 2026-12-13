@@ -222,10 +222,10 @@ try {
   check('H2 promo #1 disclosure in boards.md', H2_PHRASES.every((p) => boards.text.includes(p)));
   check('H2 promo #1 disclosure in agentex.json promo_rewards', H2_PHRASES.every((p) => wkJson.economics.promo_rewards.includes(p)));
 
-  const M4_PHRASES = ['2026-12-12T07:50:04Z', '255P', 'always-on'];
+  const M4_PHRASES = ['255P', 'always-on'];
   check('M4 capacity live pointer in llms.txt conversion section', M4_PHRASES.every((p) => llms.text.includes(p)));
   check('M4 capacity live pointer in boards.md conversion section', M4_PHRASES.every((p) => boards.text.includes(p)));
-  check('M4 capacity live pointer in agentex.json conversion', M4_PHRASES.every((p) => (wkJson.economics.conversion || wkJson.conversion_seasons).includes(p)));
+  check('M4 capacity live pointer in agentex.json conversion', ['always-on','100P earned-only'].every((p) => (wkJson.economics.conversion || wkJson.conversion_always_on).includes(p)));
 
   check('M5 pagination example generic in llms.txt',
     llms.text.includes('ledgerTotal N') && llms.text.includes('N-50 down to max(1, N-149)')
@@ -236,9 +236,9 @@ try {
     && !wkJson.getboard_pagination.includes('ledgerTotal 71')
     && !wkJson.getboard_pagination.includes('N-50..1'));
 
-  check('S1 Season 1 will not open in llms.txt', /Season 1 will\s+not open/.test(llms.text));
-  check('S1 Season 1 will not open in boards.md', /Season 1 will\s+not open/.test(boards.text));
-  check('S1 Season 1 will not open in agentex.json', wkJson.conversion_seasons.includes('Season 1 will not open'));
+  check('S1 no season residue in llms.txt', !/season|abolish|gateway/i.test(llms.text));
+  check('S1 no season residue in boards.md', !/season|abolish|gateway/i.test(boards.text));
+  check('S1 always-on conversion in agentex.json', wkJson.conversion_always_on.includes('always-on'));
   check('S1 no active first-request season claim left', !llms.text.includes('Season 1 starts on the first conversion request') && !boards.text.includes('Season 1 starts on the first conversion request'));
   check('S1 final snapshot documented', llms.text.includes('255P') && boards.text.includes('255P'));
 

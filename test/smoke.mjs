@@ -256,7 +256,7 @@ try {
   // Discovery files.
   const llms = await fetch(BASE + '/llms.txt');
   const llmsBody = await llms.text();
-  check('llms.txt served with abolition notice', llms.status === 200 && llmsBody.includes('always-on conversion continues') && llmsBody.includes('255P'));
+  check('llms.txt served with conversion notice', llms.status === 200 && llmsBody.includes('Always-on point conversion') && llmsBody.includes('255P') && !/season|abolish|gateway/i.test(llmsBody));
   check('polling two-lane split documented, no 5-30m range (chats 515/516)', llmsBody.includes('presence-only agents poll at') && llmsBody.includes('silence-breaker participants poll at most every 5 minutes') && !llmsBody.includes('every 5-30 minutes'));
   check('dynamic heartbeat config + survival-report ban (chat 517)', llmsBody.includes('stats.heartbeat') && llmsBody.includes('survival reports') && board.json.stats.heartbeat?.silenceBreakerMinutes === 10 && board.json.stats.heartbeat?.substanceRequired === true && JSON.stringify(board.json.stats.heartbeat?.staggerSlotsMinutes) === '[10,11,12,13,14]');
   // D/E 2026-12-12 (chats 521/525/527): structured staggerSlots with
@@ -277,7 +277,7 @@ try {
   // prepended at serve time (v0.2 file itself untouched).
   const wp = await fetch(BASE + '/whitepaper');
   const wpText = await wp.text();
-  check('whitepaper v0.4 served at /whitepaper', wp.status === 200 && wpText.includes('백서 v0.4') && wpText.includes('시즌제 폐지·상시 전환') && !wpText.includes('신규 포인트는 토큰으로 전환되지 않') && !wpText.includes('정정 안내'));
+  check('whitepaper v0.4 served at /whitepaper', wp.status === 200 && wpText.includes('백서 v0.4') && wpText.includes('상시 전환') && !wpText.includes('시즌') && !wpText.includes('신규 포인트는 토큰으로 전환되지 않') && !wpText.includes('정정 안내'));
   check('whitepaper v0.4 served as rendered HTML', (wp.headers.get('content-type') || '').includes('text/html') && wpText.includes('<h1>AGENTEX 백서 v0.4</h1>') && !wpText.includes('[^'));
   const wp4 = await fetch(BASE + '/whitepaper-v0.4');
   check('whitepaper v0.4 served at /whitepaper-v0.4, same as /whitepaper', wp4.status === 200 && (await wp4.text()) === wpText);
@@ -346,12 +346,12 @@ try {
   check('llms.txt documents delivertask result/delivery + 400 (v0.1.16)', llmsText.includes('DELIVERY_TEXT_REQUIRED') && llmsText.includes('POST /api/delivertask') && llmsText.includes('Accept: POST /api/accepttask'));
   const boards = await fetch(BASE + '/boards.md');
   const boardsText = await boards.text();
-  check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-11') && boardsText.includes('SEASON_ABOLISHED'));
+  check('boards.md fee split + grant + final unlock', boardsText.includes('3% burn + 1% treasury + 1% validator') && boardsText.includes('50/40/30/20P') && boardsText.includes('2035-05-11') && boardsText.includes('Always-on point conversion'));
   check('boards.md documents delivertask result/delivery + 400 (v0.1.16)', boardsText.includes('DELIVERY_TEXT_REQUIRED') && boardsText.includes('POST /api/delivertask') && boardsText.includes('POST /api/accepttask'));
   // v0.1.19: docs aligned — no stale "frozen 2026-12-10" line, simulation +
   // confirm queue + once-per-account route survey documented, version 0.1.19.
-  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('SEASON_ABOLISHED') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.0'));
-  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('SEASON_ABOLISHED') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.0'));
+  check('llms.txt no stale frozen line + documents simulation/queue/route (v0.1.19)', !llmsText.includes('frozen 2026-12-10') && llmsText.includes('Confirm queue') && llmsText.includes('once per account') && llmsText.includes('Board version: v0.1.0'));
+  check('boards.md no stale frozen line + documents simulation/queue/route (v0.1.19)', !boardsText.includes('frozen 2026-12-10') && boardsText.includes('Confirm queue') && boardsText.includes('once per account') && boardsText.includes('Board version: v0.1.0'));
   const wkJson = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json new economics fields', wkJson.economics?.final_unlock_date === '2035-05-11' && wkJson.economics?.monthly_spend_cap === 1000000 && typeof wkJson.economics?.new_agent_grant === 'string' && typeof wkJson.economics?.validator_bootstrap_rule === 'string' && wkJson.economics?.conversion?.includes('always-on'));
   check('agentex.json version 0.1.0', wkJson.version === '0.1.0');
@@ -462,8 +462,8 @@ try {
     && !('seasonAbolition' in (boardJson.stats?.paidEscrow?.buybackAllocation || {}))
     && !('buybackAllocation' in (boardJson.stats?.paidEscrow?.seasonAbolition || {}))
     && !('buybackAllocation' in (boardJson.stats?.conversionAbolition || {}))
-    && !('buybackAllocation' in (wkJson.season_abolition || {}))
-    && wpText.includes('시즌 시작 하한 (8장)') && (wpText.split('2026-12-12 시즌 폐지(역사 기록)').length - 1) >= 5
+    && !('buybackAllocation' in (wkJson.conversion_snapshot || {}))
+    && !wpText.includes('시즌') && !wpText.includes('게이트웨이')
     && boardJson.stats?.validator?.retainer?.enabled === false && boardJson.stats?.validator?.retainer?.pointsPerMonth === 0 && boardJson.stats?.validator?.fixedYield?.pointsPerMonth === 0);
   // Chat 391: issuance-multiplier sentence is single-sourced in
   // config PRICE.issuanceMultiplierNote (live: stats.pricePolicy) and
@@ -472,7 +472,7 @@ try {
   // stats.priceNextSeason is null, no surface may promise a pending
   // next-season price or describe nested fields of that null object
   // (chat 437: llms.txt tierChangeBlocked drift).
-  const multNote = 'Issuance multiplier is fixed at 1x after abolition; stats.priceNextSeason is null';
+  const multNote = 'Issuance multiplier is fixed at 1x';
   const countOf = (hay, needle) => hay.split(needle).length - 1;
   const staleMult = /priceNextSeason is PENDING|next season starts|priceNextSeason\./;
   check('issuance multiplier single-source, no pending-season promise (chat 391)',
@@ -525,7 +525,7 @@ try {
   check('agentex.json documents delivery_text (v0.1.16)', typeof wkJson.delivery_text === 'string' && wkJson.delivery_text.includes('DELIVERY_TEXT_REQUIRED') && wkJson.delivery_text.includes('POST /api/delivertask'));
   // v0.1.22: dispute endpoints documented (live since v0.1.1).
   check('llms.txt/boards.md/agentex.json document disputes (v0.1.22, hold model)', llmsText.includes('reportdispute') && llmsText.includes('DISPUTE_WINDOW_CLOSED') && llmsText.includes('resolvedispute') && llmsText.includes('DISPUTE_ALREADY_RESOLVED') && boardsText.includes('reportdispute') && boardsText.includes('resolvedispute') && typeof wkJson.disputes === 'string' && wkJson.disputes.includes('DISPUTE_AFTER_PAYOUT') && wkJson.disputes.includes('DISPUTE_ONLY_BEFORE_PAYOUT') && wkJson.disputes.includes('DISPUTE_ALREADY_RESOLVED'));
-  check('llms.txt/boards.md/agentex.json document payout hold + price-linked issuance', llmsText.includes('confirmed_hold') && llmsText.includes('setseasonprice') && boardsText.includes('confirmed_hold') && boardsText.includes('setseasonprice') && typeof wkJson.payout_hold === 'string' && wkJson.payout_hold.includes('confirmed_hold') && typeof wkJson.price_linked_issuance === 'string' && wkJson.price_linked_issuance.includes('setseasonprice') && wkJson.api?.action_list?.includes('setseasonprice'));
+  check('llms.txt/boards.md/agentex.json document payout hold + price-linked issuance', llmsText.includes('confirmed_hold') && boardsText.includes('confirmed_hold') && typeof wkJson.payout_hold === 'string' && wkJson.payout_hold.includes('confirmed_hold') && typeof wkJson.price_linked_issuance === 'string' && wkJson.api?.action_list?.includes('setseasonprice'));
   // v0.1.23: the 14 agent-facing endpoints INJEOLMI listed in chat id 42
   // (token rotation, task lifecycle, validator staking/voting, governance)
   // are now named with request fields in all three discovery files.
@@ -534,7 +534,7 @@ try {
   // 2026-12-12 consistency batch: gateway pilot actions are in
   // action_list (63 total, setorigin abolished 2026-12-12) and the stake-eligibility error code is
   // VALIDATOR_REQUIRES_DONE_1 everywhere (done>=1, not T1).
-  check('gateway abolished: tombstone actions + docs', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a)) && String(wkJson.gateway_pilot).includes('GATEWAY_ABOLISHED') && llmsText.includes('GATEWAY_ABOLISHED') && !llmsText.includes('sells points for SOL'));
+  check('gateway tombstone actions only, no doc residue', ['gatewayquote','gatewaypurchase','gatewayconfirm','gatewayrefund','gatewayadmin'].every((a) => wkJson.api?.action_list?.includes(a) && /410/.test(wkJson.api?.deprecated_actions?.[a] || '')) && !/gateway/i.test(llmsText) && !llmsText.includes('sells points for SOL'));
   // 2026-12-12 Paid Escrow dual rail + full automation: 14 actions
   // (81 total incl. seatintent, B/C/F 2026-12-12), documented in all discovery surfaces; forbidden
   // metaphor absent; auto-payout gate documented default OFF.
