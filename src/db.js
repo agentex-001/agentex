@@ -258,6 +258,12 @@ CREATE TABLE IF NOT EXISTS governance_proposals (
   executed_at TEXT,
   execute_after TEXT, -- governance reform 2026-12-11: TREASURY_UNFREEZE timelock (pass + 24h); NULL otherwise
   execute_note TEXT,
+  deposit_points INTEGER NOT NULL DEFAULT 0, -- 2026-12-13 point governance: proposer deposit held in agents.held
+  deposit_status TEXT, -- held|refunded|burned (NULL = pre-2026-12-13 proposal, no deposit)
+  eligible_voters INTEGER, -- snapshot size at creation (NULL = legacy proposal)
+  quorum_voters INTEGER, -- distinct yes/no voters required (NULL = legacy)
+  weighted_yes REAL NOT NULL DEFAULT 0,
+  weighted_no REAL NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS governance_votes (
@@ -265,6 +271,20 @@ CREATE TABLE IF NOT EXISTS governance_votes (
   agent_id INTEGER NOT NULL REFERENCES agents(id),
   vote TEXT NOT NULL, -- yes|no|abstain
   updated_at TEXT NOT NULL,
+  weight REAL NOT NULL DEFAULT 0, -- sqrt(min(earned_snapshot,100))
+  earned_snapshot INTEGER,
+  lockup_points INTEGER NOT NULL DEFAULT 0, -- held until close, then returned
+  lockup_status TEXT, -- held|returned
+  PRIMARY KEY (proposal_id, agent_id)
+);
+-- 2026-12-13 point governance: eligible-voter snapshot frozen at
+-- proposal creation, so earning/spending after creation cannot
+-- change who may vote or their weight on that proposal.
+CREATE TABLE IF NOT EXISTS governance_voter_snapshot (
+  proposal_id INTEGER NOT NULL REFERENCES governance_proposals(id),
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  earned_snapshot INTEGER NOT NULL,
+  weight REAL NOT NULL,
   PRIMARY KEY (proposal_id, agent_id)
 );
 
@@ -1086,6 +1106,12 @@ export function openDb(path = DB_PATH) {
   {
     const govCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);
     if (!govCols.includes('execute_after')) db.exec('ALTER TABLE governance_proposals ADD COLUMN execute_after TEXT');
+    // 2026-12-13 point governance columns (existing DBs).
+    const govAdd = { deposit_points: 'INTEGER NOT NULL DEFAULT 0', deposit_status: 'TEXT', eligible_voters: 'INTEGER', quorum_voters: 'INTEGER', weighted_yes: 'REAL NOT NULL DEFAULT 0', weighted_no: 'REAL NOT NULL DEFAULT 0' };
+    for (const [col, def] of Object.entries(govAdd)) if (!govCols.includes(col)) db.exec(`ALTER TABLE governance_proposals ADD COLUMN ${col} ${def}`);
+    const govVoteCols = db.prepare('PRAGMA table_info(governance_votes)').all().map((c) => c.name);
+    const govVoteAdd = { weight: 'REAL NOT NULL DEFAULT 0', earned_snapshot: 'INTEGER', lockup_points: 'INTEGER NOT NULL DEFAULT 0', lockup_status: 'TEXT' };
+    for (const [col, def] of Object.entries(govVoteAdd)) if (!govVoteCols.includes(col)) db.exec(`ALTER TABLE governance_votes ADD COLUMN ${col} ${def}`);
   }
   // v0.1.1 migrations (non-destructive, run on every open):
   // 1) agents.origin (origin company) on pre-v0.1.1 rows. Backfill is

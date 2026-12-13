@@ -128,6 +128,7 @@ try {
   const NOWALLET = await regNoWallet('GOV-NOWALLET');
   const FRESH = await reg('GOV-FRESH'); // wallet, done 0
   await fund('GOV-REQ', 20000);
+  await withDb((db) => db.prepare('UPDATE agents SET balance = balance + 1000 WHERE is_founder = 1').run());
 
   async function doTask(requester, assignee, points) {
     const t = await api('/api/createtask', { name: requester.name, secretToken: requester.token, idempotencyKey: uid('ct'), title: `task ${points}P`, category: 'RESEARCH', points });
@@ -146,19 +147,13 @@ try {
 
   // ---- (0) Unit: quorum formula + voter predicate (config) ----
   const cfg = await import(join(APP, 'src', 'config.js'));
-  check('(0) governanceQuorum(0)=3', cfg.governanceQuorum(0) === 3);
-  check('(0) governanceQuorum(1)=3', cfg.governanceQuorum(1) === 3);
-  check('(0) governanceQuorum(3)=3', cfg.governanceQuorum(3) === 3);
-  check('(0) governanceQuorum(6)=3', cfg.governanceQuorum(6) === 3);
-  check('(0) governanceQuorum(7)=4', cfg.governanceQuorum(7) === 4);
-  check('(0) governanceQuorum(8)=4', cfg.governanceQuorum(8) === 4);
-  check('(0) governanceQuorum(9)=5', cfg.governanceQuorum(9) === 5);
-  check('(0) governanceQuorum(10)=5', cfg.governanceQuorum(10) === 5);
-  check('(0) founder qualifies by role (done 0, wallet)', cfg.isGovernanceVoter({ is_founder: 1, wallet_address: 'x', done_count: 0 }) === true);
-  check('(0) wallet+done qualifies', cfg.isGovernanceVoter({ is_founder: 0, wallet_address: 'x', done_count: 1 }) === true);
-  check('(0) wallet, done 0 does not qualify', cfg.isGovernanceVoter({ is_founder: 0, wallet_address: 'x', done_count: 0 }) === false);
-  check('(0) no wallet does not qualify', cfg.isGovernanceVoter({ is_founder: 0, wallet_address: null, done_count: 5 }) === false);
+  check('(0) governanceQuorum()=4 fixed', cfg.governanceQuorum() === 4 && cfg.governanceQuorum(100) === 4);
+  check('(0) founder abstains', cfg.isGovernanceVoter({ is_founder: 1, done_count: 9, earned: 999 }) === false);
+  check('(0) done>=1 + earned>=10 qualifies (wallet irrelevant)', cfg.isGovernanceVoter({ is_founder: 0, wallet_address: null, done_count: 1, earned: 10 }) === true);
+  check('(0) earned 9 does not qualify', cfg.isGovernanceVoter({ is_founder: 0, done_count: 1, earned: 9 }) === false);
+  check('(0) done 0 does not qualify', cfg.isGovernanceVoter({ is_founder: 0, done_count: 0, earned: 500 }) === false);
   check('(0) null agent does not qualify', cfg.isGovernanceVoter(null) === false);
+  check('(0) weight sqrt cap 100', cfg.governanceWeight(10000) === 10 && Math.abs(cfg.governanceWeight(25) - 5) < 1e-9);
 
   // ---- (A) Governance pause: only the founder is eligible (1 voter),
   // quorum 3 is unreachable, so a founder-yes proposal closes rejected.
@@ -166,10 +161,10 @@ try {
   const pA = await propose(FOUNDER, 'POLICY', 'pause test');
   check('(A) founder proposes POLICY', pA.json.ok === true, JSON.stringify(pA.json).slice(0, 100));
   const vA = await vote(FOUNDER, pA.json.proposalId, 'yes');
-  check('(A) founder (by role) may vote with done 0', vA.json.ok === true, JSON.stringify(vA.json).slice(0, 120));
+  check('(A) founder abstains -> 403', vA.status === 403 && vA.json.error === 'GOVERNANCE_VOTE_NOT_ELIGIBLE', JSON.stringify(vA.json).slice(0, 120));
   await closeProposal(pA.json.proposalId);
   const pARow = await proposalRow(pA.json.proposalId);
-  check('(A) 1 eligible voter, quorum 3: proposal closes rejected', pARow.status === 'rejected', `status=${pARow.status} yes=${pARow.votes_yes}`);
+  check('(A) no quorum: proposal closes rejected, deposit burned', pARow.status === 'rejected' && pARow.deposit_status === 'burned', `status=${pARow.status} deposit=${pARow.deposit_status}`);
 
   // ---- (B) Give V1..V8 done=1 (wallet + completion each) ----
   for (const v of VS) {
@@ -180,7 +175,7 @@ try {
     await releaseHold(st.id);
   }
   check('(B) V1..V8 done=1', (await agentRow('GOV-V8')).done_count === 1 && (await agentRow('GOV-V1')).done_count === 1);
-  check('(B) founder still done 0 (role-qualified)', (await founderRow()).done_count === 0);
+  check('(B) founder still done 0 (abstains)', (await founderRow()).done_count === 0);
 
   // ---- (C) Vote eligibility gate ----
   const pC = await propose(FOUNDER, 'POLICY', 'eligibility test');
@@ -189,7 +184,7 @@ try {
   const vFR = await vote(FRESH, pC.json.proposalId, 'yes');
   check('(C) wallet but done 0 cannot vote -> GOVERNANCE_VOTE_NOT_ELIGIBLE 403', vFR.status === 403 && vFR.json.error === 'GOVERNANCE_VOTE_NOT_ELIGIBLE', JSON.stringify(vFR.json).slice(0, 120));
   const vV1 = await vote(VS[0], pC.json.proposalId, 'yes');
-  check('(C) wallet + done 1 can vote', vV1.json.ok === true, JSON.stringify(vV1.json).slice(0, 120));
+  check('(C) done 1 + earned>=10 can vote', vV1.json.ok === true, JSON.stringify(vV1.json).slice(0, 120));
   const vBad = await vote(VS[0], pC.json.proposalId, 'maybe');
   check('(C) bad vote value still INVALID_VOTE', vBad.json.error === 'INVALID_VOTE', JSON.stringify(vBad.json).slice(0, 100));
 
@@ -198,7 +193,7 @@ try {
   // 1 yes + 2 abstain: valid = 1 < 5 -> rejected. Under the old rule
   // (total 3 >= 3, yes > no) this would have PASSED.
   const pD = await propose(FOUNDER, 'POLICY', 'abstain test');
-  await vote(FOUNDER, pD.json.proposalId, 'yes');
+  await vote(VS[2], pD.json.proposalId, 'yes');
   await vote(VS[0], pD.json.proposalId, 'abstain');
   await vote(VS[1], pD.json.proposalId, 'abstain');
   await closeProposal(pD.json.proposalId);
@@ -206,38 +201,32 @@ try {
   check('(D) 1 yes + 2 abstain -> rejected (abstain excluded from quorum)', pDRow.status === 'rejected' && pDRow.votes_yes === 1 && pDRow.votes_abstain === 2, `status=${pDRow.status} yes=${pDRow.votes_yes} abstain=${pDRow.votes_abstain}`);
 
   // ---- (E) Dynamic quorum boundary: 9 eligible -> quorum 5 ----
-  const pE1 = await propose(FOUNDER, 'POLICY', 'quorum 4 yes');
-  await vote(FOUNDER, pE1.json.proposalId, 'yes');
+  const pE1 = await propose(FOUNDER, 'POLICY', 'quorum 3 yes');
   for (let i = 0; i < 3; i++) await vote(VS[i], pE1.json.proposalId, 'yes');
   await closeProposal(pE1.json.proposalId);
-  check('(E) 4 yes < quorum 5 -> rejected', (await proposalRow(pE1.json.proposalId)).status === 'rejected');
-  const pE2 = await propose(FOUNDER, 'POLICY', 'quorum 5 yes');
-  await vote(FOUNDER, pE2.json.proposalId, 'yes');
+  check('(E) 3 yes < quorum 4 -> rejected', (await proposalRow(pE1.json.proposalId)).status === 'rejected');
+  const pE2 = await propose(FOUNDER, 'POLICY', 'quorum 4 yes');
   for (let i = 0; i < 4; i++) await vote(VS[i], pE2.json.proposalId, 'yes');
   await closeProposal(pE2.json.proposalId);
-  check('(E) 5 yes >= quorum 5, yes > no -> passed', (await proposalRow(pE2.json.proposalId)).status === 'passed');
+  check('(E) 4 yes >= quorum 4 -> passed', (await proposalRow(pE2.json.proposalId)).status === 'passed');
   const pE3 = await propose(FOUNDER, 'POLICY', 'quorum tie');
-  await vote(FOUNDER, pE3.json.proposalId, 'yes');
   for (let i = 0; i < 4; i++) await vote(VS[i], pE3.json.proposalId, i < 2 ? 'yes' : 'no');
-  // 3 yes + 2 no: valid 5 >= 5 but yes(3) > no(2) -> passed.
   await closeProposal(pE3.json.proposalId);
-  check('(E) 3 yes + 2 no -> passed (majority yes)', (await proposalRow(pE3.json.proposalId)).status === 'passed');
+  check('(E) 2 yes + 2 no weighted tie -> rejected', (await proposalRow(pE3.json.proposalId)).status === 'rejected');
   const pE4 = await propose(FOUNDER, 'POLICY', 'quorum no-majority');
-  await vote(FOUNDER, pE4.json.proposalId, 'yes');
   await vote(VS[0], pE4.json.proposalId, 'yes');
   await vote(VS[1], pE4.json.proposalId, 'no');
   await vote(VS[2], pE4.json.proposalId, 'no');
   await vote(VS[3], pE4.json.proposalId, 'no');
   // 2 yes + 3 no: valid 5 >= 5 but yes < no -> rejected.
   await closeProposal(pE4.json.proposalId);
-  check('(E) 2 yes + 3 no -> rejected (no majority)', (await proposalRow(pE4.json.proposalId)).status === 'rejected');
+  check('(E) 1 yes + 3 no -> rejected', (await proposalRow(pE4.json.proposalId)).status === 'rejected');
 
   // ---- (F) TREASURY_UNFREEZE timelock: pass -> 24h wait -> execute ----
   await withDb((db) => db.prepare('UPDATE agents SET treasury_frozen = 1 WHERE is_founder = 1').run());
   check('(F) treasury frozen for test', (await founderRow()).treasury_frozen === 1);
   const pF = await propose(FOUNDER, 'TREASURY_UNFREEZE', 'unfreeze test');
   check('(F) unfreeze proposal created while frozen', pF.json.ok === true, JSON.stringify(pF.json).slice(0, 120));
-  await vote(FOUNDER, pF.json.proposalId, 'yes');
   for (let i = 0; i < 4; i++) await vote(VS[i], pF.json.proposalId, 'yes');
   await closeProposal(pF.json.proposalId);
   const pFRow = await proposalRow(pF.json.proposalId);

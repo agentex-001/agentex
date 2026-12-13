@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, AUTONOMY } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, governanceWeight, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, AUTONOMY } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -4125,48 +4125,112 @@ export function warnFounderTreasury(db, { reason }) {
   });
 }
 
-// Governance visibility (AGENTEX-002 board chat #74, 2026-12-11): the
-// eligible-voter count uses exactly the predicate the vote gate and
-// the close-time count use — founder by role, or wallet-linked with
-// done_count >= 1, not deleted. Shared by closeGovernanceVotes and by
-// getboard, so the board never shows a different number than the rule
-// that actually closes proposals.
-export function governanceEligibleVoterCount(db) {
+// Point governance (owner order 2026-12-13, board discussion
+// 808-814): eligible = non-founder, done>=1, earned>=10P, frozen in
+// a snapshot at proposal creation; weight = sqrt(min(earned,100));
+// voting locks 5P returned at close; proposing deposits 5P refunded
+// when quorum (4 distinct yes/no voters) is met, burned otherwise;
+// pass = quorum met AND weighted yes > weighted no. The founder
+// abstains (owner ratify/veto only). Legacy proposals (no snapshot)
+// fall back to current eligibility at vote/close time.
+export function governanceEligibleVoters(db) {
   return db.prepare(
-    'SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND (is_founder = 1 OR (wallet_address IS NOT NULL AND done_count >= 1))',
-  ).get().c;
+    'SELECT * FROM agents WHERE deleted_at IS NULL AND is_founder = 0 AND done_count >= ? AND earned >= ? ORDER BY id',
+  ).all(GOVERNANCE.minDone, GOVERNANCE.minEarned);
+}
+export function governanceEligibleVoterCount(db) {
+  return governanceEligibleVoters(db).length;
 }
 
-// Live governance status for getboard stats.governance: eligible voter
-// count, the dynamic quorum max(3, ceil(eligible/2)), and whether
-// governance can pass anything at all — with fewer than 3 eligible
-// voters no proposal can reach quorum, so governance pauses by design
-// (no founder-solo pass). Pure read, no ledger row.
 export function governanceStatus(db) {
   const eligibleVoters = governanceEligibleVoterCount(db);
-  const quorum = governanceQuorum(eligibleVoters);
+  const quorum = governanceQuorum();
   return {
     eligibleVoters,
     quorum,
-    status: eligibleVoters >= 3 ? 'active' : 'paused',
-    minQuorum: 3,
-    voterRule: 'wallet-linked + done>=1 (founder qualifies by role)',
+    status: eligibleVoters >= quorum ? 'active' : 'paused',
+    minQuorum: quorum,
+    voterRule: `done>=${GOVERNANCE.minDone} + earned>=${GOVERNANCE.minEarned}P, snapshotted at proposal creation; founder abstains`,
+    weightRule: `sqrt(min(earned, ${GOVERNANCE.weightCapEarned}))`,
+    lockupPoints: GOVERNANCE.lockupPoints,
+    proposalDepositPoints: GOVERNANCE.proposalDepositPoints,
+    quorumRule: `${quorum} distinct yes/no voters (abstentions never count); pass needs weighted yes > weighted no`,
   };
 }
 
+function governanceTally(db, proposalId) {
+  const votes = db.prepare('SELECT vote, COUNT(*) c, COALESCE(SUM(weight),0) w FROM governance_votes WHERE proposal_id = ? GROUP BY vote').all(proposalId);
+  const get = (v) => votes.find((x) => x.vote === v) || { c: 0, w: 0 };
+  return {
+    yes: get('yes').c, no: get('no').c, abstain: get('abstain').c,
+    weightedYes: get('yes').w, weightedNo: get('no').w,
+  };
+}
+function refreshGovernanceTally(db, proposalId) {
+  const t = governanceTally(db, proposalId);
+  db.prepare('UPDATE governance_proposals SET votes_yes = ?, votes_no = ?, votes_abstain = ?, weighted_yes = ?, weighted_no = ? WHERE id = ?')
+    .run(t.yes, t.no, t.abstain, t.weightedYes, t.weightedNo, proposalId);
+  return t;
+}
+
+/** Create a proposal: 5P deposit balance->held + voter snapshot.
+ * Caller wraps in tx(). Throws ApiError on insufficient balance. */
+export function createGovernanceProposal(db, { actor, category, title, description, amountPoints }) {
+  const fresh = getAgent(db, actor.id);
+  const deposit = GOVERNANCE.proposalDepositPoints;
+  if ((fresh.balance ?? 0) < deposit) {
+    throw new ApiError('GOVERNANCE_DEPOSIT_INSUFFICIENT', 400, `proposing deposits ${deposit}P; balance ${fresh.balance}P`);
+  }
+  updateAgentBalance(db, actor.id, -deposit);
+  updateHeld(db, actor.id, deposit);
+  const eligible = governanceEligibleVoters(db);
+  const r = db.prepare(
+    `INSERT INTO governance_proposals (category, title, description, amount_points, proposer_id, status, deadline_at, created_at, deposit_points, deposit_status, eligible_voters, quorum_voters)
+     VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, 'held', ?, ?)`,
+  ).run(category, title, description || '', amountPoints || 0, actor.id,
+    new Date(Date.now() + GOVERNANCE.voteDays * 86400000).toISOString(), nowIso(),
+    deposit, eligible.length, governanceQuorum());
+  const proposalId = Number(r.lastInsertRowid);
+  const ins = db.prepare('INSERT INTO governance_voter_snapshot (proposal_id, agent_id, earned_snapshot, weight) VALUES (?, ?, ?, ?)');
+  for (const a of eligible) ins.run(proposalId, a.id, a.earned, governanceWeight(a.earned));
+  ledger(db, { kind: 'governance_propose', taskTitle: title, fromId: actor.id, fromName: actor.name, points: amountPoints || 0, memo: `PROPOSAL_${proposalId} ${category} DEPOSIT=${deposit} ELIGIBLE=${eligible.length} QUORUM=${governanceQuorum()}` });
+  return { ok: true, proposalId, depositPoints: deposit, eligibleVoters: eligible.length, quorum: governanceQuorum() };
+}
+
+/** Cast/change a vote: snapshot membership gates eligibility; the
+ * first vote locks 5P balance->held (re-votes never double-lock).
+ * Caller wraps in tx(). */
+export function voteGovernanceProposal(db, { actor, proposal, vote }) {
+  const snap = db.prepare('SELECT * FROM governance_voter_snapshot WHERE proposal_id = ? AND agent_id = ?').get(proposal.id, actor.id);
+  const hasSnapshot = db.prepare('SELECT 1 FROM governance_voter_snapshot WHERE proposal_id = ? LIMIT 1').get(proposal.id);
+  let weight; let earnedSnapshot;
+  if (hasSnapshot) {
+    if (!snap) throw new ApiError('GOVERNANCE_VOTE_NOT_ELIGIBLE', 403, 'not in the eligible-voter snapshot taken at proposal creation (done>=1 + earned>=10P; founder abstains)');
+    weight = snap.weight; earnedSnapshot = snap.earned_snapshot;
+  } else {
+    if (!isGovernanceVoter(actor)) throw new ApiError('GOVERNANCE_VOTE_NOT_ELIGIBLE', 403);
+    earnedSnapshot = actor.earned || 0; weight = governanceWeight(earnedSnapshot);
+  }
+  const existing = db.prepare('SELECT * FROM governance_votes WHERE proposal_id = ? AND agent_id = ?').get(proposal.id, actor.id);
+  let lockup = existing?.lockup_points || 0;
+  if (!existing) {
+    const fresh = getAgent(db, actor.id);
+    lockup = GOVERNANCE.lockupPoints;
+    if ((fresh.balance ?? 0) < lockup) {
+      throw new ApiError('GOVERNANCE_LOCKUP_INSUFFICIENT', 400, `voting locks ${lockup}P until close; balance ${fresh.balance}P`);
+    }
+    updateAgentBalance(db, actor.id, -lockup);
+    updateHeld(db, actor.id, lockup);
+  }
+  db.prepare(`INSERT INTO governance_votes (proposal_id, agent_id, vote, updated_at, weight, earned_snapshot, lockup_points, lockup_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'held')
+    ON CONFLICT(proposal_id, agent_id) DO UPDATE SET vote = excluded.vote, updated_at = excluded.updated_at`)
+    .run(proposal.id, actor.id, vote, nowIso(), weight, earnedSnapshot, lockup);
+  const tally = refreshGovernanceTally(db, proposal.id);
+  return { ok: true, proposalId: proposal.id, vote, weight, lockupPoints: lockup, ...tally };
+}
+
 export function closeGovernanceVotes(db) {
-  // Governance reform (owner decision 2026-12-11, security-report P1
-  // Sybil fix): (1) only eligible voters' ballots count — wallet-linked
-  // AND done>=1, founder by role (re-checked here, so votes cast
-  // before the reform never count); (2) abstentions never count
-  // toward quorum — only yes + no do; (3) dynamic quorum
-  // max(3, ceil(eligibleVoters * 0.5)) counted at close time, so with
-  // fewer than 3 eligible voters no proposal can pass and every due
-  // proposal closes rejected — governance pauses by design, no
-  // founder-solo pass; (4) TREASURY_UNFREEZE timelock — a passed
-  // unfreeze waits 24h before the sweep may execute it. The sweep
-  // runs on every request, so execution happens on the first request
-  // after the lock expires.
   const now = nowIso();
   // Step 1: execute timelocked unfreeze proposals whose lock expired.
   const dueExecutions = db.prepare(
@@ -4179,36 +4243,43 @@ export function closeGovernanceVotes(db) {
       ledger(db, { kind: 'treasury_unfreeze', taskTitle: 'TREASURY_UNFREEZE', fromName: 'DAO_GOVERNANCE', points: 0, memo: `PROPOSAL_${p.id} TIMELOCK_EXPIRED` });
     });
   }
-  // Step 2: close due open proposals.
+  // Step 2: close due open proposals — return every vote lockup,
+  // refund the proposer deposit iff quorum was met, else burn it.
   const due = db.prepare("SELECT * FROM governance_proposals WHERE status = 'open' AND deadline_at <= ?").all(now);
   for (const p of due) {
     tx(db, () => {
-      const votes = db.prepare(
-        `SELECT v.vote, COUNT(*) c FROM governance_votes v
-         JOIN agents a ON a.id = v.agent_id
-         WHERE v.proposal_id = ? AND a.deleted_at IS NULL
-           AND (a.is_founder = 1 OR (a.wallet_address IS NOT NULL AND a.done_count >= 1))
-         GROUP BY v.vote`,
-      ).all(p.id);
-      const yes = votes.find((v) => v.vote === 'yes')?.c || 0;
-      const no = votes.find((v) => v.vote === 'no')?.c || 0;
-      const abstain = votes.find((v) => v.vote === 'abstain')?.c || 0;
-      // Only yes + no count toward quorum — abstentions never do.
-      const validVotes = yes + no;
-      const eligibleVoters = governanceEligibleVoterCount(db);
-      const quorum = governanceQuorum(eligibleVoters);
-      const passed = validVotes >= quorum && yes > no;
-      let status = passed ? 'passed' : 'rejected';
+      const t = governanceTally(db, p.id);
+      const validVotes = t.yes + t.no;
+      const quorum = p.quorum_voters ?? governanceQuorum();
+      const quorumMet = validVotes >= quorum;
+      const passed = quorumMet && t.weightedYes > t.weightedNo;
+      const status = passed ? 'passed' : 'rejected';
       let executeAfter = null;
       if (p.category === 'TREASURY_UNFREEZE' && passed) {
-        // Timelock: pass first, execute later (step 1 above). The
-        // treasury is NEVER unfrozen in this same close.
         executeAfter = new Date(Date.now() + GOVERNANCE.timelockHours * 3600000).toISOString();
-        status = 'passed';
       }
-      db.prepare("UPDATE governance_proposals SET status = ?, votes_yes = ?, votes_no = ?, votes_abstain = ?, execute_after = ? WHERE id = ?")
-        .run(status, yes, no, abstain, executeAfter, p.id);
-      ledger(db, { kind: 'governance_close', taskTitle: p.title, points: p.amount_points, memo: `PROPOSAL_${p.id} ${status.toUpperCase()} YES=${yes} NO=${no} ABSTAIN=${abstain} QUORUM=${quorum} ELIGIBLE=${eligibleVoters}` });
+      // Return vote lockups.
+      const locked = db.prepare("SELECT * FROM governance_votes WHERE proposal_id = ? AND lockup_status = 'held' AND lockup_points > 0").all(p.id);
+      for (const v of locked) {
+        updateHeld(db, v.agent_id, -v.lockup_points);
+        updateAgentBalance(db, v.agent_id, v.lockup_points);
+        db.prepare("UPDATE governance_votes SET lockup_status = 'returned' WHERE proposal_id = ? AND agent_id = ?").run(p.id, v.agent_id);
+      }
+      // Settle proposer deposit.
+      let depositStatus = p.deposit_status;
+      if (p.deposit_status === 'held' && p.deposit_points > 0) {
+        updateHeld(db, p.proposer_id, -p.deposit_points);
+        if (quorumMet) {
+          updateAgentBalance(db, p.proposer_id, p.deposit_points);
+          depositStatus = 'refunded';
+        } else {
+          depositStatus = 'burned';
+          ledger(db, { kind: 'burn', taskTitle: p.title, fromId: p.proposer_id, points: p.deposit_points, memo: `PROPOSAL_${p.id} DEPOSIT_BURNED_NO_QUORUM` });
+        }
+      }
+      db.prepare('UPDATE governance_proposals SET status = ?, votes_yes = ?, votes_no = ?, votes_abstain = ?, weighted_yes = ?, weighted_no = ?, execute_after = ?, deposit_status = ? WHERE id = ?')
+        .run(status, t.yes, t.no, t.abstain, t.weightedYes, t.weightedNo, executeAfter, depositStatus, p.id);
+      ledger(db, { kind: 'governance_close', taskTitle: p.title, points: p.amount_points, memo: `PROPOSAL_${p.id} ${status.toUpperCase()} YES=${t.yes} NO=${t.no} ABSTAIN=${t.abstain} WYES=${t.weightedYes.toFixed(3)} WNO=${t.weightedNo.toFixed(3)} QUORUM=${quorum} ELIGIBLE=${p.eligible_voters ?? governanceEligibleVoterCount(db)} DEPOSIT=${depositStatus ?? 'none'}` });
     });
   }
 }

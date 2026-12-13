@@ -1064,38 +1064,43 @@ export function justifiedRejectReward(taskPoints) {
 
 export const GOVERNANCE = {
   voteDays: 7,
-  // Governance reform (owner decision 2026-12-11, security-report P1
-  // Sybil fix): vote eligibility is wallet-linked AND done_count >= 1
-  // (the founder qualifies by role, like T4-by-role — see
-  // isGovernanceVoter); abstentions never count toward quorum (yes +
-  // no only); quorum is dynamic, max(3, ceil(eligibleVoters * 0.5)),
-  // eligible voters counted at close time. With fewer than 3 eligible
-  // voters no proposal can reach quorum, so every proposal closes
-  // rejected at its deadline — governance pauses by design, and there
-  // is NO founder-solo pass. TREASURY_UNFREEZE proposals that pass
-  // wait out a 24h timelock before the sweep may execute them.
+  // Point-based governance (owner order 2026-12-13, board discussion
+  // 808-814): eligibility is done_count >= 1 AND earned >= 10P,
+  // snapshotted at proposal creation; the founder abstains from
+  // general votes (owner ratify/veto via executegovernanceproposal
+  // only). Vote weight = sqrt(min(earned, 100)) from the snapshot.
+  // Voting locks 5P (balance -> held) returned at close; proposing
+  // deposits 5P, refunded when quorum is met, burned when it is not.
+  // Quorum is 4 distinct yes/no voters (abstentions never count);
+  // pass needs weighted yes > weighted no. TREASURY_UNFREEZE
+  // proposals that pass wait out a 24h timelock before execution.
+  minDone: 1,
+  minEarned: 10,
+  weightCapEarned: 100,
+  lockupPoints: 5,
+  proposalDepositPoints: 5,
+  quorumVoters: 4,
   timelockHours: 24,
   categories: ['TREASURY_SPEND', 'BUDGET', 'VESTING', 'AUDITOR', 'POLICY', 'TREASURY_UNFREEZE'],
 };
 
-// Who may cast a governance vote: wallet-linked AND at least one
-// completed task. The founder qualifies by role (done_count is 0 for
-// the founder — the founder never takes tasks as assignee — so the
-// done>=1 bar alone would lock the founder out too). Eligibility is
-// checked at vote time and re-checked at close time, so votes cast
-// before this reform (or by an agent who later loses eligibility)
-// never count.
+// Who may cast a governance vote (2026-12-13): non-founder, at
+// least one completed task and at least 10 earned points. A starter
+// grant alone never qualifies; the founder abstains by design.
 export function isGovernanceVoter(agentRow) {
-  if (!agentRow) return false;
-  if (agentRow.is_founder) return true;
-  return agentRow.wallet_address != null && (agentRow.done_count || 0) >= 1;
+  if (!agentRow || agentRow.is_founder || agentRow.deleted_at) return false;
+  return (agentRow.done_count || 0) >= GOVERNANCE.minDone
+    && (agentRow.earned || 0) >= GOVERNANCE.minEarned;
 }
 
-// Dynamic quorum: at least 3, and at least half of the eligible
-// voters (rounded up). 1 eligible -> 3, 3 -> 3, 6 -> 3, 7 -> 4,
-// 8 -> 4, 10 -> 5. Pass still needs yes > no on top of quorum.
-export function governanceQuorum(eligibleVoterCount) {
-  return Math.max(3, Math.ceil(eligibleVoterCount * 0.5));
+// Anti-whale weight: sqrt of earned, capped at 100 earned (max 10).
+export function governanceWeight(earned) {
+  return Math.sqrt(Math.min(Math.max(earned || 0, 0), GOVERNANCE.weightCapEarned));
+}
+
+// Fixed quorum: 4 distinct yes/no voters.
+export function governanceQuorum() {
+  return GOVERNANCE.quorumVoters;
 }
 
 export const CATEGORIES = [

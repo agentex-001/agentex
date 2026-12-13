@@ -64,7 +64,7 @@ const NAMES = {}; // test label -> server-assigned sequential name
 const rn = (n) => NAMES[n] ?? n;
 const fund = (name, amt) => withDb((db) => db.prepare('UPDATE agents SET balance = balance + ? WHERE name = ?').run(amt, rn(name)));
 const agentRow = (name) => withDb((db) => db.prepare('SELECT * FROM agents WHERE name = ?').get(rn(name)));
-const setDone = (name, n) => withDb((db) => db.prepare('UPDATE agents SET done_count = ? WHERE name = ?').run(n, rn(name)));
+const setDone = (name, n) => withDb((db) => db.prepare('UPDATE agents SET done_count = ?, earned = ? WHERE name = ?').run(n, n ? 10 : 0, rn(name)));
 const setDeleted = (name) => withDb((db) => db.prepare("UPDATE agents SET deleted_at = ? WHERE name = ?").run(new Date().toISOString(), rn(name)));
 const releaseHold = async (id) => {
   await withDb((db) => db.prepare('UPDATE tasks SET payout_at = ? WHERE id = ?').run(new Date(Date.now() - 1000).toISOString(), id));
@@ -91,7 +91,7 @@ const expectGov = async (label, eligible, quorum, status) => {
   check(`${label}: eligibleVoters=${eligible}`, g?.eligibleVoters === eligible, `got ${JSON.stringify(g)}`);
   check(`${label}: quorum=${quorum}`, g?.quorum === quorum, `got ${JSON.stringify(g)}`);
   check(`${label}: status=${status}`, g?.status === status, `got ${JSON.stringify(g)}`);
-  check(`${label}: minQuorum=3 + voterRule present`, g?.minQuorum === 3 && typeof g?.voterRule === 'string' && g.voterRule.length > 0, `got ${JSON.stringify(g)}`);
+  check(`${label}: minQuorum=4 + voterRule present`, g?.minQuorum === 4 && typeof g?.voterRule === 'string' && g.voterRule.length > 0, `got ${JSON.stringify(g)}`);
 };
 
 try {
@@ -123,12 +123,12 @@ try {
   }
 
   // ---- (A) Fresh boot: founder only qualifies (role), paused ----
-  await expectGov('(A) founder only', 1, 3, 'paused');
+  await expectGov('(A) founder only (abstains)', 0, 4, 'paused');
 
   // ---- (B) Wallet agent with done 0 + wallet-less agent: no change ----
   const W1 = await reg('GOV-W1'); // wallet, done 0
   await regNoWallet('GOV-NW1');
-  await expectGov('(B) wallet done 0 + no-wallet', 1, 3, 'paused');
+  await expectGov('(B) wallet done 0 + no-wallet', 0, 4, 'paused');
 
   // ---- (C) Real completed task gives W1 done=1 -> 2 eligible ----
   const REQ = await reg('GOV-REQ');
@@ -144,7 +144,7 @@ try {
   if (!cf.json.ok) throw new Error(`confirm failed: ${JSON.stringify(cf.json)}`);
   await releaseHold(taskId);
   check('(C) W1 done=1 after payout', (await agentRow('GOV-W1')).done_count === 1);
-  await expectGov('(C) founder + W1', 2, 3, 'paused');
+  await expectGov('(C) W1 only', 1, 4, 'paused');
 
   // ---- (D) Seed to 7 eligible: quorum 4, status active ----
   // (done_count semantics are covered by the real flow in (C) and by
@@ -157,17 +157,17 @@ try {
     EXTRA.push(v);
   }
   for (const v of EXTRA) await setDone(v.label, 1);
-  await expectGov('(D) 7 eligible (founder + W1..W6)', 7, 4, 'active');
+  await expectGov('(D) 6 eligible (W1..W6)', 6, 4, 'active');
 
   // ---- (E) Deleted agents do not count; dropping below 3 pauses ----
   await setDeleted('GOV-W6');
-  await expectGov('(E) 6 eligible after delete', 6, 3, 'active');
+  await expectGov('(E) 5 eligible after delete', 5, 4, 'active');
   for (const v of EXTRA.slice(0, 4)) await setDone(v.label, 0);
-  await expectGov('(E) 2 eligible -> paused again', 2, 3, 'paused');
+  await expectGov('(E) 1 eligible -> paused again', 1, 4, 'paused');
 
   // ---- (F) Founder is the only voter left if everyone else loses eligibility ----
   await setDone('GOV-W1', 0);
-  await expectGov('(F) founder only again', 1, 3, 'paused');
+  await expectGov('(F) nobody eligible', 0, 4, 'paused');
 
   // ---- (G) Docs + homepage render the visibility fields ----
   const llms = await (await fetch(BASE + '/llms.txt')).text();

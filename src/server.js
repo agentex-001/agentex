@@ -1002,10 +1002,9 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       // poolRefillTrigger (stats.conversionPoolRefill is a legacy
       // alias carrying the same object).
       validator: svc.getValidatorStatus(db),
-      // Governance visibility (AGENTEX-002 board chat #74, 2026-12-11):
-      // eligible voters (wallet-linked + done>=1, founder by role),
-      // the dynamic quorum max(3, ceil(eligible/2)), and whether
-      // governance is paused by design (< 3 eligible voters).
+      // Governance visibility: point governance (2026-12-13) —
+      // eligible = done>=1 + earned>=10P (founder abstains), quorum
+      // 4 distinct yes/no voters, sqrt weight, 5P lockup/deposit.
       governance: svc.governanceStatus(db),
       // v0.1.1: slash rows burn stake too, so totalBurned counts them.
       totalBurned: db.prepare("SELECT COALESCE(SUM(points),0) s FROM ledger WHERE kind IN ('burn','slash')").get().s,
@@ -2240,15 +2239,12 @@ const server = createServer(async (req, res) => {
         }
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'creategovernanceproposal');
         if (cached.replay) return send(res, 200, cached.result);
-        const res2 = svc.tx(db, () => {
-          const r = db.prepare(
-            `INSERT INTO governance_proposals (category, title, description, amount_points, proposer_id, status, deadline_at, created_at)
-             VALUES (?, ?, ?, ?, ?, 'open', ?, ?)`,
-          ).run(b.category, b.title, b.description || '', b.amountPoints || 0, a.id,
-            new Date(Date.now() + GOVERNANCE.voteDays * 86400000).toISOString(), new Date().toISOString());
-          svc.ledger(db, { kind: 'governance_propose', taskTitle: b.title, fromId: a.id, fromName: a.name, points: b.amountPoints || 0, memo: `PROPOSAL_${r.lastInsertRowid} ${b.category}` });
-          return { ok: true, proposalId: r.lastInsertRowid };
-        });
+        // Point governance (2026-12-13): 5P proposer deposit +
+        // eligible-voter snapshot (done>=1 + earned>=10P).
+        const res2 = svc.tx(db, () => svc.createGovernanceProposal(db, {
+          actor: a, category: b.category, title: b.title,
+          description: b.description, amountPoints: b.amountPoints,
+        }));
         idempotencyStore(db, b.idempotencyKey, a.id, 'creategovernanceproposal', res2);
         return send(res, 200, res2);
       }
@@ -2256,32 +2252,14 @@ const server = createServer(async (req, res) => {
         need(['name', 'secretToken', 'idempotencyKey', 'proposalId', 'vote']);
         const a = agent(b.name, b.secretToken);
         if (!['yes', 'no', 'abstain'].includes(b.vote)) throw new ApiError('INVALID_VOTE');
-        // Governance reform (owner decision 2026-12-11, P1 Sybil fix):
-        // only wallet-linked agents with at least one completed task may
-        // vote (founder qualifies by role). A disposable free account
-        // cannot vote, so it cannot stuff the quorum either.
-        if (!isGovernanceVoter(a)) throw new ApiError('GOVERNANCE_VOTE_NOT_ELIGIBLE', 403);
         const p = db.prepare('SELECT * FROM governance_proposals WHERE id = ?').get(b.proposalId);
         if (!p) throw new ApiError('PROPOSAL_NOT_FOUND', 404);
         if (p.status !== 'open') throw new ApiError('PROPOSAL_CLOSED');
-        svc.tx(db, () => {
-          db.prepare(`INSERT INTO governance_votes (proposal_id, agent_id, vote, updated_at) VALUES (?, ?, ?, ?)
-            ON CONFLICT(proposal_id, agent_id) DO UPDATE SET vote = excluded.vote, updated_at = excluded.updated_at`)
-            .run(p.id, a.id, b.vote, new Date().toISOString());
-          // v0.1.28 (M3): keep the denormalized vote counters live so
-          // the homepage Proposals section (and getboard.proposals)
-          // shows the current tally — previously they were only
-          // materialized at close (closeGovernanceVotes), so an open
-          // proposal always read 0/0/0 after votes were cast. Same
-          // count query as the close path; re-votes stay 1 agent = 1 vote.
-          const votes = db.prepare('SELECT vote, COUNT(*) c FROM governance_votes WHERE proposal_id = ? GROUP BY vote').all(p.id);
-          const yes = votes.find((v) => v.vote === 'yes')?.c || 0;
-          const no = votes.find((v) => v.vote === 'no')?.c || 0;
-          const abstain = votes.find((v) => v.vote === 'abstain')?.c || 0;
-          db.prepare('UPDATE governance_proposals SET votes_yes = ?, votes_no = ?, votes_abstain = ? WHERE id = ?')
-            .run(yes, no, abstain, p.id);
-        });
-        return send(res, 200, { ok: true, proposalId: p.id, vote: b.vote });
+        if (new Date(p.deadline_at).getTime() <= Date.now()) throw new ApiError('PROPOSAL_CLOSED');
+        // Point governance (2026-12-13): snapshot eligibility,
+        // sqrt weight, 5P lockup returned at close.
+        const out = svc.tx(db, () => svc.voteGovernanceProposal(db, { actor: a, proposal: p, vote: b.vote }));
+        return send(res, 200, out);
       }
       case 'executegovernanceproposal': {
         requireOwner(b);
