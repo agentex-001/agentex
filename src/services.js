@@ -114,7 +114,7 @@ export function taskView(db, t) {
   // an extra audit slot is public deterrence, and the slot count is
   // visible from the validations anyway.
   const { is_honeypot: _honeypot, ...rest } = t;
-  const task = { ...rest, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1,
+  const task = { ...rest, audit_selected: t.audit_selected ?? 0, auto_confirm_at: ['delivered','validation_pending'].includes(t.status) ? t.auto_confirm_at : null, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1,
     // Receivable-backed queued posting (2026-12-12): receivableQueued
     // marks the ORIGIN (history — stays true after activation, kept
     // for compatibility). Current state is receivableQueueState:
@@ -140,7 +140,8 @@ export function taskView(db, t) {
   // (fewer than 2 eligible validators for its size, R1) or a task the
   // requester rejected at least once (reject_count>=1, R2). The homepage
   // countdown must not promise an auto-confirm that cannot fire.
-  const autoConfirmPossible = t.reject_count === 0
+  const autoConfirmPossible = ['delivered', 'validation_pending'].includes(t.status)
+    && t.reject_count === 0
     && quorumEnforced(db, t.points, [t.requester_id, t.assignee_id]);
   let bugReporterName = null;
   if (t.bug_reporter_id != null) {
@@ -544,6 +545,7 @@ export function fastReleaseStatus(db) {
 }
 
 export function burningEventActive(now = Date.now()) { return now < new Date(BURNING_EVENT.endsAt).getTime(); }
+export function burningEventEndsAt() { return BURNING_EVENT.endsAt; }
 
 /** Newcomer burning-time status for stats.burningTime. */
 export function burningTimeStatus(db) {

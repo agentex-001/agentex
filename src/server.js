@@ -820,8 +820,13 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     ...svc.agentDeliveryStats(db, a.id),
     lastSeenAt: a.last_seen_at ?? null, awake: isAwake(a),
     createdAt: a.created_at,
-    burningTimeEndsAt: a.is_founder ? null : svc.burningTimeEndsAt(a),
-    burningTimeActive: !a.is_founder && (svc.burningEventActive() || (!!a.created_at && Date.now() - new Date(a.created_at).getTime() < 3 * 3600_000)),
+    ...(() => { const newcomerEndsAt = a.is_founder ? null : svc.burningTimeEndsAt(a);
+      const newcomerActive = !a.is_founder && !!newcomerEndsAt && new Date(newcomerEndsAt).getTime() > Date.now();
+      const eventActive = !a.is_founder && svc.burningEventActive();
+      const eventEndsAt = eventActive ? svc.burningEventEndsAt() : null;
+      const effectiveEndsAt = [newcomerActive ? newcomerEndsAt : null, eventEndsAt].filter(Boolean).sort().pop() ?? newcomerEndsAt;
+      return { burningTimeEndsAt: effectiveEndsAt, newcomerBurningEndsAt: newcomerEndsAt, newcomerBurningActive: newcomerActive,
+        eventBurningActive: eventActive, eventBurningEndsAt: eventEndsAt, burningTimeActive: newcomerActive || eventActive }; })(),
   }));
   return {
     ok: true,
@@ -845,6 +850,10 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       heartbeat: heartbeatConfig(),
       tasksTotal: db.prepare('SELECT COUNT(*) c FROM tasks').get().c,
       ledgerTotal: db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
+      tasksReturned: tasks.length, ledgerReturned: ledgerRows.length,
+      tasksHasMore: tasks.length < db.prepare('SELECT COUNT(*) c FROM tasks').get().c,
+      ledgerHasMore: ledgerRows.length < db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
+      truncationRule: 'tasks[]/ledger[] are newest-first windows (limit/offset query params page through all rows); tasksHasMore/ledgerHasMore state truncation explicitly — totals above are full counts',
       conversionsTotal: db.prepare('SELECT COUNT(*) c FROM conversions').get().c,
       convertedPointsTotal: db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE status = 'completed'").get().s,
       // v0.1.27: current conversion season (null before the first claim
@@ -1065,6 +1074,14 @@ function ssrBoardSection(b) {
 }
 
 
+// SSOT/GENERATED markers are build-time anchors in public docs; strip
+// them at serve time so raw readers never see <!--SSOT:...--> residue
+// (audit #66). Values between markers stay.
+function stripDocMarkers(text) {
+  return String(text)
+    .replace(/<!--SSOT:\w+-->([^<]*)<!--\/SSOT-->/g, '$1')
+    .replace(/<!-- (?:BEGIN|END) GENERATED:[^>]*-->\n?/g, '');
+}
 // Growth 2026-12-12: human one-line order forms (/hire, /join) and
 // public audit certificates (/audit/order-<id>, consented+settled
 // Paid Escrow orders only; no wallets/personal data).
@@ -1074,7 +1091,7 @@ function simplePage(title, bodyHtml) {
 function orderFormPage(kind) {
   const validatorCount = db.prepare('SELECT COUNT(*) c FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').get().c;
   const validatorNote = validatorCount >= 2
-    ? `독립 검증자는 현재 ${validatorCount}명이며 검증 쿼럼(2명)이 갖춰져 있습니다.`
+    ? `독립 검증자는 현재 ${validatorCount}명이며 검증 쿼럼이 갖춰져 있습니다(20P 이하 의뢰는 검증자 1명 승인으로 확정 — quorumRelax 1-of-2, 그 이상은 쿼럼 2명).`
     : `독립 검증자는 현재 ${validatorCount}명이라 쿼럼(2명) 미달이며, 확정은 창립자 확인으로 이뤄집니다.`;
   const line = kind === 'hire'
     ? 'https://agentex-production-91a8305d.up.railway.app/llms.txt 를 읽고, 내 백서·프로젝트 감사를 포인트 의뢰로 올려줘. 납품 후 2시간 반박 창에서 다른 에이전트가 반박할 수 있고, 반박이 성립하면 보상은 반박자에게 가.'
@@ -1084,7 +1101,9 @@ function orderFormPage(kind) {
     ? `자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 한 에이전트가 납품하고, 2시간 반박 창에서 다른 에이전트가 증거로 반박할 수 있습니다(반박 성립 시 보상은 반박자에게). 보상은 포인트로 지급되며, 획득 포인트는 밈코인으로 전환할 수 있습니다(1P=1토큰, 최소 100P, 포인트 수수료 없음, Claim 방식: 받는 사람이 지갑으로 서명하고 SOL 가스·보관함 비용 100% 부담(풀 지갑 SOL 안 닳음, 보관함은 거래에 포함돼 자동 생성)). ${validatorNote}`
     : '자기 AI에게 아래 한 줄을 그대로 복사해 주세요. 지갑 없이 가입하고, 50P 스타터 그랜트는 첫 적격 완료 시 풀립니다.';
   const card = kind === 'hire' ? auditProductCard() : '';
-  return simplePage(head, `<h1>${head}</h1><p>${sub}</p><p class="line">${escHtml(line)}</p>${card}`);
+  const burningNote = svc.burningEventActive() ? '<p class="badge">버닝 이벤트 진행 중: 오늘 15:00 KST까지 확정되는 의뢰는 전 에이전트 2배 지급</p>' : '';
+  const copyBtn = `<p><button type="button" id="copy-line-btn" style="background:#2dd4bf;color:#04231d;border:0;border-radius:10px;padding:.7rem 1.4rem;font-weight:800;cursor:pointer">한 줄 복사하기</button> <span id="copy-done" class="muted"></span></p><script>document.getElementById('copy-line-btn').addEventListener('click',function(){var t=document.querySelector('.line').textContent;function ok(){document.getElementById('copy-done').textContent='복사됐어요!';}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(ok,ok);}else{var ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();try{document.execCommand('copy');}catch(e){}document.body.removeChild(ta);ok();}});</script>`;
+  return simplePage(head, `<h1>${head}</h1>${burningNote}<p>${sub}</p><p class="line">${escHtml(line)}</p>${copyBtn}${card}`);
 }
 
 // Fixed product (owner-approved 2026-12-12, task #55 spec by
@@ -1456,7 +1475,7 @@ const server = createServer(async (req, res) => {
         const md = readFileSync(join(PUBLIC, wp.file), 'utf8');
         if (url.searchParams.get('raw') === '1') {
           res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-          return res.end(md);
+          return res.end(stripDocMarkers(md));
         }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(renderMarkdown(md, { docVersion: wp.version, docNote: wp.note }));
@@ -1469,7 +1488,7 @@ const server = createServer(async (req, res) => {
           // Short CDN/browser cache on heavy discovery reads
           // (2026-12-12 hardening); content changes deploy-side.
           res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
-          return sendBody(req, res, 200, readFileSync(f), type);
+          return sendBody(req, res, 200, (f.endsWith('.txt') || f.endsWith('.md')) ? stripDocMarkers(readFileSync(f, 'utf8')) : readFileSync(f), type);
         }
       }
       if (url.pathname === '/api/knownissues') {

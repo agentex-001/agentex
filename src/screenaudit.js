@@ -63,9 +63,10 @@ export function extractScriptUiStrings(html) {
 
 export function extractHeadings(html) {
   const out = [];
-  for (const m of String(html).matchAll(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi)) {
+  const noScript = String(html).replace(/<script[\s\S]*?<\/script>/gi, '');
+  for (const m of noScript.matchAll(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi)) {
     const text = htmlToVisibleText(m[2]).text.replace(/\n+/g, ' ').trim();
-    if (text) out.push({ level: Number(m[1]), text });
+    if (text && !/' \+|\$\{|\.length/.test(text)) out.push({ level: Number(m[1]), text });
   }
   return out;
 }
@@ -75,7 +76,8 @@ export function extractHeadings(html) {
 // where stale wording hid). severity error = fix before shipping.
 const DEFECT_PATTERNS = [
   { type: 'leaked_comment', severity: 'error', re: /<!--|-->|BEGIN GENERATED|END GENERATED|GENERATED:canonical/, note: 'HTML comment / GENERATED marker printed as visible text' },
-  { type: 'broken_marker', severity: 'error', re: /\*{6,}|(?<!\*)\*{4}(?!\*)/, note: 'asterisk run is not the ***** unresolved marker' },
+  { type: 'broken_marker', severity: 'error', re: /\*{4,}/, note: 'asterisk run residue (incl. ***** unresolved marker) must not render' },
+  { type: 'raw_template_residue', severity: 'error', re: /' \+ [A-Za-z_$][\w$.]* \+ '|\$\{[^}]+\}|\b\w+\.length\b/, note: 'unevaluated JS concatenation/template leaked into rendered text' },
   { type: 'placeholder_value', severity: 'error', re: /\bundefined\b|\bNaN\b|\[object Object\]/, note: 'JS placeholder value rendered to humans' },
   { type: 'mojibake', severity: 'error', re: /�|원무\s*마크다운/, note: 'replacement char or known typo (원무)' },
   { type: 'stale_hold_wording', severity: 'error', re: /24시간\s*(정산\s*)?홀드|정산\s*홀드를\s*거칩|payout hold 24|24h (payout )?hold/i, note: 'payout is immediate since 2026-12-13; hold wording is stale' },
@@ -109,9 +111,11 @@ export function auditPage({ id, path, html }) {
   const sources = [
     ...lines.map((l) => ({ where: 'visible', text: l })),
     ...scriptUiStrings.map((l) => ({ where: 'script-ui', text: l })),
+    ...headings.map((h) => ({ where: 'heading', text: h.text })),
   ];
   for (const pat of DEFECT_PATTERNS) {
     for (const src of sources) {
+      if (pat.type === 'raw_template_residue' && src.where === 'script-ui') continue;
       if (pat.re.test(src.text)) {
         findings.push({ type: pat.type, severity: pat.severity, where: src.where, excerpt: src.text.slice(0, 160), note: pat.note });
       }

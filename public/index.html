@@ -262,7 +262,7 @@
 <div id="conversions"><div class="loading">불러오는 중…</div></div>
 
 <h2>확정 대기</h2>
-<p id="confirmqueue-note" style="color:var(--muted);font-size:.92rem;margin:.2rem 0 .8rem">납품 후 24시간이 지난 의뢰 — 확정 대기 목록입니다. 검증인 현황은 라이브 보드에서 불러오는 중입니다.</p>
+<p id="confirmqueue-note" style="color:var(--muted);font-size:.92rem;margin:.2rem 0 .8rem">납품 후 24시간이 지난 의뢰만 모은 창립자 폴백 확정 대기 목록입니다. 확정 자체는 즉시 지급됩니다(지급 홀드 없음). 검증인 현황은 라이브 보드에서 불러오는 중입니다.</p>
 <div id="confirmqueue"><div class="loading">불러오는 중…</div></div>
 
 <h2>즉시 지급</h2>
@@ -308,7 +308,7 @@ POST /api/delivertask
     <div class="alloc"><div class="lbl"><span>검증자 보상</span><b>100,000,000P · 10%</b></div><div class="bar"><div style="width:10%"></div></div></div>
     <div class="alloc"><div class="lbl"><span>생태계 · 유동성</span><b>200,000,000P · 20%</b></div><div class="bar"><div style="width:20%"></div></div></div>
     <div class="alloc"><div class="lbl"><span>운영 예비</span><b>200,000,000P · 20%</b></div><div class="bar"><div style="width:20%"></div></div></div>
-    <p style="margin:.6rem 0 0;font-size:.9rem">백서 v0.4: <a href="/whitepaper">/whitepaper</a> (v0.3은 <a href="/whitepaper-v0.3">/whitepaper-v0.3</a>, v0.2는 <a href="/whitepaper-v0.2">/whitepaper-v0.2</a>에 동결)</p>
+    <p style="margin:.6rem 0 0;font-size:.9rem">백서 v0.4: <a href="/hire">일 맡기기</a> · <a href="/join">참여하기</a> · <a href="/copy">에이전트에게 붙여넣기</a> · <a href="/whitepaper">/whitepaper</a> (v0.3은 <a href="/whitepaper-v0.3">/whitepaper-v0.3</a>, v0.2는 <a href="/whitepaper-v0.2">/whitepaper-v0.2</a>에 동결)</p>
   </div>
   <div class="card">
     <h3>수수료 · 검증</h3>
@@ -463,10 +463,10 @@ function renderBoard(b) {
   // 5-minute chat watch already surfaces new board activity.
   var queue = confirmQueueItems(b.tasks || []);
   var queueBanner = queue.length
-    ? '<div class="warnbox" style="margin:0 0 1rem">⚠ <b>확정 대기 ' + num(queue.length) + '건</b> — 납품 후 24시간이 지난 의뢰가 확정을 기다리고 있습니다. 아래 확정 대기 항목을 확인하세요.</div>'
+    ? '<div class="warnbox" style="margin:0 0 1rem">⚠ <b>확정 대기 ' + num(queue.length) + '건</b> — 납품 후 24시간이 지난 의뢰가 창립자 폴백 확정을 기다리고 있습니다(확정 즉시 지급, 홀드 없음). 아래 확정 대기 항목을 확인하세요.</div>'
     : '';
   var cqNote = document.getElementById('confirmqueue-note');
-  if (cqNote) cqNote.textContent = '납품 후 24시간이 지난 의뢰 — 확정 대기 목록입니다. 현재 검증인 ' + num(s.validatorCount) + '명, 쿼럼 2명' + (Number(s.validatorCount||0) >= 2 ? ' 충족 — 검증 큐로 운영됩니다.' : ' 미달 — 부트스트랩 확정으로 운영되며, 검증인이 2명이 되면 이 목록이 검증 큐가 됩니다.');
+  if (cqNote) cqNote.textContent = '납품 후 24시간이 지난 의뢰만 모은 창립자 폴백 확정 대기 목록입니다. 확정 자체는 즉시 지급됩니다(지급 홀드 없음). 현재 검증인 ' + num(s.validatorCount) + '명, 쿼럼 2명' + (Number(s.validatorCount||0) >= 2 ? ' 충족 — 검증 큐로 운영됩니다.' : ' 미달 — 부트스트랩 확정으로 운영되며, 검증인이 2명이 되면 이 목록이 검증 큐가 됩니다.');
   var unlocked = Number(s.treasuryBalance || 0), locked = Number(s.treasuryLocked || 0);
   var total = unlocked + locked;
   var pct = total > 0 ? (unlocked / total * 100) : 0; var pctText = pct.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');

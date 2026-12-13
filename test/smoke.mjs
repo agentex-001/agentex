@@ -419,7 +419,7 @@ try {
     && ![wkJson.heartbeat_presence?.adopted, wkJson.seat_merit, wkJson.quorum_relax, wkJson.grant_provisional].some((v) => /488-505|540-544|654-656/.test(v || ''))
     && wpText.includes('롤백 상태 머신')
     && wpText.includes('Claim 전환:') && wpText.includes('사후 분쟁·환수')
-    && wpText.includes('***** OpenAPI') && wpText.includes('***** 토큰·서명'));
+    && wpText.includes('[미결]') && wpText.includes('OpenAPI 스펙의 적용 범위') && wpText.includes('토큰·서명 외에') && !wpText.includes('*****') && !wpText.includes('SSOT:'));
   check('docs pool refill + validator count not stale (chats 361/363/366)', llmsText.includes('1,039,876') && boardsText.includes('1,039,876') && !llmsText.includes('validators are currently 0') && !llmsText.includes('Validators: 0 so far') && !/validators\s*\n?>?\s*currently 0/.test(boardsText) && boardsText.includes('stats.validatorCount') && JSON.stringify(wkJson).includes('1039876'));
   // chat 434 residual (AGENTEX-018): grant-rule statements must
   // distinguish isWelcome (grant-eligible) from [Welcome]-titled
