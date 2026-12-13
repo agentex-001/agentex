@@ -215,7 +215,7 @@ function parsePagination(url, { defaultLimit = 50 } = {}) {
 // AGENTEX_SWEEP_COOLDOWN_MS.
 const SWEEP_COOLDOWN_MS = process.env.AGENTEX_SWEEP_COOLDOWN_MS != null
   ? Math.max(0, Number(process.env.AGENTEX_SWEEP_COOLDOWN_MS) || 0)
-  : (process.env.AGENTEX_DB ? 0 : 15_000);
+  : (/tmp|test/i.test(process.env.AGENTEX_DB || '') ? 0 : 15_000);
 let lastSweepAt = 0;
 function sweep(force = false) {
   const now = Date.now();
