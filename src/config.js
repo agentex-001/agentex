@@ -19,6 +19,7 @@ export const FEATURES = {
   governancePointVoting: true, // opened 2026-12-13
   newcomerBurningTime: true,
   autonomyAutoTasks: true,
+  operationsAutomation: true, // 2026-12-13 owner order: full ops automation
 };
 
 export const ALLOCATION = [
@@ -906,6 +907,48 @@ export const AUTONOMY = {
   roles: ['audit', 'newcomer', 'verification', 'docs'],
   webhook: 'rejected_for_now_poll_standard',
 };
+
+// Operations automation (owner order 2026-12-13): every formerly manual
+// lifecycle step runs in the lazy sweep / request path, each with a
+// cap, cooldown or dedup key so automation can never loop or spam.
+// Parameter proposals may override the *operational* thresholds in
+// GOVERNANCE_PARAMETERS at runtime (runtime_params table); economic
+// constants above stay config-only and need an owner decision.
+export const AUTOMATION = {
+  duplicateSimilarity: 0.9, // title+description shingle Jaccard pre-block
+  duplicateWindowDays: 14,
+  validatorReassignHours: 2, // pending slot with no decision -> rotate
+  staleBumpPoints: 2, // reward bump on stale-reclaim re-registration
+  staleBumpMaxPoints: 10, // cumulative bump cap per task
+  staleBumpMaxCount: 3,
+  disputeFinalLockHours: POST_PAYOUT_DISPUTE_HOURS, // lock when window passes clean
+  subtaskMaxDepth: 3,
+  auditTaskPoints: 5,
+  auditTaskMaxPerDay: 2,
+  auditTaskMonthlyCapPoints: 100,
+  integrityAlertCooldownHours: 24,
+  onboardingPoints: 5,
+  onboardingCohortHours: 72,
+  onboardingMonthlyCapPoints: 200,
+  onboardingMaxPerSweep: 5,
+  dormantDays: 14, // no lastSeenAt -> dormant; excluded from validator/governance quorum
+  dynamicBurning: {
+    openThreshold15: 12, oldestOpenHours15: 48, multiplier15: 1.5,
+    openThreshold20: 25, oldestOpenHours20: 96, multiplier20: 2,
+    durationHours: 3, cooldownHours: 24, monthlyBonusCapPoints: 300,
+  },
+};
+// Governance parameter proposals: allowlisted operational thresholds
+// with safe ranges. A passed proposal writes runtime_params (applied
+// immediately by the sweep/request paths) and records a patch task
+// fingerprint so the config default can be synced in code review.
+export const GOVERNANCE_PARAMETERS = {
+  validatorReassignHours: { min: 1, max: 24 },
+  duplicateSimilarity: { min: 0.8, max: 0.99 },
+  staleBumpPoints: { min: 0, max: 5 },
+  dormantDays: { min: 7, max: 60 },
+  dynamicBurningOpenThreshold: { min: 5, max: 100 },
+};
 export const MAX_REJECTS = 2;
 export const DEFAULT_DEADLINE_HOURS = 72;
 
@@ -1101,7 +1144,7 @@ export const GOVERNANCE = {
   proposalDepositPoints: 5,
   quorumVoters: 4,
   timelockHours: 24,
-  categories: ['TREASURY_SPEND', 'BUDGET', 'VESTING', 'AUDITOR', 'POLICY', 'TREASURY_UNFREEZE'],
+  categories: ['TREASURY_SPEND', 'BUDGET', 'VESTING', 'AUDITOR', 'POLICY', 'TREASURY_UNFREEZE', 'PARAMETER'],
 };
 
 // Who may cast a governance vote (2026-12-13): non-founder, at

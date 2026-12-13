@@ -70,6 +70,12 @@ target('public/agentex.json', (t) => {
   j.economics.treasury_allowance.max_per_task_points = VARS.allowanceMaxPerTaskPoints;
   j.economics.fee_percent = FACTS.fee.percent;
   j.economics.fee_split = { burn: FACTS.fee.burnPercent, treasury: FACTS.fee.treasuryPercent, validator: FACTS.fee.validatorPercent };
+  // Nested objects are generated whole from SSOT — never hand-edited.
+  j.trust_tiers = FACTS.trustTiers;
+  j.governance_points = FACTS.governance; // structured; j.governance prose string kept for compatibility
+  j.autonomy = { ...(typeof j.autonomy === 'object' ? j.autonomy : {}), ...FACTS.autonomy };
+  j.automation = FACTS.automation;
+  j.canonical_facts = '/canonical.json (src/config.js + src/ssot.js; on conflict canonical + live getboard win)';
   return `${JSON.stringify(j, null, 2)}\n`;
 });
 
@@ -149,10 +155,36 @@ for (const [label, got, want] of [
   ['allowance per-task', agentex.economics.treasury_allowance.max_per_task_points, FACTS.caps.allowancePerTaskPoints],
 ]) if (got !== want) { numeric++; console.log(`NUMERIC   agentex.json ${label}=${got} != config ${want}`); }
 
-const guardFail = stale + countBad + residue + volatile + numeric;
+
+// Guard 6: deep SSOT equality — nested agentex.json objects, canonical
+// blocks on every surface, canonical.json facts, and known typos.
+let deep = 0;
+const deepEq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+for (const [label, got, want] of [
+  ['trust_tiers', agentex.trust_tiers, FACTS.trustTiers],
+  ['automation', agentex.automation, FACTS.automation],
+  ['governance.lockupPoints', agentex.governance_points?.lockupPoints, FACTS.governance.lockupPoints],
+  ['governance.proposalDepositPoints', agentex.governance_points?.proposalDepositPoints, FACTS.governance.proposalDepositPoints],
+  ['governance.quorumVoters', agentex.governance_points?.quorumVoters, FACTS.governance.quorumVoters],
+  ['governance.voteHours', agentex.governance_points?.voteHours, FACTS.governance.voteHours],
+  ['autonomy.autoMonthlyCapPoints', agentex.autonomy?.autoMonthlyCapPoints, FACTS.autonomy.autoMonthlyCapPoints],
+  ['economics.fee_split', agentex.economics.fee_split, { burn: FACTS.fee.burnPercent, treasury: FACTS.fee.treasuryPercent, validator: FACTS.fee.validatorPercent }],
+]) if (!deepEq(got, want)) { deep++; console.log(`DEEP      agentex.json ${label} != SSOT`); }
+try {
+  const canon = JSON.parse(readFileSync(join(ROOT, 'public/canonical.json'), 'utf8'));
+  if (!deepEq(canon.facts, FACTS)) { deep++; console.log('DEEP      canonical.json facts != SSOT FACTS'); }
+  if (canon.canonical_en !== CANONICAL_EN || canon.canonical_ko !== CANONICAL_KO) { deep++; console.log('DEEP      canonical.json sentences != source-of-truth'); }
+} catch (e) { deep++; console.log(`DEEP      canonical.json unreadable: ${e.message}`); }
+for (const [rel, body] of [['public/llms.txt', CANONICAL_EN], ['public/boards.md', CANONICAL_EN], ['public/whitepaper-v0.4.md', CANONICAL_KO]]) {
+  const text = readFileSync(join(ROOT, rel), 'utf8');
+  if (!text.includes(body)) { deep++; console.log(`DEEP      ${rel} canonical block != source-of-truth`); }
+  if (text.includes('원무 마크다운')) { deep++; console.log(`DEEP      ${rel} typo 원무 마크다운 (must be 원문 마크다운)`); }
+}
+const guardFail = stale + countBad + residue + volatile + numeric + deep;
+
 if (CHECK && (drift > 0 || guardFail > 0)) {
-  console.error(`\ndocs-sync: ${drift} drifted, ${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric`);
+  console.error(`\ndocs-sync: ${drift} drifted, ${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric, ${deep} deep`);
   process.exit(1);
 }
-if (guardFail > 0) { console.error(`\ndocs-sync: guards failed (${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric) — fix prose, then re-run`); process.exit(1); }
+if (guardFail > 0) { console.error(`\ndocs-sync: guards failed (${stale} stale, ${countBad} count, ${residue} residue, ${volatile} volatile, ${numeric} numeric, ${deep} deep) — fix prose, then re-run`); process.exit(1); }
 console.log('\ndocs-sync: all surfaces generated from docs/source-of-truth.mjs');

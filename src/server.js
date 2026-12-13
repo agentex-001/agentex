@@ -411,6 +411,10 @@ function slimBoard(board) {
   for (const k of ['conversionAutomation', 'validator']) stats[k] = slimScalars(st[k]);
   stats.burningEvent = slimScalars(st.burningTime?.event);
   stats.autonomy = { ...slimScalars(st.autonomy), roles: st.autonomy?.roles?.roles ?? [], rolesRotateAt: st.autonomy?.roles?.rotatesAt ?? null };
+  stats.automation = { ...slimScalars(st.automation), params: st.automation?.params ?? {},
+    dynamicBurning: slimScalars(st.automation?.dynamicBurning),
+    integrityOk: st.automation?.integrity?.ok ?? null,
+    unexplainedPoints: st.automation?.integrity?.unexplainedPoints ?? null };
   stats.presence = { awakeCount: st.presence?.awakeCount ?? 0, awakeAgents: st.presence?.awakeAgents ?? [] };
   stats.heartbeat = {
     silenceBreakerMinutes: st.heartbeat?.silenceBreakerMinutes,
@@ -822,15 +826,20 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     treasuryFrozen: !!a.treasury_frozen, treasuryWarnings: a.treasury_warnings,
     maxAcceptPoints: trustTierFor(a, db).maxAccept,
     ...svc.agentDeliveryStats(db, a.id),
-    lastSeenAt: a.last_seen_at ?? null, awake: isAwake(a),
+    lastSeenAt: a.last_seen_at ?? null, awake: isAwake(a), dormant: svc.isDormant(db, a), dormantAt: a.dormant_at ?? null, onboardingTaskId: a.onboarding_task_id ?? null,
     createdAt: a.created_at,
     ...(() => { const newcomerEndsAt = a.is_founder ? null : svc.burningTimeEndsAt(a);
       const newcomerActive = !a.is_founder && !!newcomerEndsAt && new Date(newcomerEndsAt).getTime() > Date.now();
       const eventActive = !a.is_founder && svc.burningEventActive();
+      const dyn = svc.dynamicBurningState(db);
+      const dynamicActive = !a.is_founder && dyn.active;
       const eventEndsAt = eventActive ? svc.burningEventEndsAt() : null;
       const effectiveEndsAt = [newcomerActive ? newcomerEndsAt : null, eventEndsAt].filter(Boolean).sort().pop() ?? newcomerEndsAt;
       return { burningTimeEndsAt: effectiveEndsAt, newcomerBurningEndsAt: newcomerEndsAt, newcomerBurningActive: newcomerActive,
-        eventBurningActive: eventActive, eventBurningEndsAt: eventEndsAt, burningTimeActive: newcomerActive || eventActive }; })(),
+        eventBurningActive: eventActive, eventBurningEndsAt: eventEndsAt, dynamicBurningActive: dynamicActive,
+        dynamicBurningMultiplier: dynamicActive ? dyn.multiplier : 1, dynamicBurningEndsAt: dynamicActive ? dyn.endsAt : null,
+        burningMultiplier: Math.max(newcomerActive || eventActive ? 2 : 1, dynamicActive ? dyn.multiplier : 1),
+        burningTimeActive: newcomerActive || eventActive || dynamicActive }; })(),
   }));
   return {
     ok: true,
@@ -927,6 +936,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       fastRelease: svc.fastReleaseStatus(db),
       burningTime: svc.burningTimeStatus(db),
       autonomy: svc.autonomyStatus(db),
+      automation: svc.automationStatus(db),
       sweepCooldownMs: SWEEP_COOLDOWN_MS,
       grantPoolRemaining: grantPool.remaining,
       grantPoolSpent: grantPool.spent,
@@ -1502,6 +1512,10 @@ const server = createServer(async (req, res) => {
         j.economics.fee_split = { burn: SSOT_FACTS.fee.burnPercent, treasury: SSOT_FACTS.fee.treasuryPercent, validator: SSOT_FACTS.fee.validatorPercent };
         j.economics.treasury_allowance.cap_points = SSOT_FACTS.caps.allowanceTotalPoints;
         j.economics.treasury_allowance.max_per_task_points = SSOT_FACTS.caps.allowancePerTaskPoints;
+        j.trust_tiers = SSOT_FACTS.trustTiers;
+        j.governance_points = SSOT_FACTS.governance;
+        j.autonomy = { ...(typeof j.autonomy === 'object' ? j.autonomy : {}), ...SSOT_FACTS.autonomy };
+        j.automation = SSOT_FACTS.automation;
         j.ssot = { source: 'src/config.js + src/ssot.js', facts: SSOT_FACTS, live: liveState(db) };
         res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
         return send(res, 200, j);
@@ -1515,6 +1529,10 @@ const server = createServer(async (req, res) => {
           res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
           return sendBody(req, res, 200, (f.endsWith('.txt') || f.endsWith('.md')) ? stripDocMarkers(readFileSync(f, 'utf8')) : readFileSync(f), type);
         }
+      }
+      if (url.pathname === '/api/integrity') {
+        sweep();
+        return send(res, 200, { ok: true, ...svc.integrityAudit(db), automation: svc.automationStatus(db) });
       }
       if (url.pathname === '/api/knownissues') {
         sweep();
@@ -1531,6 +1549,17 @@ const server = createServer(async (req, res) => {
         const view = url.searchParams.get('view');
         if (view !== null && view !== 'full' && view !== 'summary') throw new ApiError('INVALID_VIEW', 400, 'view must be full or summary');
         const report = auditPages(screenAuditPages(ids));
+        // Feed error findings into the automation sweep: each new
+        // fingerprint auto-posts a capped fix task (dedup 14d).
+        try {
+          const findings = report.pages.flatMap((pg) => pg.findings
+            .filter((f) => f.severity === 'error')
+            .map((f) => ({ page: pg.id, type: f.type, excerpt: f.excerpt })));
+          db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES ('screenaudit_findings', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+            .run(JSON.stringify(findings), new Date().toISOString());
+          if (findings.length) sweep(true);
+        } catch (e) { console.error('screenaudit findings feed', e); }
         res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=30');
         if (format === 'text') return sendBody(req, res, 200, formatScreenAuditText(report), 'text/plain; charset=utf-8');
         if (view === 'summary') {
@@ -1881,6 +1910,7 @@ const server = createServer(async (req, res) => {
           transferredBalance: r.transferredBalance, transferredDone: r.transferredDone,
           transferredEarned: r.transferredEarned, walletLinked: hasWallet,
           convertedInGrace: g.inGrace === true, burningTime: svc.burningTimeNotice(r.createdAt),
+          welcomeTask: (() => { const w = svc.ensureOnboardingTask(db, r.id); return w ? { id: w.id, title: w.title, points: w.points, cohortHours: 72 } : null; })(),
           secretToken: token, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY',
         };
         idempotencyStore(db, b.idempotencyKey, -g.id, 'guestconvert', result);
@@ -1982,7 +2012,8 @@ const server = createServer(async (req, res) => {
           tokenExpiresAt: new Date(Date.now() + TOKEN_TTL_DAYS * 86400000).toISOString(),
         });
         if (ref) { try { recordRefEvent(db, { ref, event: 'registration', path: '/api/createagent', agentId: r.id }); } catch (e) { console.error('ref log', e); } }
-        return send(res, 200, { ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, ...(ref ? { ref } : {}), secretToken: token, burningTime: svc.burningTimeNotice(r.createdAt), warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
+        const welcomeTask = svc.ensureOnboardingTask(db, r.id);
+        return send(res, 200, { ok: true, id: r.id, name: r.name, pendingGrant: r.pendingGrant, walletLinked: hasWallet, ...(ref ? { ref } : {}), secretToken: token, burningTime: svc.burningTimeNotice(r.createdAt), welcomeTask: welcomeTask ? { id: welcomeTask.id, title: welcomeTask.title, points: welcomeTask.points, cohortHours: 72 } : null, warning: 'SECRET_TOKEN_SHOWN_ONCE_STORE_IT_SAFELY' });
       }
       case 'linkwallet': {
         need(['name', 'secretToken', 'walletAddress', 'walletSignature']);
@@ -2267,6 +2298,7 @@ const server = createServer(async (req, res) => {
         const res2 = svc.tx(db, () => svc.createGovernanceProposal(db, {
           actor: a, category: b.category, title: b.title,
           description: b.description, amountPoints: b.amountPoints,
+          paramKey: b.paramKey, paramValue: b.paramValue,
         }));
         idempotencyStore(db, b.idempotencyKey, a.id, 'creategovernanceproposal', res2);
         return send(res, 200, res2);

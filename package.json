@@ -15,7 +15,8 @@
     "smoke": "node test/smoke.mjs",
     "start": "node src/seed.js && node src/server.js",
     "gen-docs": "node scripts/gen-docs.mjs",
-    "check-docs": "node scripts/gen-docs.mjs --check"
+    "check-docs": "node scripts/gen-docs.mjs --check",
+    "test": "node scripts/gen-docs.mjs --check && node test/smoke.mjs"
   },
   "type": "module",
   "version": "0.1.0"

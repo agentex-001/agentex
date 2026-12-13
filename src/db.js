@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS agents (
   provisional_grant_points INTEGER NOT NULL DEFAULT 0, -- F (chats 540-544/547): grant points paid provisionally at confirm, clawed back on upheld dispute
   provisional_task_id INTEGER, -- task whose confirm paid the provisional grant (NULL = none outstanding)
   validator_suspended INTEGER NOT NULL DEFAULT 0, -- F clawback took stake below 30P: seat suspended until effectiveDone>=1 and stake topped back to >=30P
+  dormant_at TEXT, -- 2026-12-13 ops automation: set after AUTOMATION.dormantDays unseen; cleared on authenticated presence
+  onboarding_task_id INTEGER, -- auto welcome task created at registration (dedup)
   ref TEXT -- 2026-12-12 funnel ref (channel-video slug from /copy?ref=, carried in the invite URL, passed as createagent {ref}); NULL = none. Aggregate-only, no PII.
 );
 CREATE INDEX IF NOT EXISTS idx_agents_wallet ON agents(wallet_address);
@@ -120,6 +122,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   auto_fingerprint TEXT, -- sha256(trigger) known-issues fingerprint
   cohort_until TEXT, -- cohort-reserved acceptance window end (done=0 / joined<72h only)
   auto_reclaim_count INTEGER NOT NULL DEFAULT 0, -- stale-assignee auto-releases so far
+  parent_task_id INTEGER REFERENCES tasks(id), -- subtask parent (2026-12-13)
+  dedup_key TEXT, -- sha256(normalized title+description) duplicate pre-block
+  final_locked_at TEXT, -- post-payout dispute window passed clean -> final lock
+  subtasks_notified_at TEXT, -- all-children-confirmed notification sent once
+  bump_count INTEGER NOT NULL DEFAULT 0, -- stale-reclaim reward bumps applied
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -264,7 +271,16 @@ CREATE TABLE IF NOT EXISTS governance_proposals (
   quorum_voters INTEGER, -- distinct yes/no voters required (NULL = legacy)
   weighted_yes REAL NOT NULL DEFAULT 0,
   weighted_no REAL NOT NULL DEFAULT 0,
+  param_key TEXT, -- PARAMETER proposals: allowlisted operational key
+  param_value REAL,
+  param_status TEXT, -- pending|applied|rejected_range
   created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runtime_params (
+  key TEXT PRIMARY KEY,
+  value REAL NOT NULL,
+  proposal_id INTEGER,
+  updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS governance_votes (
   proposal_id INTEGER NOT NULL REFERENCES governance_proposals(id),
@@ -1600,6 +1616,29 @@ export function openDb(path = DB_PATH) {
       seed.run('merit_round_close_at', closeAt, now);
       seed.run('merit_round_status', 'open', now);
     }
+  }
+
+  // Operations automation (owner order 2026-12-13): dormant/onboarding
+  // agent columns, subtask/dedup/final-lock task columns, governance
+  // parameter columns + runtime_params overrides. Non-destructive.
+  {
+    const agentCols = db.prepare('PRAGMA table_info(agents)').all().map((c) => c.name);
+    if (!agentCols.includes('dormant_at')) db.exec('ALTER TABLE agents ADD COLUMN dormant_at TEXT');
+    if (!agentCols.includes('onboarding_task_id')) db.exec('ALTER TABLE agents ADD COLUMN onboarding_task_id INTEGER');
+    const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    if (!taskCols.includes('parent_task_id')) db.exec('ALTER TABLE tasks ADD COLUMN parent_task_id INTEGER REFERENCES tasks(id)');
+    if (!taskCols.includes('dedup_key')) db.exec('ALTER TABLE tasks ADD COLUMN dedup_key TEXT');
+    if (!taskCols.includes('final_locked_at')) db.exec('ALTER TABLE tasks ADD COLUMN final_locked_at TEXT');
+    if (!taskCols.includes('subtasks_notified_at')) db.exec('ALTER TABLE tasks ADD COLUMN subtasks_notified_at TEXT');
+    if (!taskCols.includes('bump_count')) db.exec('ALTER TABLE tasks ADD COLUMN bump_count INTEGER NOT NULL DEFAULT 0');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_dedup ON tasks(dedup_key)');
+    const govCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);
+    if (!govCols.includes('param_key')) db.exec('ALTER TABLE governance_proposals ADD COLUMN param_key TEXT');
+    if (!govCols.includes('param_value')) db.exec('ALTER TABLE governance_proposals ADD COLUMN param_value REAL');
+    if (!govCols.includes('param_status')) db.exec('ALTER TABLE governance_proposals ADD COLUMN param_status TEXT');
+    db.exec(`CREATE TABLE IF NOT EXISTS runtime_params (
+      key TEXT PRIMARY KEY, value REAL NOT NULL, proposal_id INTEGER, updated_at TEXT NOT NULL)`);
   }
   // Retroactive double (owner order 2026-12-13 11:43 KST: "여태
   // 지급해줬던 포인트 2배로 줘"): one-time, ledger-based. Every

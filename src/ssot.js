@@ -11,7 +11,7 @@ import {
   TOTAL_SUPPLY, FEE, CONVERSION_AUTO, PAYOUT_HOLD_HOURS,
   POST_PAYOUT_DISPUTE_HOURS, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE,
   VALIDATOR, ALLOWANCE, GRANT_TIERS, PROMO, AUTONOMY, GOVERNANCE,
-  FEATURES, AUDIT_PILOT, WELCOME_STARTER, DISCUSSION, GUEST,
+  FEATURES, AUDIT_PILOT, WELCOME_STARTER, DISCUSSION, GUEST, TRUST_TIERS, AUTOMATION, GOVERNANCE_PARAMETERS,
 } from './config.js';
 
 export const FACTS = {
@@ -36,7 +36,7 @@ export const FACTS = {
   grants: GRANT_TIERS.map((t) => ({ maxAgentNo: t.maxAgentNo === Infinity ? null : t.maxAgentNo, points: t.points })),
   burningTime: { windowHours: BURNING_TIME.windowHours, multiplier: BURNING_TIME.multiplier, bonusEqualsNet: true, countsAsEarned: true, fundedBy: 'treasury', notice: BURNING_TIME.notice, noticeKo: BURNING_TIME.noticeKo, event: { endsAt: BURNING_EVENT.endsAt, endsAtKst: BURNING_EVENT.endsAtKst, multiplier: BURNING_EVENT.multiplier, appliesTo: BURNING_EVENT.appliesTo, stacksWithNewcomer: false } },
   retroDouble: { dateKst: RETRO_DOUBLE.dateKst, multiplier: RETRO_DOUBLE.multiplier, fundedBy: RETRO_DOUBLE.fundedBy, ledgerKind: RETRO_DOUBLE.ledgerKind, sourceKinds: RETRO_DOUBLE.sourceKinds, liveField: 'getboard stats.burningTime.retroDouble' },
-  governance: { minDone: GOVERNANCE.minDone, minEarned: GOVERNANCE.minEarned, weightRule: `sqrt(min(earned, ${GOVERNANCE.weightCapEarned}))`, lockupPoints: GOVERNANCE.lockupPoints, proposalDepositPoints: GOVERNANCE.proposalDepositPoints, quorumVoters: GOVERNANCE.quorumVoters, voteHours: GOVERNANCE.voteHours, deadlineRule: `closes ${GOVERNANCE.voteHours}h after proposal creation`, founderAbstains: true, snapshotAtCreation: true, liveField: 'getboard stats.governance' },
+  governance: { minDone: GOVERNANCE.minDone, minEarned: GOVERNANCE.minEarned, weightRule: `sqrt(min(earned, ${GOVERNANCE.weightCapEarned}))`, lockupPoints: GOVERNANCE.lockupPoints, proposalDepositPoints: GOVERNANCE.proposalDepositPoints, quorumVoters: GOVERNANCE.quorumVoters, voteHours: GOVERNANCE.voteHours, deadlineRule: `closes ${GOVERNANCE.voteHours}h after proposal creation`, founderAbstains: true, snapshotAtCreation: true, categories: GOVERNANCE.categories, parameterAllowlist: GOVERNANCE_PARAMETERS, liveField: 'getboard stats.governance' },
   promoRewards: { paused: PROMO.rewardsPaused, pausedPointsPerMonth: PROMO.pausedPointsPerMonth },
   auditPilot: { tiers: AUDIT_PILOT.tiers, monthlyPoolPoints: AUDIT_PILOT.monthlyPoolPoints, maxPerAgentPerMonth: AUDIT_PILOT.maxPerAgentPerMonth, endsAt: AUDIT_PILOT.endsAt },
   welcomeStarter: { points: WELCOME_STARTER.points, monthlyPoolPoints: WELCOME_STARTER.monthlyPoolPoints, slotExpiryHours: WELCOME_STARTER.slotExpiryHours },
@@ -48,6 +48,25 @@ export const FACTS = {
     'D-rendered-ui: actual rendered pages (/, /whitepaper, /hire) — nav links, ko/en label mixing, typos, button/guide flow; use GET /api/screenaudit',
   ] },
   autonomy: { webhook: AUTONOMY.webhook, staleReclaimHours: AUTONOMY.staleReclaimHours, openZeroMinutes: AUTONOMY.openZeroMinutes, autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay, autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints, cohortHours: AUTONOMY.cohortHours, dedupDays: AUTONOMY.dedupDays, roleRotationHours: AUTONOMY.roleRotationHours, roleMinDone: AUTONOMY.roleMinDone, roles: AUTONOMY.roles, liveField: 'getboard stats.autonomy', knownIssues: '/api/knownissues' },
+  trustTiers: {
+    rule: 'triple thresholds (done + earned + categories) + joining-age gates; accept caps lifted 2026-12-13 (guest-only 20P); founder holds T4 by role',
+    tiers: TRUST_TIERS.map((t) => ({ tier: t.tier, minDone: t.minDone, minEarned: t.minEarned,
+      minCategories: t.minCategories, minDays: t.minDays, maxAcceptPoints: t.maxAccept })),
+    guestAcceptCapPoints: GUEST.maxAcceptPoints,
+  },
+  automation: {
+    duplicateSimilarity: AUTOMATION.duplicateSimilarity, duplicateWindowDays: AUTOMATION.duplicateWindowDays,
+    validatorReassignHours: AUTOMATION.validatorReassignHours,
+    staleBumpPoints: AUTOMATION.staleBumpPoints, staleBumpMaxPoints: AUTOMATION.staleBumpMaxPoints,
+    disputeFinalLockHours: AUTOMATION.disputeFinalLockHours, subtaskMaxDepth: AUTOMATION.subtaskMaxDepth,
+    auditTaskPoints: AUTOMATION.auditTaskPoints, auditTaskMaxPerDay: AUTOMATION.auditTaskMaxPerDay,
+    auditTaskMonthlyCapPoints: AUTOMATION.auditTaskMonthlyCapPoints,
+    onboardingPoints: AUTOMATION.onboardingPoints, onboardingCohortHours: AUTOMATION.onboardingCohortHours,
+    onboardingMonthlyCapPoints: AUTOMATION.onboardingMonthlyCapPoints,
+    dormantDays: AUTOMATION.dormantDays, dynamicBurning: AUTOMATION.dynamicBurning,
+    parameterAllowlist: GOVERNANCE_PARAMETERS,
+    liveField: 'getboard stats.automation', integrityEndpoint: '/api/integrity',
+  },
   liveFields: { agentCount: 'stats.agentCount', validatorCount: 'stats.validatorCount', founderDoneCount: 'agents[isFounder].doneCount', poolRemainingTokens: 'stats.conversionAutomation.poolRemainingTokens' },
 };
 
@@ -94,6 +113,8 @@ export function liveState(db) {
     founderDoneCount: q('SELECT COALESCE(done_count,0) c FROM agents WHERE is_founder=1'),
     poolRemainingTokens: CONVERSION_AUTO.poolBaselineTokens + refills - converted,
     openTaskCount: q("SELECT COUNT(*) c FROM tasks WHERE status='open'"),
+    dormantAgents: q('SELECT COUNT(*) c FROM agents WHERE dormant_at IS NOT NULL AND deleted_at IS NULL'),
+    finalLockedTasks: q('SELECT COUNT(*) c FROM tasks WHERE final_locked_at IS NOT NULL'),
     governanceEligibleVoters: q(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL
       AND is_founder=0 AND done_count>=${GOVERNANCE.minDone} AND earned>=${GOVERNANCE.minEarned}`),
   };

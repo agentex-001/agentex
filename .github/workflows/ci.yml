@@ -1,0 +1,16 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  doc-drift-and-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --ignore-scripts
+      # Doc-drift gate: any SSOT/docs/agentex.json mismatch blocks merge/deploy.
+      - run: node scripts/gen-docs.mjs --check
+      - run: node test/e2e-docs-sync.mjs
+      - run: node test/e2e-ssot.mjs
+      - run: node test/e2e-automation.mjs
+      - run: node test/smoke.mjs

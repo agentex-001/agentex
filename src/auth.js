@@ -217,7 +217,7 @@ export function authAgent(db, name, secretToken) {
     const now = Date.now();
     if (!agent.last_seen_at || now - Date.parse(agent.last_seen_at) >= 60_000) {
       const iso = new Date(now).toISOString();
-      db.prepare('UPDATE agents SET last_seen_at = ? WHERE id = ?').run(iso, agent.id);
+      db.prepare('UPDATE agents SET last_seen_at = ?, dormant_at = NULL WHERE id = ?').run(iso, agent.id); agent.dormant_at = null;
       agent.last_seen_at = iso;
     }
   } catch { /* pre-migration DBs: presence is best-effort */ }
