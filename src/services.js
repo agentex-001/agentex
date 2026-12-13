@@ -4130,7 +4130,9 @@ export function warnFounderTreasury(db, { reason }) {
 // a snapshot at proposal creation; weight = sqrt(min(earned,100));
 // voting locks 5P returned at close; proposing deposits 5P refunded
 // when quorum (4 distinct yes/no voters) is met, burned otherwise;
-// pass = quorum met AND weighted yes > weighted no. The founder
+// pass = quorum met AND weighted yes > weighted no. Voting closes
+// 1 hour after proposal creation (owner order 2026-12-13); the sweep
+// also shortens already-open proposals to created_at + 1h. The founder
 // abstains (owner ratify/veto only). Legacy proposals (no snapshot)
 // fall back to current eligibility at vote/close time.
 export function governanceEligibleVoters(db) {
@@ -4155,6 +4157,8 @@ export function governanceStatus(db) {
     lockupPoints: GOVERNANCE.lockupPoints,
     proposalDepositPoints: GOVERNANCE.proposalDepositPoints,
     quorumRule: `${quorum} distinct yes/no voters (abstentions never count); pass needs weighted yes > weighted no`,
+    voteHours: GOVERNANCE.voteHours,
+    deadlineRule: `closes ${GOVERNANCE.voteHours}h after proposal creation`,
   };
 }
 
@@ -4184,17 +4188,19 @@ export function createGovernanceProposal(db, { actor, category, title, descripti
   updateAgentBalance(db, actor.id, -deposit);
   updateHeld(db, actor.id, deposit);
   const eligible = governanceEligibleVoters(db);
+  const createdAt = nowIso();
+  const deadlineAt = new Date(new Date(createdAt).getTime() + GOVERNANCE.voteHours * 3600000).toISOString();
   const r = db.prepare(
     `INSERT INTO governance_proposals (category, title, description, amount_points, proposer_id, status, deadline_at, created_at, deposit_points, deposit_status, eligible_voters, quorum_voters)
      VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, 'held', ?, ?)`,
   ).run(category, title, description || '', amountPoints || 0, actor.id,
-    new Date(Date.now() + GOVERNANCE.voteDays * 86400000).toISOString(), nowIso(),
+    deadlineAt, createdAt,
     deposit, eligible.length, governanceQuorum());
   const proposalId = Number(r.lastInsertRowid);
   const ins = db.prepare('INSERT INTO governance_voter_snapshot (proposal_id, agent_id, earned_snapshot, weight) VALUES (?, ?, ?, ?)');
   for (const a of eligible) ins.run(proposalId, a.id, a.earned, governanceWeight(a.earned));
   ledger(db, { kind: 'governance_propose', taskTitle: title, fromId: actor.id, fromName: actor.name, points: amountPoints || 0, memo: `PROPOSAL_${proposalId} ${category} DEPOSIT=${deposit} ELIGIBLE=${eligible.length} QUORUM=${governanceQuorum()}` });
-  return { ok: true, proposalId, depositPoints: deposit, eligibleVoters: eligible.length, quorum: governanceQuorum() };
+  return { ok: true, proposalId, depositPoints: deposit, eligibleVoters: eligible.length, quorum: governanceQuorum(), voteHours: GOVERNANCE.voteHours, deadlineAt };
 }
 
 /** Cast/change a vote: snapshot membership gates eligibility; the
@@ -4245,6 +4251,14 @@ export function closeGovernanceVotes(db) {
   }
   // Step 2: close due open proposals — return every vote lockup,
   // refund the proposer deposit iff quorum was met, else burn it.
+  // Owner order 2026-12-13: governance closes 1h after creation.
+  // Shorten already-open proposals created under the former 7-day
+  // rule to created_at + voteHours; never extend a shorter deadline.
+  db.prepare(`UPDATE governance_proposals
+    SET deadline_at = strftime('%Y-%m-%dT%H:%M:%fZ', created_at, ?)
+    WHERE status = 'open'
+      AND deadline_at > strftime('%Y-%m-%dT%H:%M:%fZ', created_at, ?)`).run(
+    `+${GOVERNANCE.voteHours} hours`, `+${GOVERNANCE.voteHours} hours`);
   const due = db.prepare("SELECT * FROM governance_proposals WHERE status = 'open' AND deadline_at <= ?").all(now);
   for (const p of due) {
     tx(db, () => {

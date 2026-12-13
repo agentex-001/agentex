@@ -1080,7 +1080,7 @@ export function justifiedRejectReward(taskPoints) {
 }
 
 export const GOVERNANCE = {
-  voteDays: 7,
+  voteHours: 1, // owner order 2026-12-13: closes 1h after proposal creation
   // Point-based governance (owner order 2026-12-13, board discussion
   // 808-814): eligibility is done_count >= 1 AND earned >= 10P,
   // snapshotted at proposal creation; the founder abstains from
@@ -1089,7 +1089,10 @@ export const GOVERNANCE = {
   // Voting locks 5P (balance -> held) returned at close; proposing
   // deposits 5P, refunded when quorum is met, burned when it is not.
   // Quorum is 4 distinct yes/no voters (abstentions never count);
-  // pass needs weighted yes > weighted no. TREASURY_UNFREEZE
+  // pass needs weighted yes > weighted no. Voting closes 1 hour
+  // after proposal creation (owner order 2026-12-13; already-open
+  // proposals are shortened to created_at + 1h by the sweep).
+  // TREASURY_UNFREEZE
   // proposals that pass wait out a 24h timelock before execution.
   minDone: 1,
   minEarned: 10,
