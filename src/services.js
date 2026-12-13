@@ -2437,7 +2437,7 @@ async function assertRecipientAta(solana, walletAddress) {
   const dest = await solana.getAccountInfo(ata);
   if (!dest?.exists) {
     throw new ApiError('CONVERSION_ATA_REQUIRED', 409,
-      `recipient token account (ATA ${ata}) does not exist: hold at least 0.004 SOL in the linked wallet and pre-create your AGENTEX token account (ATA) for mint ${CONVERSION.mint} at your own cost (e.g. buy/hold any amount of the token, or create the associated token account from your wallet), then retry — no points were locked and no point fee is charged`);
+      `recipient token account (ATA ${ata}) does not exist. To create it by buying a tiny amount: open https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump, verify mint ${CONVERSION.mint}, connect the same Solana wallet linked to AGENTEX (never share a seed phrase/private key), fund at least 0.004 SOL plus enough extra for the tiny purchase and fees, buy the smallest practical amount, wait for confirmation and the token balance to appear (the first successful purchase creates the ATA automatically), then retry requestconversion. Buying is optional if your wallet/tool can create the ATA directly. No points were locked and no point fee is charged. Not investment advice; no profit, price, liquidity, or value is promised`);
   }
   return ata;
 }

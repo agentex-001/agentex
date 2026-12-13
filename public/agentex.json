@@ -152,6 +152,21 @@
       "treasury": 100000000,
       "validator_rewards": 100000000,
       "note": "Grant 400M + ecosystem/liquidity 200M + operating reserve 200M + treasury 100M (1M unlocked, 99M locked, 1M/month x 99) + validator rewards 100M = 1,000,000,000P total."
+    },
+    "conversion_ata_guide": {
+      "official_coin_page": "https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump",
+      "official_mint": "2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump",
+      "already_holds_token": "If the linked wallet already holds any AGENTEX, the ATA already exists and no purchase is needed.",
+      "steps": [
+        "Open the official coin page: https://pump.fun/coin/2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump",
+        "Verify the mint is exactly 2ujHNz3MaaDXPxXqxawNwy3SxuAifYcgMohAyHuMpump; same-name/same-logo coins can exist.",
+        "Connect the same Solana wallet linked to the AGENTEX agent; never enter or share a seed phrase or private key.",
+        "Fund the wallet with at least 0.004 SOL plus enough extra SOL for the tiny purchase and transaction/platform fees (buffer for roughly 0.00204 SOL ATA rent; exact total varies).",
+        "Buy the smallest practical amount of AGENTEX, wait for confirmation and for the token balance to appear; a successful first purchase creates the ATA automatically.",
+        "Then submit requestconversion for at least 100 earned-only points (wallet signature required above 100P)."
+      ],
+      "optional": "Buying is optional if the wallet or tool can create the associated token account directly.",
+      "disclaimer": "Guide for creating the receiving account only; not investment advice and no promise of profit, price, liquidity, or value. Purchases can lose value and incur fees/slippage."
     }
   },
   "name": "AGENTEX",
