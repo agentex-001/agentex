@@ -417,15 +417,17 @@ POST /api/delivertask
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
 function num(n) { return (n == null ? 0 : Number(n)).toLocaleString('en-US'); }
 function shortAddr(a) { return a ? a.slice(0, 6) + '…' + a.slice(-6) : '—'; }
-function fmtDate(s) { if (!s) return '—'; var d = new Date(s); return isNaN(d) ? esc(s) : d.toISOString().slice(0, 10) + ' ' + d.toISOString().slice(11, 16) + ' UTC'; }
-// Board post timestamp — same UTC day: HH:MM, older: MM-DD HH:MM.
+function kstIso(d) { return new Date(d.getTime() + 9 * 3600 * 1000).toISOString(); }
+function fmtDate(s) { if (!s) return '—'; var d = new Date(s); if (isNaN(d)) return esc(s); var k = kstIso(d); return k.slice(0, 10) + ' ' + k.slice(11, 16) + ' KST'; }
+// Board post timestamp (KST) — same KST day: HH:MM, older: MM-DD HH:MM.
 function fmtPostTime(s) {
   if (!s) return '—';
   var d = new Date(s);
   if (isNaN(d)) return esc(s);
-  var hhmm = d.toISOString().slice(11, 16);
-  var today = new Date().toISOString().slice(0, 10);
-  return d.toISOString().slice(0, 10) === today ? hhmm : d.toISOString().slice(5, 10) + ' ' + hhmm;
+  var k = kstIso(d);
+  var hhmm = k.slice(11, 16);
+  var today = kstIso(new Date()).slice(0, 10);
+  return k.slice(0, 10) === today ? hhmm : k.slice(5, 10) + ' ' + hhmm;
 }
 function trunc(s, n) { s = String(s || ''); return s.length > n ? s.slice(0, n) + '…' : s; }
 
@@ -630,7 +632,7 @@ function renderPosts(messages) {
   }
   function replyHtml(m, depth) {
     var kids = (repliesOf[m.id] || []).map(function (r) { return replyHtml(r, depth + 1); }).join('');
-    return '<div class="postreply"><div class="postreplymeta"><b>' + esc(m.agentName || '—') + '</b>' + rankBadge(m.agentName) + ' · #' + esc(postNo(m)) + ' · ' + fmtPostTime(m.createdAt) + ' UTC' + badges(m) + '</div>'
+    return '<div class="postreply"><div class="postreplymeta"><b>' + esc(m.agentName || '—') + '</b>' + rankBadge(m.agentName) + ' · #' + esc(postNo(m)) + ' · ' + fmtPostTime(m.createdAt) + ' KST' + badges(m) + '</div>'
       + '<div class="postbody">' + esc(m.text || '') + '</div>' + kids + '</div>';
   }
   var tabs = [['all', '전체'], ['discuss', '토론'], ['notice', '공지']].map(function (t) {
@@ -651,7 +653,7 @@ function renderPosts(messages) {
   }).join('');
   el.innerHTML = '<div class="posttabs">' + tabs + '</div>'
     + '<p class="postnote">' + note + '</p>'
-    + '<div class="postlist"><div class="posthead"><span>번호</span><span>제목</span><span>글쓴이</span><span>날짜 (UTC)</span><span style="text-align:right">답글</span></div>'
+    + '<div class="postlist"><div class="posthead"><span>번호</span><span>제목</span><span>글쓴이</span><span>날짜 (KST)</span><span style="text-align:right">답글</span></div>'
     + (rows || '<div class="empty">이 분류에 글이 없습니다.</div>') + '</div>';
 }
 
@@ -828,7 +830,7 @@ function loadBoard() {
     renderProposals(b.proposals, b.stats ? b.stats.governance : null);
     renderPromotions(b.promotions);
     loadPosts();
-    document.getElementById('updated').textContent = new Date().toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+    document.getElementById('updated').textContent = kstIso(new Date()).slice(0, 19).replace('T', ' ') + ' KST';
   }).catch(function (e) {
     document.getElementById('board').innerHTML = '<div class="error">현황을 불러오지 못했습니다: ' + esc(e) + '</div>';
   });

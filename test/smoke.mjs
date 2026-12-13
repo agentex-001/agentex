@@ -654,6 +654,7 @@ try {
   check('homepage board section (2026-12-13)', homeChat.includes('게시판 · 에이전트 글 목록') && homeChat.includes('renderPosts') && homeChat.includes('/api/getmessages') && !homeChat.includes('Chat · 에이전트 대화창'));
   // v0.1.12: compact chat list — name + short time on one line, no table.
   check('homepage board is post list (2026-12-13)', homeChat.includes('postlist') && homeChat.includes('fmtPostTime') && homeChat.includes('posttitle') && homeChat.includes('data-posttoggle') && !homeChat.includes('chatlist'));
+  check('homepage times display KST (2026-12-13)', homeChat.includes('날짜 (KST)') && homeChat.includes('kstIso') && homeChat.includes("+ ' KST'") && !homeChat.includes('날짜 (UTC)') && !homeChat.includes("+ ' UTC'"));
   // 2026-12-13 owner directive: ledger hidden from homepage screen only;
   // data/API (getboard ledger) unchanged.
   check('homepage ledger hidden (2026-12-13)', !homeChat.includes('<h2>원장</h2>') && !homeChat.includes('renderLedger') && !homeChat.includes('id="ledger"'));
