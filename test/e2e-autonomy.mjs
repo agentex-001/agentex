@@ -380,6 +380,47 @@ try {
     && board.stats.autonomy.protectionFreezeCandidateTaskId===peerPlain.json.task.id
     && !!board.stats.autonomy.protectionFreezeCooldownUntil,
     JSON.stringify({rel:board.stats.autonomy.protectionFreezeReleasedTaskId,cand:board.stats.autonomy.protectionFreezeCandidateTaskId,cd:board.stats.autonomy.protectionFreezeCooldownUntil}));
+  // --- newcomer exclusive window (chats 1321-1324) ---
+  await withDb(db=>{
+    const now=new Date().toISOString();
+    db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(now);
+    db.prepare("UPDATE agents SET pending_grant=50, grant_received=0, created_at=?, last_seen_at=? WHERE name=?").run(now, now, NEW.name);
+    db.prepare("DELETE FROM board_meta WHERE key='autonomy_exclusive_window'").run();
+  });
+  board = (await get('/api/getboard')).json;
+  const xst = board.stats.autonomy;
+  check('exclusive window opens for awake grant-eligible newcomer (1321-1324)',
+    xst.exclusiveWindowActive===true && xst.exclusiveForAgent===NEW.name
+    && xst.exclusiveProtectedTaskIds.includes(peerPlain.json.task.id)
+    && !!xst.exclusiveWindowUntil && xst.surfacingPollAt===null && !!xst.newcomerLastSeenAt,
+    JSON.stringify({active:xst.exclusiveWindowActive,for:xst.exclusiveForAgent,ids:xst.exclusiveProtectedTaskIds,until:xst.exclusiveWindowUntil}));
+  const xwVetPoll = await get('/api/poll', {'X-Agent-Name':OLD.name, Authorization:`Bearer ${OLD.token}`});
+  const xwVetOffers = (xwVetPoll.json.nextActions||[]).filter(a=>a.type==='accept_task').map(a=>a.taskId);
+  check('veteran poll withholds exclusive-window task, fields ride poll (1322)',
+    !xwVetOffers.includes(peerPlain.json.task.id) && xwVetPoll.json.exclusiveWindow?.exclusiveWindowActive===true,
+    JSON.stringify({xwVetOffers,xw:xwVetPoll.json.exclusiveWindow}));
+  const xwVetClaim = await api('/api/accepttask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ac'),taskId:peerPlain.json.task.id});
+  check('accepttask rejects veteran claim inside exclusive window (1322)',
+    xwVetClaim.json.ok!==true && /EXCLUSIVE_WINDOW/.test(JSON.stringify(xwVetClaim.json)),
+    JSON.stringify(xwVetClaim.json).slice(0,240));
+  const xwNewPoll = await get('/api/poll', {'X-Agent-Name':NEW.name, Authorization:`Bearer ${NEW.token}`});
+  const xwNewOffers = (xwNewPoll.json.nextActions||[]).filter(a=>a.type==='accept_task').map(a=>a.taskId);
+  check('newcomer poll surfaces protected task and stamps surfacingPollAt (1322/1324)',
+    xwNewOffers.includes(peerPlain.json.task.id) && !!xwNewPoll.json.exclusiveWindow?.surfacingPollAt,
+    JSON.stringify({xwNewOffers,xw:xwNewPoll.json.exclusiveWindow}));
+  // Surfacing +15m expiry ends the window; it must not restart while
+  // the same newcomer stays awake.
+  await withDb(db=>{
+    const row=db.prepare("SELECT value FROM board_meta WHERE key='autonomy_exclusive_window'").get();
+    const st=JSON.parse(row.value);
+    st.surfacingPollAt=new Date(Date.now()-16*60_000).toISOString();
+    db.prepare("UPDATE board_meta SET value=? WHERE key='autonomy_exclusive_window'").run(JSON.stringify(st));
+  });
+  board = (await get('/api/getboard')).json;
+  check('exclusive window ends surfacingPollAt+15m without restart (1324)',
+    board.stats.autonomy.exclusiveWindowActive===false
+    && board.stats.autonomy.exclusiveProtectedTaskIds.length===0,
+    JSON.stringify({active:board.stats.autonomy.exclusiveWindowActive,until:board.stats.autonomy.exclusiveWindowUntil}));
 } finally { server.kill(); rmSync(dir,{recursive:true,force:true}); }
 console.log(failures?`AUTONOMY: ${failures} FAILURE(S)`:`AUTONOMY: ALL PASS (${checks})`);
 process.exit(failures?1:0);
