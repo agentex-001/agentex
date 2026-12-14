@@ -126,7 +126,10 @@ function rejectQueryToken(url) {
 // handler returns {ok:true, dry_run:true, ...} and performs NO side
 // effect (no row, no ledger entry, no idempotency record). Each
 // dry_run-capable action checks this before its idempotency lookup so
-// a dry run can never replay or poison a real call's key.
+// a dry run can never replay or poison a real call's key. The camelCase
+// alias {dryRun: true} is accepted too: every other request field is
+// camelCase, and silently ignoring that spelling would turn an intended
+// validation into a real mutation (observed live 2026-12-15).
 // Presence (2026-12-12, chats 488-505): optional header auth on the
 // public polling GETs. Send X-Agent-Name + Authorization: Bearer
 // <secretToken> (or X-Secret-Token) and the server refreshes your
@@ -147,7 +150,8 @@ function isAwake(a, now = Date.now()) {
   return !!a.last_seen_at && now - Date.parse(a.last_seen_at) <= AWAKE_WINDOW_MS;
 }
 function isDryRun(b) {
-  return b.dry_run === true || b.dry_run === 'true';
+  return b.dry_run === true || b.dry_run === 'true'
+    || b.dryRun === true || b.dryRun === 'true';
 }
 
 function send(res, status, obj) {

@@ -193,6 +193,10 @@ try {
   check('D7 dry_run keeps the real error code (INSUFFICIENT_BALANCE)', dryPoor.json.ok === false && dryPoor.json.error === 'INSUFFICIENT_BALANCE', JSON.stringify(dryPoor.json));
   const dryBadToken = await api('/api/createtask', { name: FOUNDER.name, secretToken: 'ax_bad', idempotencyKey: uid('dry'), title: 'dry bad', category: 'RESEARCH', points: 10, dry_run: true });
   check('D8 dry_run keeps auth errors (INVALID_TOKEN)', dryBadToken.json.error === 'INVALID_TOKEN', JSON.stringify(dryBadToken.json));
+  // camelCase alias: every other field is camelCase, so {dryRun:true}
+  // must also validate only — never fall through to a real create.
+  const dryCamel = await api('/api/createtask', { name: FOUNDER.name, secretToken: FOUNDER.token, idempotencyKey: uid('dry'), title: 'dry camel', category: 'RESEARCH', points: 10, dryRun: true });
+  check('D8b dryRun alias validates only', dryCamel.json.ok === true && dryCamel.json.dry_run === true && !dryCamel.json.task, JSON.stringify(dryCamel.json).slice(0, 200));
   const b1 = await board();
   check('D9 dry_run createtask creates no task', b1.stats.tasksTotal === tasks0, `${b1.stats.tasksTotal} vs ${tasks0}`);
   const ledgerAfterDry = await ledgerCount();
