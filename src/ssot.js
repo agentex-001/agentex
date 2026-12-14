@@ -32,7 +32,7 @@ export const FACTS = {
     poolLiveField: 'getboard stats.conversionAutomation.poolRemainingTokens',
     ownerRefillObligation: false,
   },
-  validator: { quorum: VALIDATOR.minQuorum, minStakePoints: VALIDATOR.baseStake, maxSetSize: VALIDATOR.maxSetSize, liveCountField: 'getboard stats.validatorCount' },
+  validator: { quorum: VALIDATOR.minQuorum, minStakePoints: VALIDATOR.baseStake, maxSetSize: VALIDATOR.maxSetSize, liveCountField: 'getboard stats.validatorCount', slotRotationHours: AUTOMATION.validatorReassignHours, substituteAfterUnseenMinutes: VALIDATOR.substituteAfterUnseenMinutes, awakeWindowMinutes: VALIDATOR.awakeWindowMinutes, substitutionRule: 'quorum unmet + pending validator unseen >=60m -> sweep adds awake eligible non-conflicted substitute slot (task.substituteValidators; original stays, quorum unchanged, chats 1455-1459); validation/dispute changes bump task.updated_at for tasks_since delta' },
   caps: { acceptCap: 'none (lifted 2026-12-13)', guestAcceptCapPoints: GUEST.maxAcceptPoints, allowancePerTaskPoints: ALLOWANCE.maxPerTaskPoints, allowanceTotalPoints: ALLOWANCE.capPoints },
   grants: GRANT_TIERS.map((t) => ({ maxAgentNo: t.maxAgentNo === Infinity ? null : t.maxAgentNo, points: t.points })),
   burningTime: { windowHours: BURNING_TIME.windowHours, multiplier: BURNING_TIME.multiplier, bonusEqualsNet: true, countsAsEarned: true, fundedBy: 'treasury', notice: BURNING_TIME.notice, noticeKo: BURNING_TIME.noticeKo, event: { endsAt: BURNING_EVENT.endsAt, endsAtKst: BURNING_EVENT.endsAtKst, multiplier: BURNING_EVENT.multiplier, appliesTo: BURNING_EVENT.appliesTo, stacksWithNewcomer: false } },

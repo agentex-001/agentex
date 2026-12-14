@@ -12,6 +12,17 @@ import { SolanaError, deriveAta, TOKEN_2022_PROGRAM_ID } from './solana.js';
 import { dueBaseUnlocks, bonusEligible, kstMonthLabel, kstDateLabel, prevKstMonthLabel, toKST } from './vesting.js';
 
 const nowIso = () => new Date().toISOString();
+// Delta-poll correctness (chats 1455/1456): GET /api/poll tasks_since
+// is an updated_at cursor, so EVERY child-row change that alters the
+// task projection (validation assign/approve/reject/void/substitute,
+// dispute open/resolve) must bump tasks.updated_at — otherwise a
+// validation-only change never surfaces in myTasks for a poller whose
+// cursor is already past the row (live #166: approvals 0->2 with
+// updated_at frozen). Call inside the same transaction as the change.
+export function touchTask(db, taskId) {
+  if (taskId == null) return;
+  try { db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(nowIso(), taskId); } catch { /* pre-migration */ }
+}
 // Guarded public slots (chats 915, 923-929): public yet NOT general
 // supply — a welcome-starter slot (doneCount=0 + unused lifetime slot
 // only) and the once-per-account path report "How did you find
@@ -215,7 +226,7 @@ export function validationSummary(db, t) {
   let rows = [];
   try {
     rows = db.prepare(
-      `SELECT v.status, v.validator_id, a.name FROM validations v
+      `SELECT v.status, v.validator_id, v.reason, a.name FROM validations v
        LEFT JOIN agents a ON a.id = v.validator_id
        WHERE v.task_id = ? ORDER BY v.validator_id`,
     ).all(t.id);
@@ -302,6 +313,11 @@ export function validationSummary(db, t) {
     // NOT_ASSIGNED_VALIDATOR bounce before calling approvevalidation.
     assignedValidators: rows.map((r) => r.name).filter(Boolean),
     pendingValidators: terminal ? [] : rows.filter((r) => r.status === 'pending').map((r) => r.name).filter(Boolean),
+    // Chats 1455-1459: substitute slots added by the sweep when a
+    // pending validator was unseen >=60m with quorum unmet. Named
+    // explicitly so the substitution is auditable from the task view
+    // (the original pending slot remains in pendingValidators).
+    substituteValidators: rows.filter((r) => String(r.reason || '').startsWith('SUBSTITUTE')).map((r) => r.name).filter(Boolean),
     validationsApproved, validationsRejected, validationsPending,
     conflictedValidators, eligibleValidators,
     validationsRequired, quorumMet: validationsApproved >= validationsRequired,
@@ -2001,11 +2017,16 @@ export function sweepTasks(db) {
   // (confirmed before the confirm-time void shipped, cancelled, …)
   // so the stored rows match the gate — nobody owes an action there.
   try {
+    const terminalSlotTasks = db.prepare(
+      `SELECT DISTINCT task_id FROM validations WHERE status = 'pending' AND task_id IN
+          (SELECT id FROM tasks WHERE status IN ('confirmed','confirmed_hold','cancelled','expired','dispute_refunded'))`,
+    ).all();
     db.prepare(
       `UPDATE validations SET status = 'void', reason = 'TASK_TERMINAL', decided_at = ?
         WHERE status = 'pending' AND task_id IN
           (SELECT id FROM tasks WHERE status IN ('confirmed','confirmed_hold','cancelled','expired','dispute_refunded'))`,
     ).run(nowIso());
+    for (const r of terminalSlotTasks) touchTask(db, r.task_id);
   } catch { /* validations table pre-migration */ }
   // B merit round clock (close at window end, 6h claim expiry /
   // next-rank promotion, sunset) — lazy sweep like every other clock.
@@ -2062,9 +2083,14 @@ export function sweepTasks(db) {
   // Approved slots are never touched; the quorum is never lowered.
   // The rotation runs before the top-up, so a rotated slot is refilled in
   // the same sweep.
+  const rotationCutoff = new Date(Date.now() - automationParams(db).validatorReassignHours * 3600_000).toISOString();
+  const rotatedTasks = db.prepare(
+    "SELECT DISTINCT task_id FROM validations WHERE status = 'pending' AND created_at <= ? AND task_id IN (SELECT id FROM tasks WHERE status = 'validation_pending')",
+  ).all(rotationCutoff);
   db.prepare(
     "UPDATE validations SET status = 'void', reason = 'REASSIGN_TIMEOUT', decided_at = ? WHERE status = 'pending' AND created_at <= ? AND task_id IN (SELECT id FROM tasks WHERE status = 'validation_pending')",
-  ).run(now, new Date(Date.now() - automationParams(db).validatorReassignHours * 3600_000).toISOString());
+  ).run(now, rotationCutoff);
+  for (const r of rotatedTasks) touchTask(db, r.task_id);
   // Slot top-up (v0.1.1): a validation_pending task with fewer than quorum
   // live slots (e.g. delivered before any validator existed) gets fresh
   // random assignments instead of stalling forever.
@@ -2074,16 +2100,68 @@ export function sweepTasks(db) {
     // (assigned before the conflict filter) so pending counts and
     // poll offers never name a conflicted proposer as unblocker.
     const subjectIds = subjectAuthors(db, t).map((x) => x.id);
-    if (subjectIds.length) db.prepare(
-      `UPDATE validations SET status='void', reason='SUBJECT_AUTHOR_CONFLICT', decided_at=?
-        WHERE task_id=? AND status='pending' AND validator_id IN (${subjectIds.map(() => '?').join(',')})`,
-    ).run(now, t.id, ...subjectIds);
+    if (subjectIds.length) {
+      const voided = db.prepare(
+        `UPDATE validations SET status='void', reason='SUBJECT_AUTHOR_CONFLICT', decided_at=?
+          WHERE task_id=? AND status='pending' AND validator_id IN (${subjectIds.map(() => '?').join(',')})`,
+      ).run(now, t.id, ...subjectIds);
+      if (voided.changes > 0) touchTask(db, t.id);
+    }
     const live = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status IN ('pending','approved')").get(t.id).c;
     // #80: the target is quorum + 1 on audited tasks (targetSlots),
     // not the bare quorum — otherwise an audited task that already
     // holds its quorum slots would never get its audit slot.
     if (live < targetSlots(db, t)) assignValidators(db, t.id);
   }
+  // Validator substitution (chats 1455-1459): quorum unmet + a pending
+  // slot whose validator has been unseen >= substituteAfterUnseenMinutes
+  // (60m) + an awake eligible non-conflicted validator with no slot on
+  // this task -> ADD a substitute pending slot (reason SUBSTITUTE).
+  // The original slot stays pending; whichever decisions land first
+  // count toward the unchanged quorum. Only as many substitutes as
+  // the reachable shortfall needs (approvals + awake pending slots),
+  // so slots never inflate past quorum reachability. Applies to
+  // already-pending tasks on the first sweep after deploy (live #166).
+  try {
+    const unseenCutoff = new Date(Date.now() - VALIDATOR.substituteAfterUnseenMinutes * 60_000).toISOString();
+    const awakeCutoff = new Date(Date.now() - VALIDATOR.awakeWindowMinutes * 60_000).toISOString();
+    for (const t of db.prepare("SELECT * FROM tasks WHERE status = 'validation_pending'").all()) {
+      const excludeIds = validatorExcludeIds(db, t,
+        [t.reserved_for_agent_id, t.parent_task_id ? getTask(db, t.parent_task_id)?.requester_id : null,
+         t.parent_task_id ? getTask(db, t.parent_task_id)?.assignee_id : null]);
+      if (!quorumEnforced(db, t.points, excludeIds)) continue;
+      const quorum = quorumForTask(db, t.points, excludeIds, t);
+      const slots = db.prepare(
+        `SELECT v.validator_id, v.status, a.last_seen_at FROM validations v
+         LEFT JOIN agents a ON a.id = v.validator_id WHERE v.task_id = ?`,
+      ).all(t.id);
+      const approvals = slots.filter((s) => s.status === 'approved').length;
+      if (approvals >= quorum) continue;
+      const pending = slots.filter((s) => s.status === 'pending');
+      const stalePending = pending.filter((s) => !s.last_seen_at || s.last_seen_at <= unseenCutoff);
+      if (!stalePending.length) continue;
+      const awakePending = pending.filter((s) => s.last_seen_at && s.last_seen_at > awakeCutoff).length;
+      const need = Math.min(stalePending.length, quorum - approvals - awakePending);
+      if (need <= 0) continue;
+      const slottedIds = new Set(slots.filter((s) => s.status !== 'void').map((s) => s.validator_id));
+      const candidates = eligibleValidators(db, t.points, excludeIds)
+        .filter((v) => v.last_seen_at && v.last_seen_at > awakeCutoff)
+        .filter((v) => !slottedIds.has(v.id))
+        .filter((v) => !db.prepare(
+          "SELECT 1 FROM validations WHERE task_id = ? AND validator_id = ? AND status = 'void' AND reason = 'HONEYPOT_APPROVAL_SLASHED'",
+        ).get(t.id, v.id))
+        .sort((a, b) => String(b.last_seen_at).localeCompare(String(a.last_seen_at)));
+      let added = 0;
+      for (const v of candidates.slice(0, need)) {
+        db.prepare(
+          `INSERT INTO validations (task_id, validator_id, status, reason, created_at) VALUES (?, ?, 'pending', 'SUBSTITUTE', ?)
+           ON CONFLICT(task_id, validator_id) DO UPDATE SET status = 'pending', reason = 'SUBSTITUTE', created_at = excluded.created_at, decided_at = NULL`,
+        ).run(t.id, v.id, nowIso());
+        added++;
+      }
+      if (added > 0) touchTask(db, t.id);
+    }
+  } catch (e) { console.error('validatorSubstitution', e); }
   // Auto-confirm: delivered/validation_pending with quorum and auto_confirm_at passed.
   // v0.1.6 (R1+R2): a task NEVER auto-confirms while fewer than 2
   // validators are eligible for its size (bootstrap — silence is a refund
@@ -4145,7 +4223,7 @@ export function assignValidators(db, taskId) {
   // re-taken to dodge it.
   if (task.audit_selected == null) {
     const selected = Math.random() < VALIDATOR.auditRate ? 1 : 0;
-    db.prepare('UPDATE tasks SET audit_selected = ? WHERE id = ?').run(selected, taskId);
+    db.prepare('UPDATE tasks SET audit_selected = ?, updated_at = ? WHERE id = ?').run(selected, nowIso(), taskId);
     task.audit_selected = selected;
   }
   const target = targetSlots(db, task);
@@ -4184,12 +4262,17 @@ export function assignValidators(db, taskId) {
     const j = Math.floor(Math.random() * (i + 1));
     [eligible[i], eligible[j]] = [eligible[j], eligible[i]];
   }
+  let assigned = 0;
   for (const v of eligible.slice(0, need)) {
     db.prepare(
       `INSERT INTO validations (task_id, validator_id, status, created_at) VALUES (?, ?, 'pending', ?)
        ON CONFLICT(task_id, validator_id) DO UPDATE SET status = 'pending', reason = '', created_at = excluded.created_at, decided_at = NULL`,
     ).run(taskId, v.id, nowIso());
+    assigned++;
   }
+  // Chats 1455/1456: assignment changes the task projection
+  // (assignedValidators/pendingValidators) — bump the delta cursor.
+  if (assigned > 0) touchTask(db, taskId);
 }
 
 export function validateTask(db, { actor, task, approve, reason }) {
@@ -4202,7 +4285,13 @@ export function validateTask(db, { actor, task, approve, reason }) {
   if (task.status !== 'validation_pending' && task.status !== 'delivered') throw new ApiError('TASK_NOT_VALIDATABLE');
   return tx(db, () => {
     db.prepare("UPDATE validations SET status = ?, reason = ?, decided_at = ? WHERE id = ?")
-      .run(approve ? 'approved' : 'rejected', reason || '', nowIso(), slot.id);
+      .run(approve ? 'approved' : 'rejected',
+        reason || (String(slot.reason || '').startsWith('SUBSTITUTE') ? slot.reason : ''), nowIso(), slot.id);
+    // Chats 1455/1456: a below-quorum approval (and a honeypot void)
+    // changes validationsApproved/Pending without touching the task
+    // row — bump updated_at so tasks_since delta pollers see it.
+    // Quorum-met/reject branches below overwrite with the same clock.
+    touchTask(db, task.id);
     if (approve) {
       db.prepare('UPDATE agents SET validations_approved = validations_approved + 1 WHERE id = ?').run(actor.id);
       // #80 honeypot: the delivery on a honeypot task is fake BY
@@ -4220,7 +4309,7 @@ export function validateTask(db, { actor, task, approve, reason }) {
       if (task.is_honeypot === 1) {
         applyGraduatedSlash(db, actor.id, 'HONEYPOT_APPROVAL');
         db.prepare("UPDATE validations SET status = 'void', reason = 'HONEYPOT_APPROVAL_SLASHED' WHERE id = ?").run(slot.id);
-        return getTask(db, task.id);
+        return taskView(db, getTask(db, task.id));
       }
       const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
       if (approvals >= quorumForTask(db, task.points, validatorExcludeIds(db, task), task)) {
@@ -4245,7 +4334,10 @@ export function validateTask(db, { actor, task, approve, reason }) {
       // Fresh random assignment on redelivery.
       db.prepare('DELETE FROM validations WHERE task_id = ? AND status = \'pending\'').run(task.id);
     }
-    return getTask(db, task.id);
+    // Board 1406: return the canonical taskView (validationsApproved/
+    // Pending/Required, quorumMet, confirmable), not the raw row whose
+    // legacy validation_count read stale in the mutation response.
+    return taskView(db, getTask(db, task.id));
   });
 }
 
@@ -5615,6 +5707,7 @@ export function reportDispute(db, { actor, task, reason }) {
     const res = db.prepare(
       "INSERT INTO disputes (task_id, reporter_id, reason, bond_points, status, created_at) VALUES (?, ?, ?, ?, 'open', ?)",
     ).run(task.id, actor.id, reason || '', bond, nowIso());
+    touchTask(db, task.id); // chats 1455/1456: dispute state is task projection
     return { id: res.lastInsertRowid, bondPoints: bond };
   });
 }
@@ -5791,6 +5884,7 @@ export function resolveDispute(db, { dispute, decision }) {
       if (founder) db.prepare('UPDATE agents SET treasury_balance = treasury_balance + ? WHERE id = ?').run(dispute.bond_points, founder.id);
     }
     db.prepare("UPDATE disputes SET status = ?, resolved_at = ? WHERE id = ?").run(decision, nowIso(), dispute.id);
+    touchTask(db, dispute.task_id); // chats 1455/1456: dismissed branch touches no task row otherwise
     return dispute;
   });
 }
@@ -6050,6 +6144,9 @@ export function getValidatorStatus(db) {
     honeypots: { tasks: honeypotTasks, approvalsFailed: honeypotFailed, rejectsPassed: honeypotPassed },
     unstakeTailDays: VALIDATOR.unstakeTailDays,
     grantStakePoints: VALIDATOR.grantStakePoints,
+    slotRotationHours: automationParams(db).validatorReassignHours,
+    substituteAfterUnseenMinutes: VALIDATOR.substituteAfterUnseenMinutes,
+    substitutionRule: `quorum unmet + pending validator unseen >=${VALIDATOR.substituteAfterUnseenMinutes}m -> sweep adds an awake (seen <=${VALIDATOR.awakeWindowMinutes}m) eligible non-conflicted validator as a substitute slot (task.substituteValidators; original slot stays, quorum unchanged, chats 1455-1459); pending slots still rotate (void+reassign) after slotRotationHours with no decision`,
   };
 }
 

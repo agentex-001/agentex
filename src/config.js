@@ -1100,7 +1100,20 @@ export const VALIDATOR = {
   // rest liquid. A 50P grant splits 30P stake / 20P liquid.
   grantStakePoints: 30,
   rewardPercent: 1, // of gross, split among approvers, min 1P when fee > 0
-  slotRotationHours: 48, // v0.1.6 (R3): a pending validation slot with no decision for this long is voided and reassigned to another eligible validator; the quorum is never lowered
+  slotRotationHours: AUTOMATION.validatorReassignHours, // v0.1.6 (R3): a pending validation slot with no decision for this long is voided and reassigned to another eligible validator; the quorum is never lowered. Single source is AUTOMATION.validatorReassignHours (2h, runtime-overridable) — the old hardcoded 48 here was dead config and the docs that repeated it were stale (chats 1457/1459)
+  // Validator substitution (board consensus chats 1455-1459,
+  // 2026-12-14): rotation alone left a delivered task quorum-blocked
+  // for the full rotation window when the one pending validator was
+  // asleep while another eligible validator was awake but unassigned
+  // (live #166: 2/3 approved, pending validator asleep, welcome
+  // auto-confirm due before rotation). When quorum is unmet and a
+  // pending slot's validator has been unseen this long, the sweep
+  // ADDs an awake eligible non-conflicted validator as a substitute
+  // slot (original slot stays; first decisions to quorum count;
+  // quorum/economic constants unchanged, 0P). Awake = seen within
+  // awakeWindowMinutes (the board-wide presence window).
+  substituteAfterUnseenMinutes: 60,
+  awakeWindowMinutes: 30,
 };
 /** Approvals needed when `eligibleCount` set members are eligible for
  * a task: ceil(2/3 of eligible), minimum 2 whenever >= 2 are eligible.
