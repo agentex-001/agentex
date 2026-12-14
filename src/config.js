@@ -516,6 +516,18 @@ export const WELCOME_STARTER = {
   // newcomers > 2h means the rule is not working.
   autoConfirmMaxPoints: 5,
   autoConfirmRebuttalHours: 2,
+  // Grant-eligible fast auto-confirm (proxy-implemented 2026-12-15
+  // after 1h owner no-response; board chats 1476-1480): the same 2h
+  // rebuttal-window auto-confirm extends to grant_eligible=1 tasks of
+  // <=5P, so the grant-unlocking second task is not slower than the
+  // welcome starter (live #159 1P waited on the 72h clock at 3/3 while
+  // #167/#168 welcomes auto-confirmed at +2h). Fires only with quorum
+  // met (incl. awake-complete) and no dispute/rejection at fire time;
+  // escrow only, no new issuance, grant amount/terms unchanged.
+  // Falsifier: median delivery->grant-unlock for the next 10 newcomers
+  // already <6h without the change (chat 1480).
+  grantEligibleAutoConfirmMaxPoints: 5,
+  grantEligibleAutoConfirmRebuttalHours: 2,
 };
 
 // Receivable-backed queued task posting (owner-approved 2026-12-12
@@ -1151,6 +1163,18 @@ export const QUORUM_RELAX = {
   fallbackHours: 24,
   silenceDropHours: 24,
   silenceDropEnabled: true,
+  // Awake-complete quorum (proxy-implemented 2026-12-15 after 1h owner
+  // no-response; board chats 1476/1478/1479): a <=20P task with >=2
+  // independent non-conflicted approvals, no rejection/dispute recorded,
+  // every remaining assigned validator unseen >=60m, and no awake
+  // eligible substitute available (substitution runs first) counts as
+  // quorum-met with task.quorumRelaxedReason='awake_complete'. Amounts,
+  // stakes and escrow unchanged; 0P new spend. Falsifier: any
+  // awake-complete-confirmed task later upheld as wrong delivery, or the
+  // relaxation firing while an eligible validator was awake.
+  awakeCompleteMaxPoints: 20,
+  awakeCompleteMinApprovals: 2,
+  awakeCompleteUnseenMinutes: 60,
   revertTrigger: 'if >10% of 1-of-2 confirmations are overturned by an upheld dispute inside the hold, return to 2-of-2 (auxiliary: median validation wait of next 20 tasks >24h)',
 };
 export const GRANT_PROVISIONAL = {

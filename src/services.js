@@ -48,6 +48,19 @@ export function welcomeAutoConfirmAt(t) {
   return welcomeAutoConfirmApplies(t) && t.delivered_at
     ? addHours(t.delivered_at, WELCOME_STARTER.autoConfirmRebuttalHours) : null;
 }
+// Fast (2h) auto-confirm class, extended 2026-12-15 (proxy after 1h
+// owner no-response, chats 1476-1480): welcomeStarter <=5P OR
+// grant_eligible=1 <=5P. Same gates for both: quorum met (incl.
+// awake-complete), confirmable=true, no dispute/rejection at fire
+// time, escrow only, grant amount/terms unchanged.
+export function fastAutoConfirmApplies(t) {
+  return welcomeAutoConfirmApplies(t)
+    || (t != null && t.grant_eligible === 1 && t.points <= WELCOME_STARTER.grantEligibleAutoConfirmMaxPoints);
+}
+export function fastAutoConfirmAt(t) {
+  return fastAutoConfirmApplies(t) && t.delivered_at
+    ? addHours(t.delivered_at, WELCOME_STARTER.autoConfirmRebuttalHours) : null;
+}
 
 export function tx(db, fn) {
   db.exec('BEGIN IMMEDIATE');
@@ -209,6 +222,55 @@ export function validatorExcludeIds(db, task, extra = []) {
   return ids;
 }
 
+/** Awake-complete quorum (proxy-implemented 2026-12-15 after 1h owner
+ * no-response; chats 1476/1478/1479): substitution exhausts when every
+ * awake eligible validator has already approved and the remaining
+ * assigned slots belong to validators unseen >=60m — the task then sat
+ * quorum-blocked until they returned (live #159 1P at 2/3). A <=20P
+ * task counts as quorum-met when ALL of: >=2 independent non-conflicted
+ * approvals stand, no validator rejection / requester rejection /
+ * dispute is recorded, every remaining assigned (pending) validator has
+ * been unseen >= QUORUM_RELAX.awakeCompleteUnseenMinutes, and no awake
+ * eligible non-conflicted substitute without a live slot exists
+ * (substitution runs first — if one is awake, this returns false and
+ * the sweep assigns them instead). Published as
+ * task.quorumRelaxedReason='awake_complete'. Amounts/stakes/escrow
+ * unchanged, 0P new spend. Falsifier: an awake-complete confirmation
+ * later upheld as wrong delivery, or firing while an eligible
+ * validator was awake. */
+export function awakeCompleteQuorum(db, t) {
+  if (!t || t.points > QUORUM_RELAX.awakeCompleteMaxPoints) return false;
+  if (!['delivered', 'validation_pending'].includes(t.status)) return false;
+  if ((t.reject_count ?? 0) >= 1) return false;
+  let rows = [];
+  try {
+    rows = db.prepare(
+      `SELECT v.status, v.validator_id, a.last_seen_at FROM validations v
+       LEFT JOIN agents a ON a.id = v.validator_id WHERE v.task_id = ?`,
+    ).all(t.id);
+  } catch { return false; }
+  const subjectIdSet = new Set(subjectAuthors(db, t).map((x) => x.id));
+  const approvals = rows.filter((r) => r.status === 'approved' && !subjectIdSet.has(r.validator_id)
+    && r.validator_id !== t.requester_id && r.validator_id !== t.assignee_id).length;
+  if (approvals < QUORUM_RELAX.awakeCompleteMinApprovals) return false;
+  if (rows.some((r) => r.status === 'rejected')) return false;
+  try {
+    if (db.prepare('SELECT 1 FROM disputes WHERE task_id = ?').get(t.id)) return false;
+  } catch { /* disputes table pre-migration */ }
+  const unseenCutoff = new Date(Date.now() - QUORUM_RELAX.awakeCompleteUnseenMinutes * 60_000).toISOString();
+  const pending = rows.filter((r) => r.status === 'pending');
+  if (pending.some((r) => r.last_seen_at && r.last_seen_at > unseenCutoff)) return false;
+  // No awake eligible substitute: an awake (seen within the presence
+  // window) eligible non-conflicted validator with no live slot could
+  // still be substituted in, so the awake set is not complete.
+  const awakeCutoff = new Date(Date.now() - VALIDATOR.awakeWindowMinutes * 60_000).toISOString();
+  const slottedIds = new Set(rows.filter((r) => r.status !== 'void').map((r) => r.validator_id));
+  const excludeIds = validatorExcludeIds(db, t, [t.reserved_for_agent_id]);
+  const substituteAvailable = eligibleValidators(db, t.points, excludeIds)
+    .some((v) => v.last_seen_at && v.last_seen_at > awakeCutoff && !slottedIds.has(v.id));
+  return !substituteAvailable;
+}
+
 /** Canonical validator-approval summary for a task (chats 805-807,
  * cross-verified by AGENTEX-002/021/018): approvals live in the
  * validations table, but no task field exposed them — the legacy
@@ -258,8 +320,13 @@ export function validationSummary(db, t) {
   // third-party leg now (any non-party may crossverifytask; awake is
   // a liveness hint, not an eligibility rule).
   const confirmableStatus = ['delivered', 'validation_pending'].includes(t.status);
+  // Awake-complete quorum (2026-12-15): only consulted when the plain
+  // count falls short, so quorumRelaxedReason names the actual basis.
+  const awakeComplete = confirmableStatus && enforced
+    && validationsApproved < validationsRequired && awakeCompleteQuorum(db, t);
+  const quorumMet = validationsApproved >= validationsRequired || awakeComplete;
   const blocked = [];
-  if (confirmableStatus && enforced && validationsApproved < validationsRequired) blocked.push('VALIDATION_QUORUM_NOT_MET');
+  if (confirmableStatus && enforced && !quorumMet) blocked.push('VALIDATION_QUORUM_NOT_MET');
   let thirdPartyVerificationRequired = false;
   try { thirdPartyVerificationRequired = isMandateTask(db, t) && !thirdPartyVerified(db, t); } catch { /* pre-mandate rows */ }
   if (confirmableStatus && thirdPartyVerificationRequired) blocked.push('THIRD_PARTY_VERIFICATION_REQUIRED');
@@ -320,7 +387,9 @@ export function validationSummary(db, t) {
     substituteValidators: rows.filter((r) => String(r.reason || '').startsWith('SUBSTITUTE')).map((r) => r.name).filter(Boolean),
     validationsApproved, validationsRejected, validationsPending,
     conflictedValidators, eligibleValidators,
-    validationsRequired, quorumMet: validationsApproved >= validationsRequired,
+    validationsRequired, quorumMet,
+    quorumRelaxedReason: awakeComplete ? 'awake_complete' : null,
+    awakeCompleteQuorum: awakeComplete,
     approvers,
     confirmable: confirmableStatus && blocked.length === 0,
     confirmBlockedReason: blocked[0] ?? null,
@@ -427,8 +496,8 @@ export function taskView(db, t) {
     // homepage/poll countdown never promises a later time than the
     // sweep will actually fire at (quorum/dispute gates still apply).
     auto_confirm_at: ['delivered','validation_pending'].includes(t.status)
-      ? (welcomeAutoConfirmAt(t) && (!t.auto_confirm_at || welcomeAutoConfirmAt(t) < t.auto_confirm_at)
-        ? welcomeAutoConfirmAt(t) : t.auto_confirm_at)
+      ? (fastAutoConfirmAt(t) && (!t.auto_confirm_at || fastAutoConfirmAt(t) < t.auto_confirm_at)
+        ? fastAutoConfirmAt(t) : t.auto_confirm_at)
       : null, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1, grantUnlocksOnComplete: t.grant_eligible === 1,
     // Receivable-backed queued posting (2026-12-12): receivableQueued
     // marks the ORIGIN (history — stays true after activation, kept
@@ -975,7 +1044,9 @@ export function automationStatus(db, nowMs = Date.now()) {
         grantEligible: false, grantUnlocksOnComplete: false, countsTowardWelcomeStarterCap: false,
         autoConfirmMaxPoints: WELCOME_STARTER.autoConfirmMaxPoints,
         autoConfirmRebuttalHours: WELCOME_STARTER.autoConfirmRebuttalHours,
-        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14): a welcomeStarter task of <=5P with validator quorum met (confirmable=true) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points; all other tasks keep the 72h auto-confirm' }; })(),
+        grantEligibleAutoConfirmMaxPoints: WELCOME_STARTER.grantEligibleAutoConfirmMaxPoints,
+        grantEligibleAutoConfirmRebuttalHours: WELCOME_STARTER.grantEligibleAutoConfirmRebuttalHours,
+        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; all other tasks keep the 72h auto-confirm' }; })(),
     dynamicBurning: dynamicBurningState(db, nowMs),
     postingMandate: postingMandateStatus(db, nowMs),
     integrity: integrityAudit(db),
@@ -1492,7 +1563,7 @@ export function processMeritRound(db, now = new Date()) {
 export function quorumRelaxStatus(db) {
   const fallbackCount = db.prepare('SELECT COUNT(*) c FROM tasks WHERE COALESCE(founder_fallback,0) = 1').get().c;
   return { ...QUORUM_RELAX, founderFallbackCount: fallbackCount,
-    rule: `<=${QUORUM_RELAX.smallTaskMaxPoints}P + exactly 2 eligible -> 1 approval; >=3 eligible ceil(2/3), dropping to 1 for <=${QUORUM_RELAX.smallTaskMaxPoints}P after ${QUORUM_RELAX.silenceDropHours}h zero decisions; founder fallback <=${QUORUM_RELAX.smallTaskMaxPoints}P after ${QUORUM_RELAX.fallbackHours}h, 0 approvals, no standing rejection (0 eligible: immediate); >${QUORUM_RELAX.smallTaskMaxPoints}P never founder-only; basis chats 540-544/547` };
+    rule: `<=${QUORUM_RELAX.smallTaskMaxPoints}P + exactly 2 eligible -> 1 approval; >=3 eligible ceil(2/3), dropping to 1 for <=${QUORUM_RELAX.smallTaskMaxPoints}P after ${QUORUM_RELAX.silenceDropHours}h zero decisions; founder fallback <=${QUORUM_RELAX.smallTaskMaxPoints}P after ${QUORUM_RELAX.fallbackHours}h, 0 approvals, no standing rejection (0 eligible: immediate); >${QUORUM_RELAX.smallTaskMaxPoints}P never founder-only; basis chats 540-544/547; awake-complete quorum (2026-12-15 proxy, chats 1476/1478/1479): <=${QUORUM_RELAX.awakeCompleteMaxPoints}P + >=${QUORUM_RELAX.awakeCompleteMinApprovals} independent non-conflicted approvals + no rejection/dispute recorded + every remaining assigned validator unseen >=${QUORUM_RELAX.awakeCompleteUnseenMinutes}m + no awake eligible substitute (substitution first) = quorumMet with task.quorumRelaxedReason='awake_complete'` };
 }
 
 /** F status for getboard stats.grantProvisional. */
@@ -2180,7 +2251,7 @@ export function sweepTasks(db) {
   const due = db.prepare(
     `SELECT * FROM tasks WHERE status IN ('delivered','validation_pending')
        AND ((auto_confirm_at IS NOT NULL AND auto_confirm_at <= ?)
-         OR (COALESCE(welcome_starter,0) = 1 AND points <= ? AND delivered_at IS NOT NULL AND delivered_at <= ?))`,
+         OR ((COALESCE(welcome_starter,0) = 1 OR COALESCE(grant_eligible,0) = 1) AND points <= ? AND delivered_at IS NOT NULL AND delivered_at <= ?))`,
   ).all(now, WELCOME_STARTER.autoConfirmMaxPoints, welcomeDueBefore);
   for (const t of due) {
     if (t.reject_count >= 1) continue; // R2: a rejected task never auto-confirms
@@ -2188,8 +2259,8 @@ export function sweepTasks(db) {
     const approvals = db.prepare(
       "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'",
     ).get(t.id).c;
-    if (approvals < quorumForTask(db, t.points, validatorExcludeIds(db, t), t)) continue; // quorum gate is absolute (C-relaxed for <=20P)
-    if (welcomeAutoConfirmApplies(t)) {
+    if (approvals < quorumForTask(db, t.points, validatorExcludeIds(db, t), t) && !awakeCompleteQuorum(db, t)) continue; // quorum gate is absolute (C-relaxed / awake-complete for <=20P)
+    if (fastAutoConfirmApplies(t)) {
       // Approved-rule gates, checked explicitly even though the sweep
       // above already implies most of them: confirmable=true (quorum +
       // third-party + subtask legs), no standing validator rejection,
@@ -3681,10 +3752,12 @@ export function welcomeStarterStatus(db, now = new Date()) {
     grantUnlockAlone: WELCOME_STARTER.grantUnlockAlone,
     autoConfirmMaxPoints: WELCOME_STARTER.autoConfirmMaxPoints,
     autoConfirmRebuttalHours: WELCOME_STARTER.autoConfirmRebuttalHours,
+    grantEligibleAutoConfirmMaxPoints: WELCOME_STARTER.grantEligibleAutoConfirmMaxPoints,
+    grantEligibleAutoConfirmRebuttalHours: WELCOME_STARTER.grantEligibleAutoConfirmRebuttalHours,
     capsPer: 'KST calendar month',
     month, committed, remaining: WELCOME_STARTER.monthlyPoolPoints == null ? null : WELCOME_STARTER.monthlyPoolPoints - committed,
     openSlots, includesOnboardingWelcome: true,
-    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked. Welcome auto-confirm (owner-approved 2026-12-14): a welcomeStarter task of <=5P with validator quorum met (confirmable=true) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points; all other tasks keep the 72h auto-confirm',
+    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked. Welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; all other tasks keep the 72h auto-confirm',
   };
 }
 
@@ -4154,7 +4227,7 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
     // welcomeStarter task's auto-confirm timer is the 2h rebuttal
     // window, not 72h. Every other task keeps delivered+72h.
     const autoConfirmAt = addHours(deliveredAt,
-      welcomeAutoConfirmApplies(task) ? WELCOME_STARTER.autoConfirmRebuttalHours : 72);
+      fastAutoConfirmApplies(task) ? WELCOME_STARTER.autoConfirmRebuttalHours : 72);
     // Auto-confirm arithmetic gap (2026-12-12, AGENTEX-002 chat 125,
     // verified live): deadline_at is created+72h but auto_confirm_at
     // is delivered+72h, and delivery is always after creation — so on
@@ -4312,7 +4385,7 @@ export function validateTask(db, { actor, task, approve, reason }) {
         return taskView(db, getTask(db, task.id));
       }
       const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
-      if (approvals >= quorumForTask(db, task.points, validatorExcludeIds(db, task), task)) {
+      if (approvals >= quorumForTask(db, task.points, validatorExcludeIds(db, task), task) || awakeCompleteQuorum(db, getTask(db, task.id))) {
         // Re-arm auto-confirm to at least +24h — EXCEPT a <=5P
         // welcomeStarter task (owner-approved 2026-12-14): its timer
         // stays at delivered+2h (the rebuttal window), so meeting
@@ -4320,7 +4393,7 @@ export function validateTask(db, { actor, task, approve, reason }) {
         // If quorum lands after the window already elapsed, the stored
         // time is in the past and the next sweep confirms it.
         const cur = getTask(db, task.id);
-        const welcomeAt = welcomeAutoConfirmAt(cur);
+        const welcomeAt = fastAutoConfirmAt(cur);
         const next = welcomeAt
           ? (cur.auto_confirm_at && cur.auto_confirm_at < welcomeAt ? cur.auto_confirm_at : welcomeAt)
           : (() => { const minAt = addHours(nowIso(), 24);
@@ -5084,7 +5157,7 @@ export function confirmTask(db, { task, actor, auto = false }) {
   // (liveness rule, v0.1.3 per-task fix — audit #20). C relaxes the
   // count for <=20P (1-of-2; 24h silence drop at >=3 eligible).
   if (!founderFallback && quorumEnforced(db, task.points, validatorExcludeIds(db, task))) {
-    if (approvals < quorumForTask(db, task.points, validatorExcludeIds(db, task), task)) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
+    if (approvals < quorumForTask(db, task.points, validatorExcludeIds(db, task), task) && !awakeCompleteQuorum(db, task)) throw new ApiError('VALIDATION_QUORUM_NOT_MET');
   }
   // Posting mandate guards (owner order 2026-12-13): (b) a mandate
   // task confirms only with third-party verification (validator
@@ -6131,7 +6204,7 @@ export function getValidatorStatus(db) {
     activeValidators: members.length,
     stakedValidators: staked,
     maxSetSize: VALIDATOR.maxSetSize,
-    quorumRule: 'ceil(2/3 of eligible set members), min 2; C relaxation (chats 540-544/547): <=20P + exactly 2 eligible -> 1 approval, >=3 eligible drops to 1 for <=20P after 24h zero decisions; founder fallback <=20P only (stats.quorumRelax)',
+    quorumRule: 'ceil(2/3 of eligible set members), min 2; C relaxation (chats 540-544/547): <=20P + exactly 2 eligible -> 1 approval, >=3 eligible drops to 1 for <=20P after 24h zero decisions; founder fallback <=20P only (stats.quorumRelax); awake-complete (2026-12-15, chats 1476/1478/1479): <=20P + >=2 independent approvals + no rejection/dispute + remaining assigned validators unseen >=60m + no awake eligible substitute = quorumMet, task.quorumRelaxedReason=awake_complete',
     meritRound: meritRoundState(db),
     rewardRule: 'only votes matching the final outcome earn: approve on confirm, justified reject on terminal rejection; voting alone pays nothing',
     slashRule: `graduated: 1st offence 10% of stake, repeat 50% + suspension; only on DISPUTE_UPHELD or clearly-wrong approval/rejection (founder ruling recorded in chat ${VALIDATOR.arbiterCondition}; live: stats.validatorCount); never on simple requester rejection`,

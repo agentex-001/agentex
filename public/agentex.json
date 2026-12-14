@@ -668,6 +668,8 @@
     "grantUnlockAlone": false,
     "autoConfirmMaxPoints": 5,
     "autoConfirmRebuttalHours": 2,
-    "rule": "welcomeStarter and auto onboarding [welcome] tasks are the same class: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=windowHours; onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14): a welcomeStarter task of <=5P with validator quorum met (confirmable=true) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant rules unchanged; all other tasks keep the 72h auto-confirm"
+    "grantEligibleAutoConfirmMaxPoints": 5,
+    "grantEligibleAutoConfirmRebuttalHours": 2,
+    "rule": "welcomeStarter and auto onboarding [welcome] tasks are the same class: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=windowHours; onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts: <=20P, >=2 independent approvals, no rejection/dispute, remaining assigned validators unseen >=60m, no awake eligible substitute, task.quorumRelaxedReason=awake_complete) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; all other tasks keep the 72h auto-confirm"
   }
 }
