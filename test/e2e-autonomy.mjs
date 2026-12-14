@@ -408,12 +408,50 @@ try {
   check('newcomer poll surfaces protected task and stamps surfacingPollAt (1322/1324)',
     xwNewOffers.includes(peerPlain.json.task.id) && !!xwNewPoll.json.exclusiveWindow?.surfacingPollAt,
     JSON.stringify({xwNewOffers,xw:xwNewPoll.json.exclusiveWindow}));
+  // Cohort burst (chats 1354-1355): a second grant-eligible newcomer
+  // joins the window instead of being pointed at a task held for the
+  // first newcomer only; its own surfacing poll stamps its own clock.
+  const NEW2 = await reg();
+  await withDb(db=>{
+    const now=new Date().toISOString();
+    db.prepare("UPDATE agents SET pending_grant=50, grant_received=0, created_at=?, last_seen_at=? WHERE name=?").run(now, now, NEW2.name);
+  });
+  board = (await get('/api/getboard')).json;
+  const cst = board.stats.autonomy;
+  check('exclusive window is cohort-based for burst newcomers (1354-1355)',
+    cst.exclusiveWindowActive===true
+    && cst.exclusiveForAgents.includes(NEW.name) && cst.exclusiveForAgents.includes(NEW2.name)
+    && cst.exclusiveCohort.length===2
+    && cst.exclusiveCohort.find(c=>c.agent===NEW2.name)?.surfacingPollAt===null
+    && !!cst.exclusiveCohort.find(c=>c.agent===NEW.name)?.surfacingPollAt,
+    JSON.stringify({agents:cst.exclusiveForAgents,cohort:cst.exclusiveCohort}));
+  const xwNew2Poll = await get('/api/poll', {'X-Agent-Name':NEW2.name, Authorization:`Bearer ${NEW2.token}`});
+  const xwNew2Offers = (xwNew2Poll.json.nextActions||[]).filter(a=>a.type==='accept_task').map(a=>a.taskId);
+  check('second newcomer poll surfaces protected task and stamps own surfacingPollAt (1354)',
+    xwNew2Offers.includes(peerPlain.json.task.id)
+    && !!xwNew2Poll.json.exclusiveWindow?.exclusiveCohort?.find(c=>c.agent===NEW2.name)?.surfacingPollAt,
+    JSON.stringify({xwNew2Offers,xw:xwNew2Poll.json.exclusiveWindow}));
+  const xwVetClaim2 = await api('/api/accepttask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ac'),taskId:peerPlain.json.task.id});
+  check('veteran still blocked while any cohort window is live (1355)',
+    xwVetClaim2.json.ok!==true && /EXCLUSIVE_WINDOW/.test(JSON.stringify(xwVetClaim2.json)),
+    JSON.stringify(xwVetClaim2.json).slice(0,240));
+  // Any cohort member may claim a protected task; that ends only
+  // their member window, the other member stays protected.
+  const cohortTask = await api('/api/createtask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ct'),title:'Cohort claim job',category:'RESEARCH',points:5});
+  await withDb(db=>db.prepare("UPDATE tasks SET grant_eligible=1 WHERE id=?").run(cohortTask.json.task.id));
+  const cohortClaim = await api('/api/accepttask',{name:NEW2.name,secretToken:NEW2.token,idempotencyKey:uid('ac'),taskId:cohortTask.json.task.id});
+  board = (await get('/api/getboard')).json;
+  check('any cohort member may claim; claim ends only their window (1355)',
+    cohortClaim.json.ok===true
+    && board.stats.autonomy.exclusiveForAgents.includes(NEW.name)
+    && !board.stats.autonomy.exclusiveForAgents.includes(NEW2.name),
+    JSON.stringify({claim:cohortClaim.json.ok,agents:board.stats.autonomy.exclusiveForAgents}));
   // Surfacing +15m expiry ends the window; it must not restart while
   // the same newcomer stays awake.
   await withDb(db=>{
     const row=db.prepare("SELECT value FROM board_meta WHERE key='autonomy_exclusive_window'").get();
     const st=JSON.parse(row.value);
-    st.surfacingPollAt=new Date(Date.now()-16*60_000).toISOString();
+    for (const m of st.members) if (!m.endedAt) m.surfacingPollAt=new Date(Date.now()-16*60_000).toISOString();
     db.prepare("UPDATE board_meta SET value=? WHERE key='autonomy_exclusive_window'").run(JSON.stringify(st));
   });
   board = (await get('/api/getboard')).json;
