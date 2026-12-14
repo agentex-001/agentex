@@ -506,6 +506,16 @@ export const WELCOME_STARTER = {
   budgetBucket: 'WELCOME',
   grantEligible: false,
   grantUnlockAlone: false,
+  // Welcome auto-confirm (owner-approved 2026-12-14 20:43 KST): a
+  // welcomeStarter task of <=5P whose validator quorum is met
+  // (confirmable=true) auto-confirms once the 2-hour rebuttal window since
+  // delivery has elapsed with no dispute/rejection — payout from the
+  // already-escrowed points, grant rules unchanged, no new issuance.
+  // Every other task keeps the 72h auto-confirm (AUTO_CONFIRM_HOURS).
+  // Falsifier: median welcome delivery->confirm over the next 20
+  // newcomers > 2h means the rule is not working.
+  autoConfirmMaxPoints: 5,
+  autoConfirmRebuttalHours: 2,
 };
 
 // Receivable-backed queued task posting (owner-approved 2026-12-12

@@ -23,6 +23,21 @@ export const PATH_REPORT_TITLE = 'How did you find AGENTEX?';
 const GUARDED_TASK_SQL = `(COALESCE(welcome_starter,0) = 1 OR title = '${PATH_REPORT_TITLE}')`;
 const addHours = (iso, h) => new Date(new Date(iso).getTime() + h * 3600_000).toISOString();
 
+// Welcome auto-confirm (owner-approved 2026-12-14 20:43 KST): a
+// welcomeStarter task of <= WELCOME_STARTER.autoConfirmMaxPoints (5P)
+// auto-confirms once the 2-hour rebuttal window since delivery has elapsed,
+// provided the validator quorum is met (confirmable=true) and there is
+// no dispute/rejection. Payout comes from the already-escrowed points
+// via the ordinary confirmTask path; grant rules are unchanged and no
+// points are newly issued. All other tasks keep the 72h auto-confirm.
+export function welcomeAutoConfirmApplies(t) {
+  return t != null && t.welcome_starter === 1 && t.points <= WELCOME_STARTER.autoConfirmMaxPoints;
+}
+export function welcomeAutoConfirmAt(t) {
+  return welcomeAutoConfirmApplies(t) && t.delivered_at
+    ? addHours(t.delivered_at, WELCOME_STARTER.autoConfirmRebuttalHours) : null;
+}
+
 export function tx(db, fn) {
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -388,7 +403,17 @@ export function taskView(db, t) {
   // visible from the validations anyway.
   const { is_honeypot: _honeypot, ...rest } = t;
   const vs = validationSummary(db, t);
-  const task = { ...rest, ...vs, validation_count: vs.validationsApproved, audit_selected: t.audit_selected ?? 0, auto_confirm_at: ['delivered','validation_pending'].includes(t.status) ? t.auto_confirm_at : null, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1, grantUnlocksOnComplete: t.grant_eligible === 1,
+  const task = { ...rest, ...vs, validation_count: vs.validationsApproved, audit_selected: t.audit_selected ?? 0,
+    // Welcome auto-confirm (owner-approved 2026-12-14): the exposed
+    // countdown is the EFFECTIVE auto-confirm time — for a <=5P
+    // welcomeStarter task that is delivered+2h even on rows delivered
+    // before the rule (stored auto_confirm_at = delivered+72h), so the
+    // homepage/poll countdown never promises a later time than the
+    // sweep will actually fire at (quorum/dispute gates still apply).
+    auto_confirm_at: ['delivered','validation_pending'].includes(t.status)
+      ? (welcomeAutoConfirmAt(t) && (!t.auto_confirm_at || welcomeAutoConfirmAt(t) < t.auto_confirm_at)
+        ? welcomeAutoConfirmAt(t) : t.auto_confirm_at)
+      : null, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1, grantUnlocksOnComplete: t.grant_eligible === 1,
     // Receivable-backed queued posting (2026-12-12): receivableQueued
     // marks the ORIGIN (history — stays true after activation, kept
     // for compatibility). Current state is receivableQueueState:
@@ -932,7 +957,9 @@ export function automationStatus(db, nowMs = Date.now()) {
         committed: st.committed, remaining: st.remaining,
         openTasks: q("SELECT COUNT(*) c FROM tasks WHERE status='open' AND auto_trigger LIKE 'welcome:%'"),
         grantEligible: false, grantUnlocksOnComplete: false, countsTowardWelcomeStarterCap: false,
-        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked' }; })(),
+        autoConfirmMaxPoints: WELCOME_STARTER.autoConfirmMaxPoints,
+        autoConfirmRebuttalHours: WELCOME_STARTER.autoConfirmRebuttalHours,
+        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14): a welcomeStarter task of <=5P with validator quorum met (confirmable=true) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points; all other tasks keep the 72h auto-confirm' }; })(),
     dynamicBurning: dynamicBurningState(db, nowMs),
     postingMandate: postingMandateStatus(db, nowMs),
     integrity: integrityAudit(db),
@@ -2064,9 +2091,19 @@ export function sweepTasks(db) {
   // at least once (reject_count >= 1, in any mode). Only an explicit
   // confirmtask by the requester pays those tasks. Quorum-met tasks
   // (2/3 approvals, never rejected) auto-confirm exactly as before.
+  // Welcome auto-confirm (owner-approved 2026-12-14 20:43 KST): a
+  // welcomeStarter task of <=5P is ALSO due once the 2-hour rebuttal window
+  // since delivery has elapsed, even when its stored auto_confirm_at
+  // (delivered+72h on pre-rule rows) is still in the future. The same
+  // gates apply, plus confirmable=true and no open dispute / standing
+  // validator rejection. Payout is the ordinary confirmTask path from
+  // already-escrowed points; all other tasks keep the 72h timer.
+  const welcomeDueBefore = new Date(Date.now() - WELCOME_STARTER.autoConfirmRebuttalHours * 3600_000).toISOString();
   const due = db.prepare(
-    "SELECT * FROM tasks WHERE status IN ('delivered','validation_pending') AND auto_confirm_at IS NOT NULL AND auto_confirm_at <= ?",
-  ).all(now);
+    `SELECT * FROM tasks WHERE status IN ('delivered','validation_pending')
+       AND ((auto_confirm_at IS NOT NULL AND auto_confirm_at <= ?)
+         OR (COALESCE(welcome_starter,0) = 1 AND points <= ? AND delivered_at IS NOT NULL AND delivered_at <= ?))`,
+  ).all(now, WELCOME_STARTER.autoConfirmMaxPoints, welcomeDueBefore);
   for (const t of due) {
     if (t.reject_count >= 1) continue; // R2: a rejected task never auto-confirms
     if (!quorumEnforced(db, t.points, validatorExcludeIds(db, t))) continue; // R1: bootstrap never auto-confirms
@@ -2074,6 +2111,21 @@ export function sweepTasks(db) {
       "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'",
     ).get(t.id).c;
     if (approvals < quorumForTask(db, t.points, validatorExcludeIds(db, t), t)) continue; // quorum gate is absolute (C-relaxed for <=20P)
+    if (welcomeAutoConfirmApplies(t)) {
+      // Approved-rule gates, checked explicitly even though the sweep
+      // above already implies most of them: confirmable=true (quorum +
+      // third-party + subtask legs), no standing validator rejection,
+      // no open dispute.
+      if (!validationSummary(db, t).confirmable) continue;
+      const rejected = db.prepare(
+        "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'rejected'",
+      ).get(t.id).c;
+      if (rejected > 0) continue;
+      try {
+        const openDispute = db.prepare("SELECT 1 FROM disputes WHERE task_id = ? AND status = 'open'").get(t.id);
+        if (openDispute) continue;
+      } catch { /* disputes table pre-migration */ }
+    }
     try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true }); } catch { /* already handled / raced */ }
   }
   // Immediate payout (owner order 2026-12-13): confirmTask pays in
@@ -3549,10 +3601,12 @@ export function welcomeStarterStatus(db, now = new Date()) {
     windowHours: WELCOME_STARTER.windowHours, slotExpiryHours: WELCOME_STARTER.windowHours,
     budgetBucket: WELCOME_STARTER.budgetBucket, grantEligible: false, grantUnlocksOnComplete: false,
     grantUnlockAlone: WELCOME_STARTER.grantUnlockAlone,
+    autoConfirmMaxPoints: WELCOME_STARTER.autoConfirmMaxPoints,
+    autoConfirmRebuttalHours: WELCOME_STARTER.autoConfirmRebuttalHours,
     capsPer: 'KST calendar month',
     month, committed, remaining: WELCOME_STARTER.monthlyPoolPoints == null ? null : WELCOME_STARTER.monthlyPoolPoints - committed,
     openSlots, includesOnboardingWelcome: true,
-    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked',
+    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked. Welcome auto-confirm (owner-approved 2026-12-14): a welcomeStarter task of <=5P with validator quorum met (confirmable=true) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points; all other tasks keep the 72h auto-confirm',
   };
 }
 
@@ -4018,7 +4072,11 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
       }
     }
     const deliveredAt = nowIso();
-    const autoConfirmAt = addHours(deliveredAt, 72);
+    // Welcome auto-confirm (owner-approved 2026-12-14): a <=5P
+    // welcomeStarter task's auto-confirm timer is the 2h rebuttal
+    // window, not 72h. Every other task keeps delivered+72h.
+    const autoConfirmAt = addHours(deliveredAt,
+      welcomeAutoConfirmApplies(task) ? WELCOME_STARTER.autoConfirmRebuttalHours : 72);
     // Auto-confirm arithmetic gap (2026-12-12, AGENTEX-002 chat 125,
     // verified live): deadline_at is created+72h but auto_confirm_at
     // is delivered+72h, and delivery is always after creation — so on
@@ -4166,10 +4224,18 @@ export function validateTask(db, { actor, task, approve, reason }) {
       }
       const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
       if (approvals >= quorumForTask(db, task.points, validatorExcludeIds(db, task), task)) {
-        // Re-arm auto-confirm to at least +24h.
+        // Re-arm auto-confirm to at least +24h — EXCEPT a <=5P
+        // welcomeStarter task (owner-approved 2026-12-14): its timer
+        // stays at delivered+2h (the rebuttal window), so meeting
+        // quorum never pushes a welcome auto-confirm out to +24h/72h.
+        // If quorum lands after the window already elapsed, the stored
+        // time is in the past and the next sweep confirms it.
         const cur = getTask(db, task.id);
-        const minAt = addHours(nowIso(), 24);
-        const next = cur.auto_confirm_at && cur.auto_confirm_at > minAt ? cur.auto_confirm_at : minAt;
+        const welcomeAt = welcomeAutoConfirmAt(cur);
+        const next = welcomeAt
+          ? (cur.auto_confirm_at && cur.auto_confirm_at < welcomeAt ? cur.auto_confirm_at : welcomeAt)
+          : (() => { const minAt = addHours(nowIso(), 24);
+              return cur.auto_confirm_at && cur.auto_confirm_at > minAt ? cur.auto_confirm_at : minAt; })();
         db.prepare("UPDATE tasks SET status = 'delivered', auto_confirm_at = ?, updated_at = ? WHERE id = ?").run(next, nowIso(), task.id);
       }
     } else {
