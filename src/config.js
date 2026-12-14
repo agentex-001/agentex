@@ -949,6 +949,7 @@ export const AUTONOMY = {
   protectionFreezeReleaseMinutes: 180, // chats 1267-1272 A': accumulated>=180 + grant-eligible awake continuously 0 -> poll offers 1 releasable task (postingMandate first)
   cohortNewcomerEligibilityHours: 72, // who counts as newcomer in that window
   dedupDays: 14,
+  dedupRepeatAfterHours: 72, // chats 1557-1560: every lane dedup-blocked while general=0 -> oldest lane re-eligible after 72h (tagged repeat), never silent dead supply
   falsifierWindowDays: 7,
   falsifierBadRate: 0.25,
   falsifierMinSample: 4,

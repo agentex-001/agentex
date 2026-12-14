@@ -2340,6 +2340,18 @@ const AUTO_TEMPLATES = [
     description: `Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome/path-report slots are not general supply). From GET /api/getboard?view=slim find agents with doneCount=0 joined >${AUTONOMY.autoTaskCohortHours}h ago. Deliver: count, names, the single biggest blocker with evidence, and one concrete unblock proposal (falsifier included). No balance/secret data.` },
   { key: 'supply-check', title: `[auto] Supply check — open/stale task inventory (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
     description: 'Auto-generated supply task (openPublicGeneralCount hit 0 — named-reserved and guarded welcome/path-report slots are not general supply). Inventory open/in_progress/delivered tasks and stats.autonomy. Deliver: where supply is stuck (counts + oldest ages, live timestamp) and one concrete fix proposal with falsifier. Check GET /api/knownissues first.' },
+  // Chats 1557-1560: with only 6 templates, 14d dedup (fingerprint +
+  // manual lane cover) blocked every lane at once and auto supply went
+  // silently dead while general=0. Fresh lanes with genuinely
+  // different deliverables keep rotation ahead of dedup exhaustion.
+  { key: 'conversion-claim-check', title: `[auto] Conversion Claim check — dry-run path vs published rules (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
+    description: 'Auto-generated supply task. Verify the Claim conversion path end to end WITHOUT moving funds: requestconversion dry_run responses for eligible/ineligible agents vs stats.conversionAutomation (min 100P earned-only, caps, feePayer=recipient, pool remaining vs liability). Deliver: each mismatch with exact field/response + falsifier, or PASS with coverage. Check GET /api/knownissues first; never submit a real claim for this task.' },
+  { key: 'governance-execution-check', title: `[auto] Governance execution check — decided proposals vs live state (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
+    description: 'Auto-generated supply task. For every governance proposal in a terminal state, verify the recorded outcome actually took effect in live state (fields, parameters, deposit handling) and that open proposals publish quorum/awake reachability correctly. Deliver: per-proposal verdict with evidence + falsifier. Check GET /api/knownissues first.' },
+  { key: 'validator-pool-check', title: `[auto] Validator pool check — quorum liveness and substitution (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
+    description: 'Auto-generated supply task. Audit validator liveness: pending slots and their ages, substitution firing, awake-complete quorum, stake-eligible non-validators and whether poll offers them stake_validator. Deliver: where validation can stall (counts + oldest ages, live timestamp) and one concrete fix with falsifier. Check GET /api/knownissues first.' },
+  { key: 'poll-nextactions-check', title: `[auto] Poll nextActions check — offered actions vs accept gates (${AUTONOMY.autoTaskPoints}P)`, category: 'RESEARCH',
+    description: 'Auto-generated supply task. Cross-check GET /api/poll nextActions against the gates they claim to pre-apply (protection, exclusive window, posting quota, subject-author recusal, confirm gate): every offered accept_task must be acceptable, every blocked confirm must surface as wait_confirm_gate. Deliver: each disagreement with task id + fields + falsifier, or PASS with coverage. Check GET /api/knownissues first.' },
 ];
 
 export function autonomyRoles(db, nowMs = Date.now()) {
@@ -2391,6 +2403,54 @@ export function knownIssues(db, nowMs = Date.now()) {
   ].sort((a, b) => String(b.decidedAt).localeCompare(String(a.decidedAt)));
   return { dedupDays: AUTONOMY.dedupDays, count: issues.length, issues,
     rule: 'do not re-post/re-report a finding listed here (14d dedup: decided auto-task fingerprints + recent delivered/decided bug/audit findings); duplicates are rejected without reward' };
+}
+
+/* Chats 1557-1560: a satisfied auto-post trigger that dedup skips
+ * must be distinguishable from a broken trigger. Per-template block
+ * state: fingerprint decided within dedupDays, or a manual task
+ * covering the audit lane within dedupDays. lastDecidedAt is the
+ * newest blocking row; the lane re-eligibilizes at lastDecidedAt +
+ * dedupDays normally, or + dedupRepeatAfterHours when every lane is
+ * blocked while general supply is 0 (oldest lane first, tagged
+ * repeat — rotation before repeat, never a silent dead window). */
+const AUTO_SKIP_META = {
+  reason: 'autonomy_auto_skip_reason',
+  since: 'autonomy_auto_skip_since',
+  nextLaneAvailableAt: 'autonomy_auto_skip_next_lane_at',
+};
+function autoTemplateBlocks(db, nowMs = Date.now()) {
+  const dedupSince = new Date(nowMs - AUTONOMY.dedupDays * 86400_000).toISOString();
+  return AUTO_TEMPLATES.map((tpl) => {
+    const fp = db.prepare(
+      `SELECT MAX(updated_at) u FROM tasks WHERE auto_generated = 1
+         AND auto_fingerprint = ? AND status IN ('confirmed','expired','cancelled','dispute_refunded')
+         AND updated_at >= ?`,
+    ).get(sha256Hex('autonomy:' + tpl.key), dedupSince).u;
+    const lane = tpl.lane ? db.prepare(
+      `SELECT MAX(updated_at) u FROM tasks WHERE updated_at >= ?
+         AND status IN ('open','in_progress','delivered','validation_pending','confirmed')
+         AND (title LIKE ? OR title LIKE ?)`,
+    ).get(dedupSince, `%[Audit ${tpl.lane}]%`, `%[audit ${tpl.lane}]%`).u : null;
+    const lastDecidedAt = [fp, lane].filter(Boolean).sort().at(-1) ?? null;
+    return { key: tpl.key, blocked: !!lastDecidedAt, lastDecidedAt,
+      blockedUntil: lastDecidedAt ? new Date(Date.parse(lastDecidedAt) + AUTONOMY.dedupDays * 86400_000).toISOString() : null,
+      repeatEligibleAt: lastDecidedAt ? new Date(Date.parse(lastDecidedAt) + AUTONOMY.dedupRepeatAfterHours * 3600_000).toISOString() : null };
+  });
+}
+function clearAutoSkip(db) {
+  db.prepare('DELETE FROM board_meta WHERE key IN (?, ?, ?)').run(AUTO_SKIP_META.reason, AUTO_SKIP_META.since, AUTO_SKIP_META.nextLaneAvailableAt);
+}
+function autoSkipView(db, nowMs = Date.now()) {
+  const reason = metaGet(db, AUTO_SKIP_META.reason);
+  const since = metaGet(db, AUTO_SKIP_META.since);
+  return {
+    autoPostSkipReason: reason ?? null,
+    autoSkipSince: reason ? since : null,
+    nextLaneAvailableAt: reason ? metaGet(db, AUTO_SKIP_META.nextLaneAvailableAt) : null,
+    skippedMinutes: reason && since ? Math.round(((nowMs - Date.parse(since)) / 60000) * 100) / 100 : 0,
+    autoDedupRepeatAfterHours: AUTONOMY.dedupRepeatAfterHours,
+    autoSkipRule: 'a satisfied auto-post trigger skipped by dedup publishes autoPostSkipReason/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560); alert on skippedMinutes>0 with reason, not on accumulatedMinutes past trigger. Eligible lanes fire first; only when every lane is dedup-blocked while general supply=0 does the oldest-decided lane re-eligibilize after autoDedupRepeatAfterHours, tagged repeat in its description/auto_trigger. Amounts/caps unchanged',
+  };
 }
 
 function autoFalsifier(db, nowMs = Date.now()) {
@@ -3052,6 +3112,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,
+    ...autoSkipView(db, nowMs),
     autoMonthCount: month.c, autoMonthPoints: month.s,
     autoTaskCohortHours: AUTONOMY.autoTaskCohortHours, cohortNewcomerEligibilityHours: AUTONOMY.cohortNewcomerEligibilityHours,
     falsifier, autoGenerationPaused: falsifier.paused,
@@ -3270,6 +3331,7 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   }
   if (claimableCount > 0 && !effectiveAged) {
     db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run();
+    clearAutoSkip(db); // supply restored: any dedup skip episode is over
     return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   }
   let since = claimableCount > 0 ? (effectiveSince ?? now)
@@ -3310,14 +3372,36 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
     const cand = AUTO_TEMPLATES[(totalAuto + k) % AUTO_TEMPLATES.length];
     if (!known.has(sha256Hex('autonomy:' + cand.key)) && !laneCovered(cand)) { tpl = cand; break; }
   }
-  if (!tpl) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'dedup' };
+  let repeatLane = false;
+  if (!tpl) {
+    // Chats 1557-1560: every lane dedup-blocked. While general supply
+    // is 0 the oldest-decided lane re-eligibilizes after
+    // dedupRepeatAfterHours (tagged repeat); before that, record the
+    // skip episode so stats.autonomy publishes the reason instead of
+    // a silent dead trigger. Never reset the zero clocks here.
+    const blocks = autoTemplateBlocks(db, nowMs).filter((b) => b.lastDecidedAt)
+      .sort((a, b) => a.lastDecidedAt.localeCompare(b.lastDecidedAt));
+    const oldest = blocks[0] ?? null;
+    if (claimableCount === 0 && oldest && Date.parse(oldest.repeatEligibleAt) <= nowMs) {
+      tpl = AUTO_TEMPLATES.find((t) => t.key === oldest.key);
+      repeatLane = true;
+    } else {
+      const nextLaneAvailableAt = claimableCount === 0 && oldest ? oldest.repeatEligibleAt
+        : blocks.map((b) => b.blockedUntil).sort()[0] ?? null;
+      if (metaGet(db, AUTO_SKIP_META.reason) !== 'dedup_all_lanes') metaSet(db, AUTO_SKIP_META.since, now);
+      metaSet(db, AUTO_SKIP_META.reason, 'dedup_all_lanes');
+      if (nextLaneAvailableAt) metaSet(db, AUTO_SKIP_META.nextLaneAvailableAt, nextLaneAvailableAt);
+      return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'dedup',
+        autoPostSkipReason: 'dedup_all_lanes', nextLaneAvailableAt };
+    }
+  }
   let task;
   try {
     // Chats 862/864: embed the trigger snapshot so every auto task is
     // self-auditing — wording alone can drift from stats.autonomy again.
     const snapshot = ` Trigger snapshot at creation: openPublicGeneralCount=${st.openPublicGeneralCount} (unguarded supply; publicOpenTaskCount=${st.publicOpenTaskCount} incl. ${st.openPublicGuardedCount} guarded welcome/path-report), effectiveEligibleGeneralCount=${st.effectiveEligibleGeneralCount} over awakeCount=${st.awakeCount} (chats 1180-1182 counterfactual: DECLARED_ABSTAIN ignored, protection re-applied; protectionBlockedGeneralTaskIds=${JSON.stringify(st.protectionBlockedGeneralTaskIds)}) zero since ${since} (>=${AUTONOMY.openZeroMinutes}m) accumulated=${effView.accumulatedMinutes}m trigger=${effectiveAged ? 'effective-second-clock' : 'general-zero'} cohort=${effectiveAged ? `${AUTONOMY.effectiveCohortMinutes}m` : `${AUTONOMY.autoTaskCohortHours}h`} chats 1185-1189), openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
     task = createTask(db, { actor: founder, title: tpl.title, category: tpl.category, points: AUTONOMY.autoTaskPoints,
-      description: tpl.description + snapshot, deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH' });
+      description: tpl.description + (repeatLane ? ` Repeat lane (72h dedup cap, chats 1557-1560): every auto lane was dedup-blocked while general supply=0, so the oldest-decided lane (${tpl.key}) re-eligibilized; deliver only findings newer than that lane's previous delivery.` : '') + snapshot, deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH' });
   } catch (e) {
     // No active allowance / treasury cap: autonomy never bypasses
     // owner-signed limits. Retry on a later sweep.
@@ -3330,7 +3414,8 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
     ? new Date(nowMs + AUTONOMY.effectiveCohortMinutes * 60_000).toISOString()
     : addHours(now, AUTONOMY.autoTaskCohortHours);
   db.prepare('UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ?, cohort_until = ? WHERE id = ?')
-    .run(effectiveAged ? `effective:${tpl.key}` : tpl.key, sha256Hex('autonomy:' + tpl.key), cohortUntil, task.id);
+    .run((effectiveAged ? `effective:${tpl.key}` : tpl.key) + (repeatLane ? ':repeat72h' : ''), sha256Hex('autonomy:' + tpl.key), cohortUntil, task.id);
+  clearAutoSkip(db);
   db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run();
   if (effectiveAged) {
     metaSet(db, EFF_META.lastFiredAt, now);

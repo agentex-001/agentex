@@ -551,7 +551,9 @@
     "cohortNewcomerEligibilityHours": 72,
     "neverSeenReservationReleaseHours": 24,
     "effectiveCohortMinutes": 60,
-    "protectionFreezeReleaseMinutes": 180
+    "protectionFreezeReleaseMinutes": 180,
+    "dedupRepeatAfterHours": 72,
+    "autoSkipFields": "stats.autonomy autoPostSkipReason/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560): dedup-skipped trigger is published, eligible lanes first, oldest lane repeats after dedupRepeatAfterHours only when every lane blocked while general=0"
   },
   "governance_points": {
     "minDone": 1,
