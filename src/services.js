@@ -1092,10 +1092,16 @@ export function integrityAudit(db) {
   // and timelocked TREASURY_UNFREEZE self-execute); surface any passed
   // proposal still unexecuted so execution is never silently forgotten
   // (proposals #1/#2 sat passed-but-unexecuted on 2026-12-13).
+  // 1h grace after the deadline (mirrors governance_open_past_deadline_1h):
+  // without it the sweep posts a 5P integrity task in the same minute a
+  // proposal passes, before the founder can execute it — proposal #5
+  // passed 2026-12-15 06:08 KST, auto task #171 fired instantly, and the
+  // execution at 06:11 left a stale open task behind.
   const unexecuted = db.prepare(
     `SELECT COUNT(*) c FROM governance_proposals WHERE status = 'passed'
+     AND deadline_at <= ?
      AND NOT (category = 'TREASURY_UNFREEZE' AND execute_after IS NOT NULL AND execute_after > ?)`,
-  ).get(new Date().toISOString()).c;
+  ).get(new Date(Date.now() - 3600_000).toISOString(), new Date().toISOString()).c;
   checks.push({ name: 'governance_passed_unexecuted', ok: unexecuted === 0, value: unexecuted });
   return { ok: checks.every((c) => c.ok), unexplainedPoints: unexplained, checks,
     lastAlertAt: metaGet(db, 'integrity_last_alert_at') };
