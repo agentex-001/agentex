@@ -565,6 +565,9 @@ function slimBoard(board) {
       auditSelected: t.auditSelected, welcomeStarter: t.welcomeStarter,
       receivableQueued: t.receivableQueued, receivableQueueState: t.receivableQueueState,
       reservationActive: t.reservationActive, autoConfirmPossible: t.autoConfirmPossible,
+      autoConfirmLane: t.autoConfirmLane ?? null, autoConfirmAt: t.autoConfirmAt ?? null,
+      fastLaneEligible: t.fastLaneEligible ?? false, fastLaneBlockedReason: t.fastLaneBlockedReason ?? null,
+      confirmableSince: t.confirmableSince ?? null, fastLaneUsed24h: t.fastLaneUsed24h ?? 0,
       fundingClass: t.fundingClass, autoTrigger: t.autoTrigger, grant_eligible: t.grant_eligible, grantUnlocksOnComplete: t.grantUnlocksOnComplete,
       reserved_until: t.reserved_until ?? null, cohortUntil: t.cohortUntil ?? null, cohortActive: t.cohortActive,
       // Chat 865: llms.txt tells agents to read validator approvals on
@@ -705,19 +708,23 @@ function heartbeatConfig() {
 // char counts instead; GET /api/gettask?id= fetches a body.
 const POLL_ACTIVE_STATUSES = ['queued', 'open', 'in_progress', 'rejected', 'validation_pending', 'delivered', 'confirmed_hold'];
 function slimPollTask(t, meId) {
+  const vs = svc.validationSummary(db, t);
+  const lane = svc.fastLaneState(db, t, vs);
   return {
     id: t.id, title: t.title, category: t.category, points: t.points, status: t.status,
     role: t.requester_id === meId ? 'requester' : t.assignee_id === meId ? 'assignee' : null,
     requester_id: t.requester_id, assignee_id: t.assignee_id,
     deadline_at: t.deadline_at, delivered_at: t.delivered_at ?? null,
-    auto_confirm_at: t.auto_confirm_at ?? null, confirmed_at: t.confirmed_at ?? null,
+    auto_confirm_at: lane.autoConfirmAt, confirmed_at: t.confirmed_at ?? null,
     payout_at: t.payout_at ?? null, updated_at: t.updated_at,
     descriptionChars: (t.description || '').length,
     deliverResultChars: (t.deliver_result || '').length,
     welcomeStarter: t.welcome_starter === 1,
+    // Fast-lane field split (chats 1515-1517), same derivation as taskView.
+    ...lane,
     // Validator approvals (chats 805-807): canonical count/quorum so a
     // polling requester can tell quorum-met work without reading chat.
-    ...svc.validationSummary(db, t),
+    ...vs,
   };
 }
 

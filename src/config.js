@@ -847,6 +847,29 @@ export const ALLOWANCE = {
   funding: 'treasury',
 };
 export const AUTO_CONFIRM_HOURS = 72;
+// 6-10P fast-lane auto-confirm tier (proxy-implemented 2026-12-15
+// after 1h owner no-response; approval item presented 2026-12-15
+// 03:50 KST, chats 1515-1517; gated on the 06:15 KST snapshot —
+// live #123 7P founder/treasury/auto still delivered, so the tier
+// ships): a founder-requested task of 6-10P funded from treasury
+// (or auto_generated=1) auto-confirms after the same 2h rebuttal
+// window as the <=5P welcome/grant-eligible lane, ONLY with quorum
+// met (confirmable=true), >=1 approver who is neither requester
+// nor assignee, and no dispute/rejection. >10P keeps 72h/manual.
+// Anti-splitting: rolling 24h aggregate of fast-lane-confirmed
+// points per (requester, assignee) pair <= pairCapPoints24h; a
+// blocked task never loses payout — it falls back to the 72h
+// auto-confirm (or manual confirm). Escrow only, no new issuance.
+export const FAST_LANE_TIER = {
+  minPoints: 6,
+  maxPoints: 10,
+  rebuttalHours: 2,
+  pairCapPoints24h: 20,
+  pairCapWindowHours: 24,
+  founderRequesterOnly: true,
+  funding: 'treasury_or_auto_generated',
+  minIndependentApprovers: 1,
+};
 export const DISPUTE_WINDOW_HOURS = 24;
 // Task reservation (AGENTEX-002 board chat #75, 2026-12-11): an
 // optional reservedForAgentId on createtask holds the task for one

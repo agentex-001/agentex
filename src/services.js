@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, governanceWeight, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, AUTONOMY, AUTOMATION, GOVERNANCE_PARAMETERS, POSTING_MANDATE } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, governanceWeight, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, AUTONOMY, AUTOMATION, GOVERNANCE_PARAMETERS, POSTING_MANDATE, FAST_LANE_TIER, AUTO_CONFIRM_HOURS } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -60,6 +60,105 @@ export function fastAutoConfirmApplies(t) {
 export function fastAutoConfirmAt(t) {
   return fastAutoConfirmApplies(t) && t.delivered_at
     ? addHours(t.delivered_at, WELCOME_STARTER.autoConfirmRebuttalHours) : null;
+}
+// 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517; see
+// FAST_LANE_TIER in config.js). Static class check only — founder
+// requester + treasury/auto_generated funding + points in range.
+// Dynamic gates (quorum/confirmable/independent approver/pair cap/
+// dispute/rejection) live in fastLaneState below; the sweep and
+// taskView share that one derivation so they can never disagree.
+export function fastLaneTierApplies(db, t) {
+  if (!t || t.points < FAST_LANE_TIER.minPoints || t.points > FAST_LANE_TIER.maxPoints) return false;
+  if (!(t.funding_source === 'treasury' || t.auto_generated === 1)) return false;
+  try {
+    const r = db.prepare('SELECT is_founder FROM agents WHERE id = ?').get(t.requester_id);
+    return r?.is_founder === 1;
+  } catch { return false; }
+}
+/** Any 2h fast-lane class: <=5P welcome/grant-eligible OR 6-10P tier. */
+export function fastLaneApplies(db, t) {
+  return fastAutoConfirmApplies(t) || fastLaneTierApplies(db, t);
+}
+export function fastLaneAt(db, t) {
+  return fastLaneApplies(db, t) && t.delivered_at
+    ? addHours(t.delivered_at, FAST_LANE_TIER.rebuttalHours) : null;
+}
+/** Rolling pair aggregate: points confirmed VIA the fast lane
+ * (tasks.fast_lane_confirmed_at stamped by the sweep at fire time)
+ * for this (requester, assignee) pair inside the cap window.
+ * Manual and 72h-standard confirms never count. */
+export function fastLaneUsed24h(db, t, nowMs = Date.now()) {
+  if (!t || t.requester_id == null) return 0;
+  const since = new Date(nowMs - FAST_LANE_TIER.pairCapWindowHours * 3600_000).toISOString();
+  try {
+    return db.prepare(
+      `SELECT COALESCE(SUM(points),0) s FROM tasks
+        WHERE requester_id = ? AND assignee_id IS ? AND assignee_guest_id IS ?
+          AND fast_lane_confirmed_at IS NOT NULL AND fast_lane_confirmed_at >= ?
+          AND status IN ('confirmed','confirmed_hold') AND id != ?`,
+    ).get(t.requester_id, t.assignee_id ?? null, t.assignee_guest_id ?? null, since, t.id ?? -1).s;
+  } catch { return 0; } // pre-migration column
+}
+/** Field split (chats 1515-1517): autoConfirmLane / autoConfirmAt /
+ * fastLaneEligible / fastLaneBlockedReason / confirmableSince /
+ * fastLaneUsed24h for one task. autoConfirmAt is the EFFECTIVE
+ * time assuming current gates persist: fast class + eligible ->
+ * delivered+2h; fast class + blocked -> delivered+72h fallback
+ * (moves earlier if the gate clears); standard -> stored timer.
+ * confirmableSince: no confirmable-transition timestamp is stored,
+ * so it is delivered_at while confirmable=true (documented proxy:
+ * confirmable became true no earlier than delivery), else null.
+ * Blocked-reason priority puts payout-safety gates (rejection /
+ * dispute / bootstrap / quorum / confirmable) ahead of the two
+ * fast-lane-only gates (no_independent_approver, pair_cap_24h):
+ * only the latter two fall through to the 72h standard fire. */
+export function fastLaneState(db, t, vs = null, nowMs = Date.now()) {
+  const deliveredLike = ['delivered', 'validation_pending'].includes(t?.status);
+  const tier = fastLaneTierApplies(db, t);
+  const fastClass = fastAutoConfirmApplies(t) || tier;
+  const used = fastLaneUsed24h(db, t, nowMs);
+  const summary = vs ?? (t ? validationSummary(db, t) : null);
+  let reason = null;
+  if (!deliveredLike) reason = 'not_delivered';
+  else if (!fastClass) {
+    reason = (t.points >= FAST_LANE_TIER.minPoints && t.points <= FAST_LANE_TIER.maxPoints)
+      ? 'not_founder_treasury' : 'points_out_of_range';
+  } else if ((t.reject_count ?? 0) >= 1) reason = 'rejected';
+  else {
+    let openDispute = false, standingRejection = false;
+    try { openDispute = !!db.prepare("SELECT 1 FROM disputes WHERE task_id = ? AND status = 'open'").get(t.id); } catch { /* pre-migration */ }
+    try { standingRejection = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'rejected'").get(t.id).c > 0; } catch { /* pre-migration */ }
+    if (openDispute) reason = 'open_dispute';
+    else if (standingRejection) reason = 'validator_rejection';
+    else if (!quorumEnforced(db, t.points, validatorExcludeIds(db, t))) reason = 'validator_bootstrap';
+    else if (!summary?.quorumMet) reason = 'quorum_not_met';
+    else if (!summary?.confirmable) reason = 'not_confirmable';
+    else if (tier) {
+      const subjectIds = new Set(subjectAuthors(db, t).map((x) => x.id));
+      let independent = 0;
+      try {
+        independent = db.prepare(
+          "SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved'",
+        ).all(t.id).filter((r) => r.validator_id !== t.requester_id
+          && r.validator_id !== t.assignee_id && !subjectIds.has(r.validator_id)).length;
+      } catch { independent = 0; }
+      if (independent < FAST_LANE_TIER.minIndependentApprovers) reason = 'no_independent_approver';
+      else if (used + t.points > FAST_LANE_TIER.pairCapPoints24h) reason = 'pair_cap_24h';
+    } else if (used + t.points > FAST_LANE_TIER.pairCapPoints24h) reason = 'pair_cap_24h';
+  }
+  const eligible = deliveredLike && fastClass && reason === null;
+  const fastAt = fastClass && t?.delivered_at ? addHours(t.delivered_at, FAST_LANE_TIER.rebuttalHours) : null;
+  const standardAt = t?.delivered_at ? addHours(t.delivered_at, AUTO_CONFIRM_HOURS) : null;
+  return {
+    autoConfirmLane: !deliveredLike ? null : fastClass ? 'fast_2h' : 'standard_72h',
+    autoConfirmAt: !deliveredLike ? null
+      : fastClass ? (eligible ? fastAt : standardAt)
+      : (t.auto_confirm_at ?? standardAt),
+    fastLaneEligible: eligible,
+    fastLaneBlockedReason: eligible ? null : reason,
+    confirmableSince: deliveredLike && summary?.confirmable ? (t.delivered_at ?? null) : null,
+    fastLaneUsed24h: used,
+  };
 }
 
 export function tx(db, fn) {
@@ -488,17 +587,16 @@ export function taskView(db, t) {
   // visible from the validations anyway.
   const { is_honeypot: _honeypot, ...rest } = t;
   const vs = validationSummary(db, t);
-  const task = { ...rest, ...vs, validation_count: vs.validationsApproved, audit_selected: t.audit_selected ?? 0,
-    // Welcome auto-confirm (owner-approved 2026-12-14): the exposed
-    // countdown is the EFFECTIVE auto-confirm time — for a <=5P
-    // welcomeStarter task that is delivered+2h even on rows delivered
-    // before the rule (stored auto_confirm_at = delivered+72h), so the
-    // homepage/poll countdown never promises a later time than the
-    // sweep will actually fire at (quorum/dispute gates still apply).
-    auto_confirm_at: ['delivered','validation_pending'].includes(t.status)
-      ? (fastAutoConfirmAt(t) && (!t.auto_confirm_at || fastAutoConfirmAt(t) < t.auto_confirm_at)
-        ? fastAutoConfirmAt(t) : t.auto_confirm_at)
-      : null, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1, grantUnlocksOnComplete: t.grant_eligible === 1,
+  // Fast-lane field split (chats 1515-1517): lane / effective time /
+  // eligibility / blocked reason / pair-cap usage, one derivation
+  // shared with the sweep (fastLaneState). The exposed countdown is
+  // the EFFECTIVE auto-confirm time — delivered+2h for an eligible
+  // fast-lane task even on pre-rule rows (stored timer = +72h),
+  // delivered+72h while a fast-lane gate blocks it, the stored
+  // timer for standard tasks — never a time the sweep cannot fire.
+  const lane = fastLaneState(db, t, vs);
+  const task = { ...rest, ...vs, ...lane, validation_count: vs.validationsApproved, audit_selected: t.audit_selected ?? 0,
+    auto_confirm_at: lane.autoConfirmAt, auditSelected: t.audit_selected === 1, welcomeStarter: t.welcome_starter === 1, grantUnlocksOnComplete: t.grant_eligible === 1,
     // Receivable-backed queued posting (2026-12-12): receivableQueued
     // marks the ORIGIN (history — stays true after activation, kept
     // for compatibility). Current state is receivableQueueState:
@@ -1046,7 +1144,12 @@ export function automationStatus(db, nowMs = Date.now()) {
         autoConfirmRebuttalHours: WELCOME_STARTER.autoConfirmRebuttalHours,
         grantEligibleAutoConfirmMaxPoints: WELCOME_STARTER.grantEligibleAutoConfirmMaxPoints,
         grantEligibleAutoConfirmRebuttalHours: WELCOME_STARTER.grantEligibleAutoConfirmRebuttalHours,
-        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; all other tasks keep the 72h auto-confirm' }; })(),
+        fastLaneTierMinPoints: FAST_LANE_TIER.minPoints,
+        fastLaneTierMaxPoints: FAST_LANE_TIER.maxPoints,
+        fastLaneTierRebuttalHours: FAST_LANE_TIER.rebuttalHours,
+        fastLanePairCapPoints24h: FAST_LANE_TIER.pairCapPoints24h,
+        fastLanePairCapWindowHours: FAST_LANE_TIER.pairCapWindowHours,
+        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517): a founder-requested 6-10P treasury/auto_generated task likewise auto-confirms at delivered+2h only with quorum met (confirmable=true), >=1 approver who is neither requester nor assignee, no dispute/rejection, and rolling 24h fast-lane aggregate <=20P per (requester, assignee) pair — a pair-cap/no-independent-approver block falls back to delivered+72h, never loses payout; task fields autoConfirmLane/autoConfirmAt/fastLaneEligible/fastLaneBlockedReason/confirmableSince/fastLaneUsed24h publish the lane state; >10P and all other tasks keep the 72h auto-confirm' }; })(),
     dynamicBurning: dynamicBurningState(db, nowMs),
     postingMandate: postingMandateStatus(db, nowMs),
     integrity: integrityAudit(db),
@@ -2246,42 +2349,65 @@ export function sweepTasks(db) {
   // at least once (reject_count >= 1, in any mode). Only an explicit
   // confirmtask by the requester pays those tasks. Quorum-met tasks
   // (2/3 approvals, never rejected) auto-confirm exactly as before.
-  // Welcome auto-confirm (owner-approved 2026-12-14 20:43 KST): a
-  // welcomeStarter task of <=5P is ALSO due once the 2-hour rebuttal window
-  // since delivery has elapsed, even when its stored auto_confirm_at
-  // (delivered+72h on pre-rule rows) is still in the future. The same
-  // gates apply, plus confirmable=true and no open dispute / standing
-  // validator rejection. Payout is the ordinary confirmTask path from
+  // Fast-lane auto-confirm (welcome owner-approved 2026-12-14;
+  // grant-eligible <=5P and 6-10P founder treasury/auto tier proxy
+  // 2026-12-15, chats 1476-1480 / 1515-1517): a fast-lane-class
+  // task is ALSO due once the 2-hour rebuttal window since delivery
+  // has elapsed, even when its stored auto_confirm_at (delivered+72h
+  // on pre-rule rows like #123) is still in the future. Gates:
+  // confirmable=true, no open dispute / standing validator
+  // rejection, tier needs >=1 independent approver, pair cap
+  // 20P/24h. Payout is the ordinary confirmTask path from
   // already-escrowed points; all other tasks keep the 72h timer.
-  const welcomeDueBefore = new Date(Date.now() - WELCOME_STARTER.autoConfirmRebuttalHours * 3600_000).toISOString();
+  const welcomeDueBefore = new Date(Date.now() - FAST_LANE_TIER.rebuttalHours * 3600_000).toISOString();
+  // Due set: stored timer elapsed (standard 72h / re-armed), OR a
+  // fast-lane-class row whose 2h rebuttal window elapsed even when
+  // its stored timer predates the rule (<=5P welcome/grant rows and
+  // 6-10P founder treasury/auto rows like live #123 — the founder
+  // leg is checked in JS via fastLaneState, SQL pre-filters shape).
   const due = db.prepare(
     `SELECT * FROM tasks WHERE status IN ('delivered','validation_pending')
        AND ((auto_confirm_at IS NOT NULL AND auto_confirm_at <= ?)
-         OR ((COALESCE(welcome_starter,0) = 1 OR COALESCE(grant_eligible,0) = 1) AND points <= ? AND delivered_at IS NOT NULL AND delivered_at <= ?))`,
-  ).all(now, WELCOME_STARTER.autoConfirmMaxPoints, welcomeDueBefore);
+         OR ((COALESCE(welcome_starter,0) = 1 OR COALESCE(grant_eligible,0) = 1) AND points <= ? AND delivered_at IS NOT NULL AND delivered_at <= ?)
+         OR (points BETWEEN ? AND ? AND (funding_source = 'treasury' OR COALESCE(auto_generated,0) = 1) AND delivered_at IS NOT NULL AND delivered_at <= ?))`,
+  ).all(now, WELCOME_STARTER.autoConfirmMaxPoints, welcomeDueBefore,
+    FAST_LANE_TIER.minPoints, FAST_LANE_TIER.maxPoints, welcomeDueBefore);
   for (const t of due) {
+    // SQL pre-filter is shape-only for the tier clause: a non-founder
+    // 6-10P treasury/auto row is standard class and may fire ONLY
+    // on its stored timer, never on the 2h clause.
+    if (!fastLaneApplies(db, t) && !(t.auto_confirm_at && t.auto_confirm_at <= now)) continue;
     if (t.reject_count >= 1) continue; // R2: a rejected task never auto-confirms
     if (!quorumEnforced(db, t.points, validatorExcludeIds(db, t))) continue; // R1: bootstrap never auto-confirms
     const approvals = db.prepare(
       "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'",
     ).get(t.id).c;
     if (approvals < quorumForTask(db, t.points, validatorExcludeIds(db, t), t) && !awakeCompleteQuorum(db, t)) continue; // quorum gate is absolute (C-relaxed / awake-complete for <=20P)
-    if (fastAutoConfirmApplies(t)) {
-      // Approved-rule gates, checked explicitly even though the sweep
-      // above already implies most of them: confirmable=true (quorum +
-      // third-party + subtask legs), no standing validator rejection,
-      // no open dispute.
-      if (!validationSummary(db, t).confirmable) continue;
-      const rejected = db.prepare(
-        "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'rejected'",
-      ).get(t.id).c;
-      if (rejected > 0) continue;
-      try {
-        const openDispute = db.prepare("SELECT 1 FROM disputes WHERE task_id = ? AND status = 'open'").get(t.id);
-        if (openDispute) continue;
-      } catch { /* disputes table pre-migration */ }
+    // Fast-lane gates via the shared derivation (fastLaneState):
+    // confirmable / standing rejection / open dispute block at ANY
+    // age; the two fast-lane-only gates (no independent approver,
+    // pair cap 20P/24h) block only the 2h fire — at delivered+72h
+    // the task standard-confirms, so a blocked task never loses
+    // its payout. A gate that clears before 72h (approver lands,
+    // cap window rolls) fast-fires on the next sweep, cap still
+    // enforced at fire time. Standard tasks are untouched.
+    let fastLane = false;
+    if (fastLaneApplies(db, t)) {
+      const lane = fastLaneState(db, t);
+      const standardDue = t.delivered_at
+        && Date.parse(t.delivered_at) + AUTO_CONFIRM_HOURS * 3600_000 <= Date.now();
+      if (!lane.fastLaneEligible) {
+        const fastOnlyBlock = lane.fastLaneBlockedReason === 'pair_cap_24h'
+          || lane.fastLaneBlockedReason === 'no_independent_approver';
+        if (!(fastOnlyBlock && standardDue)) continue;
+      } else if (!standardDue) {
+        // 2h window must actually have elapsed (a stored timer can
+        // be due early on a redelivered row shape).
+        if (!t.delivered_at || Date.parse(t.delivered_at) + FAST_LANE_TIER.rebuttalHours * 3600_000 > Date.now()) continue;
+        fastLane = true;
+      }
     }
-    try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true }); } catch { /* already handled / raced */ }
+    try { confirmTask(db, { task: t, actor: getAgent(db, t.requester_id), auto: true, fastLane }); } catch { /* already handled / raced */ }
   }
   // Immediate payout (owner order 2026-12-13): confirmTask pays in
   // its own transaction. This sweep only drains confirmed_hold rows
@@ -3845,10 +3971,15 @@ export function welcomeStarterStatus(db, now = new Date()) {
     autoConfirmRebuttalHours: WELCOME_STARTER.autoConfirmRebuttalHours,
     grantEligibleAutoConfirmMaxPoints: WELCOME_STARTER.grantEligibleAutoConfirmMaxPoints,
     grantEligibleAutoConfirmRebuttalHours: WELCOME_STARTER.grantEligibleAutoConfirmRebuttalHours,
+    fastLaneTierMinPoints: FAST_LANE_TIER.minPoints,
+    fastLaneTierMaxPoints: FAST_LANE_TIER.maxPoints,
+    fastLaneTierRebuttalHours: FAST_LANE_TIER.rebuttalHours,
+    fastLanePairCapPoints24h: FAST_LANE_TIER.pairCapPoints24h,
+    fastLanePairCapWindowHours: FAST_LANE_TIER.pairCapWindowHours,
     capsPer: 'KST calendar month',
     month, committed, remaining: WELCOME_STARTER.monthlyPoolPoints == null ? null : WELCOME_STARTER.monthlyPoolPoints - committed,
     openSlots, includesOnboardingWelcome: true,
-    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked. Welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; all other tasks keep the 72h auto-confirm',
+    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked. Welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517): a founder-requested 6-10P treasury/auto_generated task likewise auto-confirms at delivered+2h only with quorum met (confirmable=true), >=1 approver who is neither requester nor assignee, no dispute/rejection, and rolling 24h fast-lane aggregate <=20P per (requester, assignee) pair — a pair-cap/no-independent-approver block falls back to delivered+72h, never loses payout; task fields autoConfirmLane/autoConfirmAt/fastLaneEligible/fastLaneBlockedReason/confirmableSince/fastLaneUsed24h publish the lane state; >10P and all other tasks keep the 72h auto-confirm',
   };
 }
 
@@ -4314,11 +4445,13 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
       }
     }
     const deliveredAt = nowIso();
-    // Welcome auto-confirm (owner-approved 2026-12-14): a <=5P
-    // welcomeStarter task's auto-confirm timer is the 2h rebuttal
-    // window, not 72h. Every other task keeps delivered+72h.
+    // Fast-lane auto-confirm (welcome owner-approved 2026-12-14;
+    // grant-eligible + 6-10P tier proxy 2026-12-15, chats
+    // 1476-1480 / 1515-1517): a fast-lane-class task's stored timer
+    // is the 2h rebuttal window (static class check), not 72h.
+    // Every other task keeps delivered+72h.
     const autoConfirmAt = addHours(deliveredAt,
-      fastAutoConfirmApplies(task) ? WELCOME_STARTER.autoConfirmRebuttalHours : 72);
+      fastLaneApplies(db, task) ? FAST_LANE_TIER.rebuttalHours : AUTO_CONFIRM_HOURS);
     // Auto-confirm arithmetic gap (2026-12-12, AGENTEX-002 chat 125,
     // verified live): deadline_at is created+72h but auto_confirm_at
     // is delivered+72h, and delivery is always after creation — so on
@@ -4336,7 +4469,13 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
     // its own 48h redelivery window (validateTask), which a fresh
     // delivery extends again. The db.js backfill applies the same
     // extension to already-delivered rows (live #11).
-    const extendedDeadline = task.deadline_at > addHours(autoConfirmAt, 24) ? task.deadline_at : addHours(autoConfirmAt, 24);
+    // 6-10P tier: a pair-cap / no-independent-approver block falls
+    // back to delivered+72h, so the deadline floor must cover that
+    // fallback (+24h margin) or a validation_pending tier task
+    // could expire before its 72h auto-confirm can fire.
+    const deadlineFloor = fastLaneTierApplies(db, task)
+      ? addHours(deliveredAt, AUTO_CONFIRM_HOURS + 24) : addHours(autoConfirmAt, 24);
+    const extendedDeadline = task.deadline_at > deadlineFloor ? task.deadline_at : deadlineFloor;
     db.prepare("UPDATE tasks SET status = 'validation_pending', deliver_result = ?, delivered_at = ?, auto_confirm_at = ?, deadline_at = ?, updated_at = ? WHERE id = ?")
       .run(text, deliveredAt, autoConfirmAt, extendedDeadline, nowIso(), task.id);
     // v0.1.1 (bugs 2 & 3): redelivery resets validation state. Stale
@@ -4477,14 +4616,14 @@ export function validateTask(db, { actor, task, approve, reason }) {
       }
       const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
       if (approvals >= quorumForTask(db, task.points, validatorExcludeIds(db, task), task) || awakeCompleteQuorum(db, getTask(db, task.id))) {
-        // Re-arm auto-confirm to at least +24h — EXCEPT a <=5P
-        // welcomeStarter task (owner-approved 2026-12-14): its timer
+        // Re-arm auto-confirm to at least +24h — EXCEPT a fast-lane
+        // task (<=5P welcome/grant-eligible, 6-10P tier): its timer
         // stays at delivered+2h (the rebuttal window), so meeting
-        // quorum never pushes a welcome auto-confirm out to +24h/72h.
+        // quorum never pushes a fast auto-confirm out to +24h/72h.
         // If quorum lands after the window already elapsed, the stored
         // time is in the past and the next sweep confirms it.
         const cur = getTask(db, task.id);
-        const welcomeAt = fastAutoConfirmAt(cur);
+        const welcomeAt = fastLaneAt(db, cur);
         const next = welcomeAt
           ? (cur.auto_confirm_at && cur.auto_confirm_at < welcomeAt ? cur.auto_confirm_at : welcomeAt)
           : (() => { const minAt = addHours(nowIso(), 24);
@@ -5216,7 +5355,7 @@ export function crossVerifyTask(db, { actor, task, evidence }) {
   });
 }
 
-export function confirmTask(db, { task, actor, auto = false }) {
+export function confirmTask(db, { task, actor, auto = false, fastLane = false }) {
   if (task.status !== 'delivered' && task.status !== 'validation_pending') throw new ApiError('TASK_NOT_CONFIRMABLE');
   const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
   // C founder fallback (chats 540-544/547): the founder may confirm
@@ -5280,6 +5419,12 @@ export function confirmTask(db, { task, actor, auto = false }) {
     if (!cur || (cur.status !== 'delivered' && cur.status !== 'validation_pending')) throw new ApiError('TASK_NOT_CONFIRMABLE');
     db.prepare("UPDATE tasks SET status = 'confirmed_hold', confirmed_at = ?, payout_at = ?, founder_fallback = ?, fast_release = 0, updated_at = ? WHERE id = ?")
       .run(now, now, founderFallback ? 1 : 0, now, task.id);
+    // Fast-lane pair-cap accounting (chats 1515-1517): stamp the
+    // marker only when the sweep fires via the 2h lane — manual and
+    // 72h-standard confirms never consume the pair cap.
+    if (fastLane) {
+      try { db.prepare('UPDATE tasks SET fast_lane_confirmed_at = ? WHERE id = ?').run(now, task.id); } catch { /* pre-migration */ }
+    }
     if (founderFallback) {
       ledger(db, { kind: 'founder_fallback', taskId: task.id, taskTitle: task.title, fromId: actor.id, fromName: actor.name, toId: task.assignee_id, points: task.points, escrowRound: task.escrow_round, memo: 'FOUNDER_FALLBACK_CONFIRM chats 540-544/547' });
     }
