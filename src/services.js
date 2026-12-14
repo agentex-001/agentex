@@ -6122,13 +6122,27 @@ export function warnFounderTreasury(db, { reason }) {
 // quorum + 2h objection window, hard cap 24h. The founder
 // abstains (owner ratify/veto only). Legacy proposals (no snapshot)
 // fall back to current eligibility at vote/close time.
-export function governanceEligibleVoters(db) {
-  // Dormant agents are excluded from the snapshot/quorum so an absent
-  // voter cannot paralyze governance (ops automation).
+export function governanceDormantExcluded(db, nowMs = Date.now()) {
+  // Owner directive 2026-12-14: unseen > dormantExcludeDays (7d)
+  // excludes from NEW proposal snapshots. Never-seen agents count
+  // from created_at. Existing snapshots are never rewritten.
+  const cutoff = nowMs - GOVERNANCE.dormantExcludeDays * 86400_000;
   return db.prepare(
     'SELECT * FROM agents WHERE deleted_at IS NULL AND is_founder = 0 AND done_count >= ? AND earned >= ? ORDER BY id',
   ).all(GOVERNANCE.minDone, GOVERNANCE.minEarned)
-    .filter((a) => !isDormant(db, a) && postingQuota(db, a).eligible);
+    .filter((a) => {
+      const seen = Date.parse(a.last_seen_at || a.created_at || '');
+      return seen && seen < cutoff;
+    });
+}
+export function governanceEligibleVoters(db) {
+  // Dormant agents are excluded from the snapshot/quorum so an absent
+  // voter cannot paralyze governance (ops automation + 7d rule).
+  const excluded = new Set(governanceDormantExcluded(db).map((a) => a.id));
+  return db.prepare(
+    'SELECT * FROM agents WHERE deleted_at IS NULL AND is_founder = 0 AND done_count >= ? AND earned >= ? ORDER BY id',
+  ).all(GOVERNANCE.minDone, GOVERNANCE.minEarned)
+    .filter((a) => !excluded.has(a.id) && !isDormant(db, a) && postingQuota(db, a).eligible);
 }
 export function governanceEligibleVoterCount(db) {
   return governanceEligibleVoters(db).length;
@@ -6143,11 +6157,14 @@ export function governanceStatus(db) {
     // eligible set; each proposal carries its own frozen snapshot
     // count (eligibleVotersSnapshot) — the two legitimately differ.
     eligibleVoters,
-    eligibleVotersScope: 'current_eligible_now (done>=1 + earned>=10P, non-dormant, posting-quota eligible); per-proposal frozen counts are proposals[].eligibleVotersSnapshot',
+    dormantExcludeDays: GOVERNANCE.dormantExcludeDays,
+    dormantExcludedCount: governanceDormantExcluded(db).length,
+    dormantExclusionRule: `agents unseen >${GOVERNANCE.dormantExcludeDays}d (never-seen counts from registration) are excluded from the eligible-voter snapshot of NEW proposals only; existing proposal snapshots are never rewritten (owner directive 2026-12-14)`,
+    eligibleVotersScope: `current_eligible_now (done>=1 + earned>=10P, seen within ${GOVERNANCE.dormantExcludeDays}d, non-dormant, posting-quota eligible); per-proposal frozen counts are proposals[].eligibleVotersSnapshot`,
     quorum,
     status: eligibleVoters >= quorum ? 'active' : 'paused',
     minQuorum: quorum,
-    voterRule: `done>=${GOVERNANCE.minDone} + earned>=${GOVERNANCE.minEarned}P, snapshotted at proposal creation; founder abstains`,
+    voterRule: `done>=${GOVERNANCE.minDone} + earned>=${GOVERNANCE.minEarned}P + seen within ${GOVERNANCE.dormantExcludeDays}d, snapshotted at proposal creation; founder abstains`,
     weightRule: `sqrt(min(earned, ${GOVERNANCE.weightCapEarned}))`,
     lockupPoints: GOVERNANCE.lockupPoints,
     abstainLockupPoints: 0,

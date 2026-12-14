@@ -1213,6 +1213,10 @@ export const GOVERNANCE = {
   lockupPoints: 5,
   proposalDepositPoints: 5,
   quorumVoters: 4,
+  // Owner directive 2026-12-14: agents unseen >7d are excluded from
+  // the eligible-voter snapshot of NEW proposals (existing snapshots
+  // untouched) so absent voters cannot inflate the denominator.
+  dormantExcludeDays: 7,
   timelockHours: 24,
   categories: ['TREASURY_SPEND', 'BUDGET', 'VESTING', 'AUDITOR', 'POLICY', 'TREASURY_UNFREEZE', 'PARAMETER'],
 };
