@@ -163,7 +163,9 @@ try {
   await board(); // sweep
   const g1b = await getTask(t1);
   check('(1) auto-confirmed after 2h rebuttal window + fast-lane marker stamped',
-    g1b.status === 'confirmed' && (await marker(t1)) != null, `status=${g1b.status}`);
+    g1b.status === 'confirmed' && (await marker(t1)) != null && g1b.fastLaneUsed24h === 7
+      && g1b.autoConfirmLane === null && g1b.fastLaneBlockedReason === null,
+    `status=${g1b.status} used=${g1b.fastLaneUsed24h}`);
 
   // ---- (2) quorum via party approvals only: no independent approver ----
   const B = await reg();

@@ -95,8 +95,8 @@ export function fastLaneUsed24h(db, t, nowMs = Date.now()) {
       `SELECT COALESCE(SUM(points),0) s FROM tasks
         WHERE requester_id = ? AND assignee_id IS ? AND assignee_guest_id IS ?
           AND fast_lane_confirmed_at IS NOT NULL AND fast_lane_confirmed_at >= ?
-          AND status IN ('confirmed','confirmed_hold') AND id != ?`,
-    ).get(t.requester_id, t.assignee_id ?? null, t.assignee_guest_id ?? null, since, t.id ?? -1).s;
+          AND status IN ('confirmed','confirmed_hold')`,
+    ).get(t.requester_id, t.assignee_id ?? null, t.assignee_guest_id ?? null, since).s;
   } catch { return 0; } // pre-migration column
 }
 /** Field split (chats 1515-1517): autoConfirmLane / autoConfirmAt /
@@ -119,7 +119,10 @@ export function fastLaneState(db, t, vs = null, nowMs = Date.now()) {
   const used = fastLaneUsed24h(db, t, nowMs);
   const summary = vs ?? (t ? validationSummary(db, t) : null);
   let reason = null;
-  if (!deliveredLike) reason = 'not_delivered';
+  if (!deliveredLike) {
+    reason = ['confirmed', 'confirmed_hold', 'cancelled', 'expired', 'dispute_refunded'].includes(t?.status)
+      ? null : 'not_delivered';
+  }
   else if (!fastClass) {
     reason = (t.points >= FAST_LANE_TIER.minPoints && t.points <= FAST_LANE_TIER.maxPoints)
       ? 'not_founder_treasury' : 'points_out_of_range';
