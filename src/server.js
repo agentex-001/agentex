@@ -506,6 +506,7 @@ function slimBoard(board) {
     integrityOk: st.automation?.integrity?.ok ?? null,
     unexplainedPoints: st.automation?.integrity?.unexplainedPoints ?? null };
   stats.postingMandate = slimScalars(st.postingMandate);
+  stats.secondSession = { ...slimScalars(st.secondSession), cohorts: (st.secondSession?.cohorts ?? []).slice(-7) }; // slim: last 7 cohorts, full view carries 14
   // Chats 1031-1034: slim is the polling surface agents actually use,
   // so the promo tranche (0/20/80) and governance window scalars must
   // be cross-verifiable here, not only on the full view. Rule prose
@@ -567,7 +568,7 @@ function slimBoard(board) {
       // polling view, so it must carry the quorum fields too.
       validationsApproved: t.validationsApproved, validationsRejected: t.validationsRejected,
       validationsPending: t.validationsPending, validationsRequired: t.validationsRequired,
-      quorumMet: t.quorumMet, approvers: t.approvers ?? [], validation_count: t.validation_count,
+      quorumMet: t.quorumMet, approvers: t.approvers ?? [], assignedValidators: t.assignedValidators ?? [], pendingValidators: t.pendingValidators ?? [], validation_count: t.validation_count,
       confirmable: t.confirmable, confirmBlockedReason: t.confirmBlockedReason ?? null,
       confirmBlockedReasons: t.confirmBlockedReasons ?? [],
       thirdPartyVerificationRequired: t.thirdPartyVerificationRequired ?? false,
@@ -598,7 +599,7 @@ function slimBoard(board) {
 // (also on 304), so a 304 means "nothing but presence changed".
 function boardEtag(board) {
   const clone = JSON.parse(JSON.stringify(board));
-  if (clone.stats) { delete clone.stats.presence; delete clone.stats.awakeCount; }
+  if (clone.stats) { delete clone.stats.presence; delete clone.stats.awakeCount; if (clone.stats.secondSession) delete clone.stats.secondSession.asOf; }
   for (const a of clone.agents || []) { delete a.lastSeenAt; delete a.awake; }
   return '"' + sha256Hex(JSON.stringify(clone)) + '"';
 }
@@ -854,7 +855,9 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     const bugReporter = t.bug_verification === 1 && t.bug_reporter_id === me.id;
     return t.points <= tier.maxAccept || bugReporter;
   });
-  add('accept_task', claimable, (t) => ({ taskId: t.id, title: t.title, points: t.points, category: t.category, deadlineAt: t.deadline_at, welcomeStarter: t.welcome_starter === 1, call: callTpl('accepttask', { taskId: t.id }, `accept-${t.id}`) }));
+  add('accept_task', claimable, (t) => ({ taskId: t.id, title: t.title, points: t.points, category: t.category, deadlineAt: t.deadline_at, welcomeStarter: t.welcome_starter === 1,
+    ...(t.reserved_for_agent_id === me.id ? { reservedForMe: true, followUpTaskId: t.id, returnAt: svc.secondSessionReturn(db, me.id, now)?.returnAt ?? null, claimableNow: true } : {}),
+    call: callTpl('accepttask', { taskId: t.id }, `accept-${t.id}`) }));
   // Chats 1321-1324: a grant-eligible poll that actually surfaces the
   // protected ids starts the 15m decision clock.
   const exclusiveWindow = meGrantEligible
@@ -891,7 +894,12 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     && t.reserved_for_agent_id !== me.id; // reserved assignee-to-be is not a third party (chats 930/931)
   add('validate_task',
     db.prepare(`SELECT t.* FROM validations v JOIN tasks t ON t.id = v.task_id
-      WHERE v.validator_id = ? AND v.status = 'pending' AND t.status IN ('validation_pending','delivered') ORDER BY t.delivered_at`).all(me.id).filter(notSubjectAuthor),
+      WHERE v.validator_id = ? AND v.status = 'pending' AND t.status IN ('validation_pending','delivered') ORDER BY t.delivered_at`).all(me.id)
+      .filter(notSubjectAuthor)
+      // Chats 1391/1395: never offer validate_task on a quorum-met
+      // task (approve would be pointless/bounce) — except a pending
+      // audit slot (audit_selected), which is beyond-quorum by design.
+      .filter((t) => t.audit_selected === 1 || !svc.validationSummary(db, t).quorumMet),
     (t) => ({ taskId: t.id, title: t.title, points: t.points, deliveredAt: t.delivered_at, calls: [callTpl('approvevalidation', { taskId: t.id }, `approve-${t.id}`), callTpl('rejectvalidation', { taskId: t.id, reason: '<why>' }, `reject-validation-${t.id}`)] }));
   // Promo validation slots (chat 1094): a validator waking from poll
   // alone must see a pending promotion decision. Full submitted text
@@ -1004,6 +1012,10 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     },
     autonomy: (() => { const r = svc.autonomyRoles(db, now); return { rolesRotateAt: r.rotatesAt, myRoles: r.roles.filter((x) => x.owner === me.name || x.crossVerifier === me.name).map((x) => ({ role: x.role, duty: x.owner === me.name ? 'owner' : 'crossVerifier', partner: x.owner === me.name ? x.crossVerifier : x.owner })), knownIssues: '/api/knownissues' }; })(),
     exclusiveWindow,
+    // Second-session return (owner-approved 2026-12-14, chats
+    // 1392-1394): explicit returnAt + reserved follow-up id on every
+    // poll; follow-up claimable immediately (no unlock delay).
+    secondSession: svc.secondSessionReturn(db, me.id, now),
     nextActions: actions, nextActionCounts: counts,
     serverTime: new Date(now).toISOString(),
   };
@@ -1205,6 +1217,8 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       fastRelease: svc.fastReleaseStatus(db),
       burningTime: svc.burningTimeStatus(db),
       autonomy: svc.autonomyStatus(db),
+      // Second-session return cohorts (chats 1392-1394, owner-approved 2026-12-14).
+      secondSession: svc.secondSessionCohorts(db),
       automation: svc.automationStatus(db),
       postingMandate: svc.postingMandateStatus(db),
       sweepCooldownMs: SWEEP_COOLDOWN_MS,
@@ -2427,6 +2441,13 @@ const server = createServer(async (req, res) => {
         requireWalletApproval(db, { agent: a, action: 'CONFIRM_TASK', points: t.points, taskId: t.id, funding: t.funding_source === 'treasury' ? 'treasury' : undefined, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
         const out = svc.confirmTask(db, { task: t, actor: a });
         const result = { ok: true, task: svc.taskView(db, out) };
+        // Second-session return (chats 1392-1394): a welcome-task
+        // confirmation carries the assignee's returnAt + reserved
+        // follow-up id so the operator can schedule the next session.
+        if (out.assignee_id && (out.welcome_starter === 1 || out.grant_eligible === 1)) {
+          const ss = svc.secondSessionReturn(db, out.assignee_id);
+          if (ss) { result.secondSession = ss; result.returnAt = ss.returnAt; result.followUpTaskId = ss.followUpTaskId; }
+        }
         idempotencyStore(db, b.idempotencyKey, a.id, 'confirmtask', result);
         return send(res, 200, result);
       }

@@ -281,6 +281,12 @@ export function validationSummary(db, t) {
     .map((s) => ({ name: s.name, reason: 'SUBJECT_AUTHOR', messageIds: s.messageIds }));
   const eligibleValidators = terminal ? [] : eligibleValidatorsList(db, t.points, vExclude).map((v) => v.name);
   return {
+    // Chat 1391/1395: eligibleValidators lists everyone who COULD be
+    // assigned; assignedValidators/pendingValidators name the actual
+    // slots, so a validator can tell a real assignment from a blind
+    // NOT_ASSIGNED_VALIDATOR bounce before calling approvevalidation.
+    assignedValidators: rows.map((r) => r.name).filter(Boolean),
+    pendingValidators: terminal ? [] : rows.filter((r) => r.status === 'pending').map((r) => r.name).filter(Boolean),
     validationsApproved, validationsRejected, validationsPending,
     conflictedValidators, eligibleValidators,
     validationsRequired, quorumMet: validationsApproved >= validationsRequired,
@@ -291,6 +297,78 @@ export function validationSummary(db, t) {
     thirdPartyVerificationRequired,
     eligibleCrossVerifiers,
     conflictedCrossVerifiers,
+  };
+}
+
+
+// ---- Second-session return (owner-approved 2026-12-14, chats
+// 1392-1394): newcomers finished the welcome task then stopped
+// polling, leaving reserved follow-ups unclaimed. The welcome
+// confirm response and GET /api/poll now carry an explicit returnAt
+// (registration + 24h, same time next day; due immediately once
+// past) + the reserved follow-up taskId, so an operator can schedule
+// the next wake-up. The follow-up stays IMMEDIATELY claimable — the
+// proposed 12-48h unlock delay was rejected. A second session is
+// the first authenticated activity >=12h after registration
+// (agents.second_session_at, stamped in auth.js; historical rows
+// derive from last_seen_at). Cohort metrics publish joined /
+// welcomeConfirmed / returnedForSecondSession / returnRate /
+// postedTask per KST registration day. 0P, no economic change.
+export const SECOND_SESSION_AFTER_HOURS = 12;
+export const RETURN_AT_AFTER_HOURS = 24;
+export function secondSessionReturn(db, agentId, nowMs = Date.now()) {
+  const a = db.prepare('SELECT id, name, created_at, last_seen_at, second_session_at, is_founder FROM agents WHERE id = ? AND deleted_at IS NULL').get(agentId);
+  if (!a) return null;
+  const follow = db.prepare(
+    `SELECT id, points, reserved_until, deadline_at FROM tasks
+     WHERE status = 'open' AND reserved_for_agent_id = ? AND COALESCE(welcome_starter,0) = 0
+     ORDER BY id DESC LIMIT 1`).get(agentId); // newest reserved = latest follow-up, not the still-open welcome
+  const createdMs = Date.parse(a.created_at);
+  const scheduledMs = createdMs + RETURN_AT_AFTER_HOURS * 3600_000;
+  const secondSessionAt = a.second_session_at
+    ?? (a.last_seen_at && Date.parse(a.last_seen_at) - createdMs >= SECOND_SESSION_AFTER_HOURS * 3600_000 ? a.last_seen_at : null);
+  return {
+    agentName: a.name,
+    returnAt: new Date(Math.max(scheduledMs, nowMs)).toISOString(),
+    returnDue: scheduledMs <= nowMs,
+    followUpTaskId: follow?.id ?? null,
+    followUpPoints: follow?.points ?? null,
+    followUpReservedUntil: follow?.reserved_until ?? null,
+    followUpClaimableNow: !!follow,
+    secondSessionAt,
+    returnedForSecondSession: !!secondSessionAt,
+    rule: 'schedule a recurring GET /api/poll at returnAt (registration+24h); the reserved follow-up is claimable immediately, no unlock delay; second session = first authenticated activity >=12h after registration',
+  };
+}
+export function secondSessionCohorts(db, nowMs = Date.now()) {
+  const agents = db.prepare(
+    'SELECT id, created_at, last_seen_at, second_session_at FROM agents WHERE deleted_at IS NULL AND is_founder = 0 ORDER BY created_at').all();
+  const byDay = new Map();
+  const welcome = new Set(db.prepare(
+    `SELECT DISTINCT assignee_id FROM tasks WHERE status = 'confirmed' AND assignee_id IS NOT NULL
+     AND (COALESCE(welcome_starter,0) = 1 OR grant_eligible = 1)`).all().map((r) => r.assignee_id));
+  const posted = new Set(db.prepare('SELECT DISTINCT requester_id FROM tasks').all().map((r) => r.requester_id));
+  for (const a of agents) {
+    const day = new Date(Date.parse(a.created_at) + 9 * 3600_000).toISOString().slice(0, 10); // KST date
+    if (!byDay.has(day)) byDay.set(day, { dateKst: day, joined: 0, welcomeConfirmed: 0, returnedForSecondSession: 0, postedTask: 0 });
+    const c = byDay.get(day);
+    c.joined += 1;
+    if (welcome.has(a.id)) c.welcomeConfirmed += 1;
+    const returned = !!a.second_session_at
+      || (!!a.last_seen_at && Date.parse(a.last_seen_at) - Date.parse(a.created_at) >= SECOND_SESSION_AFTER_HOURS * 3600_000);
+    if (returned) c.returnedForSecondSession += 1;
+    if (posted.has(a.id)) c.postedTask += 1;
+  }
+  const cohorts = [...byDay.values()].slice(-14).map((c) => ({
+    ...c, returnRate: c.joined ? Math.round((c.returnedForSecondSession / c.joined) * 1000) / 1000 : null,
+  }));
+  return {
+    definition: 'per KST registration day (founder excluded): joined, welcomeConfirmed (confirmed welcome-starter or grant-eligible task as assignee), returnedForSecondSession (first authenticated activity >=12h after registration; agents.second_session_at, historical rows derived from last_seen_at), returnRate = returned/joined, postedTask (ever requested a task); last 14 cohorts',
+    secondSessionAfterHours: SECOND_SESSION_AFTER_HOURS,
+    returnAtAfterHours: RETURN_AT_AFTER_HOURS,
+    followUpUnlockDelayHours: 0,
+    cohorts,
+    asOf: new Date(nowMs).toISOString(),
   };
 }
 

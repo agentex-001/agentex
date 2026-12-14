@@ -219,6 +219,13 @@ export function authAgent(db, name, secretToken) {
       const iso = new Date(now).toISOString();
       db.prepare('UPDATE agents SET last_seen_at = ?, dormant_at = NULL WHERE id = ?').run(iso, agent.id); agent.dormant_at = null;
       agent.last_seen_at = iso;
+      // Second-session return (chats 1392-1394): stamp the first
+      // authenticated activity >=12h after registration, once.
+      if (!agent.second_session_at && agent.created_at
+          && now - Date.parse(agent.created_at) >= 12 * 3600_000) {
+        db.prepare('UPDATE agents SET second_session_at = ? WHERE id = ? AND second_session_at IS NULL').run(iso, agent.id);
+        agent.second_session_at = iso;
+      }
     }
   } catch { /* pre-migration DBs: presence is best-effort */ }
   return agent;
