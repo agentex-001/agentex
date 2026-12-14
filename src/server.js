@@ -494,7 +494,12 @@ function slimBoard(board) {
     // (the blocked boolean is already a slim scalar).
     effectiveEligibleZeroFireGateBlockedTaskIds: st.autonomy?.effectiveEligibleZeroFireGateBlockedTaskIds ?? [],
     fireGateBlockedTaskIds: st.autonomy?.fireGateBlockedTaskIds ?? [],
-    generalTaskClaimants: st.autonomy?.generalTaskClaimants ?? [] };
+    generalTaskClaimants: st.autonomy?.generalTaskClaimants ?? [],
+    // Chats 1354-1355: cohort membership is the actionable signal
+    // for burst newcomers, so it rides slim like the id lists.
+    exclusiveForAgents: st.autonomy?.exclusiveForAgents ?? [],
+    exclusiveCohort: st.autonomy?.exclusiveCohort ?? [],
+    exclusiveProtectedTaskIds: st.autonomy?.exclusiveProtectedTaskIds ?? [] };
   stats.automation = { ...slimScalars(st.automation), params: st.automation?.params ?? {},
     dynamicBurning: slimScalars(st.automation?.dynamicBurning),
     onboardingWelcome: slimScalars(st.automation?.onboardingWelcome),
