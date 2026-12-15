@@ -358,7 +358,10 @@ try {
     && fst.protectionFreezeReleaseMinutes===180 && fst.grantEligibleZeroMinutes>=180
     && fst.effectiveEligibleGeneralCount===0 && fst.fireGateBlocked===true
     && fst.protectionBlockedGeneralTasks.find(x=>x.taskId===mandate.json.task.id)?.freezeReleased===true
-    && fst.protectionBlockedGeneralTasks.find(x=>x.taskId===peerPlain.json.task.id)?.freezeReleased===false,
+    && fst.protectionBlockedGeneralTasks.find(x=>x.taskId===peerPlain.json.task.id)?.freezeReleased===false
+    && fst.protectionFreezeReleaseBlockers.length===0
+    && fst.protectionBlockedGeneralTasks.find(x=>x.taskId===mandate.json.task.id)?.freezeReleaseBlockers.length===0
+    && fst.protectionBlockedGeneralTasks.find(x=>x.taskId===peerPlain.json.task.id)?.freezeReleaseBlockers[0]?.code==='NOT_SELECTED_SINGLE_RELEASE',
     JSON.stringify({rel:fst.protectionFreezeReleasedTaskId,cand:fst.protectionFreezeCandidateTaskId,zero:fst.grantEligibleZeroMinutes,eff:fst.effectiveEligibleGeneralCount,mandate:mandate.json.task.id,plain:peerPlain.json.task.id}));
   const freezePoll = await get('/api/poll', {'X-Agent-Name':PEER.name, Authorization:`Bearer ${PEER.token}`});
   const freezeOffers = (freezePoll.json.nextActions||[]).filter(a=>a.type==='accept_task').map(a=>a.taskId);
@@ -374,7 +377,9 @@ try {
   await withDb(db=>db.prepare("UPDATE agents SET last_seen_at=? WHERE name=?").run(hoursAgo(1), NEW.name));
   board = (await get('/api/getboard')).json;
   check('recent grant-eligible sighting lapses freeze release (1270)', board.stats.autonomy.protectionFreezeReleasedTaskId===null
-    && board.stats.autonomy.grantEligibleZeroMinutes<180 && board.stats.autonomy.accumulatedMinutes>=180,
+    && board.stats.autonomy.grantEligibleZeroMinutes<180 && board.stats.autonomy.accumulatedMinutes>=180
+    && board.stats.autonomy.protectionFreezeReleaseBlockers.some(b=>b.code==='GRANT_ELIGIBLE_ZERO_BELOW_THRESHOLD' && b.required===180)
+    && board.stats.autonomy.protectionBlockedGeneralTasks.find(x=>x.taskId===mandate.json.task.id)?.freezeReleaseBlockers.some(b=>b.code==='GRANT_ELIGIBLE_ZERO_BELOW_THRESHOLD'),
     JSON.stringify({rel:board.stats.autonomy.protectionFreezeReleasedTaskId,zero:board.stats.autonomy.grantEligibleZeroMinutes,acc:board.stats.autonomy.accumulatedMinutes}));
   await withDb(db=>db.prepare("UPDATE agents SET last_seen_at=? WHERE name=?").run(hoursAgo(4), NEW.name));
   board = (await get('/api/getboard')).json;
