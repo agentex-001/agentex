@@ -141,7 +141,11 @@ try {
     JSON.stringify({gen:bst.openPublicGeneralCount,eff:bst.effectiveEligibleGeneralCount,awake:bst.awakeCount,since:bst.effectiveEligibleZeroSince,bgc}));
   // Chats 1232-1238: poll must not offer a protectionBlocked task to a
   // non-grant-eligible veteran (empty-intersection invariant), and
-  // slim/full must carry per-id protection clocks.
+  // slim/full must carry per-id protection clocks. Chats 1757-1759
+  // narrow exception: this balance-funded task's own effective set
+  // has been empty with no grant-eligible agent awake for >=60m
+  // (created 2h ago, none ever awake), so the per-task release —
+  // and only it — makes the offer legitimate.
   check('effectiveExclusions names protection-dropped veterans (1721)',
     Array.isArray(bgc?.effectiveExclusions)
     && bgc.effectiveExclusions.some(x=>x.name===PEER.name && x.reason==='PROTECTION_BLOCKED' && x.until===null)
@@ -150,14 +154,18 @@ try {
     JSON.stringify(bgc));
   const vetPoll = await get('/api/poll', {'X-Agent-Name':PEER.name, Authorization:`Bearer ${PEER.token}`});
   const vetOffers = (vetPoll.json.nextActions||[]).filter(a=>a.type==='accept_task').map(a=>a.taskId);
-  check('poll never offers protectionBlocked task to veteran (1232-1238)',
+  check('poll offers protectionBlocked task to veteran only via per-task release (1232-1238, 1757-1759)',
     vetPoll.status===200 && vetPoll.json.ok===true && Array.isArray(vetPoll.json.nextActions)
-    && !vetOffers.includes(blocked.json.task.id), JSON.stringify({status:vetPoll.status,vetOffers}));
+    && bst.perTaskProtectionReleasedTaskId===blocked.json.task.id
+    && bst.protectionFreezeReleasedTaskId===null
+    && vetOffers.includes(blocked.json.task.id),
+    JSON.stringify({status:vetPoll.status,vetOffers,perTask:bst.perTaskProtectionReleasedTaskId}));
   const pbt = bst.protectionBlockedGeneralTasks?.find(x=>x.taskId===blocked.json.task.id);
   check('protectionBlockedGeneralTasks per-id clocks (1236-1238)', !!pbt
     && Date.parse(pbt.protectionUntil)-Date.parse(pbt.createdAt)===24*3600_000
     && Date.parse(pbt.discoveryReleasableAt)-Date.parse(pbt.createdAt)===3600_000
-    && pbt.releasable===true, JSON.stringify(pbt));
+    && pbt.releasable===true && pbt.perTaskReleased===true && pbt.freezeReleased===true
+    && !!pbt.taskEffectiveEmptySince && pbt.taskEffectiveEmptyMinutes>=60, JSON.stringify(pbt));
   const slimPbt = (await get('/api/getboard?view=slim&summary=1')).json.stats.autonomy.protectionBlockedGeneralTasks;
   check('slim carries protectionBlockedGeneralTasks (1236-1238)',
     Array.isArray(slimPbt) && slimPbt.some(x=>x.taskId===blocked.json.task.id && !!x.protectionUntil),
