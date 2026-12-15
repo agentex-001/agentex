@@ -218,12 +218,12 @@ try {
     && board.stats.autonomy.pausedSince===null
     && board.stats.autonomy.accumulatedMinutes>=29.9 && board.stats.autonomy.accumulatedMinutes<32,
     JSON.stringify({awake:board.stats.autonomy.awakeCount,ps:board.stats.autonomy.pausedSince,acc:board.stats.autonomy.accumulatedMinutes}));
-  // Restore a claimable general task so later checks see eff>0 clearing.
+  // Restore a claimable general task so later checks see eff>0 pausing.
   await withDb(db=>db.prepare("UPDATE tasks SET grant_eligible=0 WHERE id IN (?,?)").run(blocked.json.task.id, effAuto.id));
   board = (await get('/api/getboard')).json;
   check('effective>0 pauses accumulation, banked not wiped (1310-1314)', board.stats.autonomy.effectiveEligibleGeneralCount>0
     && board.stats.autonomy.accumulatedMinutes>=29.9 && board.stats.autonomy.accumulatedMinutes<32
-    && board.stats.autonomy.bankedMinutesBefore>=29.9 && !!board.stats.autonomy.effectivePositiveSince
+    && board.stats.autonomy.bankedMinutesBefore>=29.9 && board.stats.autonomy.bankedMinutesAfter===null && !!board.stats.autonomy.effectivePositiveSince
     && board.stats.autonomy.effectiveEligibleZeroSince===null,
     JSON.stringify({eff:board.stats.autonomy.effectiveEligibleGeneralCount,acc:board.stats.autonomy.accumulatedMinutes,before:board.stats.autonomy.bankedMinutesBefore}));
   // Decay: 70m continuous eligibility = 60m grace + 10m at 1:10 => -1m.
