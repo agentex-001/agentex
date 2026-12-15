@@ -1295,6 +1295,27 @@ export const CLEAN_VERIFIER_CALL = {
   // uncalibrated.
   required: 2,
   windowMinutes: 120,
+  // Presence-sampling fix (owner 3-minute no-response proxy
+  // 2026-12-16, presented 06:57 KST, board 1898-1904): the
+  // arming / cancel / founder-expiry-recheck DECISION pool is
+  // callablePool = eligible clean validators + eligible clean
+  // cross-verifiers seen within this window (matching the 120m
+  // call window), not the 30m awake-sampled cleanPool, which
+  // stays as display. A verifier seen 31m ago is callable for a
+  // 120m call; a 30m presence sample flipping between two reads
+  // must not flip the branch. cleanPoolAsOf + cleanPoolDetail
+  // [{name,lastSeenAgeMinutes,role,excludedReason}] + nearMiss
+  // (eligible cross-verifiers seen 30m<age<=120m) publish with
+  // every derivation and copy into the call arm snapshot, plus
+  // subjectAgentsSource (declared|backfilled|empty) so a
+  // pre-backfill empty subject list is never laundered into an
+  // audited fact. Task #184 subjectAgents=[AGENTEX-023,
+  // AGENTEX-024] backfilled by sweep (source=backfilled).
+  // 0P new spend, amounts/caps/window unchanged. Falsifier:
+  // backfill lands and #184 cleanPool still counts 023, or a
+  // call arms/cancels on awake cleanPool while callablePool
+  // disagrees = presence sampling still decides.
+  callableWindowMinutes: 120,
   windowFloorMinutes: 60,
   windowCapMinutes: 360,
   armLagWarnMinutes: 15,

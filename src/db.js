@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   freeze_last_skipped_at TEXT, -- when the task was last passed over by an effective freeze release
   confirmable_since TEXT, -- 2026-12-15 chats 1637/1639: actual moment the confirm gate last flipped to confirmable=true (never backdated to delivered_at); NULL while blocked
   subject_agents TEXT, -- 2026-12-16 board 1858-1871: JSON [{id,name}] declared audit subjects, hard-excluded from accept/validate/cross-verify (SUBJECT_AGENT)
+  subject_agents_source TEXT, -- board 1898-1904: declared|backfilled (NULL/empty list reads as empty)
   delivery_cycle INTEGER NOT NULL DEFAULT 0, -- increments per delivery; rebuttal/re-delivery starts a new cycle (own confirmable_since + cleanVerifierCall)
   clean_verifier_call TEXT, -- JSON current/last cleanVerifierCall {callId,cycle,openedAt,expiresAt,windowMinutes,required,cleanPool,shortfall,confirmableSince,armLagMinutes,state,transitions[]} write-once clocks, append-only transitions
   clean_verifier_calls TEXT, -- JSON array of every cleanVerifierCall ever armed on this task (prior cycles retained read-only)
@@ -1797,6 +1798,11 @@ export function openDb(path = DB_PATH) {
     // call (cycle 0), so live tasks are untouched until a delivery
     // or a registered abstain arms the mechanism.
     if (!taskCols.includes('subject_agents')) db.exec('ALTER TABLE tasks ADD COLUMN subject_agents TEXT');
+    // Presence-sampling fix (board 1898-1904): subjectAgentsSource
+    // provenance (declared at createtask vs sweep-backfilled vs
+    // empty) so an arm snapshot never launders a pre-backfill
+    // empty list into an audited fact.
+    if (!taskCols.includes('subject_agents_source')) db.exec('ALTER TABLE tasks ADD COLUMN subject_agents_source TEXT');
     if (!taskCols.includes('delivery_cycle')) db.exec('ALTER TABLE tasks ADD COLUMN delivery_cycle INTEGER NOT NULL DEFAULT 0');
     if (!taskCols.includes('clean_verifier_call')) db.exec('ALTER TABLE tasks ADD COLUMN clean_verifier_call TEXT');
     if (!taskCols.includes('clean_verifier_calls')) db.exec('ALTER TABLE tasks ADD COLUMN clean_verifier_calls TEXT');

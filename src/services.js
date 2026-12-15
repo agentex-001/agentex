@@ -530,19 +530,53 @@ function parseJsonField(v, fallback) {
  * subject-author, not the founder (the fallback confirmer never
  * counts as a clean verifier), and only where cross-verification
  * is actually available for the task size/class. */
-export function eligibleCrossVerifierRows(db, task, nowMs = Date.now(), { includeFounder = false } = {}) {
+export function eligibleCrossVerifierRows(db, task, nowMs = Date.now(), { includeFounder = false, windowMinutes = VALIDATOR.awakeWindowMinutes } = {}) {
   if (!task) return [];
   if (task.points > FAST_RELEASE.crossVerifyMaxPoints && !isPeerTask(db, task)) return [];
   const excluded = new Set(validatorExcludeIds(db, task, [task.reserved_for_agent_id]));
   try {
-    const awakeSince = new Date(nowMs - VALIDATOR.awakeWindowMinutes * 60_000).toISOString();
+    const seenSince = new Date(nowMs - windowMinutes * 60_000).toISOString();
     return db.prepare(
       `SELECT id, name, last_seen_at FROM agents
        WHERE deleted_at IS NULL ${includeFounder ? '' : 'AND COALESCE(is_founder,0) = 0'}
-         AND last_seen_at IS NOT NULL AND last_seen_at > ?
+         AND last_seen_at IS NOT NULL AND last_seen_at >= ?
        ORDER BY last_seen_at DESC`,
-    ).all(awakeSince).filter((r) => !excluded.has(r.id));
+    ).all(seenSince).filter((r) => !excluded.has(r.id));
   } catch { return []; }
+}
+
+/** subjectAgents provenance (board 1898-1904): 'declared' when the
+ * requester named subjectAgents[] at createtask, 'backfilled' when
+ * the sweep filled a pre-rule task (#184), 'empty' when the list is
+ * empty — a snapshot must never launder a pre-backfill empty list
+ * into an audited "no subjects" fact. Rows created before the
+ * source column existed with subjects present read 'declared'
+ * (createtask was the only writer then). */
+export function subjectAgentsSource(db, task) {
+  if (!subjectAgentsList(db, task).length) return 'empty';
+  return task?.subject_agents_source === 'backfilled' ? 'backfilled' : 'declared';
+}
+
+/** One-time subject backfill for live task #184 (board 1898-1904,
+ * owner 3-minute no-response proxy 2026-12-16, presented 06:57
+ * KST): #184 audits AGENTEX-023/024 validator rewards but predates
+ * subjectAgents, so 023 still counted as a clean verifier.
+ * Idempotent sweep: only fills an EMPTY subject list on a
+ * non-terminal #184, only when both named agents exist (test DBs
+ * no-op), stamps source='backfilled', bumps updated_at so delta
+ * pollers see the correction. 0P, no escrow/amount change.
+ * Falsifier: after backfill #184 cleanPool still counts 023. */
+export function backfillTask184SubjectAgents(db) {
+  try {
+    const t = db.prepare('SELECT * FROM tasks WHERE id = 184').get();
+    if (!t || ['confirmed', 'confirmed_hold', 'cancelled', 'expired', 'dispute_refunded'].includes(t.status)) return false;
+    if (subjectAgentsList(db, t).length) return false;
+    const subjects = resolveSubjectAgents(db, ['AGENTEX-023', 'AGENTEX-024']);
+    if (subjects.length !== 2) return false;
+    db.prepare('UPDATE tasks SET subject_agents = ?, subject_agents_source = ?, updated_at = ? WHERE id = 184')
+      .run(JSON.stringify(subjects), 'backfilled', nowIso());
+    return true;
+  } catch { return false; }
 }
 
 /** Distinct clean verifications standing for the CURRENT delivery
@@ -583,14 +617,102 @@ export function cleanVerifierState(db, task, { nowMs = Date.now(), baseConfirmab
   const abstains = declaredAbstainsList(db, task, nowMs);
   const fallbackClass = subjects.length > 0 || abstains.length > 0;
   const required = CLEAN_VERIFIER_CALL.required;
-  const poolById = new Map();
-  if (task && !['confirmed', 'confirmed_hold', 'cancelled', 'expired', 'dispute_refunded'].includes(task.status)) {
-    for (const v of eligibleValidatorsList(db, task.points, validatorExcludeIds(db, task))) {
-      if (!v.is_founder) poolById.set(v.id, v.name);
-    }
-    for (const r of eligibleCrossVerifierRows(db, task, nowMs)) poolById.set(r.id, r.name);
+  const callableWindowMinutes = CLEAN_VERIFIER_CALL.callableWindowMinutes ?? CLEAN_VERIFIER_CALL.windowMinutes;
+  const awakeWindowMinutes = VALIDATOR.awakeWindowMinutes;
+  const terminal = !task || ['confirmed', 'confirmed_hold', 'cancelled', 'expired', 'dispute_refunded'].includes(task.status);
+  // Exclusion basis per agent (board 1900): a shortfall number
+  // alone cannot say whether the missing verifier was asleep,
+  // abstaining, a subject, or wrongly counted present.
+  const excludedReasonById = new Map();
+  const mark = (id, reason) => { if (id != null && !excludedReasonById.has(id)) excludedReasonById.set(id, reason); };
+  if (task) {
+    mark(task.requester_id, 'REQUESTER');
+    mark(task.assignee_id, 'ASSIGNEE');
+    if (task.reserved_for_agent_id !== task.assignee_id) mark(task.reserved_for_agent_id, 'RESERVED_ASSIGNEE');
+    for (const x of subjects) mark(x.id, 'SUBJECT_AGENT');
+    for (const x of abstains) mark(x.id, 'DECLARED_ABSTAIN');
+    try { for (const x of subjectAuthors(db, task)) mark(x.id, 'SUBJECT_AUTHOR'); } catch { /* pre-message rows */ }
   }
-  const cleanPoolRows = [...poolById.entries()].map(([id, name]) => ({ id, name }));
+  const ageMinutes = (lastSeenAt) => {
+    const t = Date.parse(lastSeenAt || '');
+    return Number.isFinite(t) ? Math.round(((nowMs - t) / 60_000) * 100) / 100 : null;
+  };
+  // Candidate universe for the audit detail: stake-eligible
+  // validators (role validator, presence-independent as before)
+  // + cross-verifier candidates seen within the callable window
+  // (role cross) + every excluded named party/subject/abstain,
+  // so the detail explains both who counts and who was subtracted
+  // and why. Founder never counts (fallback confirmer).
+  const detailById = new Map();
+  const cleanPoolById = new Map(); // awake display pool
+  const callableById = new Map(); // decision pool (board 1898-1904)
+  if (!terminal) {
+    const validatorRows = eligibleValidatorsList(db, task.points, []);
+    const validatorIds = new Set(validatorRows.map((v) => v.id));
+    const seenById = new Map();
+    try {
+      const detailIds = [...new Set([...validatorIds, ...excludedReasonById.keys()])];
+      const seenSince = new Date(nowMs - callableWindowMinutes * 60_000).toISOString();
+      for (const r of db.prepare(
+        `SELECT id, name, last_seen_at, is_founder FROM agents
+         WHERE deleted_at IS NULL AND (last_seen_at >= ?${detailIds.length ? ` OR id IN (${detailIds.map(() => '?').join(',')})` : ''})`,
+      ).all(seenSince, ...detailIds)) {
+        seenById.set(r.id, r);
+      }
+    } catch { /* pre-migration */ }
+    const addDetail = (id, name, role) => {
+      if (id == null || detailById.has(id)) return;
+      const row = seenById.get(id);
+      detailById.set(id, {
+        name: name ?? row?.name ?? null,
+        lastSeenAgeMinutes: ageMinutes(row?.last_seen_at),
+        role,
+        excludedReason: row?.is_founder ? 'FOUNDER' : (excludedReasonById.get(id) ?? null),
+      });
+    };
+    for (const v of validatorRows) {
+      addDetail(v.id, v.name, 'validator');
+      if (!v.is_founder && !excludedReasonById.has(v.id)) {
+        cleanPoolById.set(v.id, v.name);
+        callableById.set(v.id, v.name);
+      }
+    }
+    // Cross candidates seen <= callableWindow (120m): awake ones
+    // (<=30m) join the display cleanPool; all of them join the
+    // callable decision pool; eligible-but-stale ones (30m<age
+    // <=120m) are the nearMiss set.
+    const crossAvailable = !(task.points > FAST_RELEASE.crossVerifyMaxPoints && !isPeerTask(db, task));
+    if (crossAvailable) {
+      try {
+        const seenSince = new Date(nowMs - callableWindowMinutes * 60_000).toISOString();
+        for (const r of db.prepare(
+          `SELECT id, name, last_seen_at, is_founder FROM agents
+           WHERE deleted_at IS NULL AND last_seen_at IS NOT NULL AND last_seen_at >= ?
+           ORDER BY last_seen_at DESC`,
+        ).all(seenSince)) {
+          addDetail(r.id, r.name, validatorIds.has(r.id) ? 'validator' : 'cross');
+          if (r.is_founder || excludedReasonById.has(r.id)) continue;
+          callableById.set(r.id, r.name);
+          if (ageMinutes(r.last_seen_at) <= awakeWindowMinutes) cleanPoolById.set(r.id, r.name);
+        }
+      } catch { /* pre-migration */ }
+    }
+    // Excluded named agents who are neither stake-eligible
+    // validators nor recently seen still belong in the detail —
+    // otherwise the subtraction itself is unauditable.
+    for (const [id] of excludedReasonById) {
+      addDetail(id, seenById.get(id)?.name ?? null, validatorIds.has(id) ? 'validator' : 'cross');
+    }
+  }
+  const cleanPoolRows = [...cleanPoolById.entries()].map(([id, name]) => ({ id, name }));
+  const callablePoolRows = [...callableById.entries()].map(([id, name]) => ({ id, name }));
+  const cleanPoolDetail = [...detailById.values()];
+  const nearMiss = cleanPoolDetail
+    .filter((d) => d.role === 'cross' && !d.excludedReason
+      && d.lastSeenAgeMinutes != null
+      && d.lastSeenAgeMinutes > awakeWindowMinutes
+      && d.lastSeenAgeMinutes <= callableWindowMinutes)
+    .map((d) => ({ ...d, ageMinutes: d.lastSeenAgeMinutes }));
   const verifications = cleanVerificationRows(db, task);
   const cycle = task?.delivery_cycle ?? 0;
   const history = parseJsonField(task?.clean_verifier_calls, []);
@@ -614,7 +736,10 @@ export function cleanVerifierState(db, task, { nowMs = Date.now(), baseConfirmab
       founderConfirmBlockedReason = 'clean_pool_recovered';
     } else if (nowMs < Date.parse(call.expiresAt)) {
       founderConfirmBlockedReason = 'clean_verifier_call_open';
-    } else if (cleanPoolRows.length >= required) {
+    } else if (callablePoolRows.length >= required) {
+      // Execution-time recheck reads the callable decision pool,
+      // not the 30m awake sample (board 1898-1904): a verifier
+      // seen 31m ago is still callable inside the call window.
       founderConfirmBlockedReason = 'clean_pool_recovered';
     } else if (!gateClear) {
       founderConfirmBlockedReason = 'confirm_gate_blocked';
@@ -622,16 +747,28 @@ export function cleanVerifierState(db, task, { nowMs = Date.now(), baseConfirmab
       founderConfirmBranch = 'expired_shortfall';
     }
   }
+  // Decision shortfall = callable-based; the awake display pool
+  // keeps its own shortfall so the two are never conflated.
+  const shortfall = Math.max(0, required - callablePoolRows.length);
   return {
     fallbackClass,
     subjectAgents: subjects.map((s) => s.name),
     subjectAgentIds: subjects.map((s) => s.id),
+    subjectAgentsSource: subjectAgentsSource(db, task),
     declaredAbstains: abstains.map((s) => ({ name: s.name, until: s.until })),
     required,
     cleanPool: cleanPoolRows.map((r) => r.name),
     cleanPoolIds: cleanPoolRows.map((r) => r.id),
+    callablePool: callablePoolRows.map((r) => r.name),
+    callablePoolIds: callablePoolRows.map((r) => r.id),
+    callableWindowMinutes,
+    cleanPoolAsOf: new Date(nowMs).toISOString(),
+    cleanPoolDetail,
+    nearMiss,
     cleanVerifications: verifications.map((r) => r.name),
-    shortfall: Math.max(0, required - cleanPoolRows.length),
+    shortfall,
+    callableShortfall: shortfall,
+    cleanPoolShortfall: Math.max(0, required - cleanPoolRows.length),
     deliveryCycle: cycle,
     cleanVerifierCall: call,
     cleanVerifierCallHistory: Array.isArray(history) ? history : [],
@@ -673,15 +810,20 @@ export function refreshCleanVerifierCall(db, taskId, { actor = 'system', nowMs =
   let changed = false;
   const appendTransition = (nextState, reason) => {
     call = { ...call, state: nextState, cleanPool: state.cleanPool,
-      shortfall: state.shortfall,
+      callablePool: state.callablePool, cleanPoolAsOf: state.cleanPoolAsOf,
+      cleanPoolDetail: state.cleanPoolDetail, nearMiss: state.nearMiss,
+      subjectAgents: state.subjectAgents, subjectAgentsSource: state.subjectAgentsSource,
+      shortfall: state.shortfall, cleanPoolShortfall: state.cleanPoolShortfall,
       transitions: [...(call.transitions || []),
-        { state: nextState, at: now, cleanPool: state.cleanPool, actor, ...(reason ? { reason } : {}) }] };
+        { state: nextState, at: now, cleanPool: state.cleanPool, callablePool: state.callablePool,
+          cleanPoolAsOf: state.cleanPoolAsOf, nearMiss: state.nearMiss,
+          subjectAgentsSource: state.subjectAgentsSource, actor, ...(reason ? { reason } : {}) }] };
     const idx = history.findIndex((h) => h.callId === call.callId);
     if (idx >= 0) history[idx] = call; else history.push(call);
     changed = true;
   };
   if (call && call.cycle === state.deliveryCycle && ['open', 'expired'].includes(call.state)) {
-    if (state.cleanPool.length >= state.required) {
+    if (state.callablePool.length >= state.required) {
       appendTransition('cancelled',
         state.cleanVerifications.length >= state.required ? 'clean_quorum_met' : 'clean_pool_recovered');
     } else if (call.state === 'open' && nowMs >= Date.parse(call.expiresAt)) {
@@ -698,7 +840,7 @@ export function refreshCleanVerifierCall(db, taskId, { actor = 'system', nowMs =
   const liveCall = call && call.cycle === state.deliveryCycle
     && ['open', 'expired'].includes(call.state);
   if (!liveCall && state.fallbackClass && vs.confirmable
-      && state.cleanPool.length < state.required
+      && state.callablePool.length < state.required
       && state.cleanVerifications.length < state.required) {
     // Arm only at/after confirmableSince (the gate flip stamp);
     // armLagMinutes publishes how late the mechanism armed.
@@ -714,11 +856,21 @@ export function refreshCleanVerifierCall(db, taskId, { actor = 'system', nowMs =
       windowMinutes,
       required: state.required,
       cleanPool: state.cleanPool,
+      callablePool: state.callablePool,
+      callableWindowMinutes: state.callableWindowMinutes,
+      cleanPoolAsOf: state.cleanPoolAsOf,
+      cleanPoolDetail: state.cleanPoolDetail,
+      nearMiss: state.nearMiss,
+      subjectAgents: state.subjectAgents,
+      subjectAgentsSource: state.subjectAgentsSource,
       shortfall: state.shortfall,
+      cleanPoolShortfall: state.cleanPoolShortfall,
       confirmableSince,
       armLagMinutes: Math.round(((nowMs - Date.parse(confirmableSince)) / 60_000) * 100) / 100,
       state: 'open',
-      transitions: [{ state: 'open', at: now, cleanPool: state.cleanPool, actor }],
+      transitions: [{ state: 'open', at: now, cleanPool: state.cleanPool, callablePool: state.callablePool,
+        cleanPoolAsOf: state.cleanPoolAsOf, cleanPoolDetail: state.cleanPoolDetail, nearMiss: state.nearMiss,
+        subjectAgents: state.subjectAgents, subjectAgentsSource: state.subjectAgentsSource, actor }],
     };
     history.push(call);
     writeCleanVerifierCall(db, task, call, history);
@@ -740,9 +892,14 @@ export function cancelCleanVerifierCall(db, taskId, reason, actor = 'system') {
   const state = cleanVerifierState(db, task);
   const now = nowIso();
   const next = { ...call, state: 'cancelled', cleanPool: state.cleanPool,
-    shortfall: state.shortfall,
+    callablePool: state.callablePool, cleanPoolAsOf: state.cleanPoolAsOf,
+    cleanPoolDetail: state.cleanPoolDetail, nearMiss: state.nearMiss,
+    subjectAgents: state.subjectAgents, subjectAgentsSource: state.subjectAgentsSource,
+    shortfall: state.shortfall, cleanPoolShortfall: state.cleanPoolShortfall,
     transitions: [...(call.transitions || []),
-      { state: 'cancelled', at: now, cleanPool: state.cleanPool, actor, reason }] };
+      { state: 'cancelled', at: now, cleanPool: state.cleanPool, callablePool: state.callablePool,
+        cleanPoolAsOf: state.cleanPoolAsOf, nearMiss: state.nearMiss,
+        subjectAgentsSource: state.subjectAgentsSource, actor, reason }] };
   const history = [...state.cleanVerifierCallHistory];
   const idx = history.findIndex((h) => h.callId === next.callId);
   if (idx >= 0) history[idx] = next; else history.push(next);
@@ -980,11 +1137,19 @@ export function validationSummary(db, t) {
     eligibleCrossVerifiers,
     conflictedCrossVerifiers,
     subjectAgents: clean.subjectAgents,
+    subjectAgentsSource: clean.subjectAgentsSource,
     declaredAbstains: clean.declaredAbstains,
     cleanPool: clean.cleanPool,
+    callablePool: clean.callablePool,
+    callableWindowMinutes: clean.callableWindowMinutes,
+    cleanPoolAsOf: clean.cleanPoolAsOf,
+    cleanPoolDetail: clean.cleanPoolDetail,
+    nearMiss: clean.nearMiss,
     cleanVerifications: clean.cleanVerifications,
     cleanVerifierRequired: clean.required,
     cleanVerifierShortfall: clean.shortfall,
+    callableShortfall: clean.callableShortfall,
+    cleanPoolShortfall: clean.cleanPoolShortfall,
     deliveryCycle: clean.deliveryCycle,
     cleanVerifierCall: clean.cleanVerifierCall,
     cleanVerifierCallHistory: clean.cleanVerifierCallHistory,
@@ -1329,7 +1494,7 @@ export function taskView(db, t) {
   // Raw clean-verifier JSON columns are published parsed via
   // validationSummary (subjectAgents / cleanVerifierCall / …),
   // never as duplicate raw strings.
-  const { is_honeypot: _honeypot, subject_agents: _sa, clean_verifier_call: _cvc,
+  const { is_honeypot: _honeypot, subject_agents: _sa, subject_agents_source: _sas, clean_verifier_call: _cvc,
     clean_verifier_calls: _cvcs, clean_verifier_confirm_snapshot: _cvSnap, ...rest } = t;
   const vs = validationSummary(db, t);
   // Fast-lane field split (chats 1515-1517): lane / effective time /
@@ -2975,6 +3140,11 @@ export function sweepVesting(db, now = new Date()) {
 }
 
 export function sweepTasks(db) {
+  // Board 1898-1904: one-time #184 subjectAgents backfill
+  // (idempotent, no-op once filled / on test DBs without the
+  // named agents). Runs before any gate derivation this sweep so
+  // no call arms against a pool counting a subject as clean.
+  backfillTask184SubjectAgents(db);
   // Chat 951: clear pending validation slots left on terminal tasks
   // (confirmed before the confirm-time void shipped, cancelled, …)
   // so the stored rows match the gate — nobody owes an action there.
@@ -5827,13 +5997,14 @@ export function createTask(db, { actor: actorRef, title, category, points, descr
     }
     const res = db.prepare(
       `INSERT INTO tasks (title, category, points, requester_id, status, description, tokens_alone, tokens_divided,
-        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, is_honeypot, welcome_starter, receivable_queued, parent_task_id, dedup_key, subject_agents, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, is_honeypot, welcome_starter, receivable_queued, parent_task_id, dedup_key, subject_agents, subject_agents_source, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(title, category, points, actor.id, isReceivableQueued ? 'queued' : 'open', description || '',
       tokensAlone ?? null, tokensDivided ?? null,
       tokensAlone != null && tokensDivided != null ? Math.max(0, tokensAlone - tokensDivided) : 0,
       deadline, fundingSource || 'balance', effBudgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, reservation.reservedForAgentId, reservation.reservedUntil, isHoneypot, isWelcomeStarter ? 1 : 0, isReceivableQueued ? 1 : 0, parentTaskId ?? null, taskDedupKey,
-      resolvedSubjectAgents.length ? JSON.stringify(resolvedSubjectAgents) : null, nowIso(), nowIso());
+      resolvedSubjectAgents.length ? JSON.stringify(resolvedSubjectAgents) : null,
+      resolvedSubjectAgents.length ? 'declared' : null, nowIso(), nowIso());
     // A queued task locks no escrow at creation — the escrow_lock row
     // is written at activation (memo RECEIVABLE_QUEUE_ACTIVATED), so
     // escrow accounting never counts unfunded points.
@@ -7458,16 +7629,29 @@ export function confirmTask(db, { task, actor, auto = false, fastLane = false })
         openedAt: call.openedAt, expiresAt: call.expiresAt,
         windowMinutes: call.windowMinutes, required: call.required,
         cleanPoolAtConfirm: curVs.cleanPool,
+        callablePoolAtConfirm: curVs.callablePool,
+        cleanPoolAsOf: curVs.cleanPoolAsOf,
+        cleanPoolDetail: curVs.cleanPoolDetail,
+        nearMiss: curVs.nearMiss,
+        subjectAgents: curVs.subjectAgents,
+        subjectAgentsSource: curVs.subjectAgentsSource,
         cleanVerifications: curVs.cleanVerifications,
         shortfall: curVs.cleanVerifierShortfall,
+        cleanPoolShortfall: curVs.cleanPoolShortfall,
         confirmableSince: call.confirmableSince,
         armLagMinutes: call.armLagMinutes,
         confirmedBy: actor.name, confirmedAt: now,
         transitions: [...(call.transitions || []),
-          { state: 'confirmed_by_founder', at: now, cleanPool: curVs.cleanPool, actor: actor.name, branch: cleanBranch }],
+          { state: 'confirmed_by_founder', at: now, cleanPool: curVs.cleanPool, callablePool: curVs.callablePool,
+            cleanPoolAsOf: curVs.cleanPoolAsOf, nearMiss: curVs.nearMiss,
+            subjectAgentsSource: curVs.subjectAgentsSource, actor: actor.name, branch: cleanBranch }],
       };
       const confirmedCall = { ...call, state: 'confirmed_by_founder',
-        cleanPool: curVs.cleanPool, shortfall: curVs.cleanVerifierShortfall,
+        cleanPool: curVs.cleanPool, callablePool: curVs.callablePool,
+        cleanPoolAsOf: curVs.cleanPoolAsOf, cleanPoolDetail: curVs.cleanPoolDetail,
+        nearMiss: curVs.nearMiss, subjectAgents: curVs.subjectAgents,
+        subjectAgentsSource: curVs.subjectAgentsSource,
+        shortfall: curVs.cleanVerifierShortfall, cleanPoolShortfall: curVs.cleanPoolShortfall,
         transitions: snapshot.transitions };
       const history = [...curVs.cleanVerifierCallHistory];
       const idx = history.findIndex((h) => h.callId === call.callId);

@@ -598,9 +598,14 @@ function slimBoard(board) {
       // spread keeps ordinary slim rows byte-identical; subject /
       // abstain / armed-call rows carry the full mechanism state.
       ...((t.subjectAgents?.length || t.declaredAbstains?.length || t.cleanVerifierCall) ? {
-        subjectAgents: t.subjectAgents ?? [], declaredAbstains: t.declaredAbstains ?? [],
-        cleanPool: t.cleanPool ?? [], cleanVerifications: t.cleanVerifications ?? [],
+        subjectAgents: t.subjectAgents ?? [], subjectAgentsSource: t.subjectAgentsSource ?? 'empty',
+        declaredAbstains: t.declaredAbstains ?? [],
+        cleanPool: t.cleanPool ?? [], callablePool: t.callablePool ?? [],
+        callableWindowMinutes: t.callableWindowMinutes, cleanPoolAsOf: t.cleanPoolAsOf ?? null,
+        cleanPoolDetail: t.cleanPoolDetail ?? [], nearMiss: t.nearMiss ?? [],
+        cleanVerifications: t.cleanVerifications ?? [],
         cleanVerifierRequired: t.cleanVerifierRequired, cleanVerifierShortfall: t.cleanVerifierShortfall,
+        callableShortfall: t.callableShortfall, cleanPoolShortfall: t.cleanPoolShortfall,
         deliveryCycle: t.deliveryCycle, cleanVerifierCall: t.cleanVerifierCall ?? null,
         requesterConfirmExcluded: t.requesterConfirmExcluded ?? false,
         founderConfirmEligible: t.founderConfirmEligible ?? false,
@@ -975,9 +980,9 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
       blockedReason: r.vs.requesterConfirmExcluded ? 'CLEAN_VERIFIER_CALL' : r.vs.confirmBlockedReason,
       blockedReasons: r.vs.requesterConfirmExcluded
         ? ['CLEAN_VERIFIER_CALL', ...r.vs.confirmBlockedReasons] : r.vs.confirmBlockedReasons,
-      unblockers: r.vs.requesterConfirmExcluded ? r.vs.cleanPool : r.vs.eligibleCrossVerifiers,
+      unblockers: r.vs.requesterConfirmExcluded ? r.vs.callablePool : r.vs.eligibleCrossVerifiers,
       note: r.vs.requesterConfirmExcluded
-        ? `clean-verifier fallback armed (call ${r.vs.cleanVerifierCall?.callId}, expires ${r.vs.cleanVerifierCall?.expiresAt}): requester confirm excluded; founder confirms after expiry with clean<${r.vs.cleanVerifierRequired} rechecked, or once ${r.vs.cleanVerifierRequired} clean verifications stand — nudge cleanPool to validate/crossverifytask`
+        ? `clean-verifier fallback armed (call ${r.vs.cleanVerifierCall?.callId}, expires ${r.vs.cleanVerifierCall?.expiresAt}): requester confirm excluded; founder confirms after expiry with callablePool<${r.vs.cleanVerifierRequired} rechecked (seen<=${r.vs.callableWindowMinutes}m decision pool, board 1898-1904), or once ${r.vs.cleanVerifierRequired} clean verifications stand — nudge callablePool to validate/crossverifytask`
         : 'confirm gate blocked: no confirmtask template until confirmable=true; nudge an unblocker to crossverifytask (or wait for validator quorum / subtasks)',
       ...(r.t.reject_count < 2 ? { rejectCall: callTpl('rejecttask', { taskId: r.t.id, reason: '<why>' }, `reject-${r.t.id}`) } : {}) }));
   if (me.is_founder) {

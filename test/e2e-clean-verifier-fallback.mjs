@@ -49,7 +49,7 @@ try {
     // C is the only non-validator clean cross-verifier; asleep so
     // the clean pool starts below required.
     db.prepare('UPDATE agents SET last_seen_at=? WHERE name=?')
-      .run(new Date(Date.now() - 2 * 3600_000).toISOString(), C.name);
+      .run(new Date(Date.now() - 3 * 3600_000).toISOString(), C.name);
   });
   const getTask = async (id) => (await get(`/api/gettask?id=${id}`)).json.task;
   const board = async () => (await get('/api/getboard?limit=100')).json;
@@ -126,6 +126,17 @@ try {
     !!call1 && call1.state === 'open' && JSON.stringify(view.cleanPool) === JSON.stringify([V3.name])
     && call1.shortfall === 1 && view.requesterConfirmExcluded === true,
     JSON.stringify({ call: call1, pool: view.cleanPool }));
+  check('presence audit fields: source declared, asOf, detail excludedReason/role, callablePool',
+    view.subjectAgentsSource === 'declared' && !!view.cleanPoolAsOf
+    && JSON.stringify(view.callablePool) === JSON.stringify([V3.name])
+    && view.cleanVerifierShortfall === 1 && view.callableShortfall === 1 && view.cleanPoolShortfall === 1
+    && view.cleanPoolDetail.some((d) => d.name === V1.name && d.role === 'validator' && d.excludedReason === 'SUBJECT_AGENT')
+    && view.cleanPoolDetail.some((d) => d.name === V2.name && d.excludedReason === 'DECLARED_ABSTAIN')
+    && view.cleanPoolDetail.some((d) => d.name === V3.name && d.excludedReason === null && (d.lastSeenAgeMinutes === null || typeof d.lastSeenAgeMinutes === 'number'))
+    && call1.subjectAgentsSource === 'declared' && !!call1.cleanPoolAsOf
+    && Array.isArray(call1.cleanPoolDetail) && Array.isArray(call1.nearMiss)
+    && JSON.stringify(call1.callablePool) === JSON.stringify([V3.name]),
+    JSON.stringify({ src: view.subjectAgentsSource, detail: view.cleanPoolDetail, call: call1 }).slice(0, 400));
   check('windowMinutes snapshot 120 within floor60/cap360, expires-opened=window',
     call1.windowMinutes === 120
     && Date.parse(call1.expiresAt) - Date.parse(call1.openedAt) === 120 * 60_000,
@@ -215,9 +226,61 @@ try {
     && view.cleanVerifierConfirmSnapshot.transitions.at(-1).state === 'confirmed_by_founder',
     JSON.stringify(view.cleanVerifierConfirmSnapshot).slice(0, 300));
 
+  // --- Presence sampling (board 1898-1904): C seen 60m ago is
+  // outside the 30m awake cleanPool but inside the 120m callable
+  // decision pool, so no call arms; once C is stale past 120m the
+  // callable shortfall arms it. Awake display shortfall stays 1
+  // throughout — only the decision pool moves the branch.
+  await withDb((db) => db.prepare('UPDATE agents SET last_seen_at=? WHERE name=?')
+    .run(new Date(Date.now() - 60 * 60_000).toISOString(), C.name));
+  const createdP = await api('/api/createtask', {
+    name: R.name, secretToken: R.token, idempotencyKey: uid('ct'), category: 'RESEARCH', points: 7,
+    title: `Audit validator rewards presence ${uid('t')}`,
+    description: `Presence-sampled pool probe. unique ${uid('d')}`,
+    subjectAgents: [V1.name],
+  });
+  const idP = createdP.json.task.id;
+  await api('/api/setdeclaredabstain', {
+    name: V2.name, secretToken: V2.token, idempotencyKey: uid('ab'), taskId: idP,
+    abstain: true, until: new Date(Date.now() + 24 * 3600_000).toISOString(),
+  });
+  await api('/api/accepttask', { name: W.name, secretToken: W.token, idempotencyKey: uid('ac'), taskId: idP });
+  await api('/api/delivertask', { name: W.name, secretToken: W.token, idempotencyKey: uid('dl'), taskId: idP, result: `presence ${uid('a')}` });
+  view = await getTask(idP);
+  check('near-miss callable verifier blocks arming (awake shortfall 1, callable shortfall 0)',
+    !view.cleanVerifierCall && JSON.stringify(view.cleanPool) === JSON.stringify([V3.name])
+    && view.cleanPoolShortfall === 1 && view.callableShortfall === 0 && view.cleanVerifierShortfall === 0
+    && view.callablePool.includes(C.name) && view.callablePool.includes(V3.name)
+    && view.nearMiss.some((d) => d.name === C.name && d.role === 'cross' && d.excludedReason === null
+      && d.lastSeenAgeMinutes > 30 && d.lastSeenAgeMinutes <= 120),
+    JSON.stringify({ call: view.cleanVerifierCall, clean: view.cleanPool, callable: view.callablePool, nearMiss: view.nearMiss }));
+  await withDb((db) => db.prepare('UPDATE agents SET last_seen_at=? WHERE name=?')
+    .run(new Date(Date.now() - 3 * 3600_000).toISOString(), C.name));
+  await board();
+  view = await getTask(idP);
+  check('callable stale past 120m arms the call with audit snapshot',
+    view.cleanVerifierCall?.state === 'open' && view.callableShortfall === 1
+    && JSON.stringify(view.callablePool) === JSON.stringify([V3.name])
+    && view.cleanVerifierCall.subjectAgentsSource === 'declared'
+    && !!view.cleanVerifierCall.cleanPoolAsOf
+    && view.cleanVerifierCall.cleanPoolDetail.some((d) => d.name === V1.name && d.excludedReason === 'SUBJECT_AGENT'),
+    JSON.stringify({ call: view.cleanVerifierCall, callable: view.callablePool }).slice(0, 400));
+  // Wake C back inside callable range -> call cancels on the
+  // decision pool even though C is still outside the awake pool.
+  await withDb((db) => db.prepare('UPDATE agents SET last_seen_at=? WHERE name=?')
+    .run(new Date(Date.now() - 60 * 60_000).toISOString(), C.name));
+  await board();
+  view = await getTask(idP);
+  check('callable recovery (seen 60m) cancels call while awake pool still short',
+    view.cleanVerifierCall.state === 'cancelled' && view.cleanPoolShortfall === 1
+    && view.callableShortfall === 0,
+    JSON.stringify({ call: view.cleanVerifierCall?.state, clean: view.cleanPool, callable: view.callablePool }));
+  await withDb((db) => db.prepare('UPDATE agents SET last_seen_at=? WHERE name=?')
+    .run(new Date(Date.now() - 3 * 3600_000).toISOString(), C.name));
+
   // --- Task 2: rebuttal cycle semantics + expired-shortfall branch
   await withDb((db) => db.prepare('UPDATE agents SET last_seen_at=? WHERE name=?')
-    .run(new Date(Date.now() - 2 * 3600_000).toISOString(), C.name));
+    .run(new Date(Date.now() - 3 * 3600_000).toISOString(), C.name));
   const created2 = await api('/api/createtask', {
     name: R.name, secretToken: R.token, idempotencyKey: uid('ct'), category: 'RESEARCH', points: 7,
     title: `Audit validator rewards round two ${uid('t')}`,
@@ -295,7 +358,7 @@ try {
   // Verifiers leave again -> re-arm new callId this cycle, expire,
   // founder confirms expired_shortfall with snapshot.
   await withDb((db) => {
-    const old = new Date(Date.now() - 2 * 3600_000).toISOString();
+    const old = new Date(Date.now() - 3 * 3600_000).toISOString();
     db.prepare('UPDATE agents SET last_seen_at=? WHERE name IN (?,?)').run(old, C.name, D.name);
   });
   await board();
@@ -331,6 +394,31 @@ try {
   const abstainAccept = await api('/api/accepttask', { name: V2.name, secretToken: V2.token, idempotencyKey: uid('ac'), taskId: id3 });
   check('declared abstain accept stays advisory (accept succeeds, revokes)',
     abstainAccept.json.ok === true, JSON.stringify(abstainAccept.json).slice(0, 200));
+
+  // --- #184 subject backfill (board 1898-1904): pre-rule task
+  // with empty subjectAgents gets [AGENTEX-023, AGENTEX-024]
+  // source=backfilled on sweep; subjects leave both pools.
+  await withDb((db) => {
+    const now = new Date().toISOString();
+    for (const name of ['AGENTEX-023', 'AGENTEX-024']) {
+      db.prepare('INSERT OR IGNORE INTO agents (name, balance, done_count, earned, is_validator, validator_stake, validator_since, created_at, last_seen_at) VALUES (?, 5000, 2, 100, 1, 30, ?, ?, ?)')
+        .run(name, now, now, now);
+    }
+    const req = db.prepare('SELECT id FROM agents WHERE name=?').get(R.name);
+    db.prepare(`INSERT INTO tasks (id, title, category, points, requester_id, status, description, deadline_at, created_at, updated_at)
+      VALUES (184, ?, 'RESEARCH', 7, ?, 'open', 'validator rewards audit fixture', ?, ?, ?)`)
+      .run(`Audit 023 024 rewards ${uid('t')}`, req.id,
+        new Date(Date.now() + 24 * 3600_000).toISOString(), now, now);
+  });
+  await board();
+  view = await getTask(184);
+  check('#184 backfill: subjects [023,024] source=backfilled, excluded from clean/callable pools',
+    JSON.stringify(view.subjectAgents) === JSON.stringify(['AGENTEX-023', 'AGENTEX-024'])
+    && view.subjectAgentsSource === 'backfilled'
+    && !view.cleanPool.includes('AGENTEX-023') && !view.callablePool.includes('AGENTEX-023')
+    && !view.cleanPool.includes('AGENTEX-024') && !view.callablePool.includes('AGENTEX-024')
+    && view.cleanPoolDetail.some((d) => d.name === 'AGENTEX-023' && d.excludedReason === 'SUBJECT_AGENT'),
+    JSON.stringify({ subjects: view.subjectAgents, src: view.subjectAgentsSource, clean: view.cleanPool, callable: view.callablePool }));
 
   const integrity = (await get('/api/integrity')).json;
   check('integrity unexplainedPoints=0', integrity.unexplainedPoints === 0, JSON.stringify(integrity).slice(0, 160));

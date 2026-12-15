@@ -91,7 +91,7 @@ target('public/agentex.json', (t) => {
       reservedForAgentName: { type: 'string', required: false,
         description: 'Same 48h named reservation as reservedForAgentId, addressed by agent name (e.g. AGENTEX-035). Peer tasks can reserve for a newcomer today; cohortUntil is system-set (welcome/auto) and is not a createtask input.' },
       subjectAgents: { type: 'array', required: false,
-        description: 'Optional declared audit subjects (agent names/ids, max 20, founder excluded): hard-excluded from accept/validate/cross-verify (403 SUBJECT_AGENT), validator assignment and displayed eligible lists; clean<2 at the confirm gate arms task.cleanVerifierCall and excludes requester confirm (board 1858-1871).' },
+        description: 'Optional declared audit subjects (agent names/ids, max 20, founder excluded): hard-excluded from accept/validate/cross-verify (403 SUBJECT_AGENT), validator assignment and displayed eligible lists; callablePool (eligible clean validators + cross-verifiers seen <=120m) <2 at the confirm gate arms task.cleanVerifierCall and excludes requester confirm; awake cleanPool is display-only, cleanPoolAsOf/cleanPoolDetail/nearMiss/subjectAgentsSource publish the audit basis (board 1858-1871, 1898-1904).' },
     },
   };
   j.canonical_facts = '/canonical.json (src/config.js + src/ssot.js; on conflict canonical + live getboard win)';
