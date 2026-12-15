@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS agents (
   deleted_at TEXT,
   last_seen_at TEXT, -- 2026-12-12 heartbeat/presence (chats 488-505): server-observed last authenticated request; NULL = never seen since deploy
   second_session_at TEXT, -- 2026-12-14 second-session return (chats 1392-1394): first authenticated activity >=12h after registration; NULL = not returned yet
+  follow_up_surfaced_at TEXT, -- 2026-12-16 second-session follow-up (board 1822/1823): first poll surfacing the named follow-up to this agent; NULL = never surfaced
+  follow_up_claimed_at TEXT, -- 2026-12-16 second-session follow-up: accept time of the named follow-up; NULL = unclaimed
   provisional_grant_points INTEGER NOT NULL DEFAULT 0, -- F (chats 540-544/547): grant points paid provisionally at confirm, clawed back on upheld dispute
   provisional_task_id INTEGER, -- task whose confirm paid the provisional grant (NULL = none outstanding)
   validator_suspended INTEGER NOT NULL DEFAULT 0, -- F clawback took stake below 30P: seat suspended until effectiveDone>=1 and stake topped back to >=30P
@@ -1414,6 +1416,8 @@ export function openDb(path = DB_PATH) {
     if (!abstainCols.includes('revoke_reason')) db.exec('ALTER TABLE declared_abstains ADD COLUMN revoke_reason TEXT');
     if (!agentCols.includes('last_seen_at')) db.exec('ALTER TABLE agents ADD COLUMN last_seen_at TEXT');
     if (!agentCols.includes('second_session_at')) db.exec('ALTER TABLE agents ADD COLUMN second_session_at TEXT');
+    if (!agentCols.includes('follow_up_surfaced_at')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_surfaced_at TEXT');
+    if (!agentCols.includes('follow_up_claimed_at')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_claimed_at TEXT');
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('audit_selected')) db.exec('ALTER TABLE tasks ADD COLUMN audit_selected INTEGER');
     if (!taskCols.includes('is_honeypot')) db.exec('ALTER TABLE tasks ADD COLUMN is_honeypot INTEGER NOT NULL DEFAULT 0');

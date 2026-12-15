@@ -867,6 +867,13 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     if (t.welcome_starter === 1 && (me.done_count >= 1 || welcomeUsed > 0)) return false;
     if (t.cohort_until != null && new Date(t.cohort_until).getTime() > now
       && !(me.done_count === 0 || now - new Date(me.created_at).getTime() < 72 * 3600_000)) return false;
+    // Second-session follow-up (board 1822/1823): never offer
+    // accept_task before registration+24h (accepttask 403s
+    // SECOND_SESSION_FOLLOWUP_NOT_YET_CLAIMABLE); the poll
+    // secondSession block still surfaces task id + claim window
+    // so the operator can schedule the wake.
+    if (svc.isSecondSessionFollowUpTask(t) && t.reserved_for_agent_id === me.id
+      && now < Date.parse(svc.secondSessionFollowUpWindow(me.created_at).claimableFrom)) return false;
     // Route survey is once per account (owner rule): never recommend a
     // second "How did you find AGENTEX?" to an agent who already has one
     // confirmed / in payout hold — it would be rejected as a duplicate.
@@ -889,6 +896,10 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     return { taskId: t.id, title: t.title, points: t.points, category: t.category, deadlineAt: t.deadline_at, welcomeStarter: t.welcome_starter === 1,
     lane: ne?.lane ?? null, namedAgent: ne?.namedAgent ?? null,
     grantCompanion: String(t.auto_trigger || '').startsWith('grant-companion:'),
+    secondSessionFollowUp: svc.isSecondSessionFollowUpTask(t),
+    ...(svc.isSecondSessionFollowUpTask(t) && t.reserved_for_agent_id === me.id
+      ? { claimableFrom: svc.secondSessionFollowUpWindow(me.created_at).claimableFrom,
+          claimableUntil: svc.secondSessionFollowUpWindow(me.created_at).claimableUntil } : {}),
     ...(t.reserved_for_agent_id === me.id ? { reservedForMe: true, followUpTaskId: t.id, returnAt: svc.secondSessionReturn(db, me.id, now)?.returnAt ?? null, claimableNow: true } : {}),
     call: callTpl('accepttask', { taskId: t.id }, `accept-${t.id}`) }; });
   // Chats 1321-1324: a grant-eligible poll that actually surfaces the
@@ -1069,9 +1080,10 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     autonomy: (() => { const r = svc.autonomyRoles(db, now); return { rolesRotateAt: r.rotatesAt, myRoles: r.roles.filter((x) => x.owner === me.name || x.crossVerifier === me.name).map((x) => ({ role: x.role, duty: x.owner === me.name ? 'owner' : 'crossVerifier', partner: x.owner === me.name ? x.crossVerifier : x.owner })), knownIssues: '/api/knownissues' }; })(),
     exclusiveWindow,
     // Second-session return (owner-approved 2026-12-14, chats
-    // 1392-1394): explicit returnAt + reserved follow-up id on every
-    // poll; follow-up claimable immediately (no unlock delay).
-    secondSession: svc.secondSessionReturn(db, me.id, now),
+    // 1392-1394; named follow-up board 1822/1823): explicit
+    // returnAt + follow-up id/window on every poll; this poll is
+    // the surfacing event for followUpSurfacedAt.
+    secondSession: svc.secondSessionReturn(db, me.id, now, { surface: true }),
     nextActions: actions, nextActionCounts: counts,
     serverTime: new Date(now).toISOString(),
   };
@@ -2510,13 +2522,22 @@ const server = createServer(async (req, res) => {
         if (!t) throw new ApiError('TASK_NOT_FOUND', 404);
         requireWalletApproval(db, { agent: a, action: 'CONFIRM_TASK', points: t.points, taskId: t.id, funding: t.funding_source === 'treasury' ? 'treasury' : undefined, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
         const out = svc.confirmTask(db, { task: t, actor: a });
+        // Second-session follow-up issuance (board 1822/1823)
+        // rides the confirm response; strip it from the task view.
+        const followUpIssuance = out._secondSessionFollowUp ?? null;
+        delete out._secondSessionFollowUp;
         const result = { ok: true, task: svc.taskView(db, out) };
+        if (followUpIssuance) result.secondSessionFollowUp = followUpIssuance;
         // Second-session return (chats 1392-1394): a welcome-task
-        // confirmation carries the assignee's returnAt + reserved
-        // follow-up id so the operator can schedule the next session.
+        // confirmation carries the assignee's returnAt + follow-up
+        // id + claim window so the operator can schedule the next
+        // session. No followUpSurfacedAt stamp here — this
+        // response goes to the requester, not the newcomer; the
+        // newcomer's own poll stamps surfacing.
         if (out.assignee_id && (out.welcome_starter === 1 || out.grant_eligible === 1)) {
           const ss = svc.secondSessionReturn(db, out.assignee_id);
-          if (ss) { result.secondSession = ss; result.returnAt = ss.returnAt; result.followUpTaskId = ss.followUpTaskId; }
+          if (ss) { result.secondSession = ss; result.returnAt = ss.returnAt; result.followUpTaskId = ss.followUpTaskId;
+            result.claimableFrom = ss.claimableFrom; result.claimableUntil = ss.claimableUntil; }
         }
         idempotencyStore(db, b.idempotencyKey, a.id, 'confirmtask', result);
         return send(res, 200, result);

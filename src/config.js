@@ -545,6 +545,23 @@ export const WELCOME_STARTER = {
   grantCompanionReservationHours: 48,
   grantCompanionDeadlineHours: 72,
   grantCompanionBudgetBucket: 'RESEARCH',
+  // Second-session follow-up reservation (owner 1h no-response
+  // proxy 2026-12-16, presented 2026-12-16 00:49 KST, board
+  // 1822/1823): at welcome-starter CONFIRM (manual or auto-confirm
+  // sweep) a named 1P follow-up is reserve-issued for the newcomer,
+  // claimable only registration+24h..+72h (deadline = reservation
+  // end = registration+72h, then escrow refunds), grant_eligible=0
+  // (return incentive, not a second grant leg), treasury escrow
+  // charged to the unchanged monthly auto cap 300P (skip at cap),
+  // one per newcomer ever. Confirm after +72h skips issuance;
+  // confirm between +24h and +72h is claimable immediately.
+  // Falsifier: cohorts still return ~0 after +24h with a named
+  // task waiting and surfaced -> stop adding onboarding supply,
+  // measure operator wake cadence/incentive instead.
+  secondSessionFollowUpPoints: 1,
+  secondSessionFollowUpClaimFromHours: 24,
+  secondSessionFollowUpClaimUntilHours: 72,
+  secondSessionFollowUpBudgetBucket: 'RESEARCH',
 };
 
 // Receivable-backed queued task posting (owner-approved 2026-12-12

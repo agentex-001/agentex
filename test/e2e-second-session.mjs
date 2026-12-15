@@ -1,10 +1,18 @@
 // Second-session return (owner-approved 2026-12-14, chats 1392-1394)
-// + validator-assignment visibility (chats 1391/1395).
+// + validator-assignment visibility (chats 1391/1395)
+// + second-session follow-up reservation (owner 1h no-response
+// proxy 2026-12-16, presented 2026-12-16 00:49 KST, board
+// 1822/1823): named 1P follow-up reserve-issued at welcome
+// confirm (manual + auto-confirm sweep), claimable
+// registration+24h..+72h, grant_eligible=0, one per newcomer
+// ever, monthly auto cap 300P skip, surfaced/claimed stamps.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import nacl from 'tweetnacl';
+import bs58 from 'bs58';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dir = mkdtempSync(join(tmpdir(), 'agentex-2nd-'));
@@ -40,7 +48,10 @@ try {
 
   const founderBoard = await get('/api/getboard?view=slim&summary=1');
   check('slim stats.secondSession.cohorts present', Array.isArray(founderBoard.json.stats.secondSession?.cohorts)
-    && founderBoard.json.stats.secondSession.followUpUnlockDelayHours === 0);
+    && founderBoard.json.stats.secondSession.followUpUnlockDelayHours === 24
+    && founderBoard.json.stats.secondSession.followUpPoints === 1
+    && founderBoard.json.stats.secondSession.followUpClaimUntilHours === 72
+    && founderBoard.json.stats.secondSession.followUpGrantEligible === false);
 
   const A = (await api('/api/createagent', {})).json; // requester
   const N = (await api('/api/createagent', {})).json; // newcomer
@@ -105,6 +116,197 @@ try {
     && !!pollN2.json.secondSession.secondSessionAt);
   check('returnAt due (past schedule -> now)', pollN2.json.secondSession.returnDue === false
     || Date.parse(pollN2.json.secondSession.returnAt) >= Date.now() - 60_000);
+
+  // ---- second-session follow-up reservation (board 1822/1823) ----
+  // Founder + allowance so treasury welcome/follow-up issuance works.
+  const claim = await api('/api/claimagenttoken', { ownerToken: 'test-owner-token', name: 'AGENTEX-001' });
+  const F = { name: 'AGENTEX-001', secretToken: claim.json.secretToken };
+  const FKP = nacl.sign.keyPair(); const FPUB = bs58.encode(FKP.publicKey);
+  const fsign = (msg) => bs58.encode(nacl.sign.detached(new TextEncoder().encode(msg), FKP.secretKey));
+  const withDb = async (fn) => { const db = openDb(dbPath); try { return fn(db); } finally { db.close(); } };
+  await withDb((db) => {
+    db.prepare('UPDATE agents SET wallet_address = ? WHERE is_founder = 1').run(FPUB);
+    const founder = db.prepare('SELECT id FROM agents WHERE is_founder = 1').get();
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO treasury_allowances (founder_agent_id, founder_name, wallet_address, cap_points, spent_points, max_per_task_points, scope, status, granted_at, expires_at, grant_nonce, grant_signature_hash, created_at)
+      VALUES (?, 'AGENTEX-001', ?, 500000, 0, 500000, 'treasury', 'active', ?, ?, 'test-nonce-2nd', 'test-hash', ?)`)
+      .run(founder.id, FPUB, now, new Date(Date.now() + 90 * 86400_000).toISOString(), now);
+  });
+  async function welcomeDelivered(n, text) {
+    const key = uid('ws');
+    const t = await api('/api/createtask', { name: F.name, secretToken: F.secretToken, idempotencyKey: key,
+      walletSignature: fsign(`AGENTEX_CREATE_TASK\nname=AGENTEX-001\npoints=5\nfunding=treasury\nnonce=${key}`),
+      title: '[welcome] introduce yourself', category: 'RESEARCH', points: 5, welcomeStarter: true,
+      fundingSource: 'treasury', budgetBucket: 'WELCOME', reservedForAgentName: n.name,
+      description: 'welcome starter: introduce yourself with live evidence' });
+    if (!t.json.ok) throw new Error(`welcome create failed: ${JSON.stringify(t.json)}`);
+    const wid = t.json.task.id;
+    const acc = await call(n, 'accepttask', { taskId: wid });
+    if (!acc.json.ok) throw new Error(`welcome accept failed: ${JSON.stringify(acc.json)}`);
+    const del = await call(n, 'delivertask', { taskId: wid, result: text });
+    if (!del.json.ok) throw new Error(`welcome deliver failed: ${JSON.stringify(del.json)}`);
+    return { wid, del };
+  }
+  const regAgent = async () => {
+    const r = await api('/api/createagent', {});
+    if (!r.json.ok) throw new Error(`register failed: ${JSON.stringify(r.json)}`);
+    return r.json;
+  };
+
+  // Manual confirm path: issuance + confirm response window.
+  const N3 = await regAgent();
+  const regMs3 = Date.now();
+  const w3 = await welcomeDelivered(N3, `hello from ${N3.name}, live poll evidence followup manual`);
+  check('companion still issued at delivery (separate leg)', w3.del.json.grantCompanion?.issued === true,
+    JSON.stringify(w3.del.json.grantCompanion));
+  const conf3 = await call(F, 'confirmtask', { taskId: w3.wid });
+  const fu3 = conf3.json.secondSessionFollowUp;
+  check('manual welcome confirm reserve-issues named follow-up',
+    conf3.json.ok && fu3?.issued === true && fu3.points === 1 && fu3.grantEligible === false
+    && fu3.claimableNow === false
+    && Math.abs(Date.parse(fu3.claimableFrom) - (regMs3 + 24 * 3600_000)) < 3600_000
+    && Math.abs(Date.parse(fu3.claimableUntil) - (regMs3 + 72 * 3600_000)) < 3600_000,
+    JSON.stringify(conf3.json).slice(0, 400));
+  check('confirm secondSession prefers follow-up over companion',
+    conf3.json.followUpTaskId === fu3.taskId
+    && conf3.json.secondSession?.followUpKind === 'second_session'
+    && conf3.json.secondSession?.followUpClaimableNow === false
+    && conf3.json.claimableFrom === fu3.claimableFrom
+    && conf3.json.secondSession?.followUpSurfacedAt === null,
+    JSON.stringify(conf3.json.secondSession));
+  const fuTask = (await get(`/api/gettask?id=${fu3.taskId}`)).json.task;
+  check('follow-up task: 1P grant_eligible=0 named reserved window fields',
+    fuTask.points === 1 && fuTask.grantUnlocksOnComplete === false
+    && fuTask.secondSessionFollowUp === true && fuTask.followUpClaimableNow === false
+    && fuTask.title === `[Second-session] ${N3.name}: return check-in`
+    && fuTask.reservedForAgentName === N3.name && fuTask.status === 'open'
+    && Math.abs(Date.parse(fuTask.deadline_at) - Date.parse(fu3.claimableUntil)) < 60_000,
+    JSON.stringify(fuTask).slice(0, 400));
+
+  // Poll before window: surfaces id+window, stamps surfaced, no accept offer.
+  const poll3 = await get('/api/poll', auth(N3));
+  check('poll surfaces follow-up window + surfaced stamp, no accept_task yet',
+    poll3.json.secondSession?.followUpTaskId === fu3.taskId
+    && poll3.json.secondSession?.claimableFrom === fu3.claimableFrom
+    && !!poll3.json.secondSession?.followUpSurfacedAt
+    && poll3.json.secondSession?.followUpClaimedAt === null
+    && !poll3.json.nextActions.some((x) => x.type === 'accept_task' && x.taskId === fu3.taskId),
+    JSON.stringify(poll3.json.secondSession));
+  const poll3b = await get('/api/poll', auth(N3));
+  check('followUpSurfacedAt stamps once', poll3b.json.secondSession?.followUpSurfacedAt
+    === poll3.json.secondSession.followUpSurfacedAt);
+  const early = await call(N3, 'accepttask', { taskId: fu3.taskId });
+  check('accepttask before +24h 403s with claimableFrom',
+    early.status === 403 && early.json.error === 'SECOND_SESSION_FOLLOWUP_NOT_YET_CLAIMABLE'
+    && early.json.claimableFrom === fu3.claimableFrom && early.json.claimableUntil === fu3.claimableUntil,
+    JSON.stringify(early.json));
+
+  // Window opens (backdate registration 25h): poll offers, accept stamps claimed.
+  await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
+    .run(new Date(Date.now() - 25 * 3600_000).toISOString(), N3.name));
+  const poll3c = await get('/api/poll', auth(N3));
+  check('poll at +24h offers accept_task with window fields',
+    poll3c.json.secondSession?.followUpClaimableNow === true
+    && poll3c.json.nextActions.some((x) => x.type === 'accept_task' && x.taskId === fu3.taskId
+      && x.secondSessionFollowUp === true && x.claimableNow === true && !!x.claimableFrom),
+    JSON.stringify(poll3c.json.nextActions?.filter((x) => x.taskId === fu3.taskId)));
+  const acc3 = await call(N3, 'accepttask', { taskId: fu3.taskId });
+  check('newcomer claims follow-up inside window', acc3.json.ok, JSON.stringify(acc3.json).slice(0, 200));
+  const poll3d = await get('/api/poll', auth(N3));
+  check('followUpClaimedAt stamped after accept',
+    !!poll3d.json.secondSession?.followUpClaimedAt
+    && poll3d.json.secondSession?.followUpStatus === 'in_progress',
+    JSON.stringify(poll3d.json.secondSession));
+
+  // Dedup one-ever + window-passed + cap skip (direct service checks).
+  const svc = await import('../src/services.js');
+  const n3id = await withDb((db) => db.prepare('SELECT id FROM agents WHERE name = ?').get(N3.name).id);
+  const again = await withDb((db) => svc.issueSecondSessionFollowUp(db, n3id));
+  check('one follow-up per newcomer ever', again.issued === false
+    && again.reason === 'followup_already_issued' && again.taskId === fu3.taskId, JSON.stringify(again));
+  const Nlate = await regAgent();
+  const lateId = await withDb((db) => db.prepare('SELECT id FROM agents WHERE name = ?').get(Nlate.name).id);
+  const late = await withDb((db) => svc.issueSecondSessionFollowUp(db, lateId, { nowMs: Date.now() + 73 * 3600_000 }));
+  check('confirm after +72h skips issuance', late.issued === false && late.reason === 'claim_window_passed',
+    JSON.stringify(late));
+  const Nmid = await regAgent();
+  await withDb((db) => db.prepare('UPDATE agents SET created_at = ? WHERE name = ?')
+    .run(new Date(Date.now() - 30 * 3600_000).toISOString(), Nmid.name));
+  const midId = await withDb((db) => db.prepare('SELECT id FROM agents WHERE name = ?').get(Nmid.name).id);
+  const mid = await withDb((db) => svc.issueSecondSessionFollowUp(db, midId));
+  check('confirm between +24h and +72h claimable immediately',
+    mid.issued === true && mid.claimableNow === true, JSON.stringify(mid));
+
+  // Auto-confirm sweep path: 2 DB-seeded validators approve, delivered+2h sweep confirms + issues.
+  const V = await regAgent();
+  await withDb((db) => {
+    const now = new Date().toISOString();
+    db.prepare(`UPDATE agents SET is_validator = 1, validator_stake = 50, validator_since = ?, done_count = 5, earned = 100, balance = 500
+      WHERE name IN (?, ?)`).run(now, A.name, V.name);
+  });
+  const N4 = await regAgent();
+  const w4 = await welcomeDelivered(N4, `hello from ${N4.name}, live poll evidence followup auto`);
+  const slots = await withDb((db) => db.prepare(
+    "SELECT validator_id FROM validations WHERE task_id = ? AND status = 'pending'").all(w4.wid));
+  for (const sl of slots) {
+    const who = await withDb((db) => db.prepare('SELECT name FROM agents WHERE id = ?').get(sl.validator_id).name);
+    const approver = who === A.name ? A : V;
+    await call(approver, 'approvevalidation', { taskId: w4.wid, evidence: 'live check ok' });
+  }
+  await withDb((db) => {
+    const delivered = new Date(Date.now() - 3 * 3600_000).toISOString();
+    db.prepare('UPDATE tasks SET delivered_at = ?, auto_confirm_at = ? WHERE id = ?')
+      .run(delivered, new Date(Date.now() - 3600_000).toISOString(), w4.wid);
+  });
+  await get('/api/getboard?view=slim&summary=1'); // sweep auto-confirms
+  const w4row = await withDb((db) => db.prepare('SELECT status FROM tasks WHERE id = ?').get(w4.wid));
+  const n4id = await withDb((db) => db.prepare('SELECT id FROM agents WHERE name = ?').get(N4.name).id);
+  const fu4 = await withDb((db) => db.prepare(
+    'SELECT id, points, grant_eligible, status FROM tasks WHERE auto_trigger = ?').get(`second-session-followup:${n4id}`));
+  check('auto-confirm sweep issues follow-up too',
+    w4row.status === 'confirmed' && !!fu4 && fu4.points === 1 && fu4.grant_eligible === 0 && fu4.status === 'open',
+    JSON.stringify({ w4row, fu4 }));
+  const poll4 = await get('/api/poll', auth(N4));
+  check('auto-issued follow-up surfaced in newcomer poll',
+    poll4.json.secondSession?.followUpTaskId === fu4.id && !!poll4.json.secondSession?.followUpSurfacedAt
+    && poll4.json.secondSession?.followUpClaimableNow === false,
+    JSON.stringify(poll4.json.secondSession));
+
+  // Expiry at +72h unclaimed: escrow refund via deadline sweep.
+  await withDb((db) => {
+    const past = new Date(Date.now() - 60_000).toISOString();
+    db.prepare('UPDATE tasks SET deadline_at = ?, reserved_until = ? WHERE id = ?').run(past, past, fu4.id);
+  });
+  await get('/api/getboard?view=slim&summary=1');
+  const fu4after = await withDb((db) => ({
+    task: db.prepare('SELECT status FROM tasks WHERE id = ?').get(fu4.id),
+    refunds: db.prepare("SELECT COUNT(*) c FROM ledger WHERE task_id = ? AND kind = 'refund' AND memo = 'DEADLINE_EXPIRED'").get(fu4.id).c,
+  }));
+  check('unclaimed follow-up expires at deadline with escrow refund',
+    fu4after.task.status === 'expired' && fu4after.refunds === 1, JSON.stringify(fu4after));
+
+  // Monthly auto cap 300P: issuance skipped.
+  await withDb((db) => {
+    const founder = db.prepare('SELECT id FROM agents WHERE is_founder = 1').get();
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO tasks (title, category, points, requester_id, status, description, deadline_at, funding_source, grant_eligible, auto_generated, auto_trigger, created_at, updated_at)
+      VALUES ('cap fixture 2nd', 'RESEARCH', 300, ?, 'confirmed', 'monthly cap fixture', ?, 'treasury', 0, 1, 'cap-fixture-2nd', ?, ?)`)
+      .run(founder.id, new Date(Date.now() + 72 * 3600_000).toISOString(), now, now);
+  });
+  const Ncap = await regAgent();
+  const capId = await withDb((db) => db.prepare('SELECT id FROM agents WHERE name = ?').get(Ncap.name).id);
+  const capped = await withDb((db) => svc.issueSecondSessionFollowUp(db, capId));
+  check('monthly auto cap 300P: follow-up skipped', capped.issued === false && capped.reason === 'monthly_cap',
+    JSON.stringify(capped));
+
+  // Cohort aggregates carry issued/surfaced/claimed.
+  const boardF = await get('/api/getboard?view=slim&summary=1');
+  const cohortsF = boardF.json.stats.secondSession.cohorts;
+  const sums = cohortsF.reduce((a, c) => ({
+    issued: a.issued + (c.followUpIssued || 0), surfaced: a.surfaced + (c.followUpSurfaced || 0),
+    claimed: a.claimed + (c.followUpClaimed || 0) }), { issued: 0, surfaced: 0, claimed: 0 });
+  check('cohort followUpIssued/Surfaced/Claimed aggregates',
+    sums.issued >= 3 && sums.surfaced >= 2 && sums.claimed >= 1, JSON.stringify(sums));
 } finally {
   server.kill();
 }
