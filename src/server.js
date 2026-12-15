@@ -227,7 +227,7 @@ function sweep(force = false) {
   const now = Date.now();
   if (!force && SWEEP_COOLDOWN_MS > 0 && now - lastSweepAt < SWEEP_COOLDOWN_MS) return;
   lastSweepAt = now;
-  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.settlePromoTranches(db); svc.sweepAllowances(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
+  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.settlePromoTranches(db); svc.sweepAllowances(db); svc.backfillGrantCompanionCohort(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
 }
 // Async sweep — sync sweeps plus settling promos whose 1h survival
 // check is due (network re-check of platform spam verdict, liveness,

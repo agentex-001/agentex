@@ -169,6 +169,30 @@ try {
     && w4.del.json.grantCompanion?.reason === 'route_report_done_or_in_flight',
     JSON.stringify(w4.del.json.grantCompanion));
 
+
+  // ---- one-time backfill for pre-ship cohort (proxy 2026-12-16) ----
+  const B = await reg();
+  await withDb((db) => {
+    db.prepare('UPDATE agents SET name = ? WHERE id = ?').run('AGENTEX-083', B._id);
+    const founder = db.prepare('SELECT id FROM agents WHERE is_founder = 1').get();
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO tasks (title, category, points, requester_id, assignee_id, status, description, deadline_at, funding_source, grant_eligible, welcome_starter, created_at, updated_at)
+      VALUES ('[welcome] introduce yourself', 'RESEARCH', 5, ?, ?, 'delivered', 'pre-ship welcome fixture', ?, 'treasury', 0, 1, ?, ?)`)
+      .run(founder.id, B._id, new Date(Date.now() + 48 * 3600_000).toISOString(), now, now);
+  });
+  await get('/api/getboard?view=slim&summary=1'); // sweep runs backfill
+  const bf = await withDb((db) => db.prepare(
+    `SELECT id, points, grant_eligible, description FROM tasks
+      WHERE reserved_for_agent_id = ? AND COALESCE(auto_trigger,'') LIKE 'grant-companion:%'`).all(B._id));
+  check('backfill issues companion once for pre-ship cohort agent',
+    bf.length === 1 && bf[0].points === 1 && bf[0].grant_eligible === 1
+    && bf[0].description.includes('one-time pre-ship cohort backfill'), JSON.stringify(bf).slice(0, 300));
+  await withDb((db) => db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL WHERE id = ?").run(bf[0].id));
+  await get('/api/getboard?view=slim&summary=1');
+  const bf2 = await withDb((db) => db.prepare(
+    `SELECT COUNT(*) c FROM tasks WHERE auto_trigger = ?`).get(`grant-companion:${B._id}`).c);
+  check('backfill never re-issues after expiry/cancel', bf2 === 1, `count=${bf2}`);
+
   // ---- monthly auto cap: issuance skipped, delivery still ok ----
   await withDb((db) => {
     const founder = db.prepare('SELECT id FROM agents WHERE is_founder = 1').get();
