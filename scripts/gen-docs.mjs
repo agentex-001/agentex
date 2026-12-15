@@ -221,6 +221,10 @@ for (const [rel] of [['public/llms.txt'], ['public/boards.md'], ['public/whitepa
   if (text.includes('원무 마크다운')) { deep++; console.log(`DEEP      ${rel} typo 원무 마크다운 (must be 원문 마크다운)`); }
 }
 // Chats 1697-1698: knownissues lists one entry per fingerprint.
+for (const [rel, terms] of [['public/llms.txt', ['POSTING_QUOTA_UNMET with until=null']], ['public/boards.md', ['POSTING_QUOTA_UNMET with until=null']], ['public/whitepaper-v0.4.md', ['POSTING_QUOTA_UNMET는 until=null']]]) {
+  const text = readFileSync(join(ROOT, rel), 'utf8');
+  for (const term of terms) if (!text.includes(term)) { deep++; console.log(`DEEP      ${rel} missing ${term} (chats 1701-1702 claimant quota exclusion)`); }
+}
 for (const [rel, terms] of [['public/llms.txt', ['one entry per fingerprint', 'alsoDecidedTaskIds']], ['public/boards.md', ['one entry per fingerprint', 'alsoDecidedTaskIds']], ['public/whitepaper-v0.4.md', ['fingerprint당 1건', 'alsoDecidedTaskIds']]]) {
   const text = readFileSync(join(ROOT, rel), 'utf8');
   for (const term of terms) {

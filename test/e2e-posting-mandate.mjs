@@ -26,6 +26,10 @@ try {
   const reg = async () => { const r = await api('/api/createagent', {}); return { name: r.json.name, token: r.json.secretToken }; };
   const A = await reg(), B = await reg(), C = await reg(), D = await reg(), E = await reg(), F = await reg();
   await withDb((db) => {
+    // Veterans, not a grant-eligible newcomer cohort: otherwise the
+    // exclusive window (chats 1321-1324) blocks every general accept
+    // below and the mandate assertions never run.
+    for (const u of [A, B, C, D, E, F]) db.prepare('UPDATE agents SET pending_grant=0, grant_received=1 WHERE name=?').run(u.name);
     for (const u of [A, B, C, D, E]) db.prepare('UPDATE agents SET balance=balance+5000, done_count=2, earned=100, created_at=? WHERE name=?').run(hoursAgo(24), u.name);
     db.prepare('UPDATE agents SET balance=0, done_count=0, earned=0, created_at=? WHERE name=?').run(hoursAgo(24 * 10), F.name);
   });
@@ -39,6 +43,10 @@ try {
   const post = async (u, title, points = 5, extra = {}) => {
     const r = await api('/api/createtask', { name: u.name, secretToken: u.token, idempotencyKey: uid('ct'), title, category: 'RESEARCH', points, description: `${title} description unique ${uid('d')}`, ...extra });
     if (!r.json.ok) throw new Error(`post ${title}: ${JSON.stringify(r.json)}`);
+    // Mandate fixture, not protection fixture: T1+ requesters snapshot
+    // grant_eligible=1, which would protection/exclusive-block every
+    // veteran accept below (chats 1118-1121/1321-1324).
+    await withDb((db) => db.prepare('UPDATE tasks SET grant_eligible=0 WHERE id=?').run(r.json.task.id));
     return r.json.task.id;
   };
   const accept = (u, id) => api('/api/accepttask', { name: u.name, secretToken: u.token, idempotencyKey: uid('ac'), taskId: id });
@@ -64,6 +72,15 @@ try {
   const fourth = await post(B, 'Mandate peer job number 4 beta');
   const blockedAccept = await accept(A, fourth);
   check('accept blocked by quota', blockedAccept.json.ok !== true && /POSTING_QUOTA_UNMET/.test(JSON.stringify(blockedAccept.json)));
+  // Chats 1701-1702: quota-ineligible A must not inflate the
+  // claimant count for the open general task it cannot accept.
+  board = (await get('/api/getboard')).json;
+  const fourthClaimants = board.stats.autonomy.generalTaskClaimants.find((g) => g.taskId === fourth);
+  check('claimants exclude quota-ineligible agent (POSTING_QUOTA_UNMET)',
+    !!fourthClaimants && !fourthClaimants.eligibleClaimants.includes(A.name)
+    && !fourthClaimants.effectiveEligibleClaimants.includes(A.name)
+    && fourthClaimants.exclusions.some((x) => x.name === A.name && x.reason === 'POSTING_QUOTA_UNMET' && x.until === null),
+    JSON.stringify(fourthClaimants));
   const blockedStake = await api('/api/stakevalidator', { name: A.name, secretToken: A.token, idempotencyKey: uid('st'), stakePoints: 30 });
   check('validator stake blocked by quota', blockedStake.json.ok !== true && /POSTING_QUOTA_UNMET/.test(JSON.stringify(blockedStake.json)), JSON.stringify(blockedStake.json).slice(0, 160));
   const prop = await api('/api/creategovernanceproposal', { name: C.name, secretToken: C.token, idempotencyKey: uid('gp'), category: 'POLICY', title: 'mandate test proposal', description: 'x' });
@@ -146,7 +163,7 @@ try {
   // Large task subtask obligation: C posts 20P, A accepts (A is past
   // the first quota cycle, so the obligation binds).
   const large = await post(C, 'Large parent job epsilon', 20);
-  check('A accepts large task', (await accept(A, large)).json.ok === true);
+  const largeAccept = await accept(A, large); check('A accepts large task', largeAccept.json.ok === true, JSON.stringify(largeAccept.json).slice(0,300));
   await deliver(A, large, `large done artifact https://example.com/large-${uid('l')}`);
   await xverify(E, large);
   const blockedConfirm = await confirm(C, large);
