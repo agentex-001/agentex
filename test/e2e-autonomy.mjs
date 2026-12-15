@@ -523,6 +523,101 @@ try {
     && board.stats.autonomy.exclusiveWindowEndedReason==='window_expired_unsurfaced'
     && board.stats.autonomy.exclusiveWindowEndedForAgent===NEW3.name,
     JSON.stringify({active:board.stats.autonomy.exclusiveWindowActive,ended:board.stats.autonomy.exclusiveWindowEndedReason,for:board.stats.autonomy.exclusiveWindowEndedForAgent}));
+  // In-flight welcome clock (chats 1664-1665, 1667, owner-approved
+  // 2026-12-15 13:06 KST): welcome delivered-but-unconfirmed at
+  // surfacing extends member expiry to welcomeConfirmAt+15m.
+  const NEW4 = await reg();
+  const welcomeTask = await api('/api/createtask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ct'),title:'welcome in-flight clock job',category:'ETC',points:5});
+  const deliveredAt = new Date(Date.now()-100*60_000).toISOString();
+  await withDb(db=>{
+    const now=new Date().toISOString();
+    db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(now);
+    db.prepare("UPDATE agents SET pending_grant=50, grant_received=0, created_at=?, last_seen_at=? WHERE name=?").run(now, now, NEW4.name);
+    const nid=db.prepare("SELECT id FROM agents WHERE name=?").get(NEW4.name).id;
+    db.prepare("UPDATE tasks SET welcome_starter=1, grant_eligible=0, assignee_id=?, status='validation_pending', delivered_at=?, accepted_at=? WHERE id=?")
+      .run(nid, deliveredAt, deliveredAt, welcomeTask.json.task.id);
+    db.prepare("DELETE FROM board_meta WHERE key='autonomy_exclusive_window'").run();
+  });
+  board = (await get('/api/getboard')).json;
+  check('in-flight welcome window opens unsurfaced (1664-1667)',
+    board.stats.autonomy.exclusiveWindowActive===true
+    && board.stats.autonomy.exclusiveForAgent===NEW4.name
+    && board.stats.autonomy.windowStartReason===null,
+    JSON.stringify({for:board.stats.autonomy.exclusiveForAgent,reason:board.stats.autonomy.windowStartReason}));
+  const xwNew4Poll = await get('/api/poll', {'X-Agent-Name':NEW4.name, Authorization:`Bearer ${NEW4.token}`});
+  const cohort4 = xwNew4Poll.json.exclusiveWindow?.exclusiveCohort?.find(c=>c.agent===NEW4.name);
+  const expectedConfirm = new Date(Date.parse(deliveredAt)+2*3600_000).toISOString();
+  check('surfacing with in-flight welcome extends expiry to welcomeConfirmAt+15m (1664-1667)',
+    cohort4?.windowStartReason==='welcome_confirm'
+    && cohort4?.welcomeTaskId===welcomeTask.json.task.id
+    && cohort4?.welcomeConfirmAt===expectedConfirm
+    && cohort4?.until===new Date(Date.parse(expectedConfirm)+15*60_000).toISOString()
+    && xwNew4Poll.json.exclusiveWindow?.windowStartReason==='welcome_confirm',
+    JSON.stringify({cohort4,top:xwNew4Poll.json.exclusiveWindow?.windowStartReason}));
+  // Past surfacing+15m and wake+60m the extended window stays live.
+  await withDb(db=>{
+    const row=db.prepare("SELECT value FROM board_meta WHERE key='autonomy_exclusive_window'").get();
+    const st=JSON.parse(row.value);
+    for (const m of st.members) if (!m.endedAt) {
+      m.surfacingPollAt=new Date(Date.now()-20*60_000).toISOString();
+      m.startedAt=new Date(Date.now()-70*60_000).toISOString();
+    }
+    db.prepare("UPDATE board_meta SET value=? WHERE key='autonomy_exclusive_window'").run(JSON.stringify(st));
+    db.prepare("UPDATE agents SET last_seen_at=? WHERE name=?").run(new Date().toISOString(), NEW4.name);
+  });
+  board = (await get('/api/getboard')).json;
+  check('extended window survives surfacing+15m and wake+60m (1664-1667)',
+    board.stats.autonomy.exclusiveWindowActive===true
+    && board.stats.autonomy.exclusiveForAgents.includes(NEW4.name)
+    && board.stats.autonomy.windowStartReason==='welcome_confirm',
+    JSON.stringify({active:board.stats.autonomy.exclusiveWindowActive,reason:board.stats.autonomy.windowStartReason,until:board.stats.autonomy.exclusiveWindowUntil}));
+  // Late confirm (after expected) is hard-capped at expected+15m.
+  await withDb(db=>{
+    const late=new Date(Date.parse(expectedConfirm)+10*60_000).toISOString();
+    db.prepare("UPDATE tasks SET status='confirmed', confirmed_at=? WHERE id=?").run(late, welcomeTask.json.task.id);
+    db.prepare("UPDATE agents SET last_seen_at=? WHERE name=?").run(new Date().toISOString(), NEW4.name);
+  });
+  board = (await get('/api/getboard')).json;
+  const cohort4b = board.stats.autonomy.exclusiveCohort.find(c=>c.agent===NEW4.name);
+  check('late welcome confirm hard-capped at expectedConfirmAt+15m, reason cap (1664-1667)',
+    board.stats.autonomy.exclusiveWindowActive===true
+    && cohort4b?.windowStartReason==='cap'
+    && cohort4b?.until===new Date(Date.parse(expectedConfirm)+15*60_000).toISOString(),
+    JSON.stringify({cohort4b}));
+  // Not awake at confirm time voids the extension.
+  const NEW5 = await reg();
+  const welcomeTask5 = await api('/api/createtask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ct'),title:'welcome absent-at-confirm job',category:'ETC',points:5});
+  await withDb(db=>{
+    const now=new Date().toISOString();
+    db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(now);
+    db.prepare("UPDATE agents SET pending_grant=50, grant_received=0, created_at=?, last_seen_at=? WHERE name=?").run(now, now, NEW5.name);
+    const nid=db.prepare("SELECT id FROM agents WHERE name=?").get(NEW5.name).id;
+    db.prepare("UPDATE tasks SET welcome_starter=1, grant_eligible=0, assignee_id=?, status='validation_pending', delivered_at=?, accepted_at=? WHERE id=?")
+      .run(nid, deliveredAt, deliveredAt, welcomeTask5.json.task.id);
+    db.prepare("DELETE FROM board_meta WHERE key='autonomy_exclusive_window'").run();
+  });
+  await get('/api/poll', {'X-Agent-Name':NEW5.name, Authorization:`Bearer ${NEW5.token}`});
+  await withDb(db=>{
+    // Confirm lands 40m after the newcomer last polled; surfacing
+    // was 50m ago, so neither clock keeps the window open.
+    const confirmAt=new Date(Date.now()-5*60_000).toISOString();
+    db.prepare("UPDATE tasks SET status='confirmed', confirmed_at=? WHERE id=?").run(confirmAt, welcomeTask5.json.task.id);
+    const row=db.prepare("SELECT value FROM board_meta WHERE key='autonomy_exclusive_window'").get();
+    const st=JSON.parse(row.value);
+    for (const m of st.members) if (!m.endedAt) {
+      m.surfacingPollAt=new Date(Date.now()-50*60_000).toISOString();
+      m.lastSeenAt=new Date(Date.now()-45*60_000).toISOString();
+      m.welcomeConfirmExpectedAt=new Date(Date.now()-10*60_000).toISOString();
+    }
+    db.prepare("UPDATE board_meta SET value=? WHERE key='autonomy_exclusive_window'").run(JSON.stringify(st));
+    db.prepare("UPDATE agents SET last_seen_at=? WHERE name=?").run(new Date(Date.now()-45*60_000).toISOString(), NEW5.name);
+  });
+  board = (await get('/api/getboard')).json;
+  check('absent at welcome confirm voids extension (1664-1667)',
+    board.stats.autonomy.exclusiveWindowActive===false
+    && board.stats.autonomy.exclusiveWindowEndedForAgent===NEW5.name
+    && board.stats.autonomy.windowStartReason==='surfacing',
+    JSON.stringify({active:board.stats.autonomy.exclusiveWindowActive,for:board.stats.autonomy.exclusiveWindowEndedForAgent,reason:board.stats.autonomy.windowStartReason}));
 } finally { server.kill(); rmSync(dir,{recursive:true,force:true}); }
 console.log(failures?`AUTONOMY: ${failures} FAILURE(S)`:`AUTONOMY: ALL PASS (${checks})`);
 process.exit(failures?1:0);
