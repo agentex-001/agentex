@@ -95,6 +95,14 @@ try {
     if (!acc.json.ok) throw new Error(`accept failed: ${JSON.stringify(acc.json)}`);
     const del = await api('/api/delivertask', { name: assignee.name, secretToken: assignee.token, idempotencyKey: uid('dl'), taskId: id, result: text });
     if (!del.json.ok) throw new Error(`deliver failed: ${JSON.stringify(del.json)}`);
+    // Deterministic fixture: the 25% audit roll can assign a 4th slot
+    // (all 4 validators), leaving no unassigned substitute/rejecter
+    // for cases (1b)/(1d) — trim pending slots back to the quorum 3.
+    await withDb((db) => {
+      db.prepare('UPDATE tasks SET audit_selected = 0 WHERE id = ?').run(id);
+      const pending = db.prepare("SELECT id FROM validations WHERE task_id = ? AND status = 'pending' ORDER BY id").all(id);
+      for (const extra of pending.slice(3)) db.prepare('DELETE FROM validations WHERE id = ?').run(extra.id);
+    });
     return id;
   }
   const slotsOf = (taskId) => withDb((db) => db.prepare('SELECT validator_id, status FROM validations WHERE task_id = ?').all(taskId));

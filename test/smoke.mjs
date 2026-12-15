@@ -168,7 +168,9 @@ try {
   check('failed deliveries store nothing (still in_progress)', taskStill.json.task?.status === 'in_progress' && !taskStill.json.task?.deliver_result, `status=${taskStill.json.task?.status}`);
 
   const del = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: 'k-del-1', taskId, result: 'done: summary attached https://example.com/smoke-summary' });
-  check('B delivers (bootstrap: no validators yet)', del.json.ok === true && del.json.task.status === 'validation_pending');
+  // Bootstrap (no validators, required=0) + confirmable on arrival
+  // reads status=delivered, not validation_pending (chats 1637/1639).
+  check('B delivers (bootstrap: no validators yet)', del.json.ok === true && del.json.task.status === 'delivered');
   check('deliver_result stored from result field', del.json.task?.deliver_result === 'done: summary attached https://example.com/smoke-summary');
   // Posting mandate: 20P peer task needs third-party verification +
   // B's confirmed subtask (>=5P) before A can confirm. Founder is the

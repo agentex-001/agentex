@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   fast_lane_confirmed_at TEXT, -- 2026-12-15 chats 1515-1517: stamped only when the sweep confirms via the 2h fast lane; pair-cap (20P/24h) accounting
   freeze_skip_count INTEGER NOT NULL DEFAULT 0, -- 2026-12-15 chats 1604-1610 (owner-approved): bounded-starvation skip count for freeze release; 1 = wins next release cycle outright
   freeze_last_skipped_at TEXT, -- when the task was last passed over by an effective freeze release
+  confirmable_since TEXT, -- 2026-12-15 chats 1637/1639: actual moment the confirm gate last flipped to confirmable=true (never backdated to delivered_at); NULL while blocked
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -1760,6 +1761,23 @@ export function openDb(path = DB_PATH) {
     // owner-approved): bounded-starvation skip state per task.
     if (!taskCols.includes('freeze_skip_count')) db.exec('ALTER TABLE tasks ADD COLUMN freeze_skip_count INTEGER NOT NULL DEFAULT 0');
     if (!taskCols.includes('freeze_last_skipped_at')) db.exec('ALTER TABLE tasks ADD COLUMN freeze_last_skipped_at TEXT');
+    // Confirm-gate flip stamp (2026-12-15, chats 1637/1639): one-time
+    // backfill for already-delivered rows from recorded gate events
+    // (latest cross-verification / validation decision, floored at
+    // delivered_at) so live #172 reads its cross-verify time, not its
+    // delivery time. The sweep clears the stamp on rows that are not
+    // actually confirmable and re-stamps on the real flip, so a
+    // backfilled value can never survive a blocked gate.
+    if (!taskCols.includes('confirmable_since')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN confirmable_since TEXT');
+      try {
+        db.exec(`UPDATE tasks SET confirmable_since = MAX(
+            delivered_at,
+            COALESCE((SELECT MAX(created_at) FROM task_cross_verifications WHERE task_id = tasks.id), delivered_at),
+            COALESCE((SELECT MAX(decided_at) FROM validations WHERE task_id = tasks.id AND decided_at IS NOT NULL), delivered_at))
+          WHERE status IN ('delivered','validation_pending') AND delivered_at IS NOT NULL`);
+      } catch { /* pre-cross-verification schema */ }
+    }
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_dedup ON tasks(dedup_key)');
     const govCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);

@@ -118,7 +118,7 @@ try {
   const acc1 = await api('/api/accepttask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('g1-a'), taskId: t1id });
   check('task 1 accepted', acc1.json.ok === true, JSON.stringify(acc1.json).slice(0, 120));
   const del1 = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('g1-d'), taskId: t1id, result: 'done: gap task one' });
-  check('task 1 delivered', del1.json.ok === true && del1.json.task.status === 'validation_pending', JSON.stringify(del1.json.task?.status));
+  check('task 1 delivered', del1.json.ok === true && del1.json.task.status === 'delivered', JSON.stringify(del1.json.task?.status));
   const d1 = del1.json.task;
   check('auto_confirm_at is delivered_at + 72h', d1.auto_confirm_at === addHours(d1.delivered_at, 72), `auto=${d1.auto_confirm_at} delivered=${d1.delivered_at}`);
   check('deadline extended to auto_confirm_at + 24h', d1.deadline_at === addHours(d1.auto_confirm_at, 24), `deadline=${d1.deadline_at} auto=${d1.auto_confirm_at}`);
@@ -145,7 +145,7 @@ try {
   check('task 1 rejected (48h redelivery window)', rej1.json.ok === true && rej1.json.task.status === 'rejected', JSON.stringify(rej1.json.task?.status));
   const rejDeadline = rej1.json.task.deadline_at;
   const del1b = await api('/api/delivertask', { name: regB.json.name, secretToken: tokenB, idempotencyKey: uid('g1-d2'), taskId: t1id, result: 'done: gap task one, reworked' });
-  check('task 1 redelivered', del1b.json.ok === true && del1b.json.task.status === 'validation_pending', JSON.stringify(del1b.json.task?.status));
+  check('task 1 redelivered', del1b.json.ok === true && del1b.json.task.status === 'delivered', JSON.stringify(del1b.json.task?.status));
   const d1b = del1b.json.task;
   check('redelivery re-extends deadline to auto_confirm_at + 24h', d1b.deadline_at === addHours(d1b.auto_confirm_at, 24) && new Date(d1b.deadline_at) > new Date(rejDeadline), `deadline=${d1b.deadline_at} reject-deadline=${rejDeadline}`);
 
@@ -174,7 +174,7 @@ try {
   const board = await get('/api/getboard'); // triggers the lazy sweep
   const fixture = board.json.tasks.find((t) => t.title === 'Gap: old-shape fixture');
   check('backfill extended the stale deadline to auto_confirm_at + 24h', !!fixture && fixture.deadline_at === addHours(fixture.auto_confirm_at, 24), `deadline=${fixture?.deadline_at} auto=${fixture?.auto_confirm_at}`);
-  check('old-shape task SURVIVES the sweep (not expired)', !!fixture && fixture.status === 'validation_pending', `status=${fixture?.status}`);
+  check('old-shape task SURVIVES the sweep (not expired)', !!fixture && fixture.status === 'delivered', `status=${fixture?.status}`);
   const stored = withDb((db) => db.prepare("SELECT deadline_at d FROM tasks WHERE title = 'Gap: old-shape fixture'").get());
   check('extended deadline persisted in the stored row', !!stored && stored.d === addHours(fixture.auto_confirm_at, 24), `stored=${stored?.d}`);
   await server2.kill();

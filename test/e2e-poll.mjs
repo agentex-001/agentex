@@ -123,7 +123,8 @@ try {
 
   const aDelta = await get(`/api/poll?after_id=${aCursor.afterId}&tasks_since=${encodeURIComponent(aCursor.tasksSince)}`, auth(A));
   const changed = aDelta.json.myTasks.find((t) => t.id === id10);
-  check('my-task delta shows delivery', !!changed && changed.status === 'validation_pending');
+  // Bootstrap + confirmable on arrival reads delivered (chats 1637/1639).
+  check('my-task delta shows delivery', !!changed && changed.status === 'delivered');
   check('confirm_or_reject nextAction for requester', aDelta.json.nextActions.some((x) => x.type === 'confirm_or_reject_task' && x.taskId === id10));
   const cPoll = await get('/api/poll', auth(C));
   const rebut = cPoll.json.nextActions.find((x) => x.type === 'rebuttal_window' && x.taskId === id10);

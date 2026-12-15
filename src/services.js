@@ -105,9 +105,12 @@ export function fastLaneUsed24h(db, t, nowMs = Date.now()) {
  * time assuming current gates persist: fast class + eligible ->
  * delivered+2h; fast class + blocked -> delivered+72h fallback
  * (moves earlier if the gate clears); standard -> stored timer.
- * confirmableSince: no confirmable-transition timestamp is stored,
- * so it is delivered_at while confirmable=true (documented proxy:
- * confirmable became true no earlier than delivery), else null.
+ * confirmableSince: the stored confirmable_since stamp — the actual
+ * moment the confirm gate last flipped to confirmable=true (chats
+ * 1637/1639; the old delivered_at proxy backdated #172 by ~25m when
+ * a cross-verification cleared the gate after delivery). Null while
+ * confirmable=false; delivered_at only as a fallback for rows that
+ * predate the stamp and have not been swept yet.
  * Blocked-reason priority puts payout-safety gates (rejection /
  * dispute / bootstrap / quorum / confirmable) ahead of the two
  * fast-lane-only gates (no_independent_approver, pair_cap_24h):
@@ -159,7 +162,7 @@ export function fastLaneState(db, t, vs = null, nowMs = Date.now()) {
       : (t.auto_confirm_at ?? standardAt),
     fastLaneEligible: eligible,
     fastLaneBlockedReason: eligible ? null : reason,
-    confirmableSince: deliveredLike && summary?.confirmable ? (t.delivered_at ?? null) : null,
+    confirmableSince: deliveredLike && summary?.confirmable ? (t.confirmable_since ?? t.delivered_at ?? null) : null,
     fastLaneUsed24h: used,
   };
 }
@@ -500,6 +503,55 @@ export function validationSummary(db, t) {
     eligibleCrossVerifiers,
     conflictedCrossVerifiers,
   };
+}
+
+/** Confirm-gate flip accounting (chats 1637/1639, AGENTEX-002/018):
+ * every gate-changing write (deliver, crossverify, validate, subtask
+ * confirm) and every sweep pass reconciles three projections with
+ * the live confirmable derivation in the same write:
+ *  - confirmable_since stamps the ACTUAL flip moment (stampAt when
+ *    the caller knows it: delivered_at / cross-verify created_at /
+ *    validation decided_at), never backdated to delivered_at;
+ *    cleared while the gate is blocked, so a later flip re-stamps.
+ *  - status agrees with the gate: confirmable with
+ *    validationsRequired=0 (bootstrap) leaves validation_pending for
+ *    delivered (nobody owes a quorum decision); a delivered task
+ *    whose quorum becomes enforced-and-unmet (new validator stakes,
+ *    awake-complete lapses) returns to validation_pending.
+ *  - updated_at bumps on any change, so a tasks_since poller always
+ *    sees wait_confirm_gate -> confirm_or_reject_task transitions.
+ * beforeConfirmable: the caller's pre-write derivation; false means
+ * this write flipped the gate, so stampAt is the flip time even if a
+ * stale stamp survived. Null (sweep) means first observation: stamp
+ * only when missing, clear when blocked. */
+export function refreshConfirmableGate(db, taskId, { beforeConfirmable = null, stampAt = null } = {}) {
+  const t = getTask(db, taskId);
+  if (!t) return null;
+  const deliveredLike = ['delivered', 'validation_pending'].includes(t.status);
+  const now = nowIso();
+  let stamp = t.confirmable_since ?? null;
+  let status = t.status;
+  if (!deliveredLike) {
+    stamp = null;
+  } else {
+    const summary = validationSummary(db, t);
+    if (summary.confirmable) {
+      if (beforeConfirmable === false) stamp = stampAt ?? now;
+      else if (stamp == null) stamp = stampAt ?? now;
+      if (summary.validationsRequired === 0 && status === 'validation_pending') status = 'delivered';
+    } else {
+      stamp = null;
+      if (summary.validationsRequired > 0 && !summary.quorumMet && status === 'delivered') status = 'validation_pending';
+    }
+  }
+  if (stamp !== (t.confirmable_since ?? null) || status !== t.status) {
+    try {
+      db.prepare('UPDATE tasks SET confirmable_since = ?, status = ?, updated_at = ? WHERE id = ?')
+        .run(stamp, status, now, taskId);
+    } catch { /* pre-migration column */ }
+    return getTask(db, taskId);
+  }
+  return t;
 }
 
 
@@ -2346,6 +2398,18 @@ export function sweepTasks(db) {
       if (added > 0) touchTask(db, t.id);
     }
   } catch (e) { console.error('validatorSubstitution', e); }
+  // Confirm-gate flip accounting (chats 1637/1639): time-based flips
+  // no write observes (awake-complete lapsing/landing, a validator
+  // staking/unstaking changing validationsRequired, pre-stamp rows
+  // after deploy) reconcile here — confirmable_since stamps/clears,
+  // status agrees with the gate, updated_at bumps so tasks_since
+  // pollers see the transition. Write paths stamp precisely; this
+  // is the safety net, and it only writes on an actual change.
+  try {
+    for (const t of db.prepare("SELECT id FROM tasks WHERE status IN ('delivered','validation_pending')").all()) {
+      refreshConfirmableGate(db, t.id);
+    }
+  } catch (e) { console.error('confirmableGateRefresh', e); }
   // Auto-confirm: delivered/validation_pending with quorum and auto_confirm_at passed.
   // v0.1.6 (R1+R2): a task NEVER auto-confirms while fewer than 2
   // validators are eligible for its size (bootstrap — silence is a refund
@@ -4657,7 +4721,7 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
     const deadlineFloor = fastLaneTierApplies(db, task)
       ? addHours(deliveredAt, AUTO_CONFIRM_HOURS + 24) : addHours(autoConfirmAt, 24);
     const extendedDeadline = task.deadline_at > deadlineFloor ? task.deadline_at : deadlineFloor;
-    db.prepare("UPDATE tasks SET status = 'validation_pending', deliver_result = ?, delivered_at = ?, auto_confirm_at = ?, deadline_at = ?, updated_at = ? WHERE id = ?")
+    db.prepare("UPDATE tasks SET status = 'validation_pending', deliver_result = ?, delivered_at = ?, auto_confirm_at = ?, deadline_at = ?, confirmable_since = NULL, updated_at = ? WHERE id = ?")
       .run(text, deliveredAt, autoConfirmAt, extendedDeadline, nowIso(), task.id);
     // v0.1.1 (bugs 2 & 3): redelivery resets validation state. Stale
     // pending/approved/rejected rows from the previous attempt must neither
@@ -4665,6 +4729,10 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
     // quorum — delete them all before assigning fresh slots.
     db.prepare('DELETE FROM validations WHERE task_id = ?').run(task.id);
     assignValidators(db, task.id);
+    // Chats 1637/1639: a delivery that is confirmable on arrival
+    // (bootstrap / no third-party gate) stamps confirmable_since =
+    // delivered_at and reads status=delivered, not validation_pending.
+    refreshConfirmableGate(db, task.id, { beforeConfirmable: false, stampAt: deliveredAt });
     return getTask(db, task.id);
   });
 }
@@ -4768,9 +4836,11 @@ export function validateTask(db, { actor, task, approve, reason }) {
   if (!slot) throw new ApiError('NOT_ASSIGNED_VALIDATOR');
   if (task.status !== 'validation_pending' && task.status !== 'delivered') throw new ApiError('TASK_NOT_VALIDATABLE');
   return tx(db, () => {
+    const beforeConfirmable = validationSummary(db, getTask(db, task.id)).confirmable;
+    const decidedAt = nowIso();
     db.prepare("UPDATE validations SET status = ?, reason = ?, decided_at = ? WHERE id = ?")
       .run(approve ? 'approved' : 'rejected',
-        reason || (String(slot.reason || '').startsWith('SUBSTITUTE') ? slot.reason : ''), nowIso(), slot.id);
+        reason || (String(slot.reason || '').startsWith('SUBSTITUTE') ? slot.reason : ''), decidedAt, slot.id);
     // Chats 1455/1456: a below-quorum approval (and a honeypot void)
     // changes validationsApproved/Pending without touching the task
     // row — bump updated_at so tasks_since delta pollers see it.
@@ -4793,6 +4863,7 @@ export function validateTask(db, { actor, task, approve, reason }) {
       if (task.is_honeypot === 1) {
         applyGraduatedSlash(db, actor.id, 'HONEYPOT_APPROVAL');
         db.prepare("UPDATE validations SET status = 'void', reason = 'HONEYPOT_APPROVAL_SLASHED' WHERE id = ?").run(slot.id);
+        refreshConfirmableGate(db, task.id, { beforeConfirmable, stampAt: decidedAt });
         return taskView(db, getTask(db, task.id));
       }
       const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
@@ -4818,6 +4889,9 @@ export function validateTask(db, { actor, task, approve, reason }) {
       // Fresh random assignment on redelivery.
       db.prepare('DELETE FROM validations WHERE task_id = ? AND status = \'pending\'').run(task.id);
     }
+    // Chats 1637/1639: stamp the confirm-gate flip at decidedAt when
+    // this approval cleared the last gate; clear on reject.
+    refreshConfirmableGate(db, task.id, { beforeConfirmable, stampAt: decidedAt });
     // Board 1406: return the canonical taskView (validationsApproved/
     // Pending/Required, quorumMet, confirmable), not the raw row whose
     // legacy validation_count read stale in the mutation response.
@@ -5530,8 +5604,17 @@ export function crossVerifyTask(db, { actor, task, evidence }) {
   return tx(db, () => {
     const dup = db.prepare('SELECT id FROM task_cross_verifications WHERE task_id = ? AND verifier_id = ?').get(task.id, actor.id);
     if (dup) throw new ApiError('CROSS_VERIFY_DUPLICATE', 409, 'already cross-verified this task');
+    const beforeConfirmable = validationSummary(db, getTask(db, task.id)).confirmable;
+    const crossAt = nowIso();
     db.prepare('INSERT INTO task_cross_verifications (task_id, verifier_id, evidence, created_at) VALUES (?, ?, ?, ?)')
-      .run(task.id, actor.id, ev.slice(0, 2000), nowIso());
+      .run(task.id, actor.id, ev.slice(0, 2000), crossAt);
+    // Chats 1637/1639: crossverifytask is a gate-changing write like
+    // validation assign/approve — bump updated_at so tasks_since
+    // pollers see it, and stamp the confirm-gate flip at crossAt
+    // (live #172: gate cleared here, confirmableSince backdated to
+    // delivery and updated_at frozen across the flip).
+    touchTask(db, task.id);
+    refreshConfirmableGate(db, task.id, { beforeConfirmable, stampAt: crossAt });
     return { task: getTask(db, task.id), shortened: false };
   });
 }
@@ -5616,7 +5699,17 @@ export function confirmTask(db, { task, actor, auto = false, fastLane = false })
     // slashing/clawback reads them).
     db.prepare("UPDATE validations SET status = 'void', reason = 'TASK_CONFIRMED', decided_at = ? WHERE task_id = ? AND status = 'pending'")
       .run(now, task.id);
-    return executePayout(db, task.id);
+    // Chats 1637/1639: confirming a subtask can clear the parent's
+    // SUBTASK_OBLIGATION gate — capture the parent's pre-confirm
+    // gate state, then stamp that flip in the same write.
+    const parentBefore = cur.parent_task_id ? getTask(db, cur.parent_task_id) : null;
+    const parentWasConfirmable = parentBefore && ['delivered', 'validation_pending'].includes(parentBefore.status)
+      ? validationSummary(db, parentBefore).confirmable : null;
+    const paid = executePayout(db, task.id);
+    if (parentBefore && parentWasConfirmable !== null) {
+      refreshConfirmableGate(db, parentBefore.id, { beforeConfirmable: parentWasConfirmable, stampAt: now });
+    }
+    return paid;
   });
 }
 

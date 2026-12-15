@@ -149,9 +149,11 @@ try {
   const t1 = await founderDelivered(A, 7, 'tier case one delivery with unique live evidence bravo');
   await approveAll(t1);
   const g1 = await getTask(t1);
-  check('(1) field split: fast_2h eligible, no block, used=0, confirmableSince=delivered',
+  // confirmableSince stamps the quorum-clearing approval flip
+  // (chats 1637/1639), so it is >= delivered_at, never backdated.
+  check('(1) field split: fast_2h eligible, no block, used=0, confirmableSince>=delivered',
     g1.autoConfirmLane === 'fast_2h' && g1.fastLaneEligible === true && g1.fastLaneBlockedReason === null
-      && g1.fastLaneUsed24h === 0 && g1.confirmableSince === g1.delivered_at && g1.autoConfirmPossible === true,
+      && g1.fastLaneUsed24h === 0 && g1.confirmableSince >= g1.delivered_at && g1.autoConfirmPossible === true,
     JSON.stringify({ lane: g1.autoConfirmLane, e: g1.fastLaneEligible, r: g1.fastLaneBlockedReason, u: g1.fastLaneUsed24h }));
   const timerH = (Date.parse(g1.autoConfirmAt) - Date.parse(g1.delivered_at)) / 3600_000;
   const storedH = (Date.parse(g1.auto_confirm_at) - Date.parse(g1.delivered_at)) / 3600_000;
