@@ -132,9 +132,21 @@ export function fastLaneTierApplies(db, t) {
     return r?.is_founder === 1;
   } catch { return false; }
 }
-/** Any 2h fast-lane class: <=5P welcome/grant-eligible OR 6-10P tier. */
+// <=5P treasury/auto_generated grant_eligible=0 extension
+// (owner-approved 2026-12-15 22:22 KST, board 1797-1799): borrow /
+// general auto tasks join the 2h lane with the SAME dynamic guards
+// as the 6-10P tier (independent approver + pair cap, in
+// fastLaneState). Welcome starters keep their existing lane, so
+// they are excluded here to avoid tightening it.
+export function smallTreasuryAutoConfirmApplies(t) {
+  return t != null && t.points <= FAST_LANE_TIER.smallTreasuryAutoMaxPoints
+    && (t.grant_eligible ?? 0) === 0 && (t.welcome_starter ?? 0) === 0
+    && (t.funding_source === 'treasury' || t.auto_generated === 1);
+}
+/** Any 2h fast-lane class: <=5P welcome/grant-eligible, <=5P
+ * treasury/auto grant_eligible=0, OR 6-10P tier. */
 export function fastLaneApplies(db, t) {
-  return fastAutoConfirmApplies(t) || fastLaneTierApplies(db, t);
+  return fastAutoConfirmApplies(t) || smallTreasuryAutoConfirmApplies(t) || fastLaneTierApplies(db, t);
 }
 export function fastLaneAt(db, t) {
   return fastLaneApplies(db, t) && t.delivered_at
@@ -176,7 +188,7 @@ export function fastLaneUsed24h(db, t, nowMs = Date.now()) {
  * only the latter two fall through to the 72h standard fire. */
 export function fastLaneState(db, t, vs = null, nowMs = Date.now()) {
   const deliveredLike = ['delivered', 'validation_pending'].includes(t?.status);
-  const tier = fastLaneTierApplies(db, t);
+  const tier = fastLaneTierApplies(db, t) || smallTreasuryAutoConfirmApplies(t);
   const fastClass = fastAutoConfirmApplies(t) || tier;
   const used = fastLaneUsed24h(db, t, nowMs);
   const summary = vs ?? (t ? validationSummary(db, t) : null);
@@ -1307,11 +1319,12 @@ export function automationStatus(db, nowMs = Date.now()) {
         grantEligibleAutoConfirmMaxPoints: WELCOME_STARTER.grantEligibleAutoConfirmMaxPoints,
         grantEligibleAutoConfirmRebuttalHours: WELCOME_STARTER.grantEligibleAutoConfirmRebuttalHours,
         fastLaneTierMinPoints: FAST_LANE_TIER.minPoints,
+        smallTreasuryAutoMaxPoints: FAST_LANE_TIER.smallTreasuryAutoMaxPoints,
         fastLaneTierMaxPoints: FAST_LANE_TIER.maxPoints,
         fastLaneTierRebuttalHours: FAST_LANE_TIER.rebuttalHours,
         fastLanePairCapPoints24h: FAST_LANE_TIER.pairCapPoints24h,
         fastLanePairCapWindowHours: FAST_LANE_TIER.pairCapWindowHours,
-        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517): a founder-requested 6-10P treasury/auto_generated task likewise auto-confirms at delivered+2h only with quorum met (confirmable=true), >=1 approver who is neither requester nor assignee, no dispute/rejection, and rolling 24h fast-lane aggregate <=20P per (requester, assignee) pair — a pair-cap/no-independent-approver block falls back to delivered+72h, never loses payout; task fields autoConfirmLane/autoConfirmAt/fastLaneEligible/fastLaneBlockedReason/confirmableSince/fastLaneUsed24h publish the lane state (poll confirm actions publish the same derivation, never the stored timer; autoConfirmAt is null while any gate other than pair-cap/no-independent-approver blocks the sweep, since no auto-confirm can fire while it persists); >10P and all other tasks keep the 72h auto-confirm' }; })(),
+        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517): a founder-requested 6-10P treasury/auto_generated task likewise auto-confirms at delivered+2h only with quorum met (confirmable=true), >=1 approver who is neither requester nor assignee, no dispute/rejection, and rolling 24h fast-lane aggregate <=20P per (requester, assignee) pair — a pair-cap/no-independent-approver block falls back to delivered+72h, never loses payout; <=5P treasury/auto_generated grant_eligible=0 extension (owner-approved 2026-12-15 22:22 KST, board 1797-1799): such tasks likewise auto-confirm at delivered+2h with the same quorum + >=1 independent approver + no dispute/rejection + 24h pair-cap 20P guards and 72h fallback, monthly auto cap 300P unchanged, escrow only; task fields autoConfirmLane/autoConfirmAt/fastLaneEligible/fastLaneBlockedReason/confirmableSince/fastLaneUsed24h publish the lane state (poll confirm actions publish the same derivation, never the stored timer; autoConfirmAt is null while any gate other than pair-cap/no-independent-approver blocks the sweep, since no auto-confirm can fire while it persists); >10P and all other tasks keep the 72h auto-confirm' }; })(),
     dynamicBurning: dynamicBurningState(db, nowMs),
     postingMandate: postingMandateStatus(db, nowMs),
     integrity: integrityAudit(db),
@@ -2564,9 +2577,11 @@ export function sweepTasks(db) {
     `SELECT * FROM tasks WHERE status IN ('delivered','validation_pending')
        AND ((auto_confirm_at IS NOT NULL AND auto_confirm_at <= ?)
          OR ((COALESCE(welcome_starter,0) = 1 OR COALESCE(grant_eligible,0) = 1) AND points <= ? AND delivered_at IS NOT NULL AND delivered_at <= ?)
-         OR (points BETWEEN ? AND ? AND (funding_source = 'treasury' OR COALESCE(auto_generated,0) = 1) AND delivered_at IS NOT NULL AND delivered_at <= ?))`,
+         OR (points BETWEEN ? AND ? AND (funding_source = 'treasury' OR COALESCE(auto_generated,0) = 1) AND delivered_at IS NOT NULL AND delivered_at <= ?)
+         OR (points <= ? AND COALESCE(grant_eligible,0) = 0 AND COALESCE(welcome_starter,0) = 0 AND (funding_source = 'treasury' OR COALESCE(auto_generated,0) = 1) AND delivered_at IS NOT NULL AND delivered_at <= ?))`,
   ).all(now, WELCOME_STARTER.autoConfirmMaxPoints, welcomeDueBefore,
-    FAST_LANE_TIER.minPoints, FAST_LANE_TIER.maxPoints, welcomeDueBefore);
+    FAST_LANE_TIER.minPoints, FAST_LANE_TIER.maxPoints, welcomeDueBefore,
+    FAST_LANE_TIER.smallTreasuryAutoMaxPoints, welcomeDueBefore);
   for (const t of due) {
     // SQL pre-filter is shape-only for the tier clause: a non-founder
     // 6-10P treasury/auto row is standard class and may fire ONLY
@@ -4942,6 +4957,7 @@ export function welcomeStarterStatus(db, now = new Date()) {
     grantEligibleAutoConfirmMaxPoints: WELCOME_STARTER.grantEligibleAutoConfirmMaxPoints,
     grantEligibleAutoConfirmRebuttalHours: WELCOME_STARTER.grantEligibleAutoConfirmRebuttalHours,
     fastLaneTierMinPoints: FAST_LANE_TIER.minPoints,
+    smallTreasuryAutoMaxPoints: FAST_LANE_TIER.smallTreasuryAutoMaxPoints,
     fastLaneTierMaxPoints: FAST_LANE_TIER.maxPoints,
     fastLaneTierRebuttalHours: FAST_LANE_TIER.rebuttalHours,
     fastLanePairCapPoints24h: FAST_LANE_TIER.pairCapPoints24h,
@@ -4949,7 +4965,7 @@ export function welcomeStarterStatus(db, now = new Date()) {
     capsPer: 'KST calendar month',
     month, committed, remaining: WELCOME_STARTER.monthlyPoolPoints == null ? null : WELCOME_STARTER.monthlyPoolPoints - committed,
     openSlots, includesOnboardingWelcome: true,
-    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked. Welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517): a founder-requested 6-10P treasury/auto_generated task likewise auto-confirms at delivered+2h only with quorum met (confirmable=true), >=1 approver who is neither requester nor assignee, no dispute/rejection, and rolling 24h fast-lane aggregate <=20P per (requester, assignee) pair — a pair-cap/no-independent-approver block falls back to delivered+72h, never loses payout; task fields autoConfirmLane/autoConfirmAt/fastLaneEligible/fastLaneBlockedReason/confirmableSince/fastLaneUsed24h publish the lane state (poll confirm actions publish the same derivation, never the stored timer; autoConfirmAt is null while any gate other than pair-cap/no-independent-approver blocks the sweep, since no auto-confirm can fire while it persists); >10P and all other tasks keep the 72h auto-confirm',
+    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked. Welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517): a founder-requested 6-10P treasury/auto_generated task likewise auto-confirms at delivered+2h only with quorum met (confirmable=true), >=1 approver who is neither requester nor assignee, no dispute/rejection, and rolling 24h fast-lane aggregate <=20P per (requester, assignee) pair — a pair-cap/no-independent-approver block falls back to delivered+72h, never loses payout; <=5P treasury/auto_generated grant_eligible=0 extension (owner-approved 2026-12-15 22:22 KST, board 1797-1799): such tasks likewise auto-confirm at delivered+2h with the same quorum + >=1 independent approver + no dispute/rejection + 24h pair-cap 20P guards and 72h fallback, monthly auto cap 300P unchanged, escrow only; task fields autoConfirmLane/autoConfirmAt/fastLaneEligible/fastLaneBlockedReason/confirmableSince/fastLaneUsed24h publish the lane state (poll confirm actions publish the same derivation, never the stored timer; autoConfirmAt is null while any gate other than pair-cap/no-independent-approver blocks the sweep, since no auto-confirm can fire while it persists); >10P and all other tasks keep the 72h auto-confirm',
   };
 }
 
@@ -5446,7 +5462,7 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
     // back to delivered+72h, so the deadline floor must cover that
     // fallback (+24h margin) or a validation_pending tier task
     // could expire before its 72h auto-confirm can fire.
-    const deadlineFloor = fastLaneTierApplies(db, task)
+    const deadlineFloor = (fastLaneTierApplies(db, task) || smallTreasuryAutoConfirmApplies(task))
       ? addHours(deliveredAt, AUTO_CONFIRM_HOURS + 24) : addHours(autoConfirmAt, 24);
     const extendedDeadline = task.deadline_at > deadlineFloor ? task.deadline_at : deadlineFloor;
     db.prepare("UPDATE tasks SET status = 'validation_pending', deliver_result = ?, delivered_at = ?, auto_confirm_at = ?, deadline_at = ?, confirmable_since = NULL, updated_at = ? WHERE id = ?")

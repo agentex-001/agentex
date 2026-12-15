@@ -111,7 +111,7 @@ try {
   check('setup: validatorCount 2', (await board()).stats.validatorCount === 2);
   const stW = (await board()).stats.welcomeStarter;
   check('(5) stats.welcomeStarter carries fast-lane tier fields',
-    stW.fastLaneTierMinPoints === 6 && stW.fastLaneTierMaxPoints === 10
+    stW.fastLaneTierMinPoints === 6 && stW.fastLaneTierMaxPoints === 10 && stW.smallTreasuryAutoMaxPoints === 5
       && stW.fastLaneTierRebuttalHours === 2 && stW.fastLanePairCapPoints24h === 20
       && /6-10P fast-lane tier/.test(stW.rule), JSON.stringify(stW).slice(0, 200));
 
@@ -241,6 +241,46 @@ try {
   check('(4) 72h fallback confirms unmarked; used24h unchanged by standard fire',
     g4b.status === 'confirmed' && (await marker(t4)) == null && g4b.fastLaneUsed24h === 14,
     JSON.stringify({ s: g4b.status, u: g4b.fastLaneUsed24h }));
+  // ---- (6) <=5P treasury/auto grant_eligible=0 extension (owner
+  // approved 2026-12-15 22:22 KST, board 1797-1799; live #197 shape):
+  // fires at 2h with independent approver, pre-rule stored timer ----
+  const E = await reg();
+  const t6 = await founderDelivered(E, 5, 'small treasury auto delivery unique evidence hotel');
+  await withDb((db) => db.prepare('UPDATE tasks SET grant_eligible = 0, auto_generated = 1, welcome_starter = 0 WHERE id = ?').run(t6));
+  await approveAll(t6);
+  const g6 = await getTask(t6);
+  check('(6) 5P treasury/auto grant0: fast_2h eligible, no points_out_of_range',
+    g6.autoConfirmLane === 'fast_2h' && g6.fastLaneEligible === true && g6.fastLaneBlockedReason === null,
+    JSON.stringify({ lane: g6.autoConfirmLane, e: g6.fastLaneEligible, r: g6.fastLaneBlockedReason }));
+  await backdate(t6, 3);
+  await board();
+  const g6b = await getTask(t6);
+  check('(6) auto-confirmed after 2h + fast-lane marker',
+    g6b.status === 'confirmed' && (await marker(t6)) != null, `status=${g6b.status}`);
+
+  // ---- (7) same class, party approvals only: independent gate ----
+  const G = await reg();
+  const t7 = await founderDelivered(G, 5, 'small treasury auto delivery unique evidence india');
+  await withDb((db) => {
+    db.prepare('UPDATE tasks SET grant_eligible = 0, auto_generated = 1, welcome_starter = 0 WHERE id = ?').run(t7);
+    db.prepare('DELETE FROM validations WHERE task_id = ?').run(t7);
+    const ins = db.prepare("INSERT INTO validations (task_id, validator_id, status, created_at, decided_at) VALUES (?, ?, 'approved', ?, ?)");
+    const now = new Date().toISOString();
+    ins.run(t7, F._id, now, now);
+    ins.run(t7, G._id, now, now);
+    db.prepare("UPDATE tasks SET status = 'delivered' WHERE id = ?").run(t7);
+  });
+  await backdate(t7, 3);
+  await board();
+  const g7 = await getTask(t7);
+  check('(7) 5P treasury/auto grant0 no independent approver: blocked, 72h fallback',
+    g7.status === 'delivered' && g7.autoConfirmLane === 'fast_2h'
+      && g7.fastLaneBlockedReason === 'no_independent_approver',
+    JSON.stringify({ s: g7.status, r: g7.fastLaneBlockedReason }));
+  await backdate(t7, 73);
+  await board();
+  check('(7) 72h fallback confirms unmarked',
+    (await getTask(t7)).status === 'confirmed' && (await marker(t7)) == null);
 } catch (e) {
   failures++;
   console.log('FAIL  harness error — ' + (e?.stack || e));

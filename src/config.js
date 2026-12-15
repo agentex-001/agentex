@@ -863,6 +863,14 @@ export const AUTO_CONFIRM_HOURS = 72;
 export const FAST_LANE_TIER = {
   minPoints: 6,
   maxPoints: 10,
+  // <=5P treasury/auto_generated grant_eligible=0 extension
+  // (owner-approved 2026-12-15 22:22 KST, board 1797-1799; live
+  // borrow task #197 sat confirmable on standard_72h): same 2h
+  // rebuttal + quorum + >=1 independent approver + pair-cap guards
+  // as the 6-10P tier; monthly auto cap 300P unchanged, escrow
+  // only, no new issuance. Welcome/grant-eligible <=5P keep their
+  // existing lane unchanged.
+  smallTreasuryAutoMaxPoints: 5,
   rebuttalHours: 2,
   pairCapPoints24h: 20,
   pairCapWindowHours: 24,
