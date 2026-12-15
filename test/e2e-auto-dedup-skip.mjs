@@ -64,6 +64,44 @@ try {
   check('skip episode cleared after fire',
     st2.autoPostSkipReason === null && st2.autoSkipSince === null && st2.skippedMinutes === 0,
     JSON.stringify({ r: st2.autoPostSkipReason, skipped: st2.skippedMinutes }));
+
+  // Chat 1673: the fired repeat task is in flight (open). Even with
+  // every decided lane backdated past 72h, its fingerprint must not
+  // re-issue under any trigger spelling; repeat picks another lane.
+  const inFlightFp = posted.auto_fingerprint;
+  db.prepare("UPDATE tasks SET updated_at=? WHERE auto_generated=1 AND status='confirmed'").run(hoursAgo(73));
+  db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES ('autonomy_claimable_zero_since', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(hoursAgo(2), hoursAgo(2));
+  // The in-flight open auto task is general supply; age the claimable
+  // clock via effective path is complex — instead reserve it so it is
+  // not claimable supply while staying non-terminal.
+  db.prepare('UPDATE tasks SET reserved_for_agent_id=?, reserved_until=? WHERE id=?')
+    .run(founder.id, hoursAgo(-24), posted.id);
+  const r3 = sweepAutonomy(db);
+  const posted3 = r3.autoPosted ? db.prepare('SELECT * FROM tasks WHERE id=?').get(r3.autoPosted) : null;
+  check('in-flight fingerprint never re-issued (1673)',
+    !posted3 || posted3.auto_fingerprint !== inFlightFp,
+    JSON.stringify({ r3, fp: posted3?.auto_fingerprint, inFlightFp }));
+
+  // Chats 1671-1672: daily-cap block publishes skip reason + KST
+  // midnight reset. Close all open autos (general supply back to 0),
+  // seed 2 autos created today (cap=2), age the zero clock.
+  db.prepare("UPDATE tasks SET status='confirmed', reserved_for_agent_id=NULL, reserved_until=NULL WHERE auto_generated=1 AND status='open'").run();
+  const insToday = db.prepare(`INSERT INTO tasks (title, category, points, requester_id, status, description, deadline_at, created_at, updated_at, auto_generated, auto_trigger, auto_fingerprint, funding_source, budget_bucket)
+    VALUES (?, 'RESEARCH', 5, ?, 'confirmed', 'today', ?, ?, ?, 1, ?, ?, 'treasury', 'RESEARCH')`);
+  insToday.run('[auto] cap-seed-1', founder.id, hoursAgo(-72), hoursAgo(0.1), hoursAgo(0.1), 'cap-seed-1', sha('cap-seed-1'));
+  insToday.run('[auto] cap-seed-2', founder.id, hoursAgo(-72), hoursAgo(0.1), hoursAgo(0.1), 'cap-seed-2', sha('cap-seed-2'));
+  db.prepare(`INSERT INTO board_meta (key, value, updated_at) VALUES ('autonomy_claimable_zero_since', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(hoursAgo(2), hoursAgo(2));
+  const r4 = sweepAutonomy(db);
+  const st4 = autonomyStatus(db);
+  const resetKst = r4.nextLaneAvailableAt
+    ? new Date(Date.parse(r4.nextLaneAvailableAt) + 9 * 3600_000).toISOString() : '';
+  check('daily cap publishes daily_cap skip + KST midnight reset (1671-1672)',
+    r4.autoPosted === null && r4.capped === 'day' && r4.autoPostSkipReason === 'daily_cap'
+    && st4.autoPostSkipReason === 'daily_cap' && !!st4.autoSkipSince
+    && resetKst.endsWith('T00:00:00.000Z') && Date.parse(r4.nextLaneAvailableAt) > Date.now(),
+    JSON.stringify({ r4, reason: st4.autoPostSkipReason, next: r4.nextLaneAvailableAt }));
 } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 console.log(failures ? `AUTO-DEDUP-SKIP: ${failures} FAILURE(S)` : `AUTO-DEDUP-SKIP: ALL PASS (${checks})`);
 process.exit(failures ? 1 : 0);

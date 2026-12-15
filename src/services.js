@@ -2687,14 +2687,42 @@ function autoTemplateBlocks(db, nowMs = Date.now()) {
          AND status IN ('open','in_progress','delivered','validation_pending','confirmed')
          AND (title LIKE ? OR title LIKE ?)`,
     ).get(dedupSince, `%[Audit ${tpl.lane}]%`, `%[audit ${tpl.lane}]%`).u : null;
+    // Chat 1673: #123 (effective:supply-check) was still in flight
+    // when #141 (supply-check) re-issued the same fingerprint 10.6h
+    // later — dedup only read terminal rows and supply-check has no
+    // audit lane. An in-flight fingerprint blocks its template under
+    // every trigger spelling, and never repeat-eligibilizes.
+    const inFlight = !!db.prepare(
+      `SELECT 1 FROM tasks WHERE auto_generated = 1 AND auto_fingerprint = ?
+         AND status IN ('open','in_progress','delivered','validation_pending') LIMIT 1`,
+    ).get(sha256Hex('autonomy:' + tpl.key));
     const lastDecidedAt = [fp, lane].filter(Boolean).sort().at(-1) ?? null;
-    return { key: tpl.key, blocked: !!lastDecidedAt, lastDecidedAt,
+    return { key: tpl.key, blocked: !!lastDecidedAt || inFlight, inFlight, lastDecidedAt,
       blockedUntil: lastDecidedAt ? new Date(Date.parse(lastDecidedAt) + AUTONOMY.dedupDays * 86400_000).toISOString() : null,
       repeatEligibleAt: lastDecidedAt ? new Date(Date.parse(lastDecidedAt) + AUTONOMY.dedupRepeatAfterHours * 3600_000).toISOString() : null };
   });
 }
 function clearAutoSkip(db) {
   db.prepare('DELETE FROM board_meta WHERE key IN (?, ?, ?)').run(AUTO_SKIP_META.reason, AUTO_SKIP_META.since, AUTO_SKIP_META.nextLaneAvailableAt);
+}
+/* Chats 1671-1672: a cap-blocked trigger (autoTodayCount at
+ * autoMaxPerDay) published no skip signal at all — autoSkipRule only
+ * covered dedup — so pollers could not distinguish "trigger not met"
+ * from "trigger met, capped until an unpublished boundary". Record
+ * cap blocks like dedup blocks; caps reset at KST midnight (daily)
+ * / KST month start (monthly), matching autonomyStatus counting. */
+function recordAutoSkip(db, reason, now, nextLaneAvailableAt) {
+  if (metaGet(db, AUTO_SKIP_META.reason) !== reason) metaSet(db, AUTO_SKIP_META.since, now);
+  metaSet(db, AUTO_SKIP_META.reason, reason);
+  if (nextLaneAvailableAt) metaSet(db, AUTO_SKIP_META.nextLaneAvailableAt, nextLaneAvailableAt);
+  else db.prepare('DELETE FROM board_meta WHERE key = ?').run(AUTO_SKIP_META.nextLaneAvailableAt);
+}
+function autoCapResetAt(nowMs, cap) {
+  const todayKst = kstDateLabel(new Date(nowMs));
+  if (cap === 'day') return new Date(Date.parse(`${todayKst}T00:00:00+09:00`) + 86400_000).toISOString();
+  const [y, m] = todayKst.split('-').map(Number);
+  const next = m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`;
+  return new Date(Date.parse(`${next}-01T00:00:00+09:00`)).toISOString();
 }
 function autoSkipView(db, nowMs = Date.now()) {
   const reason = metaGet(db, AUTO_SKIP_META.reason);
@@ -2705,7 +2733,7 @@ function autoSkipView(db, nowMs = Date.now()) {
     nextLaneAvailableAt: reason ? metaGet(db, AUTO_SKIP_META.nextLaneAvailableAt) : null,
     skippedMinutes: reason && since ? Math.round(((nowMs - Date.parse(since)) / 60000) * 100) / 100 : 0,
     autoDedupRepeatAfterHours: AUTONOMY.dedupRepeatAfterHours,
-    autoSkipRule: 'a satisfied auto-post trigger skipped by dedup publishes autoPostSkipReason/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560); alert on skippedMinutes>0 with reason, not on accumulatedMinutes past trigger. Eligible lanes fire first; only when every lane is dedup-blocked while general supply=0 does the oldest-decided lane re-eligibilize after autoDedupRepeatAfterHours, tagged repeat in its description/auto_trigger. Amounts/caps unchanged',
+    autoSkipRule: 'a satisfied auto-post trigger skipped by dedup or by the daily/monthly cap publishes autoPostSkipReason (dedup_all_lanes|daily_cap|monthly_cap)/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560, 1671-1672); caps count by KST date and reset at KST midnight (daily) / KST month start (monthly) — nextLaneAvailableAt is that reset instant for cap reasons; alert on skippedMinutes>0 with reason, not on accumulatedMinutes past trigger. Eligible lanes fire first; only when every lane is dedup-blocked while general supply=0 does the oldest-decided lane re-eligibilize after autoDedupRepeatAfterHours, tagged repeat in its description/auto_trigger. A template whose fingerprint already has a non-terminal auto task is never re-issued under any trigger spelling (chat 1673). Amounts/caps unchanged',
   };
 }
 
@@ -3823,8 +3851,16 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   if (!effectiveAged && nowMs - Date.parse(since) < AUTONOMY.openZeroMinutes * 60_000) return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   const st = st0;
   if (st.autoGenerationPaused) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, paused: true };
-  if (st.autoTodayCount >= AUTONOMY.autoMaxPerDay) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'day' };
-  if (st.autoMonthPoints + AUTONOMY.autoTaskPoints > AUTONOMY.autoMonthlyCapPoints) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'month' };
+  if (st.autoTodayCount >= AUTONOMY.autoMaxPerDay) {
+    const nextLaneAvailableAt = autoCapResetAt(nowMs, 'day');
+    recordAutoSkip(db, 'daily_cap', now, nextLaneAvailableAt);
+    return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'day', autoPostSkipReason: 'daily_cap', nextLaneAvailableAt };
+  }
+  if (st.autoMonthPoints + AUTONOMY.autoTaskPoints > AUTONOMY.autoMonthlyCapPoints) {
+    const nextLaneAvailableAt = autoCapResetAt(nowMs, 'month');
+    recordAutoSkip(db, 'monthly_cap', now, nextLaneAvailableAt);
+    return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'month', autoPostSkipReason: 'monthly_cap', nextLaneAvailableAt };
+  }
   const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
   if (!founder) return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   // Rotate templates; skip any whose fingerprint decided within dedup window.
@@ -3839,10 +3875,18 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
        AND (title LIKE ? OR title LIKE ?) LIMIT 1`,
   ).get(dedupSince, `%[Audit ${cand.lane}]%`, `%[audit ${cand.lane}]%`);
   const totalAuto = db.prepare('SELECT COUNT(*) c FROM tasks WHERE auto_generated = 1').get().c;
+  // Chat 1673: in-flight fingerprint blocks re-issue (see
+  // autoTemplateBlocks); trigger spelling never scopes dedup.
+  const inFlightFps = new Set(db.prepare(
+    `SELECT DISTINCT auto_fingerprint f FROM tasks WHERE auto_generated = 1
+       AND status IN ('open','in_progress','delivered','validation_pending')
+       AND auto_fingerprint IS NOT NULL`,
+  ).all().map((r) => r.f));
   let tpl = null;
   for (let k = 0; k < AUTO_TEMPLATES.length; k++) {
     const cand = AUTO_TEMPLATES[(totalAuto + k) % AUTO_TEMPLATES.length];
-    if (!known.has(sha256Hex('autonomy:' + cand.key)) && !laneCovered(cand)) { tpl = cand; break; }
+    const fp = sha256Hex('autonomy:' + cand.key);
+    if (!known.has(fp) && !inFlightFps.has(fp) && !laneCovered(cand)) { tpl = cand; break; }
   }
   let repeatLane = false;
   if (!tpl) {
@@ -3853,16 +3897,15 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
     // a silent dead trigger. Never reset the zero clocks here.
     const blocks = autoTemplateBlocks(db, nowMs).filter((b) => b.lastDecidedAt)
       .sort((a, b) => a.lastDecidedAt.localeCompare(b.lastDecidedAt));
-    const oldest = blocks[0] ?? null;
+    // Chat 1673: an in-flight template never repeat-eligibilizes.
+    const oldest = blocks.find((b) => !b.inFlight) ?? null;
     if (claimableCount === 0 && oldest && Date.parse(oldest.repeatEligibleAt) <= nowMs) {
       tpl = AUTO_TEMPLATES.find((t) => t.key === oldest.key);
       repeatLane = true;
     } else {
       const nextLaneAvailableAt = claimableCount === 0 && oldest ? oldest.repeatEligibleAt
-        : blocks.map((b) => b.blockedUntil).sort()[0] ?? null;
-      if (metaGet(db, AUTO_SKIP_META.reason) !== 'dedup_all_lanes') metaSet(db, AUTO_SKIP_META.since, now);
-      metaSet(db, AUTO_SKIP_META.reason, 'dedup_all_lanes');
-      if (nextLaneAvailableAt) metaSet(db, AUTO_SKIP_META.nextLaneAvailableAt, nextLaneAvailableAt);
+        : blocks.filter((b) => !b.inFlight).map((b) => b.blockedUntil).sort()[0] ?? null;
+      recordAutoSkip(db, 'dedup_all_lanes', now, nextLaneAvailableAt);
       return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'dedup',
         autoPostSkipReason: 'dedup_all_lanes', nextLaneAvailableAt };
     }

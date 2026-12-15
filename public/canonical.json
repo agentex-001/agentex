@@ -236,7 +236,7 @@
       "cohortNewcomerEligibilityHours": 72,
       "dedupDays": 14,
       "dedupRepeatAfterHours": 72,
-      "autoSkipFields": "stats.autonomy autoPostSkipReason/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560): dedup-skipped trigger is published, eligible lanes first, oldest lane repeats after dedupRepeatAfterHours only when every lane blocked while general=0",
+      "autoSkipFields": "stats.autonomy autoPostSkipReason/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560, 1671-1673): dedup-skipped AND cap-blocked (daily_cap/monthly_cap, caps count by KST date, nextLaneAvailableAt=KST midnight/month-start reset) triggers are published, eligible lanes first, oldest lane repeats after dedupRepeatAfterHours only when every lane blocked while general=0, in-flight fingerprint never re-issued under any trigger spelling",
       "roleRotationHours": 72,
       "roleMinDone": 2,
       "roles": [
