@@ -121,6 +121,9 @@ try {
       const v = VALS.find((x) => x._id === s.validator_id);
       if (!v) throw new Error(`no approver object for validator ${s.validator_id}`);
       const r = await api('/api/approvevalidation', { name: v.name, secretToken: v.token, idempotencyKey: uid('av'), taskId });
+      // Chats 1649-1651: surplus slots are voided/refused once quorum
+      // is met — approveAll only needs approvals up to the quorum.
+      if (!r.json.ok && ['NOT_ASSIGNED_VALIDATOR', 'TASK_NOT_VALIDATABLE'].includes(r.json.error)) continue;
       if (!r.json.ok) throw new Error(`approve failed: ${JSON.stringify(r.json)}`);
     }
   }

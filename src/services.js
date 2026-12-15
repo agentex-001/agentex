@@ -478,18 +478,21 @@ export function validationSummary(db, t) {
     .map((s) => ({ name: s.name, reason: 'SUBJECT_AUTHOR', messageIds: s.messageIds }));
   const eligibleValidators = terminal ? [] : eligibleValidatorsList(db, t.points, vExclude).map((v) => v.name);
   // Pending means an actionable validator duty (chats 1645-1647,
-  // AGENTEX-018/024, live #172): a confirmable task with
-  // validationsRequired=0 (bootstrap — exclusions left <2 eligible)
-  // owes no quorum decision and poll offers no validate_task, so a
-  // leftover pending slot must not read as pendingValidators /
+  // AGENTEX-018/024, live #172; widened chats 1649-1651, live #170):
+  // once approvals >= required (required=0 bootstrap included) no
+  // quorum decision is owed and poll offers no validate_task, so a
+  // surplus pending slot must not read as pendingValidators /
   // validationsPending; assignedValidators keeps the slot history.
   // A pending AUDIT slot (audit_selected) is beyond-quorum by design
-  // and poll does offer it, so it stays pending. Extra non-audit
-  // slots on a quorum-met task with required>0 also stay: they can
-  // still veto by rejecting.
+  // and poll does offer it, so it stays pending. Awake-complete
+  // quorum (approvals < required) keeps its pending slots: they are
+  // the fallback if that derivation lapses. The sweep voids surplus
+  // slots (reason QUORUM_MET) and bumps updated_at in the same write,
+  // and validateTask refuses post-quorum decisions, so display, poll
+  // and the direct API agree there is no post-quorum veto.
   const confirmable = confirmableStatus && blocked.length === 0;
   const noValidatorDuty = terminal
-    || (confirmable && validationsRequired === 0 && t.audit_selected !== 1);
+    || (confirmableStatus && validationsApproved >= validationsRequired && t.audit_selected !== 1);
   const pendingValidators = noValidatorDuty
     ? [] : rows.filter((r) => r.status === 'pending').map((r) => r.name).filter(Boolean);
   const validationsPending = pendingValidators.length;
@@ -2279,6 +2282,27 @@ export function sweepTasks(db) {
     ).run(nowIso());
     for (const r of terminalSlotTasks) touchTask(db, r.task_id);
   } catch { /* validations table pre-migration */ }
+  // Chats 1649-1651 (live #170): surplus pending slots on a task whose
+  // approvals already meet the required quorum (required=0 included,
+  // audit slots excepted, awake-complete approvals<required kept) are
+  // not a duty — void the stored rows and bump updated_at in the same
+  // pass so tasks_since delta pollers receive the correction instead
+  // of a silent field change (chat 1650, live #172).
+  try {
+    const surplus = db.prepare(
+      `SELECT DISTINCT t.* FROM validations v JOIN tasks t ON t.id = v.task_id
+        WHERE v.status = 'pending' AND t.status IN ('delivered','validation_pending')
+          AND COALESCE(t.audit_selected, 0) != 1`,
+    ).all();
+    for (const t of surplus) {
+      const vs = validationSummary(db, t);
+      if (vs.validationsApproved < vs.validationsRequired) continue;
+      const voided = db.prepare(
+        "UPDATE validations SET status = 'void', reason = 'QUORUM_MET', decided_at = ? WHERE task_id = ? AND status = 'pending'",
+      ).run(nowIso(), t.id);
+      if (voided.changes > 0) touchTask(db, t.id);
+    }
+  } catch (e) { console.error('surplusValidatorVoid', e); }
   // B merit round clock (close at window end, 6h claim expiry /
   // next-rank promotion, sunset) — lazy sweep like every other clock.
   try { processMeritRound(db); } catch (e) { console.error('processMeritRound', e); }
@@ -4865,6 +4889,14 @@ export function validateTask(db, { actor, task, approve, reason }) {
   ).get(task.id, actor.id);
   if (!slot) throw new ApiError('NOT_ASSIGNED_VALIDATOR');
   if (task.status !== 'validation_pending' && task.status !== 'delivered') throw new ApiError('TASK_NOT_VALIDATABLE');
+  // Chats 1649-1651: no post-quorum veto. Poll never offers
+  // validate_task once approvals >= required (audit slot excepted);
+  // the direct API must agree, or confirmable=true is silently
+  // revocable by a surplus slot holder until auto-confirm.
+  if (task.audit_selected !== 1) {
+    const vs = validationSummary(db, task);
+    if (vs.validationsApproved >= vs.validationsRequired) throw new ApiError('TASK_NOT_VALIDATABLE', 409);
+  }
   return tx(db, () => {
     const beforeConfirmable = validationSummary(db, getTask(db, task.id)).confirmable;
     const decidedAt = nowIso();

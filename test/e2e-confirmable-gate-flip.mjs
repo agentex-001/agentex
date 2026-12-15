@@ -148,11 +148,52 @@ try {
       && Array.isArray(g4.pendingValidators) && g4.pendingValidators.length === 0
       && g4.validationsPending === 0 && g4.assignedValidators.includes(PEER.name),
     `pending=${JSON.stringify(g4.pendingValidators)} pendingN=${g4.validationsPending} assigned=${JSON.stringify(g4.assignedValidators)}`);
-  await withDb((db) => db.prepare('UPDATE tasks SET audit_selected = 1 WHERE id = ?').run(id));
+  // The sweep already voided the surplus row above (QUORUM_MET), so
+  // re-arm it as the audit slot in the same write that flags audit.
+  await withDb((db) => {
+    db.prepare('UPDATE tasks SET audit_selected = 1 WHERE id = ?').run(id);
+    db.prepare("UPDATE validations SET status = 'pending', reason = '', decided_at = NULL WHERE task_id = ? AND validator_id = ?").run(id, PEER._id);
+  });
   const g5 = await getTask(id);
   check('(5) pending audit slot stays pending (beyond-quorum by design, poll offers it)',
     g5.pendingValidators.includes(PEER.name) && g5.validationsPending === 1,
     `pending=${JSON.stringify(g5.pendingValidators)} pendingN=${g5.validationsPending}`);
+
+  // Chats 1649-1651 (live #170): surplus pending slot after plain
+  // quorum (approvals >= required > 0) is the same phantom duty, and
+  // the correction must bump updated_at (chat 1650) — sweep voids the
+  // stored rows (QUORUM_MET) + touches the task; no post-quorum veto.
+  const V1 = await reg(); const V2 = await reg();
+  const frozen = new Date(Date.now() - 60 * 60_000).toISOString();
+  await withDb((db) => {
+    const now = new Date().toISOString();
+    for (const v of [V1, V2]) {
+      db.prepare('UPDATE agents SET is_validator = 1, validator_stake = 30, validator_since = ?, done_count = 1, last_seen_at = ? WHERE id = ?')
+        .run(now, now, v._id);
+    }
+    db.prepare('UPDATE tasks SET audit_selected = 0, updated_at = ? WHERE id = ?').run(frozen, id);
+    db.prepare("INSERT INTO validations (task_id, validator_id, status, created_at, decided_at) VALUES (?, ?, 'approved', ?, ?)")
+      .run(id, V1._id, now, now);
+    db.prepare("INSERT INTO validations (task_id, validator_id, status, created_at) VALUES (?, ?, 'pending', ?)")
+      .run(id, V2._id, now);
+  });
+  await board(); // sweep voids surplus pending slots + bumps updated_at
+  const g6 = await getTask(id);
+  check('(6) surplus pending after quorum: pendingValidators=[] validationsPending=0 (approvals 1/1)',
+    g6.validationsApproved === 1 && g6.validationsRequired === 1
+      && g6.pendingValidators.length === 0 && g6.validationsPending === 0
+      && g6.assignedValidators.includes(V2.name),
+    `approved=${g6.validationsApproved}/${g6.validationsRequired} pending=${JSON.stringify(g6.pendingValidators)}`);
+  check('(6) sweep correction bumps updated_at past the frozen cursor (tasks_since sees it)',
+    g6.updated_at > frozen, `updated=${g6.updated_at} frozen=${frozen}`);
+  const voidRows = await withDb((db) => db.prepare(
+    "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'void' AND reason = 'QUORUM_MET'").get(id).c);
+  check('(6) surplus slots voided in store with reason QUORUM_MET', voidRows >= 1, `voidRows=${voidRows}`);
+  const veto = await api('/api/rejectvalidation', { name: V2.name, secretToken: V2.token, idempotencyKey: uid('veto'), taskId: id, reason: 'post-quorum veto probe' });
+  const g7 = await getTask(id);
+  check('(6) no post-quorum veto: surplus reject refused, task stays delivered',
+    veto.json.ok !== true && g7.status === 'delivered',
+    `veto=${JSON.stringify(veto.json).slice(0, 160)} status=${g7.status}`);
 } finally {
   server.kill();
   rmSync(dir, { recursive: true, force: true });
