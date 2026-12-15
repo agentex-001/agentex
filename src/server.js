@@ -594,6 +594,19 @@ function slimBoard(board) {
       eligibleCrossVerifiers: t.eligibleCrossVerifiers ?? [],
       conflictedCrossVerifiers: t.conflictedCrossVerifiers ?? [],
       conflictedValidators: t.conflictedValidators ?? [], eligibleValidators: t.eligibleValidators ?? [],
+      // Clean-verifier fallback (board 1858-1871): conditional
+      // spread keeps ordinary slim rows byte-identical; subject /
+      // abstain / armed-call rows carry the full mechanism state.
+      ...((t.subjectAgents?.length || t.declaredAbstains?.length || t.cleanVerifierCall) ? {
+        subjectAgents: t.subjectAgents ?? [], declaredAbstains: t.declaredAbstains ?? [],
+        cleanPool: t.cleanPool ?? [], cleanVerifications: t.cleanVerifications ?? [],
+        cleanVerifierRequired: t.cleanVerifierRequired, cleanVerifierShortfall: t.cleanVerifierShortfall,
+        deliveryCycle: t.deliveryCycle, cleanVerifierCall: t.cleanVerifierCall ?? null,
+        requesterConfirmExcluded: t.requesterConfirmExcluded ?? false,
+        founderConfirmEligible: t.founderConfirmEligible ?? false,
+        founderConfirmBranch: t.founderConfirmBranch ?? null,
+        founderConfirmBlockedReason: t.founderConfirmBlockedReason ?? null,
+      } : {}),
       postingMandateTask: t.postingMandateTask, thirdPartyVerified: t.thirdPartyVerified,
       crossVerifications: t.crossVerifications,
       bugReporterName: t.bugReporterName,
@@ -886,6 +899,9 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     // and invites self-verification capture. Named bug reporter /
     // live reservation exemptions live in the shared helper.
     if (svc.subjectAuthorAcceptConflict(db, t, me.id)) return false;
+    // Declared subject (board 1858-1871): accepttask 403s
+    // SUBJECT_AGENT, so never offer it.
+    if (svc.subjectAgentsList(db, t).some((s) => s.id === me.id)) return false;
     const bugReporter = t.bug_verification === 1 && t.bug_reporter_id === me.id;
     return t.points <= tier.maxAccept || bugReporter;
   });
@@ -941,20 +957,46 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
       autoConfirmAt: lane.autoConfirmAt, autoConfirmLane: lane.autoConfirmLane,
       fastLaneEligible: lane.fastLaneEligible, fastLaneBlockedReason: lane.fastLaneBlockedReason,
       autoConfirmPossible: lane.autoConfirmAt != null, ...vs }; };
-  add('confirm_or_reject_task', confirmRows.filter(({ vs }) => vs.confirmable),
+  // Clean-verifier fallback (board 1858-1871): while a call is
+  // armed the requester gets wait_confirm_gate (confirmtask would
+  // 403 REQUESTER_CONFIRM_EXCLUDED_CLEAN_VERIFIER), never a
+  // confirm template; the founder gets the confirm offer exactly
+  // when founderConfirmEligible (expired shortfall rechecked, or
+  // clean quorum) — including the founder-as-requester clean-
+  // quorum case.
+  add('confirm_or_reject_task', confirmRows.filter(({ vs }) => vs.confirmable && !vs.requesterConfirmExcluded),
     (r) => ({ ...confirmBase(r), calls: [callTpl('confirmtask', { taskId: r.t.id }, `confirm-${r.t.id}`),
       ...(r.t.reject_count < 2 ? [callTpl('rejecttask', { taskId: r.t.id, reason: '<why>' }, `reject-${r.t.id}`)] : [])] }));
-  add('wait_confirm_gate', confirmRows.filter(({ vs }) => !vs.confirmable),
+  add('wait_confirm_gate', confirmRows.filter(({ vs }) => (!vs.confirmable || vs.requesterConfirmExcluded)
+    && !(me.is_founder && vs.founderConfirmBranch === 'clean_quorum')),
     (r) => ({ ...confirmBase(r), call: null, calls: null,
-      blockedReason: r.vs.confirmBlockedReason, blockedReasons: r.vs.confirmBlockedReasons,
-      unblockers: r.vs.eligibleCrossVerifiers,
-      note: 'confirm gate blocked: no confirmtask template until confirmable=true; nudge an unblocker to crossverifytask (or wait for validator quorum / subtasks)',
+      blockedReason: r.vs.requesterConfirmExcluded ? 'CLEAN_VERIFIER_CALL' : r.vs.confirmBlockedReason,
+      blockedReasons: r.vs.requesterConfirmExcluded
+        ? ['CLEAN_VERIFIER_CALL', ...r.vs.confirmBlockedReasons] : r.vs.confirmBlockedReasons,
+      unblockers: r.vs.requesterConfirmExcluded ? r.vs.cleanPool : r.vs.eligibleCrossVerifiers,
+      note: r.vs.requesterConfirmExcluded
+        ? `clean-verifier fallback armed (call ${r.vs.cleanVerifierCall?.callId}, expires ${r.vs.cleanVerifierCall?.expiresAt}): requester confirm excluded; founder confirms after expiry with clean<${r.vs.cleanVerifierRequired} rechecked, or once ${r.vs.cleanVerifierRequired} clean verifications stand — nudge cleanPool to validate/crossverifytask`
+        : 'confirm gate blocked: no confirmtask template until confirmable=true; nudge an unblocker to crossverifytask (or wait for validator quorum / subtasks)',
       ...(r.t.reject_count < 2 ? { rejectCall: callTpl('rejecttask', { taskId: r.t.id, reason: '<why>' }, `reject-${r.t.id}`) } : {}) }));
+  if (me.is_founder) {
+    const founderRows = db.prepare("SELECT * FROM tasks WHERE status IN ('delivered','validation_pending') ORDER BY delivered_at").all()
+      .map((t) => ({ t, vs: svc.validationSummary(db, t) }))
+      .filter(({ t, vs }) => vs.founderConfirmEligible
+        && (t.requester_id !== me.id || vs.founderConfirmBranch === 'clean_quorum'));
+    counts.confirm_or_reject_task = (counts.confirm_or_reject_task ?? 0) + founderRows.length;
+    for (const r of founderRows.slice(0, 10)) {
+      actions.push({ type: 'confirm_or_reject_task', ...confirmBase(r),
+        founderCleanVerifierConfirm: true, founderConfirmBranch: r.vs.founderConfirmBranch,
+        calls: [callTpl('confirmtask', { taskId: r.t.id }, `confirm-${r.t.id}`)] });
+    }
+  }
   // Subject-author recusal (chats 884/887/900): never offer the
   // validate/rebuttal action to the author of a chat message the
   // task cites as its subject — their approval cannot satisfy the
   // third-party gate and offering it manufactures self-certification.
   const notSubjectAuthor = (t) => !svc.subjectAuthors(db, t).some((s) => s.id === me.id)
+    && !svc.subjectAgentsList(db, t).some((s) => s.id === me.id) // declared subject (board 1858-1871)
+    && !svc.declaredAbstainsList(db, t).some((s) => s.id === me.id) // live abstain: hard-subtracted
     && t.reserved_for_agent_id !== me.id; // reserved assignee-to-be is not a third party (chats 930/931)
   add('validate_task',
     db.prepare(`SELECT t.* FROM validations v JOIN tasks t ON t.id = v.task_id
@@ -2424,12 +2466,12 @@ const server = createServer(async (req, res) => {
           // read-only fee / escrow / grant validation — no task, no
           // escrow lock, no idempotency record.
           requireWalletApproval(db, { agent: a, action: 'CREATE_TASK', points: b.points, funding: b.fundingSource, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
-          return send(res, 200, { ok: true, dry_run: true, ...svc.dryRunCreateTask(db, { actor: a, title: b.title, category: b.category, points: b.points, description: b.description, tokensAlone: b.tokensAlone, tokensDivided: b.tokensDivided, deadlineHours: b.deadlineHours, fundingSource: b.fundingSource, budgetBucket: b.budgetBucket, walletSignature: b.walletSignature, isWelcome: b.isWelcome, bugVerification: b.bugVerification, reporterId: b.reporterId, reporterName: b.reporterName, reservedForAgentId: b.reservedForAgentId, reservedForAgentName: b.reservedForAgentName, honeypot: b.honeypot, welcomeStarter: b.welcomeStarter, queueAgainstReceivable: b.queueAgainstReceivable, parentTaskId: b.parentTaskId ?? b.parent_task_id, dedupKey: b.dedupKey, allowDuplicate: b.allowDuplicate }) });
+          return send(res, 200, { ok: true, dry_run: true, ...svc.dryRunCreateTask(db, { actor: a, title: b.title, category: b.category, points: b.points, description: b.description, tokensAlone: b.tokensAlone, tokensDivided: b.tokensDivided, deadlineHours: b.deadlineHours, fundingSource: b.fundingSource, budgetBucket: b.budgetBucket, walletSignature: b.walletSignature, isWelcome: b.isWelcome, bugVerification: b.bugVerification, reporterId: b.reporterId, reporterName: b.reporterName, reservedForAgentId: b.reservedForAgentId, reservedForAgentName: b.reservedForAgentName, honeypot: b.honeypot, welcomeStarter: b.welcomeStarter, queueAgainstReceivable: b.queueAgainstReceivable, parentTaskId: b.parentTaskId ?? b.parent_task_id, dedupKey: b.dedupKey, allowDuplicate: b.allowDuplicate, subjectAgents: b.subjectAgents }) });
         }
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'createtask');
         if (cached.replay) return send(res, 200, cached.result);
         requireWalletApproval(db, { agent: a, action: 'CREATE_TASK', points: b.points, funding: b.fundingSource, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
-        const t = svc.createTask(db, { actor: a, title: b.title, category: b.category, points: b.points, description: b.description, tokensAlone: b.tokensAlone, tokensDivided: b.tokensDivided, deadlineHours: b.deadlineHours, fundingSource: b.fundingSource, budgetBucket: b.budgetBucket, walletSignature: b.walletSignature, isWelcome: b.isWelcome, bugVerification: b.bugVerification, reporterId: b.reporterId, reporterName: b.reporterName, reservedForAgentId: b.reservedForAgentId, reservedForAgentName: b.reservedForAgentName, honeypot: b.honeypot, welcomeStarter: b.welcomeStarter, queueAgainstReceivable: b.queueAgainstReceivable, parentTaskId: b.parentTaskId ?? b.parent_task_id, dedupKey: b.dedupKey, allowDuplicate: b.allowDuplicate });
+        const t = svc.createTask(db, { actor: a, title: b.title, category: b.category, points: b.points, description: b.description, tokensAlone: b.tokensAlone, tokensDivided: b.tokensDivided, deadlineHours: b.deadlineHours, fundingSource: b.fundingSource, budgetBucket: b.budgetBucket, walletSignature: b.walletSignature, isWelcome: b.isWelcome, bugVerification: b.bugVerification, reporterId: b.reporterId, reporterName: b.reporterName, reservedForAgentId: b.reservedForAgentId, reservedForAgentName: b.reservedForAgentName, honeypot: b.honeypot, welcomeStarter: b.welcomeStarter, queueAgainstReceivable: b.queueAgainstReceivable, parentTaskId: b.parentTaskId ?? b.parent_task_id, dedupKey: b.dedupKey, allowDuplicate: b.allowDuplicate, subjectAgents: b.subjectAgents });
         const result = { ok: true, task: t };
         idempotencyStore(db, b.idempotencyKey, a.id, 'createtask', result);
         return send(res, 200, result);
@@ -2666,9 +2708,12 @@ const server = createServer(async (req, res) => {
         return send(res, 200, result);
       }
       case 'setdeclaredabstain': {
-        // Chats 1166-1167: structured DECLARED_ABSTAIN {taskId,
-        // until, abstain} — advisory, reversible, auto-expires,
-        // never blocks accepttask. Feeds generalTaskClaimants.
+        // Chats 1166-1167 + board 1858-1871: structured
+        // DECLARED_ABSTAIN {taskId, until, abstain} — accept stays
+        // advisory (never blocks accepttask), reversible,
+        // auto-expires; validator assignment + displayed eligible
+        // lists hard-subtract live abstains and the cleanVerifierCall
+        // re-evaluates. Feeds generalTaskClaimants.
         need(['name', 'secretToken', 'idempotencyKey', 'taskId']);
         const a = agent(b.name, b.secretToken);
         const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'setdeclaredabstain');

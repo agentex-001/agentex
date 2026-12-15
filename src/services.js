@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, governanceWeight, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, AUTONOMY, AUTOMATION, GOVERNANCE_PARAMETERS, POSTING_MANDATE, FAST_LANE_TIER, AUTO_CONFIRM_HOURS } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, governanceWeight, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, AUTONOMY, AUTOMATION, GOVERNANCE_PARAMETERS, POSTING_MANDATE, FAST_LANE_TIER, AUTO_CONFIRM_HOURS, CLEAN_VERIFIER_CALL } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -207,17 +207,19 @@ export function fastLaneState(db, t, vs = null, nowMs = Date.now()) {
     try { standingRejection = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'rejected'").get(t.id).c > 0; } catch { /* pre-migration */ }
     if (openDispute) reason = 'open_dispute';
     else if (standingRejection) reason = 'validator_rejection';
+    // Clean-verifier fallback armed (board 1858-1871): auto-confirm
+    // is requester-confirm by another name and never fires it.
+    else if (summary?.requesterConfirmExcluded) reason = 'clean_verifier_fallback';
     else if (!quorumEnforced(db, t.points, validatorExcludeIds(db, t))) reason = 'validator_bootstrap';
     else if (!summary?.quorumMet) reason = 'quorum_not_met';
     else if (!summary?.confirmable) reason = 'not_confirmable';
     else if (tier) {
-      const subjectIds = new Set(subjectAuthors(db, t).map((x) => x.id));
+      const excludedIds = new Set(validatorExcludeIds(db, t));
       let independent = 0;
       try {
         independent = db.prepare(
           "SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved'",
-        ).all(t.id).filter((r) => r.validator_id !== t.requester_id
-          && r.validator_id !== t.assignee_id && !subjectIds.has(r.validator_id)).length;
+        ).all(t.id).filter((r) => !excludedIds.has(r.validator_id)).length;
       } catch { independent = 0; }
       if (independent < FAST_LANE_TIER.minIndependentApprovers) reason = 'no_independent_approver';
       else if (used + t.points > FAST_LANE_TIER.pairCapPoints24h) reason = 'pair_cap_24h';
@@ -237,6 +239,7 @@ export function fastLaneState(db, t, vs = null, nowMs = Date.now()) {
   // clears, the next sweep fires and the time reappears.
   const fastOnlyBlock = reason === 'pair_cap_24h' || reason === 'no_independent_approver';
   const neverFires = deliveredLike && ((t.reject_count ?? 0) >= 1
+    || summary?.requesterConfirmExcluded
     || !quorumEnforced(db, t.points, validatorExcludeIds(db, t)));
   return {
     autoConfirmLane: !deliveredLike ? null : fastClass ? 'fast_2h' : 'standard_72h',
@@ -400,15 +403,350 @@ export function subjectAuthorAcceptConflict(db, task, actorId) {
   try { return subjectAuthors(db, task).find((x) => x.id === actorId) ?? null; } catch { return null; }
 }
 
+/** Declared audit subjects of a task (board 1858-1871): the
+ * requester names subjectAgents[] at createtask — agents whose own
+ * work/rewards the task audits. Stored as JSON [{id,name}] on the
+ * task row; names re-resolve live so a rename never splits the
+ * exclusion. Subjects are HARD-excluded from accept / validate /
+ * cross-verify (403 SUBJECT_AGENT), from validator assignment and
+ * from every displayed eligible list, published with reason
+ * SUBJECT_AGENT in the exclusions. This closes the gap
+ * SUBJECT_AUTHOR (cited-message authors) could not: #184 audited
+ * all four validators' rewards yet subjects 023/024 still read as
+ * eligibleValidators. */
+export function subjectAgentsList(db, task) {
+  let parsed = [];
+  try { parsed = JSON.parse(task?.subject_agents || '[]'); } catch { parsed = []; }
+  if (!Array.isArray(parsed)) return [];
+  const out = [];
+  for (const s of parsed) {
+    const id = Number(s?.id ?? s);
+    if (!Number.isInteger(id) || id <= 0 || out.some((x) => x.id === id)) continue;
+    let name = typeof s?.name === 'string' ? s.name : null;
+    try { name = db.prepare('SELECT name FROM agents WHERE id = ?').get(id)?.name ?? name; } catch { /* pre-migration */ }
+    out.push({ id, name });
+  }
+  return out;
+}
+
+/** Live registered declared abstains on a task (board 1858-1871):
+ * setdeclaredabstain rows not revoked and not yet expired. Accept
+ * stays advisory (an abstainer may still accept, which revokes the
+ * abstention), but abstains are HARD-subtracted from validator
+ * assignment and from the displayed eligibleValidators /
+ * eligibleCrossVerifiers lists — advisory display overstated the
+ * quorum on #184 (eligibleValidators=[002,023,024] included the
+ * abstaining 002). */
+export function declaredAbstainsList(db, task, nowMs = Date.now()) {
+  if (!task?.id) return [];
+  try {
+    return db.prepare(
+      `SELECT d.agent_id AS id, a.name, d.until FROM declared_abstains d
+       LEFT JOIN agents a ON a.id = d.agent_id
+       WHERE d.task_id = ? AND d.revoked_at IS NULL AND d.until > ?
+       ORDER BY d.agent_id`,
+    ).all(task.id, new Date(nowMs).toISOString());
+  } catch { return []; } // pre-migration table
+}
+
+/** Resolve a createtask subjectAgents[] input (names, ids, or
+ * {id}/{name} objects) to stored [{id,name}]. Unknown agents and
+ * the founder (the fallback confirmer — naming them a subject
+ * would deadlock the mechanism) are rejected loudly, never
+ * silently dropped. */
+export function resolveSubjectAgents(db, input) {
+  if (input == null) return [];
+  if (!Array.isArray(input)) throw new ApiError('INVALID_SUBJECT_AGENTS', 400, 'subjectAgents must be an array of agent names or ids');
+  if (input.length > 20) throw new ApiError('INVALID_SUBJECT_AGENTS', 400, 'subjectAgents is capped at 20 agents');
+  const out = [];
+  for (const item of input) {
+    const ref = (item && typeof item === 'object') ? (item.id ?? item.name) : item;
+    const row = Number.isInteger(ref) || /^\d+$/.test(String(ref ?? ''))
+      ? db.prepare('SELECT id, name, is_founder FROM agents WHERE id = ? AND deleted_at IS NULL').get(Number(ref))
+      : db.prepare('SELECT id, name, is_founder FROM agents WHERE name = ? AND deleted_at IS NULL').get(String(ref ?? ''));
+    if (!row) throw new ApiError('INVALID_SUBJECT_AGENTS', 400, `subjectAgents entry not a registered agent: ${JSON.stringify(item)}`);
+    if (row.is_founder) throw new ApiError('INVALID_SUBJECT_AGENTS', 400, 'the founder cannot be a subjectAgent (founder is the clean-verifier fallback confirmer)');
+    if (!out.some((x) => x.id === row.id)) out.push({ id: row.id, name: row.name });
+  }
+  return out;
+}
+
 /** Ids excluded from validator eligibility for a task: parties plus
- * subject authors (chats 940/941). A cited proposer must never be
- * assigned a slot nor count toward quorum eligibility; when exclusion
- * leaves <2 eligible, the existing bootstrap rule applies (manual
- * requester/founder confirm, no auto-confirm) instead of deadlock. */
+ * subject authors (chats 940/941), declared subjectAgents and live
+ * registered declared abstains (board 1858-1871, hard subtraction
+ * from assignment + displayed lists). A cited proposer / named
+ * subject / abstainer must never be assigned a slot nor count
+ * toward quorum eligibility; when subject/abstain exclusion leaves
+ * <2 clean verifiers at the confirm gate the cleanVerifierCall
+ * fallback arms instead of bootstrap requester confirm. */
 export function validatorExcludeIds(db, task, extra = []) {
   const ids = [task?.requester_id, task?.assignee_id, ...extra].filter((x) => x != null);
   try { for (const s of subjectAuthors(db, task)) if (!ids.includes(s.id)) ids.push(s.id); } catch { /* pre-message rows */ }
+  try { for (const s of subjectAgentsList(db, task)) if (!ids.includes(s.id)) ids.push(s.id); } catch { /* pre-migration column */ }
+  try { for (const s of declaredAbstainsList(db, task)) if (!ids.includes(s.id)) ids.push(s.id); } catch { /* pre-migration table */ }
   return ids;
+}
+
+/* ------------------------------------------------------------------ */
+/* Clean-verifier quorum fallback (owner 1h no-response proxy        */
+/* 2026-12-16, presented 2026-12-16 03:49 KST, board 1858-1871).    */
+/* A subject audit whose declared subjects + registered abstains     */
+/* leave < required (2) clean verifiers at the confirm gate was      */
+/* unconfirmable by construction: bootstrap let the REQUESTER        */
+/* confirm an audit of validator rewards, defeating third-party      */
+/* verification. Now: (a) subjects/abstains hard-excluded above;      */
+/* (b) clean pool = eligible validators + awake eligible             */
+/* cross-verifiers minus requester/assignee/reserved/subjects/       */
+/* abstains/subject-authors/founder; if clean < required when the    */
+/* confirm gate first flips confirmable (confirmableSince,           */
+/* server-stamped write-once per delivery cycle), a                  */
+/* cleanVerifierCall task field arms — never at claim/delivery       */
+/* before the gate, never chat-only — with windowMinutes             */
+/* snapshotted from published config (floor 60 / default 120 /       */
+/* cap 360), write-once openedAt/expiresAt, append-only              */
+/* transitions, no manual extensions; rebuttal/re-delivery starts   */
+/* a new cycle + callId, prior calls retained read-only;            */
+/* (c) founder confirm only if the call expired AND clean <          */
+/* required rechecked at execution time, or >= required distinct     */
+/* clean verifications stand (substitute quorum), snapshot copied    */
+/* into the confirm record either way; a second clean verifier       */
+/* arriving/validating before the founder confirm executes cancels  */
+/* the expired-shortfall branch; requester confirm is excluded       */
+/* while a call is armed this cycle; auto-confirm never fires it.    */
+/* 0P new spend, amounts/caps unchanged. Falsifiers: subjects/       */
+/* abstains still listed eligible = display-only; founder confirm    */
+/* before expiresAt, after clean >= required without clean quorum,  */
+/* or without the snapshot = convention not mechanism; mutated       */
+/* clocks or cycle-2 reusing cycle-1 timestamps = fail;              */
+/* armLagMinutes > 15 = uncalibrated.                                */
+/* ------------------------------------------------------------------ */
+
+function parseJsonField(v, fallback) {
+  try { const p = JSON.parse(v || ''); return p ?? fallback; } catch { return fallback; }
+}
+
+/** Awake agents who could crossverifytask this task right now:
+ * non-parties, not reserved-assignee, not subject / abstain /
+ * subject-author, not the founder (the fallback confirmer never
+ * counts as a clean verifier), and only where cross-verification
+ * is actually available for the task size/class. */
+export function eligibleCrossVerifierRows(db, task, nowMs = Date.now(), { includeFounder = false } = {}) {
+  if (!task) return [];
+  if (task.points > FAST_RELEASE.crossVerifyMaxPoints && !isPeerTask(db, task)) return [];
+  const excluded = new Set(validatorExcludeIds(db, task, [task.reserved_for_agent_id]));
+  try {
+    const awakeSince = new Date(nowMs - VALIDATOR.awakeWindowMinutes * 60_000).toISOString();
+    return db.prepare(
+      `SELECT id, name, last_seen_at FROM agents
+       WHERE deleted_at IS NULL ${includeFounder ? '' : 'AND COALESCE(is_founder,0) = 0'}
+         AND last_seen_at IS NOT NULL AND last_seen_at > ?
+       ORDER BY last_seen_at DESC`,
+    ).all(awakeSince).filter((r) => !excluded.has(r.id));
+  } catch { return []; }
+}
+
+/** Distinct clean verifications standing for the CURRENT delivery
+ * cycle: validator approvals + cross-verifications recorded at or
+ * after delivered_at, by agents who are not parties / reserved /
+ * subjects / abstains / subject-authors / founder. */
+export function cleanVerificationRows(db, task) {
+  if (!task?.id) return [];
+  const excluded = new Set(validatorExcludeIds(db, task, [task.reserved_for_agent_id]));
+  const byId = new Map();
+  try {
+    for (const r of db.prepare(
+      `SELECT v.validator_id AS id, a.name, a.is_founder FROM validations v
+       LEFT JOIN agents a ON a.id = v.validator_id
+       WHERE v.task_id = ? AND v.status = 'approved'`,
+    ).all(task.id)) {
+      if (!excluded.has(r.id) && !r.is_founder) byId.set(r.id, r.name);
+    }
+  } catch { /* pre-migration */ }
+  try {
+    for (const r of db.prepare(
+      `SELECT c.verifier_id AS id, a.name, a.is_founder FROM task_cross_verifications c
+       LEFT JOIN agents a ON a.id = c.verifier_id
+       WHERE c.task_id = ? AND (? IS NULL OR c.created_at >= ?)`,
+    ).all(task.id, task.delivered_at ?? null, task.delivered_at ?? null)) {
+      if (!excluded.has(r.id) && !r.is_founder) byId.set(r.id, r.name);
+    }
+  } catch { /* pre-migration */ }
+  return [...byId.entries()].map(([id, name]) => ({ id, name }));
+}
+
+/** Full clean-verifier state for a task (read-only derivation;
+ * refreshCleanVerifierCall is the writer). baseConfirmable /
+ * confirmBlockedReasons come from validationSummary when the
+ * caller has them; standalone callers get the status-only view. */
+export function cleanVerifierState(db, task, { nowMs = Date.now(), baseConfirmable = null, confirmBlockedReasons = null } = {}) {
+  const subjects = subjectAgentsList(db, task);
+  const abstains = declaredAbstainsList(db, task, nowMs);
+  const fallbackClass = subjects.length > 0 || abstains.length > 0;
+  const required = CLEAN_VERIFIER_CALL.required;
+  const poolById = new Map();
+  if (task && !['confirmed', 'confirmed_hold', 'cancelled', 'expired', 'dispute_refunded'].includes(task.status)) {
+    for (const v of eligibleValidatorsList(db, task.points, validatorExcludeIds(db, task))) {
+      if (!v.is_founder) poolById.set(v.id, v.name);
+    }
+    for (const r of eligibleCrossVerifierRows(db, task, nowMs)) poolById.set(r.id, r.name);
+  }
+  const cleanPoolRows = [...poolById.entries()].map(([id, name]) => ({ id, name }));
+  const verifications = cleanVerificationRows(db, task);
+  const cycle = task?.delivery_cycle ?? 0;
+  const history = parseJsonField(task?.clean_verifier_calls, []);
+  const call = parseJsonField(task?.clean_verifier_call, null);
+  const armedThisCycle = !!(call && call.cycle === cycle
+    && ['open', 'expired', 'cancelled'].includes(call.state));
+  const deliveredLike = ['delivered', 'validation_pending'].includes(task?.status);
+  // The mandate third-party gate is satisfied BY the mechanism
+  // (call + snapshot / clean quorum), so it never blocks the
+  // founder branch; every other confirm gate still does.
+  const gateClear = baseConfirmable === true
+    || (Array.isArray(confirmBlockedReasons) && confirmBlockedReasons.length > 0
+      && confirmBlockedReasons.every((b) => b === 'THIRD_PARTY_VERIFICATION_REQUIRED'));
+  let founderConfirmBranch = null;
+  let founderConfirmBlockedReason = null;
+  if (deliveredLike && armedThisCycle) {
+    if (verifications.length >= required) {
+      if (gateClear) founderConfirmBranch = 'clean_quorum';
+      else founderConfirmBlockedReason = 'confirm_gate_blocked';
+    } else if (call.state === 'cancelled') {
+      founderConfirmBlockedReason = 'clean_pool_recovered';
+    } else if (nowMs < Date.parse(call.expiresAt)) {
+      founderConfirmBlockedReason = 'clean_verifier_call_open';
+    } else if (cleanPoolRows.length >= required) {
+      founderConfirmBlockedReason = 'clean_pool_recovered';
+    } else if (!gateClear) {
+      founderConfirmBlockedReason = 'confirm_gate_blocked';
+    } else {
+      founderConfirmBranch = 'expired_shortfall';
+    }
+  }
+  return {
+    fallbackClass,
+    subjectAgents: subjects.map((s) => s.name),
+    subjectAgentIds: subjects.map((s) => s.id),
+    declaredAbstains: abstains.map((s) => ({ name: s.name, until: s.until })),
+    required,
+    cleanPool: cleanPoolRows.map((r) => r.name),
+    cleanPoolIds: cleanPoolRows.map((r) => r.id),
+    cleanVerifications: verifications.map((r) => r.name),
+    shortfall: Math.max(0, required - cleanPoolRows.length),
+    deliveryCycle: cycle,
+    cleanVerifierCall: call,
+    cleanVerifierCallHistory: Array.isArray(history) ? history : [],
+    cleanVerifierConfirmSnapshot: parseJsonField(task?.clean_verifier_confirm_snapshot, null),
+    armedThisCycle,
+    requesterConfirmExcluded: deliveredLike && armedThisCycle,
+    founderConfirmEligible: founderConfirmBranch !== null,
+    founderConfirmBranch,
+    founderConfirmBlockedReason,
+  };
+}
+
+function writeCleanVerifierCall(db, task, call, history) {
+  db.prepare('UPDATE tasks SET clean_verifier_call = ?, clean_verifier_calls = ?, updated_at = ? WHERE id = ?')
+    .run(JSON.stringify(call), JSON.stringify(history), nowIso(), task.id);
+}
+
+/** Writer half of the mechanism: arm / expire / cancel the call
+ * from the live derivation. Called from refreshConfirmableGate
+ * (every gate-changing write + sweep), setDeclaredAbstain, and
+ * confirmTask (execution-time recheck). Write-once clocks: an
+ * armed call's openedAt/expiresAt/windowMinutes/confirmableSince
+ * are never rewritten; transitions only append. A cancelled call
+ * that re-arms (clean drops below required again this cycle)
+ * gets a new callId; prior calls stay in the history read-only.
+ * No manual extension path exists. */
+export function refreshCleanVerifierCall(db, taskId, { actor = 'system', nowMs = Date.now(), summary = null } = {}) {
+  const task = getTask(db, taskId);
+  if (!task) return null;
+  const deliveredLike = ['delivered', 'validation_pending'].includes(task.status);
+  if (!deliveredLike) return cleanVerifierState(db, task, { nowMs });
+  const vs = summary ?? validationSummary(db, task);
+  let state = cleanVerifierState(db, task, {
+    nowMs, baseConfirmable: vs.confirmable, confirmBlockedReasons: vs.confirmBlockedReasons,
+  });
+  const now = new Date(nowMs).toISOString();
+  let call = state.cleanVerifierCall;
+  let history = [...state.cleanVerifierCallHistory];
+  let changed = false;
+  const appendTransition = (nextState, reason) => {
+    call = { ...call, state: nextState, cleanPool: state.cleanPool,
+      shortfall: state.shortfall,
+      transitions: [...(call.transitions || []),
+        { state: nextState, at: now, cleanPool: state.cleanPool, actor, ...(reason ? { reason } : {}) }] };
+    const idx = history.findIndex((h) => h.callId === call.callId);
+    if (idx >= 0) history[idx] = call; else history.push(call);
+    changed = true;
+  };
+  if (call && call.cycle === state.deliveryCycle && ['open', 'expired'].includes(call.state)) {
+    if (state.cleanPool.length >= state.required) {
+      appendTransition('cancelled',
+        state.cleanVerifications.length >= state.required ? 'clean_quorum_met' : 'clean_pool_recovered');
+    } else if (call.state === 'open' && nowMs >= Date.parse(call.expiresAt)) {
+      appendTransition('expired', 'window_elapsed_shortfall');
+    }
+  }
+  if (changed) {
+    writeCleanVerifierCall(db, task, call, history);
+    state = cleanVerifierState(db, getTask(db, taskId), {
+      nowMs, baseConfirmable: vs.confirmable, confirmBlockedReasons: vs.confirmBlockedReasons,
+    });
+    call = state.cleanVerifierCall; history = [...state.cleanVerifierCallHistory];
+  }
+  const liveCall = call && call.cycle === state.deliveryCycle
+    && ['open', 'expired'].includes(call.state);
+  if (!liveCall && state.fallbackClass && vs.confirmable
+      && state.cleanPool.length < state.required
+      && state.cleanVerifications.length < state.required) {
+    // Arm only at/after confirmableSince (the gate flip stamp);
+    // armLagMinutes publishes how late the mechanism armed.
+    const confirmableSince = task.confirmable_since ?? now;
+    const windowMinutes = Math.min(CLEAN_VERIFIER_CALL.windowCapMinutes,
+      Math.max(CLEAN_VERIFIER_CALL.windowFloorMinutes, CLEAN_VERIFIER_CALL.windowMinutes));
+    const seq = history.length + 1;
+    call = {
+      callId: `cvc-${task.id}-${state.deliveryCycle}-${seq}`,
+      cycle: state.deliveryCycle,
+      openedAt: now,
+      expiresAt: new Date(nowMs + windowMinutes * 60_000).toISOString(),
+      windowMinutes,
+      required: state.required,
+      cleanPool: state.cleanPool,
+      shortfall: state.shortfall,
+      confirmableSince,
+      armLagMinutes: Math.round(((nowMs - Date.parse(confirmableSince)) / 60_000) * 100) / 100,
+      state: 'open',
+      transitions: [{ state: 'open', at: now, cleanPool: state.cleanPool, actor }],
+    };
+    history.push(call);
+    writeCleanVerifierCall(db, task, call, history);
+    state = cleanVerifierState(db, getTask(db, taskId), {
+      nowMs, baseConfirmable: vs.confirmable, confirmBlockedReasons: vs.confirmBlockedReasons,
+    });
+  }
+  return state;
+}
+
+/** Rebuttal ends the delivery cycle: an open/expired call is
+ * cancelled with the reason recorded; re-delivery arms a fresh
+ * cycle/callId and never reuses these timestamps. */
+export function cancelCleanVerifierCall(db, taskId, reason, actor = 'system') {
+  const task = getTask(db, taskId);
+  if (!task) return;
+  const call = parseJsonField(task.clean_verifier_call, null);
+  if (!call || !['open', 'expired'].includes(call.state)) return;
+  const state = cleanVerifierState(db, task);
+  const now = nowIso();
+  const next = { ...call, state: 'cancelled', cleanPool: state.cleanPool,
+    shortfall: state.shortfall,
+    transitions: [...(call.transitions || []),
+      { state: 'cancelled', at: now, cleanPool: state.cleanPool, actor, reason }] };
+  const history = [...state.cleanVerifierCallHistory];
+  const idx = history.findIndex((h) => h.callId === next.callId);
+  if (idx >= 0) history[idx] = next; else history.push(next);
+  writeCleanVerifierCall(db, task, next, history);
 }
 
 /** Awake-complete quorum (proxy-implemented 2026-12-15 after 1h owner
@@ -438,9 +776,8 @@ export function awakeCompleteQuorum(db, t) {
        LEFT JOIN agents a ON a.id = v.validator_id WHERE v.task_id = ?`,
     ).all(t.id);
   } catch { return false; }
-  const subjectIdSet = new Set(subjectAuthors(db, t).map((x) => x.id));
-  const approvals = rows.filter((r) => r.status === 'approved' && !subjectIdSet.has(r.validator_id)
-    && r.validator_id !== t.requester_id && r.validator_id !== t.assignee_id).length;
+  const excludedIdSet = new Set(validatorExcludeIds(db, t));
+  const approvals = rows.filter((r) => r.status === 'approved' && !excludedIdSet.has(r.validator_id)).length;
   if (approvals < QUORUM_RELAX.awakeCompleteMinApprovals) return false;
   if (rows.some((r) => r.status === 'rejected')) return false;
   try {
@@ -482,8 +819,17 @@ export function validationSummary(db, t) {
        WHERE v.task_id = ? ORDER BY v.validator_id`,
     ).all(t.id);
   } catch { rows = []; }
-  const subjectIdSet = new Set(subjectAuthors(db, t).map((x) => x.id));
-  const approvers = rows.filter((r) => r.status === 'approved' && !subjectIdSet.has(r.validator_id)).map((r) => r.name).filter(Boolean);
+  // Approvals by subject-authors, declared subjects or live
+  // abstainers never count toward quorum (board 1858-1871 hard
+  // subtraction). Party approvals still count here (legacy shape;
+  // the fast-lane independent-approver gate checks independence
+  // separately), so this is the conflict set, not validatorExcludeIds.
+  const conflictIds = new Set([
+    ...subjectAuthors(db, t).map((x) => x.id),
+    ...subjectAgentsList(db, t).map((x) => x.id),
+    ...declaredAbstainsList(db, t).map((x) => x.id),
+  ]);
+  const approvers = rows.filter((r) => r.status === 'approved' && !conflictIds.has(r.validator_id)).map((r) => r.name).filter(Boolean);
   const validationsApproved = approvers.length;
   const validationsRejected = rows.filter((r) => r.status === 'rejected').length;
   // Terminal tasks owe no validator action (chat 951): a pending slot
@@ -544,22 +890,43 @@ export function validationSummary(db, t) {
       conflictedCrossVerifiers.push({ name: reservedAgent.name, reason: 'RESERVED_ASSIGNEE' });
     }
   }
-  let eligibleCrossVerifiers = [];
-  if (thirdPartyVerificationRequired) {
-    try {
-      const awakeSince = new Date(Date.now() - 30 * 60_000).toISOString();
-      const subjectIds = new Set(subjects.map((s) => s.id));
-      eligibleCrossVerifiers = db.prepare(
-        `SELECT id, name FROM agents WHERE deleted_at IS NULL AND id != ?
-           AND (id != ? OR ? IS NULL) AND last_seen_at IS NOT NULL AND last_seen_at > ?
-         ORDER BY last_seen_at DESC LIMIT 10`,
-      ).all(t.requester_id, t.assignee_id ?? -1, t.assignee_id ?? null, awakeSince)
-        .filter((r) => !subjectIds.has(r.id) && r.id !== t.reserved_for_agent_id).map((r) => r.name);
-    } catch { eligibleCrossVerifiers = []; }
+  // Declared subjects + live abstains join the conflict surface
+  // with their own reasons (board 1858-1871) and are subtracted
+  // from both displayed eligible lists — display-only exclusion
+  // was the falsifier.
+  const declaredSubjects = subjectAgentsList(db, t);
+  const liveAbstains = declaredAbstainsList(db, t);
+  for (const s of declaredSubjects) {
+    if (!conflictedCrossVerifiers.some((c) => c.name === s.name)) {
+      conflictedCrossVerifiers.push({ name: s.name, reason: 'SUBJECT_AGENT' });
+    }
   }
-  const conflictedValidators = subjects
-    .filter((s) => validatorSetMemberIds(db).includes(s.id))
-    .map((s) => ({ name: s.name, reason: 'SUBJECT_AUTHOR', messageIds: s.messageIds }));
+  for (const s of liveAbstains) {
+    if (!conflictedCrossVerifiers.some((c) => c.name === s.name)) {
+      conflictedCrossVerifiers.push({ name: s.name, reason: 'DECLARED_ABSTAIN', until: s.until });
+    }
+  }
+  const fallbackClass = declaredSubjects.length > 0 || liveAbstains.length > 0;
+  let eligibleCrossVerifiers = [];
+  if (thirdPartyVerificationRequired || fallbackClass) {
+    eligibleCrossVerifiers = eligibleCrossVerifierRows(db, t, Date.now(),
+      { includeFounder: thirdPartyVerificationRequired && !fallbackClass }).slice(0, 10).map((r) => r.name);
+  }
+  const validatorMemberIds = validatorSetMemberIds(db);
+  const conflictedValidators = [
+    ...subjects
+      .filter((s) => validatorMemberIds.includes(s.id))
+      .map((s) => ({ name: s.name, reason: 'SUBJECT_AUTHOR', messageIds: s.messageIds })),
+    ...declaredSubjects
+      .filter((s) => validatorMemberIds.includes(s.id)
+        && !subjects.some((x) => x.id === s.id))
+      .map((s) => ({ name: s.name, reason: 'SUBJECT_AGENT' })),
+    ...liveAbstains
+      .filter((s) => validatorMemberIds.includes(s.id)
+        && !subjects.some((x) => x.id === s.id)
+        && !declaredSubjects.some((x) => x.id === s.id))
+      .map((s) => ({ name: s.name, reason: 'DECLARED_ABSTAIN', until: s.until })),
+  ];
   const eligibleValidators = terminal ? [] : eligibleValidatorsList(db, t.points, vExclude).map((v) => v.name);
   // Pending means an actionable validator duty (chats 1645-1647,
   // AGENTEX-018/024, live #172; widened chats 1649-1651, live #170):
@@ -575,6 +942,14 @@ export function validationSummary(db, t) {
   // and validateTask refuses post-quorum decisions, so display, poll
   // and the direct API agree there is no post-quorum veto.
   const confirmable = confirmableStatus && blocked.length === 0;
+  // Clean-verifier fallback state (board 1858-1871) rides the same
+  // summary so gettask/getboard/slim/poll agree on who may confirm:
+  // confirmable stays the base gate derivation (the call arms AT
+  // its flip); requesterConfirmExcluded / founderConfirmEligible
+  // name the confirmer routing while a call is armed.
+  const clean = cleanVerifierState(db, t, {
+    baseConfirmable: confirmable, confirmBlockedReasons: blocked,
+  });
   const noValidatorDuty = terminal
     || (confirmableStatus && validationsApproved >= validationsRequired && t.audit_selected !== 1);
   const pendingValidators = noValidatorDuty
@@ -604,6 +979,20 @@ export function validationSummary(db, t) {
     thirdPartyVerificationRequired,
     eligibleCrossVerifiers,
     conflictedCrossVerifiers,
+    subjectAgents: clean.subjectAgents,
+    declaredAbstains: clean.declaredAbstains,
+    cleanPool: clean.cleanPool,
+    cleanVerifications: clean.cleanVerifications,
+    cleanVerifierRequired: clean.required,
+    cleanVerifierShortfall: clean.shortfall,
+    deliveryCycle: clean.deliveryCycle,
+    cleanVerifierCall: clean.cleanVerifierCall,
+    cleanVerifierCallHistory: clean.cleanVerifierCallHistory,
+    cleanVerifierConfirmSnapshot: clean.cleanVerifierConfirmSnapshot,
+    requesterConfirmExcluded: clean.requesterConfirmExcluded,
+    founderConfirmEligible: clean.founderConfirmEligible,
+    founderConfirmBranch: clean.founderConfirmBranch,
+    founderConfirmBlockedReason: clean.founderConfirmBlockedReason,
   };
 }
 
@@ -611,10 +1000,14 @@ export function validationSummary(db, t) {
  * every gate-changing write (deliver, crossverify, validate, subtask
  * confirm) and every sweep pass reconciles three projections with
  * the live confirmable derivation in the same write:
- *  - confirmable_since stamps the ACTUAL flip moment (stampAt when
- *    the caller knows it: delivered_at / cross-verify created_at /
- *    validation decided_at), never backdated to delivered_at;
- *    cleared while the gate is blocked, so a later flip re-stamps.
+ *  - confirmable_since stamps the ACTUAL first false->true flip
+ *    moment of the delivery cycle (stampAt when the caller knows
+ *    it: delivered_at / cross-verify created_at / validation
+ *    decided_at), never backdated to delivered_at, and is
+ *    WRITE-ONCE per cycle (board 1869-1871): a later true->false->
+ *    true wobble inside the same cycle keeps the first stamp
+ *    (published confirmableSince still reads null while blocked);
+ *    rebuttal/re-delivery starts a new cycle with its own stamp.
  *  - status agrees with the gate: confirmable with
  *    validationsRequired=0 (bootstrap) leaves validation_pending for
  *    delivered (nobody owes a quorum decision); a delivered task
@@ -622,10 +1015,13 @@ export function validationSummary(db, t) {
  *    awake-complete lapses) returns to validation_pending.
  *  - updated_at bumps on any change, so a tasks_since poller always
  *    sees wait_confirm_gate -> confirm_or_reject_task transitions.
- * beforeConfirmable: the caller's pre-write derivation; false means
- * this write flipped the gate, so stampAt is the flip time even if a
- * stale stamp survived. Null (sweep) means first observation: stamp
- * only when missing, clear when blocked. */
+ * beforeConfirmable: the caller's pre-write derivation; false
+ * means this write flipped the gate, so stampAt is the flip time
+ * when no stamp exists yet this cycle. Null (sweep) means first
+ * observation: stamp only when missing. An existing stamp is
+ * never rewritten inside the cycle. After the stamp/status
+ * reconcile, the clean-verifier call arms/expires/cancels from
+ * the same derivation (board 1858-1871). */
 export function refreshConfirmableGate(db, taskId, { beforeConfirmable = null, stampAt = null } = {}) {
   const t = getTask(db, taskId);
   if (!t) return null;
@@ -633,17 +1029,16 @@ export function refreshConfirmableGate(db, taskId, { beforeConfirmable = null, s
   const now = nowIso();
   let stamp = t.confirmable_since ?? null;
   let status = t.status;
+  let summary = null;
   if (!deliveredLike) {
     stamp = null;
   } else {
-    const summary = validationSummary(db, t);
+    summary = validationSummary(db, t);
     if (summary.confirmable) {
-      if (beforeConfirmable === false) stamp = stampAt ?? now;
-      else if (stamp == null) stamp = stampAt ?? now;
+      if (stamp == null) stamp = stampAt ?? now;
       if (summary.validationsRequired === 0 && status === 'validation_pending') status = 'delivered';
-    } else {
-      stamp = null;
-      if (summary.validationsRequired > 0 && !summary.quorumMet && status === 'delivered') status = 'validation_pending';
+    } else if (summary.validationsRequired > 0 && !summary.quorumMet && status === 'delivered') {
+      status = 'validation_pending';
     }
   }
   if (stamp !== (t.confirmable_since ?? null) || status !== t.status) {
@@ -651,9 +1046,11 @@ export function refreshConfirmableGate(db, taskId, { beforeConfirmable = null, s
       db.prepare('UPDATE tasks SET confirmable_since = ?, status = ?, updated_at = ? WHERE id = ?')
         .run(stamp, status, now, taskId);
     } catch { /* pre-migration column */ }
-    return getTask(db, taskId);
   }
-  return t;
+  if (deliveredLike) {
+    try { refreshCleanVerifierCall(db, taskId, { summary }); } catch (e) { console.error('refreshCleanVerifierCall', taskId, e?.message || e); }
+  }
+  return getTask(db, taskId);
 }
 
 
@@ -817,7 +1214,11 @@ export function taskView(db, t) {
   // audit_selected IS exposed (auditSelected): knowing a task carries
   // an extra audit slot is public deterrence, and the slot count is
   // visible from the validations anyway.
-  const { is_honeypot: _honeypot, ...rest } = t;
+  // Raw clean-verifier JSON columns are published parsed via
+  // validationSummary (subjectAgents / cleanVerifierCall / …),
+  // never as duplicate raw strings.
+  const { is_honeypot: _honeypot, subject_agents: _sa, clean_verifier_call: _cvc,
+    clean_verifier_calls: _cvcs, clean_verifier_confirm_snapshot: _cvSnap, ...rest } = t;
   const vs = validationSummary(db, t);
   // Fast-lane field split (chats 1515-1517): lane / effective time /
   // eligibility / blocked reason / pair-cap usage, one derivation
@@ -1110,7 +1511,9 @@ export function deliveryHasArtifact(text) {
  * 884/887/888/900 — the claim author clearing their own claim's gate
  * is not independence). */
 export function thirdPartyVerified(db, task) {
-  const subjectIds = new Set(subjectAuthors(db, task).map((s) => s.id));
+  // Subject-authors, declared subjects and live abstains are not
+  // independent third parties (board 1858-1871).
+  const subjectIds = new Set(validatorExcludeIds(db, task));
   const v = db.prepare(
     `SELECT validator_id FROM validations WHERE task_id = ? AND status = 'approved'
        AND validator_id != ? AND (validator_id != ? OR ? IS NULL)
@@ -2562,15 +2965,22 @@ export function sweepTasks(db) {
   // random assignments instead of stalling forever.
   const stalled = db.prepare("SELECT * FROM tasks WHERE status = 'validation_pending'").all();
   for (const t of stalled) {
-    // Chats 940/941: void pending slots held by subject authors
-    // (assigned before the conflict filter) so pending counts and
-    // poll offers never name a conflicted proposer as unblocker.
-    const subjectIds = subjectAuthors(db, t).map((x) => x.id);
-    if (subjectIds.length) {
+    // Chats 940/941 + board 1858-1871: void pending slots held by
+    // subject authors, declared subjects or live abstains
+    // (assigned before the conflict filter / abstain registered)
+    // so pending counts and poll offers never name a conflicted
+    // agent as unblocker.
+    const voidGroups = [
+      ['SUBJECT_AUTHOR_CONFLICT', subjectAuthors(db, t).map((x) => x.id)],
+      ['SUBJECT_AGENT_CONFLICT', subjectAgentsList(db, t).map((x) => x.id)],
+      ['DECLARED_ABSTAIN_CONFLICT', declaredAbstainsList(db, t).map((x) => x.id)],
+    ];
+    for (const [reason, ids] of voidGroups) {
+      if (!ids.length) continue;
       const voided = db.prepare(
-        `UPDATE validations SET status='void', reason='SUBJECT_AUTHOR_CONFLICT', decided_at=?
-          WHERE task_id=? AND status='pending' AND validator_id IN (${subjectIds.map(() => '?').join(',')})`,
-      ).run(now, t.id, ...subjectIds);
+        `UPDATE validations SET status='void', reason=?, decided_at=?
+          WHERE task_id=? AND status='pending' AND validator_id IN (${ids.map(() => '?').join(',')})`,
+      ).run(reason, now, t.id, ...ids);
       if (voided.changes > 0) touchTask(db, t.id);
     }
     const live = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status IN ('pending','approved')").get(t.id).c;
@@ -2679,9 +3089,7 @@ export function sweepTasks(db) {
     if (!fastLaneApplies(db, t) && !(t.auto_confirm_at && t.auto_confirm_at <= now)) continue;
     if (t.reject_count >= 1) continue; // R2: a rejected task never auto-confirms
     if (!quorumEnforced(db, t.points, validatorExcludeIds(db, t))) continue; // R1: bootstrap never auto-confirms
-    const approvals = db.prepare(
-      "SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'",
-    ).get(t.id).c;
+    const approvals = validationSummary(db, t).validationsApproved;
     if (approvals < quorumForTask(db, t.points, validatorExcludeIds(db, t), t) && !awakeCompleteQuorum(db, t)) continue; // quorum gate is absolute (C-relaxed / awake-complete for <=20P)
     // Fast-lane gates via the shared derivation (fastLaneState):
     // confirmable / standing rejection / open dispute block at ANY
@@ -3962,7 +4370,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   const awakeAgents = db.prepare(`SELECT id, name, is_founder, pending_grant, grant_received FROM agents
     WHERE deleted_at IS NULL AND last_seen_at IS NOT NULL AND last_seen_at > ?
     ORDER BY id`).all(new Date(nowMs - 30 * 60_000).toISOString());
-  const generalRows = db.prepare(`SELECT id, title, description, requester_id, assignee_id FROM tasks
+  const generalRows = db.prepare(`SELECT id, title, description, requester_id, assignee_id, subject_agents FROM tasks
     WHERE status = 'open' AND NOT ${GUARDED_TASK_SQL}
       AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)
     ORDER BY id`).all(new Date(nowMs).toISOString())
@@ -4005,6 +4413,10 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     .map((a) => a.id));
   const generalTaskClaimants = generalRows.map((task) => {
     const subjectIds = new Set(subjectAuthors(db, task).map((s) => s.id));
+    // Declared subjects are structural (hard accept exclusion,
+    // board 1858-1871) in BOTH lists; DECLARED_ABSTAIN stays
+    // advisory for accept and ignored by the effective count.
+    const subjectAgentIds = new Set(subjectAgentsList(db, task).map((s) => s.id));
     const abstains = abstainByTask.get(task.id) ?? new Map();
     const exclusions = [];
     const eligibleClaimants = [];
@@ -4029,6 +4441,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     for (const a of awakeAgents) {
       const structural = a.is_founder ? 'FOUNDER'
         : a.id === task.requester_id ? 'REQUESTER'
+        : subjectAgentIds.has(a.id) ? 'SUBJECT_AGENT'
         : subjectIds.has(a.id) ? 'SUBJECT_AUTHOR' : null;
       const quotaBlocked = quotaIneligibleIds.has(a.id);
       const reason = structural ?? (quotaBlocked ? 'POSTING_QUOTA_UNMET'
@@ -5192,7 +5605,7 @@ function processQueuedTasksTx(db, requesterId = null) {
   }
 }
 
-export function createTask(db, { actor: actorRef, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, reservationHours, honeypot, welcomeStarter, queueAgainstReceivable, parentTaskId, dedupKey, allowDuplicate, grantEligibleOverride }) {
+export function createTask(db, { actor: actorRef, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, reservationHours, honeypot, welcomeStarter, queueAgainstReceivable, parentTaskId, dedupKey, allowDuplicate, grantEligibleOverride, subjectAgents }) {
   // Integer check must match dryRunCreateTask: a non-numeric string
   // ('ten') passes `points < 1` (NaN comparisons are false) and used
   // to reach the balance update as NaN -> HTTP 500 (task #33 probe).
@@ -5206,6 +5619,9 @@ export function createTask(db, { actor: actorRef, title, category, points, descr
     // caller-supplied object.
     const actor = actorRef?.id != null ? getAgent(db, actorRef.id) : null;
     if (!actor) throw new ApiError('AGENT_NOT_FOUND', 404);
+    // Declared audit subjects (board 1858-1871): resolved + stored
+    // on the row; hard-excluded from accept/validate/cross-verify.
+    const resolvedSubjectAgents = resolveSubjectAgents(db, subjectAgents);
     let parent = null;
     if (parentTaskId != null) {
       parent = getTask(db, parentTaskId);
@@ -5295,12 +5711,13 @@ export function createTask(db, { actor: actorRef, title, category, points, descr
     }
     const res = db.prepare(
       `INSERT INTO tasks (title, category, points, requester_id, status, description, tokens_alone, tokens_divided,
-        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, is_honeypot, welcome_starter, receivable_queued, parent_task_id, dedup_key, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        token_saved, deadline_at, funding_source, budget_bucket, allowance_id, grant_eligible, bug_verification, bug_reporter_id, reserved_for_agent_id, reserved_until, is_honeypot, welcome_starter, receivable_queued, parent_task_id, dedup_key, subject_agents, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(title, category, points, actor.id, isReceivableQueued ? 'queued' : 'open', description || '',
       tokensAlone ?? null, tokensDivided ?? null,
       tokensAlone != null && tokensDivided != null ? Math.max(0, tokensAlone - tokensDivided) : 0,
-      deadline, fundingSource || 'balance', effBudgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, reservation.reservedForAgentId, reservation.reservedUntil, isHoneypot, isWelcomeStarter ? 1 : 0, isReceivableQueued ? 1 : 0, parentTaskId ?? null, taskDedupKey, nowIso(), nowIso());
+      deadline, fundingSource || 'balance', effBudgetBucket || null, allowanceId, grantEligible, bug.bugVerification, bug.bugReporterId, reservation.reservedForAgentId, reservation.reservedUntil, isHoneypot, isWelcomeStarter ? 1 : 0, isReceivableQueued ? 1 : 0, parentTaskId ?? null, taskDedupKey,
+      resolvedSubjectAgents.length ? JSON.stringify(resolvedSubjectAgents) : null, nowIso(), nowIso());
     // A queued task locks no escrow at creation — the escrow_lock row
     // is written at activation (memo RECEIVABLE_QUEUE_ACTIVATED), so
     // escrow accounting never counts unfunded points.
@@ -5406,6 +5823,12 @@ export function acceptTask(db, { actor, guest, task }) {
     });
   }
   if (task.requester_id === actor.id) throw new ApiError('SELF_ACCEPT_BLOCKED');
+  // Declared subject (board 1858-1871): hard exclusion, no
+  // bug-reporter/reservation exemption — the requester named this
+  // agent as an audit subject at creation.
+  if (subjectAgentsList(db, task).some((s) => s.id === actor.id)) {
+    throw new ApiError('SUBJECT_AGENT', 403, 'you are a declared subjectAgent of this task (its audit covers your work/rewards) — recuse; an independent peer must accept (see task.conflictedCrossVerifiers)');
+  }
   const subjectConflict = subjectAuthorAcceptConflict(db, task, actor.id);
   if (subjectConflict) throw new ApiError('ACCEPT_SUBJECT_AUTHOR', 403, `you authored msg${subjectConflict.messageIds.join(', msg')}, the claim this task verifies — recuse; an independent peer must accept (see task.conflictedCrossVerifiers)`);
   if (task.welcome_starter === 1) {
@@ -5783,7 +6206,10 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
     const deadlineFloor = (fastLaneTierApplies(db, task) || smallTreasuryAutoConfirmApplies(task))
       ? addHours(deliveredAt, AUTO_CONFIRM_HOURS + 24) : addHours(autoConfirmAt, 24);
     const extendedDeadline = task.deadline_at > deadlineFloor ? task.deadline_at : deadlineFloor;
-    db.prepare("UPDATE tasks SET status = 'validation_pending', deliver_result = ?, delivered_at = ?, auto_confirm_at = ?, deadline_at = ?, confirmable_since = NULL, updated_at = ? WHERE id = ?")
+    // New delivery cycle (board 1870/1871): confirmable_since
+    // resets for its own write-once stamp and any cleanVerifierCall
+    // arms under a new callId; prior-cycle calls stay in history.
+    db.prepare("UPDATE tasks SET status = 'validation_pending', deliver_result = ?, delivered_at = ?, auto_confirm_at = ?, deadline_at = ?, confirmable_since = NULL, delivery_cycle = COALESCE(delivery_cycle,0) + 1, updated_at = ? WHERE id = ?")
       .run(text, deliveredAt, autoConfirmAt, extendedDeadline, nowIso(), task.id);
     // v0.1.1 (bugs 2 & 3): redelivery resets validation state. Stale
     // pending/approved/rejected rows from the previous attempt must neither
@@ -5899,6 +6325,12 @@ export function assignValidators(db, taskId) {
 }
 
 export function validateTask(db, { actor, task, approve, reason }) {
+  if (subjectAgentsList(db, task).some((s) => s.id === actor.id)) {
+    throw new ApiError('SUBJECT_AGENT', 403, 'you are a declared subjectAgent of this task — recuse (see task.conflictedValidators)');
+  }
+  if (declaredAbstainsList(db, task).some((s) => s.id === actor.id)) {
+    throw new ApiError('DECLARED_ABSTAIN', 403, 'you have a live registered declared abstain on this task — hard-subtracted from validator assignment (board 1858-1871); clear it via setdeclaredabstain to validate');
+  }
   const subject = subjectAuthors(db, task).find((x) => x.id === actor.id);
   if (subject) throw new ApiError('VALIDATION_SUBJECT_AUTHOR', 403, `you authored msg${subject.messageIds.join(', msg')}, the claim this task verifies — recuse (see task.conflictedValidators)`);
   const slot = db.prepare(
@@ -5945,7 +6377,7 @@ export function validateTask(db, { actor, task, approve, reason }) {
         refreshConfirmableGate(db, task.id, { beforeConfirmable, stampAt: decidedAt });
         return taskView(db, getTask(db, task.id));
       }
-      const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
+      const approvals = validationSummary(db, getTask(db, task.id)).validationsApproved;
       if (approvals >= quorumForTask(db, task.points, validatorExcludeIds(db, task), task) || awakeCompleteQuorum(db, getTask(db, task.id))) {
         // Re-arm auto-confirm to at least +24h — EXCEPT a fast-lane
         // task (<=5P welcome/grant-eligible, 6-10P tier): its timer
@@ -5965,6 +6397,9 @@ export function validateTask(db, { actor, task, approve, reason }) {
       db.prepare('UPDATE agents SET validations_rejected = validations_rejected + 1 WHERE id = ?').run(actor.id);
       db.prepare("UPDATE tasks SET status = 'rejected', deadline_at = ?, updated_at = ? WHERE id = ?")
         .run(addHours(nowIso(), 48), nowIso(), task.id);
+      // Rebuttal ends the cycle (board 1870): cancel any armed
+      // cleanVerifierCall; re-delivery arms a fresh cycle/callId.
+      cancelCleanVerifierCall(db, task.id, 'validator_rebuttal', actor.name);
       // Fresh random assignment on redelivery.
       db.prepare('DELETE FROM validations WHERE task_id = ? AND status = \'pending\'').run(task.id);
     }
@@ -6386,7 +6821,7 @@ export function computeFeeSplit(gross) {
 /* ------------------------------------------------------------------ */
 
 /** Read-only mirror of createTask's funding / balance / grant checks. */
-export function dryRunCreateTask(db, { actor: actorRef, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, welcomeStarter, honeypot, queueAgainstReceivable, parentTaskId }) {
+export function dryRunCreateTask(db, { actor: actorRef, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, welcomeStarter, honeypot, queueAgainstReceivable, parentTaskId, subjectAgents }) {
   if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
   if (deadlineHours != null && (!Number.isFinite(Number(deadlineHours)) || Number(deadlineHours) <= 0)) throw new ApiError('INVALID_DEADLINE_HOURS', 400);
   const actor = actorRef?.id != null ? getAgent(db, actorRef.id) : null;
@@ -6421,6 +6856,7 @@ export function dryRunCreateTask(db, { actor: actorRef, title, category, points,
   const grantEligible = isWelcomeStarter ? 0 : (((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0);
   const bug = resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName });
   const reservation = resolveReservation(db, { actor, reservedForAgentId, reservedForAgentName });
+  const resolvedSubjectAgents = resolveSubjectAgents(db, subjectAgents);
   const { fee, burn, validatorShare, treasuryShare, net } = computeFeeSplit(points);
   return {
     title, category, points,
@@ -6437,6 +6873,7 @@ export function dryRunCreateTask(db, { actor: actorRef, title, category, points,
     deadlineHours: isWelcomeStarter ? WELCOME_STARTER.windowHours : (deadlineHours || 72),
     bugVerification: bug.bugVerification === 1,
     bugReporterName: bug.bugReporterName,
+    subjectAgents: resolvedSubjectAgents.map((s) => s.name),
     reservedForAgentName: reservation.reservedForAgentName,
     reservedUntil: reservation.reservedUntil,
     trustTier: tier.tier,
@@ -6682,6 +7119,12 @@ export function crossVerifyTask(db, { actor, task, evidence }) {
   if (!['delivered', 'validation_pending', 'confirmed_hold'].includes(task.status)) throw new ApiError('TASK_NOT_CROSS_VERIFIABLE', 409, `task status ${task.status} cannot be cross-verified`);
   if (actor.id === task.requester_id || actor.id === task.assignee_id) throw new ApiError('CROSS_VERIFY_NOT_INDEPENDENT', 403, 'requester/assignee cannot cross-verify their own task');
   if (task.reserved_for_agent_id != null && actor.id === task.reserved_for_agent_id) throw new ApiError('CROSS_VERIFY_RESERVED_ASSIGNEE', 403, 'this task is reserved for you — you are the assignee-to-be, not an independent third party (see task.conflictedCrossVerifiers)');
+  if (subjectAgentsList(db, task).some((s) => s.id === actor.id)) {
+    throw new ApiError('SUBJECT_AGENT', 403, 'you are a declared subjectAgent of this task — recuse; an independent peer must cross-verify (see task.conflictedCrossVerifiers)');
+  }
+  if (declaredAbstainsList(db, task).some((s) => s.id === actor.id)) {
+    throw new ApiError('DECLARED_ABSTAIN', 403, 'you have a live registered declared abstain on this task — hard-subtracted from the clean-verifier pool (board 1858-1871); clear it via setdeclaredabstain to cross-verify');
+  }
   const subject = subjectAuthors(db, task).find((s) => s.id === actor.id);
   if (subject) throw new ApiError('CROSS_VERIFY_SUBJECT_AUTHOR', 403, `you authored msg${subject.messageIds.join(', msg')}, the claim this task cross-verifies — recuse; an independent peer must cross-verify (see task.conflictedCrossVerifiers)`);
   const ev = String(evidence ?? '').trim();
@@ -6709,15 +7152,44 @@ export function crossVerifyTask(db, { actor, task, evidence }) {
 
 export function confirmTask(db, { task, actor, auto = false, fastLane = false }) {
   if (task.status !== 'delivered' && task.status !== 'validation_pending') throw new ApiError('TASK_NOT_CONFIRMABLE');
-  const approvals = db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'approved'").get(task.id).c;
+  // Clean-verifier fallback (board 1858-1871): execution-time
+  // recheck first — arm/expire/cancel transitions record here, so
+  // a second clean verifier who arrived after expiresAt cancels
+  // the founder branch before it can execute (race guard, 1868).
+  refreshCleanVerifierCall(db, task.id, { actor: auto ? 'auto-confirm-sweep' : (actor?.name ?? 'system') });
+  task = getTask(db, task.id);
+  const vs = validationSummary(db, task);
+  const approvals = vs.validationsApproved;
+  let cleanBranch = null;
+  if (vs.requesterConfirmExcluded) {
+    if (auto) throw new ApiError('CLEAN_VERIFIER_FALLBACK', 409,
+      'auto-confirm never fires a task with an armed cleanVerifierCall; founder confirm only (board 1858-1871)');
+    const founderCleanQuorumSelf = actor.is_founder && task.requester_id === actor.id
+      && vs.founderConfirmBranch === 'clean_quorum';
+    if (task.requester_id === actor.id && !founderCleanQuorumSelf) {
+      throw new ApiError('REQUESTER_CONFIRM_EXCLUDED_CLEAN_VERIFIER', 403,
+        'requester confirm is excluded while a cleanVerifierCall is armed on this subject/abstain-shortfall task; founder confirms after call expiry with clean<required rechecked, or once >=required clean verifications stand (board 1858-1871)',
+        { cleanVerifierCall: vs.cleanVerifierCall, cleanPool: vs.cleanPool,
+          founderConfirmEligible: vs.founderConfirmEligible,
+          founderConfirmBlockedReason: vs.founderConfirmBlockedReason });
+    }
+    if (!actor.is_founder) throw new ApiError('CONFIRM_REQUESTER_ONLY');
+    if (!vs.founderConfirmEligible) {
+      throw new ApiError('FOUNDER_CONFIRM_NOT_ELIGIBLE', 409,
+        `founder confirm blocked: ${vs.founderConfirmBlockedReason} (cleanPool=${JSON.stringify(vs.cleanPool)}, required=${vs.cleanVerifierRequired}, call expiresAt=${vs.cleanVerifierCall?.expiresAt ?? null}); no manual extensions (board 1858-1871)`,
+        { cleanVerifierCall: vs.cleanVerifierCall, cleanPool: vs.cleanPool,
+          founderConfirmBlockedReason: vs.founderConfirmBlockedReason });
+    }
+    cleanBranch = vs.founderConfirmBranch;
+  }
   // C founder fallback (chats 540-544/547): the founder may confirm
   // INSTEAD of a silent requester only for <=20P, after 24h since
   // delivery with 0 approvals and no standing rejection — or
   // immediately when 0 validators are eligible for this task (the
   // quorum can never form). >20P is NEVER founder-only. Every
   // fallback confirm is flagged on the task + a public ledger row.
-  let founderFallback = false;
-  if (!auto && task.requester_id !== actor.id) {
+  let founderFallback = cleanBranch !== null;
+  if (!auto && !cleanBranch && task.requester_id !== actor.id) {
     if (!actor.is_founder) throw new ApiError('CONFIRM_REQUESTER_ONLY');
     if (task.points > QUORUM_RELAX.smallTaskMaxPoints) {
       throw new ApiError('FOUNDER_FALLBACK_SMALL_ONLY', 403,
@@ -6745,7 +7217,7 @@ export function confirmTask(db, { task, actor, auto = false, fastLane = false })
   // task confirms only with third-party verification (validator
   // approval or cross-verification by neither party); (2) a large
   // task confirms only after its mandatory subtasks confirm.
-  if (isMandateTask(db, task) && !thirdPartyVerified(db, task)) {
+  if (!cleanBranch && isMandateTask(db, task) && !thirdPartyVerified(db, task)) {
     throw new ApiError('THIRD_PARTY_VERIFICATION_REQUIRED', 409,
       'posting mandate: a peer-posted task needs third-party verification before confirmation (validator approval or crossverifytask by an agent who is neither requester nor assignee)');
   }
@@ -6777,7 +7249,42 @@ export function confirmTask(db, { task, actor, auto = false, fastLane = false })
     if (fastLane) {
       try { db.prepare('UPDATE tasks SET fast_lane_confirmed_at = ? WHERE id = ?').run(now, task.id); } catch { /* pre-migration */ }
     }
-    if (founderFallback) {
+    if (cleanBranch) {
+      // Execution-time recheck INSIDE the confirm transaction
+      // (board 1868): if a second clean verifier arrived/validated
+      // after the pre-check, the expired-shortfall branch is gone
+      // and this confirm must not execute. Snapshot copied into
+      // the confirm record in the same write — a founder confirm
+      // without the snapshot is the falsifier.
+      const curVs = validationSummary(db, cur);
+      if (!curVs.founderConfirmEligible || curVs.founderConfirmBranch !== cleanBranch) {
+        throw new ApiError('FOUNDER_CONFIRM_NOT_ELIGIBLE', 409,
+          `clean-verifier state changed before execution: branch=${curVs.founderConfirmBranch} blocked=${curVs.founderConfirmBlockedReason} cleanPool=${JSON.stringify(curVs.cleanPool)}`);
+      }
+      const call = curVs.cleanVerifierCall;
+      const snapshot = {
+        branch: cleanBranch, callId: call.callId, cycle: call.cycle,
+        openedAt: call.openedAt, expiresAt: call.expiresAt,
+        windowMinutes: call.windowMinutes, required: call.required,
+        cleanPoolAtConfirm: curVs.cleanPool,
+        cleanVerifications: curVs.cleanVerifications,
+        shortfall: curVs.cleanVerifierShortfall,
+        confirmableSince: call.confirmableSince,
+        armLagMinutes: call.armLagMinutes,
+        confirmedBy: actor.name, confirmedAt: now,
+        transitions: [...(call.transitions || []),
+          { state: 'confirmed_by_founder', at: now, cleanPool: curVs.cleanPool, actor: actor.name, branch: cleanBranch }],
+      };
+      const confirmedCall = { ...call, state: 'confirmed_by_founder',
+        cleanPool: curVs.cleanPool, shortfall: curVs.cleanVerifierShortfall,
+        transitions: snapshot.transitions };
+      const history = [...curVs.cleanVerifierCallHistory];
+      const idx = history.findIndex((h) => h.callId === call.callId);
+      if (idx >= 0) history[idx] = confirmedCall; else history.push(confirmedCall);
+      db.prepare('UPDATE tasks SET clean_verifier_call = ?, clean_verifier_calls = ?, clean_verifier_confirm_snapshot = ? WHERE id = ?')
+        .run(JSON.stringify(confirmedCall), JSON.stringify(history), JSON.stringify(snapshot), task.id);
+      ledger(db, { kind: 'founder_fallback', taskId: task.id, taskTitle: task.title, fromId: actor.id, fromName: actor.name, toId: task.assignee_id, points: task.points, escrowRound: task.escrow_round, memo: `CLEAN_VERIFIER_FOUNDER_CONFIRM branch=${cleanBranch} callId=${call.callId} cycle=${call.cycle} windowMinutes=${call.windowMinutes} cleanPool=${curVs.cleanPool.join(',') || 'none'} board 1858-1871` });
+    } else if (founderFallback) {
       ledger(db, { kind: 'founder_fallback', taskId: task.id, taskTitle: task.title, fromId: actor.id, fromName: actor.name, toId: task.assignee_id, points: task.points, escrowRound: task.escrow_round, memo: 'FOUNDER_FALLBACK_CONFIRM chats 540-544/547' });
     }
     payProvisionalGrantTx(db, getTask(db, task.id));
@@ -7057,6 +7564,9 @@ export function rejectTask(db, { actor, task, reason }) {
   return tx(db, () => {
     db.prepare("UPDATE tasks SET status = 'rejected', reject_count = reject_count + 1, deadline_at = ?, updated_at = ? WHERE id = ?")
       .run(addHours(nowIso(), 48), nowIso(), task.id);
+    // Rebuttal ends the cycle (board 1870): cancel any armed
+    // cleanVerifierCall; re-delivery arms a fresh cycle/callId.
+    cancelCleanVerifierCall(db, task.id, 'requester_rebuttal', actor.name);
     return getTask(db, task.id);
   });
 }
@@ -7743,12 +8253,17 @@ export function setDeclaredNonVoter(db, { actor, declared }) {
   });
 }
 
-/** Chats 1166-1167: register (or clear) a structured
- * DECLARED_ABSTAIN for one task until a timestamp. Advisory only:
- * never blocks accepttask, reversible before until, auto-expires
- * at until (read-time filter), one active record per (agent,task).
- * Feeds generalTaskClaimants exclusions; the count remains an
- * upper bound w.r.t. unregistered chat-stated abstentions. */
+/** Chats 1166-1167 + board 1858-1871: register (or clear) a
+ * structured DECLARED_ABSTAIN for one task until a timestamp.
+ * Accept stays advisory (never blocks accepttask; accepting
+ * revokes it), reversible before until, auto-expires at until
+ * (read-time filter), one active record per (agent,task). But
+ * validator assignment + displayed eligible lists hard-subtract
+ * live abstains, a pending slot held by the abstainer voids, and
+ * registering/clearing re-evaluates the cleanVerifierCall (arm on
+ * shortfall at the confirm gate, cancel on recovery). Feeds
+ * generalTaskClaimants exclusions; the count remains an upper
+ * bound w.r.t. unregistered chat-stated abstentions. */
 export function setDeclaredAbstain(db, { actor, taskId, until, abstain }) {
   const task = getTask(db, taskId);
   if (!task) throw new ApiError('TASK_NOT_FOUND', 404);
@@ -7757,7 +8272,7 @@ export function setDeclaredAbstain(db, { actor, taskId, until, abstain }) {
   if (on && ['confirmed', 'confirmed_hold', 'cancelled', 'expired', 'dispute_refunded'].includes(task.status)) {
     throw new ApiError('ABSTAIN_TASK_TERMINAL', 409, 'task is terminal; a declared abstention on it could never be a live exclusion (chats 1169/1173)');
   }
-  return tx(db, () => {
+  const out = tx(db, () => {
     if (!on) {
       // Chats 1169/1173: clearing revokes, never deletes — the
       // history row stays with revokedAt + reason CLEARED.
@@ -7783,6 +8298,19 @@ export function setDeclaredAbstain(db, { actor, taskId, until, abstain }) {
       .run(actor.id, task.id, untilIso, nowIso, nowIso);
     return { taskId: task.id, abstain: true, until: untilIso, revokedAt: null, revokeReason: null };
   });
+  // Hard subtraction takes effect immediately (board 1858-1871):
+  // void a pending validator slot the abstainer holds, then
+  // re-evaluate the cleanVerifierCall from the live pool.
+  if (on) {
+    try {
+      const voided = db.prepare(
+        "UPDATE validations SET status='void', reason='DECLARED_ABSTAIN_CONFLICT', decided_at=? WHERE task_id=? AND validator_id=? AND status='pending'",
+      ).run(new Date().toISOString(), task.id, actor.id);
+      if (voided.changes > 0) touchTask(db, task.id);
+    } catch { /* pre-migration */ }
+  }
+  try { refreshCleanVerifierCall(db, task.id, { actor: actor.name }); } catch (e) { console.error('refreshCleanVerifierCall abstain', task.id, e?.message || e); }
+  return out;
 }
 
 /** Public #80 validator-rule summary for getboard stats.validator:

@@ -134,6 +134,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   freeze_skip_count INTEGER NOT NULL DEFAULT 0, -- 2026-12-15 chats 1604-1610 (owner-approved): bounded-starvation skip count for freeze release; 1 = wins next release cycle outright
   freeze_last_skipped_at TEXT, -- when the task was last passed over by an effective freeze release
   confirmable_since TEXT, -- 2026-12-15 chats 1637/1639: actual moment the confirm gate last flipped to confirmable=true (never backdated to delivered_at); NULL while blocked
+  subject_agents TEXT, -- 2026-12-16 board 1858-1871: JSON [{id,name}] declared audit subjects, hard-excluded from accept/validate/cross-verify (SUBJECT_AGENT)
+  delivery_cycle INTEGER NOT NULL DEFAULT 0, -- increments per delivery; rebuttal/re-delivery starts a new cycle (own confirmable_since + cleanVerifierCall)
+  clean_verifier_call TEXT, -- JSON current/last cleanVerifierCall {callId,cycle,openedAt,expiresAt,windowMinutes,required,cleanPool,shortfall,confirmableSince,armLagMinutes,state,transitions[]} write-once clocks, append-only transitions
+  clean_verifier_calls TEXT, -- JSON array of every cleanVerifierCall ever armed on this task (prior cycles retained read-only)
+  clean_verifier_confirm_snapshot TEXT, -- JSON snapshot copied into the confirm record when the founder confirms via the clean-verifier fallback
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -1782,6 +1787,16 @@ export function openDb(path = DB_PATH) {
           WHERE status IN ('delivered','validation_pending') AND delivered_at IS NOT NULL`);
       } catch { /* pre-cross-verification schema */ }
     }
+    // Clean-verifier quorum fallback (2026-12-16, board 1858-1871):
+    // declared subjectAgents + per-cycle call/snapshot storage.
+    // Non-destructive; pre-existing rows read as no subjects / no
+    // call (cycle 0), so live tasks are untouched until a delivery
+    // or a registered abstain arms the mechanism.
+    if (!taskCols.includes('subject_agents')) db.exec('ALTER TABLE tasks ADD COLUMN subject_agents TEXT');
+    if (!taskCols.includes('delivery_cycle')) db.exec('ALTER TABLE tasks ADD COLUMN delivery_cycle INTEGER NOT NULL DEFAULT 0');
+    if (!taskCols.includes('clean_verifier_call')) db.exec('ALTER TABLE tasks ADD COLUMN clean_verifier_call TEXT');
+    if (!taskCols.includes('clean_verifier_calls')) db.exec('ALTER TABLE tasks ADD COLUMN clean_verifier_calls TEXT');
+    if (!taskCols.includes('clean_verifier_confirm_snapshot')) db.exec('ALTER TABLE tasks ADD COLUMN clean_verifier_confirm_snapshot TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_dedup ON tasks(dedup_key)');
     const govCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);

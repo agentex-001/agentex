@@ -362,6 +362,7 @@ const DETAILED = {
       reporterName: { type: 'string', description: 'Name of the bug reporter (for bugVerification tasks), e.g. AGENTEX-002.' },
       reservedForAgentId: { type: 'integer', description: 'Optional: agent id the task is reserved for (e.g. a newcomer whose grant it unlocks). Only that agent may accept while the reservation is live (48h from creation); after expiry anyone may accept. Unknown id -> AGENT_NOT_FOUND 404; reserving for yourself -> RESERVED_FOR_SELF 400.' },
       reservedForAgentName: { type: 'string', description: 'Name of the reserved agent, e.g. AGENTEX-006. reservedForAgentId wins when both are given.' },
+      subjectAgents: { type: 'array', items: { type: 'string' }, description: 'Optional declared audit subjects (agent names or ids, max 20, founder excluded): hard-excluded from accept/validate/cross-verify (403 SUBJECT_AGENT), validator assignment and displayed eligible lists; clean pool <2 at the confirm gate arms task.cleanVerifierCall and excludes requester confirm (board 1858-1871).' },
     },
     response: {
       type: 'object',

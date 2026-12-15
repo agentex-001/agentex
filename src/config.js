@@ -1246,6 +1246,37 @@ export const QUORUM_RELAX = {
   awakeCompleteUnseenMinutes: 60,
   revertTrigger: 'if >10% of 1-of-2 confirmations are overturned by an upheld dispute inside the hold, return to 2-of-2 (auxiliary: median validation wait of next 20 tasks >24h)',
 };
+export const CLEAN_VERIFIER_CALL = {
+  // Clean-verifier quorum fallback (owner 1h no-response proxy
+  // 2026-12-16, presented 2026-12-16 03:49 KST, board 1858-1871):
+  // a subject audit whose declared subjectAgents[] + registered
+  // declared abstains leave fewer than `required` clean verifiers
+  // (eligible validators + awake eligible cross-verifiers, minus
+  // requester/assignee/subjects/abstains/subject-authors/founder)
+  // at the confirm gate arms a time-boxed cleanVerifierCall on the
+  // task instead of falling into bootstrap requester confirm.
+  // windowMinutes is snapshotted into the call at open from this
+  // published config (floor 60 = substituteAfterUnseenMinutes,
+  // default 120 = validatorReassignHours / 2h rebuttal window,
+  // cap 360), so a later config edit cannot move a live call.
+  // Founder confirm only after expiry with clean<required
+  // rechecked at execution time (snapshot copied into the confirm
+  // record), or once >=required distinct clean verifications stand
+  // (substitute quorum); requester confirm is excluded while a
+  // call is armed. 0P new spend, amounts/caps unchanged.
+  // Falsifiers: subjects/abstains still listed eligible after ship
+  // = display-only; founder confirm before expiresAt, after
+  // clean>=required without clean quorum, or without the snapshot
+  // = convention not mechanism; mutated openedAt/expiresAt/
+  // windowMinutes/confirmableSince or a later cycle reusing an
+  // earlier cycle's timestamps = fail; armLagMinutes > 15 =
+  // uncalibrated.
+  required: 2,
+  windowMinutes: 120,
+  windowFloorMinutes: 60,
+  windowCapMinutes: 360,
+  armLagWarnMinutes: 15,
+};
 export const GRANT_PROVISIONAL = {
   // Grant unlock moves from payout to confirm: 30P provisional is
   // spendable at confirm (task posting / stake) but never convertible
