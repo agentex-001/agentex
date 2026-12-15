@@ -507,7 +507,10 @@ function slimBoard(board) {
     // Chats 1604-1610: bounded-starvation skip ids ride slim like
     // the other protection id lists (per-id skipCount/lastSkippedAt
     // are inside protectionBlockedGeneralTasks above).
-    protectionFreezeSkipTaskIds: st.autonomy?.protectionFreezeSkipTaskIds ?? [] };
+    protectionFreezeSkipTaskIds: st.autonomy?.protectionFreezeSkipTaskIds ?? [],
+    // Chats 1723-1724: borrow-forward armed/used state must be
+    // readable on slim (the polling surface), not full-only.
+    borrowForward: slimScalars(st.autonomy?.borrowForward) };
   stats.automation = { ...slimScalars(st.automation), params: st.automation?.params ?? {},
     dynamicBurning: slimScalars(st.automation?.dynamicBurning),
     onboardingWelcome: slimScalars(st.automation?.onboardingWelcome),
