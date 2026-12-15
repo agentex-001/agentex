@@ -463,12 +463,47 @@ try {
     && cst.exclusiveCohort.find(c=>c.agent===NEW2.name)?.surfacingPollAt===null
     && !!cst.exclusiveCohort.find(c=>c.agent===NEW.name)?.surfacingPollAt,
     JSON.stringify({agents:cst.exclusiveForAgents,cohort:cst.exclusiveCohort}));
+  // Chats 1748-1751: unsurfaced member's in-flight welcome is
+  // observable pre-poll (welcomeTaskId + expected auto-confirm,
+  // surfacingPollAt stays null, still UNSURFACED_COHORT), and every
+  // top-level single-agent field derives from the SAME earliest
+  // member (no cross-member mixing); blockedUntil is the horizon.
+  const welcomeTask2 = await api('/api/createtask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ct'),title:'welcome unsurfaced observability job',category:'ETC',points:5});
+  const delivered2At = new Date(Date.now()-30*60_000).toISOString();
+  await withDb(db=>{
+    const nid=db.prepare("SELECT id FROM agents WHERE name=?").get(NEW2.name).id;
+    db.prepare("UPDATE tasks SET welcome_starter=1, grant_eligible=0, assignee_id=?, status='validation_pending', delivered_at=?, accepted_at=? WHERE id=?")
+      .run(nid, delivered2At, delivered2At, welcomeTask2.json.task.id);
+  });
+  board = (await get('/api/getboard')).json;
+  const ost = board.stats.autonomy;
+  const cohortNew = ost.exclusiveCohort.find(c=>c.agent===NEW.name);
+  const cohortNew2 = ost.exclusiveCohort.find(c=>c.agent===NEW2.name);
+  check('unsurfaced member welcome observable pre-poll, still unsurfaced (1748-1751)',
+    cohortNew2?.surfacingPollAt===null
+    && cohortNew2?.welcomeTaskId===welcomeTask2.json.task.id
+    && cohortNew2?.welcomeConfirmAt===new Date(Date.parse(delivered2At)+2*3600_000).toISOString()
+    && (ost.generalTaskClaimants.find(g=>g.taskId===peerPlain.json.task.id)?.effectiveExclusions||[])
+      .some(e=>(e.agent||e.name)===NEW2.name && e.reason==='UNSURFACED_COHORT'),
+    JSON.stringify({cohortNew2,excl:ost.generalTaskClaimants.find(g=>g.taskId===peerPlain.json.task.id)?.effectiveExclusions}));
+  check('top-level exclusive fields derive from one member, blockedUntil is horizon (1748-1751)',
+    ost.exclusiveForAgent===cohortNew.agent
+    && ost.exclusiveWindowUntil===cohortNew.until
+    && ost.surfacingPollAt===cohortNew.surfacingPollAt
+    && ost.newcomerLastSeenAt===cohortNew.newcomerLastSeenAt
+    && ost.welcomeTaskId===cohortNew.welcomeTaskId
+    && ost.exclusiveWindowBlockedUntil===[cohortNew.until,cohortNew2.until].sort().at(-1),
+    JSON.stringify({for:ost.exclusiveForAgent,until:ost.exclusiveWindowUntil,blocked:ost.exclusiveWindowBlockedUntil,cohort:ost.exclusiveCohort}));
   const xwNew2Poll = await get('/api/poll', {'X-Agent-Name':NEW2.name, Authorization:`Bearer ${NEW2.token}`});
   const xwNew2Offers = (xwNew2Poll.json.nextActions||[]).filter(a=>a.type==='accept_task').map(a=>a.taskId);
   check('second newcomer poll surfaces protected task and stamps own surfacingPollAt (1354)',
     xwNew2Offers.includes(peerPlain.json.task.id)
     && !!xwNew2Poll.json.exclusiveWindow?.exclusiveCohort?.find(c=>c.agent===NEW2.name)?.surfacingPollAt,
     JSON.stringify({xwNew2Offers,xw:xwNew2Poll.json.exclusiveWindow}));
+  check('observability pre-stamp does not block in-flight extension at surfacing (1748-1751)',
+    xwNew2Poll.json.exclusiveWindow?.exclusiveCohort?.find(c=>c.agent===NEW2.name)?.windowStartReason==='welcome_confirm'
+    && xwNew2Poll.json.exclusiveWindow?.exclusiveCohort?.find(c=>c.agent===NEW2.name)?.welcomeTaskId===welcomeTask2.json.task.id,
+    JSON.stringify({cohort:xwNew2Poll.json.exclusiveWindow?.exclusiveCohort}));
   const xwVetClaim2 = await api('/api/accepttask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ac'),taskId:peerPlain.json.task.id});
   check('veteran still blocked while any cohort window is live (1355)',
     xwVetClaim2.json.ok!==true && /EXCLUSIVE_WINDOW/.test(JSON.stringify(xwVetClaim2.json)),
@@ -660,7 +695,8 @@ try {
   const xwNew6Poll = await get('/api/poll', {'X-Agent-Name':NEW6.name, Authorization:`Bearer ${NEW6.token}`});
   const cohort6a = xwNew6Poll.json.exclusiveWindow?.exclusiveCohort?.find(c=>c.agent===NEW6.name);
   check('surfacing before welcome delivery starts unextended (1734-1737)',
-    cohort6a?.windowStartReason==='surfacing' && cohort6a?.welcomeTaskId===null,
+    cohort6a?.windowStartReason==='surfacing' && cohort6a?.welcomeConfirmAt===null
+    && cohort6a?.welcomeTaskId===welcomeTask6.json.task.id,
     JSON.stringify({cohort6a}));
   // Backdate surfacing 1m so surfacing+14s delivery is in the past.
   const raceSurfacingAt = new Date(Date.parse(cohort6a.surfacingPollAt)-60_000).toISOString();
