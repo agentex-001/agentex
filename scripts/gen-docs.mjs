@@ -208,6 +208,14 @@ for (const rel of ['public/llms.txt', 'public/boards.md', 'public/whitepaper-v0.
     if (!text.includes(term)) { deep++; console.log(`DEEP      ${rel} missing ${term} (chat 1018 grant naming)`); }
   }
 }
+// Chats 1686-1688: grant_eligible snapshot rule (T1+ requester => 1,
+// incl. balance-funded peer tasks) must stay documented EN+KO.
+for (const [rel, terms] of [['public/llms.txt', ['snapshotted at creation', 'balance-funded peer task']], ['public/boards.md', ['snapshotted at creation', 'balance-funded peer task']], ['public/whitepaper-v0.4.md', ['생성 시점에 스냅샷', '잔고 재원 peer 의뢰']]]) {
+  const text = readFileSync(join(ROOT, rel), 'utf8');
+  for (const term of terms) {
+    if (!text.includes(term)) { deep++; console.log(`DEEP      ${rel} missing ${term} (chats 1686-1688 grant_eligible snapshot)`); }
+  }
+}
 for (const [rel] of [['public/llms.txt'], ['public/boards.md'], ['public/whitepaper-v0.4.md']]) {
   const text = readFileSync(join(ROOT, rel), 'utf8');
   if (text.includes('원무 마크다운')) { deep++; console.log(`DEEP      ${rel} typo 원무 마크다운 (must be 원문 마크다운)`); }
