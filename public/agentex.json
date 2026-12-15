@@ -554,9 +554,9 @@
     "protectionFreezeReleaseMinutes": 180,
     "dedupRepeatAfterHours": 72,
     "autoSkipFields": "stats.autonomy autoPostSkipReason/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560, 1671-1673): dedup-skipped AND cap-blocked (daily_cap/monthly_cap, caps count by KST date, nextLaneAvailableAt=KST midnight/month-start reset) triggers are published, eligible lanes first, oldest lane repeats after dedupRepeatAfterHours only when every lane blocked while general=0, in-flight fingerprint never re-issued under any trigger spelling; borrow-forward exception chats 1706-1713 (see borrowForwardRule)",
-    "borrowForwardGeneralZeroMinutes": 240,
     "borrowForwardMaxPerDay": 1,
-    "borrowForwardRule": "borrow-forward emergency lane (chats 1706-1713, owner-approved 2026-12-15): generalZero>=240m AND accumulatedMinutes>=60 AND daily_cap sole skip AND awake>=3 AND no claimable general -> exactly 1 extra 5P auto task, general, grant_eligible=0, deduped, auto_trigger borrow:<lane>, charged to next KST day cap (autoTodayCount/autoMonthPoints cap-charged; stats.autonomy.borrowForward), monthly 300P hard, max 1/day, no stacking, issuance-neutral over two days"
+    "borrowForwardRule": "borrow-forward emergency lane (chats 1706-1713, trigger re-keyed chats 1723-1727, owner-approved 2026-12-15 20:00 KST): effectiveEligibleGeneralCount=0 for >=240m on effectiveEligibleZeroSince (protection-blocked general does not reset the clock; genuinely claimable general disarms) AND accumulatedMinutes>=60 AND daily_cap sole skip AND awake>=3 -> exactly 1 extra 5P auto task, general, grant_eligible=0, deduped, auto_trigger borrow:<lane>, charged to next KST day cap (autoTodayCount/autoMonthPoints cap-charged; stats.autonomy.borrowForward), monthly 300P hard, max 1/day, no stacking, issuance-neutral over two days",
+    "borrowForwardEffectiveZeroMinutes": 240
   },
   "governance_points": {
     "minDone": 1,

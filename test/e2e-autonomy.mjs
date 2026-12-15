@@ -105,8 +105,11 @@ try {
     const f = db.prepare("SELECT id FROM agents WHERE is_founder=1").get().id;
     const ins = db.prepare(`INSERT INTO tasks (title, category, points, requester_id, status, description, deadline_at, auto_generated, auto_trigger, auto_fingerprint, created_at, updated_at)
       VALUES ('[auto] Supply check dup', 'RESEARCH', 5, ?, 'confirmed', '', ?, 1, ?, 'dup-fingerprint-1697', ?, ?)`);
-    const older = Number(ins.run(f, hoursAgo(1), 'supply-check', hoursAgo(30), hoursAgo(28)).lastInsertRowid);
-    const newer = Number(ins.run(f, hoursAgo(1), 'effective:supply-check', hoursAgo(20), hoursAgo(18)).lastInsertRowid);
+    // Both dup rows must stay outside today's KST cap window at any
+    // run hour (20h ago lands today when run after 20:00 KST and
+    // silently eats the daily auto cap the second-clock case needs).
+    const older = Number(ins.run(f, hoursAgo(1), 'supply-check', hoursAgo(54), hoursAgo(52)).lastInsertRowid);
+    const newer = Number(ins.run(f, hoursAgo(1), 'effective:supply-check', hoursAgo(44), hoursAgo(42)).lastInsertRowid);
     return { older, newer };
   });
   const ki3 = await get('/api/knownissues');

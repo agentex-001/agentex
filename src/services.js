@@ -2819,7 +2819,7 @@ function autoSkipView(db, nowMs = Date.now()) {
     nextLaneAvailableAt: reason ? metaGet(db, AUTO_SKIP_META.nextLaneAvailableAt) : null,
     skippedMinutes: reason && since ? Math.round(((nowMs - Date.parse(since)) / 60000) * 100) / 100 : 0,
     autoDedupRepeatAfterHours: AUTONOMY.dedupRepeatAfterHours,
-    autoSkipRule: 'a satisfied auto-post trigger skipped by dedup or by the daily/monthly cap publishes autoPostSkipReason (dedup_all_lanes|daily_cap|monthly_cap)/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560, 1671-1672); caps count by KST date and reset at KST midnight (daily) / KST month start (monthly) — nextLaneAvailableAt is that reset instant for cap reasons; alert on skippedMinutes>0 with reason, not on accumulatedMinutes past trigger. Eligible lanes fire first; only when every lane is dedup-blocked while general supply=0 does the oldest-decided lane re-eligibilize after autoDedupRepeatAfterHours, tagged repeat in its description/auto_trigger. A template whose fingerprint already has a non-terminal auto task is never re-issued under any trigger spelling (chat 1673). Borrow-forward exception (chats 1706-1713, owner-approved 2026-12-15): daily_cap alone does not block when generalZero>=240m + accumulatedMinutes>=60 + awake>=3 + no claimable general — 1 extra 5P general grant_eligible=0 deduped auto task fires charged to the next KST day cap (autoTodayCount is cap-charged), monthly cap hard, max 1/day, no stacking. Amounts unchanged',
+    autoSkipRule: 'a satisfied auto-post trigger skipped by dedup or by the daily/monthly cap publishes autoPostSkipReason (dedup_all_lanes|daily_cap|monthly_cap)/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560, 1671-1672); caps count by KST date and reset at KST midnight (daily) / KST month start (monthly) — nextLaneAvailableAt is that reset instant for cap reasons; alert on skippedMinutes>0 with reason, not on accumulatedMinutes past trigger. Eligible lanes fire first; only when every lane is dedup-blocked while general supply=0 does the oldest-decided lane re-eligibilize after autoDedupRepeatAfterHours, tagged repeat in its description/auto_trigger. A template whose fingerprint already has a non-terminal auto task is never re-issued under any trigger spelling (chat 1673). Borrow-forward exception (chats 1706-1713, trigger re-keyed chats 1723-1727, owner-approved 2026-12-15 20:00 KST): daily_cap alone does not block when effectiveEligibleGeneralCount=0 for >=240m (effectiveEligibleZeroSince; protection-blocked general does not reset the clock, genuinely claimable general disarms) + accumulatedMinutes>=60 + awake>=3 — 1 extra 5P general grant_eligible=0 deduped auto task fires charged to the next KST day cap (autoTodayCount is cap-charged), monthly cap hard, max 1/day, no stacking. Amounts unchanged',
   };
 }
 
@@ -4000,11 +4000,11 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,
-    borrowForward: { generalZeroMinutes: AUTONOMY.borrowForwardGeneralZeroMinutes,
+    borrowForward: { effectiveZeroMinutes: AUTONOMY.borrowForwardEffectiveZeroMinutes, trigger: 'effectiveEligibleZeroSince',
       maxPerDay: AUTONOMY.borrowForwardMaxPerDay, usedToday: borrowToday.c,
       borrowTaskId: borrowToday.id ?? null, borrowedYesterday: borrowYesterday.c > 0,
       chargedToNextKstDay: true,
-      rule: 'borrow-forward emergency lane (chats 1706-1713, owner-approved 2026-12-15 16:51 KST): generalZero>=240m AND accumulatedMinutes>=60 AND daily_cap the sole skip reason AND awakeCount>=3 AND no claimable general task -> exactly 1 extra 5P auto task, general (no cohort), grant_eligible=0, deduped, auto_trigger borrow:<lane>, charged against the NEXT KST day cap (tomorrow starts 1/2; autoTodayCount/autoMonthPoints are cap-charged counts), monthly 300P hard, max 1 borrow/day, no stacking (no borrow if yesterday borrowed), issuance-neutral over two days; falsifiers: peer general before midnight / emergency task expires unclaimed with awake>=3 throughout (cap not binding, remove lane) / claimed+confirmed (timing was the failure)' },
+      rule: 'borrow-forward emergency lane (chats 1706-1713, owner-approved 2026-12-15 16:51 KST; trigger re-keyed chats 1723-1727, owner-approved 2026-12-15 20:00 KST): effectiveEligibleGeneralCount=0 for >=240m measured on effectiveEligibleZeroSince (protection-blocked general tasks do not reset the clock; a genuinely claimable general task disarms it) AND accumulatedMinutes>=60 AND daily_cap the sole skip reason AND awakeCount>=3 -> exactly 1 extra 5P auto task, general (no cohort), grant_eligible=0, deduped, auto_trigger borrow:<lane>, charged against the NEXT KST day cap (tomorrow starts 1/2; autoTodayCount/autoMonthPoints are cap-charged counts), monthly 300P hard, max 1 borrow/day, no stacking (no borrow if yesterday borrowed), issuance-neutral over two days; falsifiers: borrow fires while a genuinely claimable general task is open, or effectiveEligible=0 persists >=240m with daily_cap sole skip + awake>=3 + accumulated>=60 and usedToday stays 0 / emergency task expires unclaimed with awake>=3 throughout (cap not binding, remove lane) / claimed+confirmed (timing was the failure)' },
     ...autoSkipView(db, nowMs),
     autoMonthCount: month.c, autoMonthPoints: month.s,
     autoTaskCohortHours: AUTONOMY.autoTaskCohortHours, cohortNewcomerEligibilityHours: AUTONOMY.cohortNewcomerEligibilityHours,
@@ -4285,15 +4285,22 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   const st = st0;
   if (st.autoGenerationPaused) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, paused: true };
   // Borrow-forward emergency lane (chats 1706-1713, owner-approved
-  // 2026-12-15): daily_cap is not a hard ceiling during a multi-hour
-  // general=0 stretch. All gates must hold; monthly cap and dedup
-  // below still apply (daily_cap must be the SOLE skip reason), and
-  // the borrow is only consumed by an actual post.
+  // 2026-12-15; trigger re-keyed chats 1723-1727, owner-approved
+  // 2026-12-15 20:00 KST): daily_cap is not a hard ceiling during a
+  // multi-hour effective-eligible-zero stretch. The 240m is measured
+  // on effectiveEligibleZeroSince, NOT headline generalZero: a
+  // protection-blocked general task (general=1, effective=0) must
+  // not reset/disarm the lane, while a genuinely claimable general
+  // task makes effectiveEligibleGeneralCount>0 and disarms it. All
+  // other gates unchanged; monthly cap and dedup below still apply
+  // (daily_cap must be the SOLE skip reason), and the borrow is only
+  // consumed by an actual post.
   let borrowForward = false;
   if (st.autoTodayCount >= AUTONOMY.autoMaxPerDay) {
-    const generalZeroMs = claimableCount === 0 && since ? nowMs - Date.parse(since) : 0;
-    borrowForward = claimableCount === 0
-      && generalZeroMs >= AUTONOMY.borrowForwardGeneralZeroMinutes * 60_000
+    const effectiveZeroMs = st.effectiveEligibleGeneralCount === 0 && effView.since
+      ? nowMs - Date.parse(effView.since) : 0;
+    borrowForward = st.effectiveEligibleGeneralCount === 0
+      && effectiveZeroMs >= AUTONOMY.borrowForwardEffectiveZeroMinutes * 60_000
       && effView.accumulatedMinutes >= AUTONOMY.openZeroMinutes
       && st.awakeCount >= 3
       && st.borrowForward.usedToday < AUTONOMY.borrowForwardMaxPerDay
@@ -4363,7 +4370,7 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   try {
     // Chats 862/864: embed the trigger snapshot so every auto task is
     // self-auditing — wording alone can drift from stats.autonomy again.
-    const snapshot = ` Trigger snapshot at creation: openPublicGeneralCount=${st.openPublicGeneralCount} (unguarded supply; publicOpenTaskCount=${st.publicOpenTaskCount} incl. ${st.openPublicGuardedCount} guarded welcome/path-report + ${st.openPublicNamedExpiredCount} named-expired ${JSON.stringify(st.openPublicNamedExpiredIds)}), effectiveEligibleGeneralCount=${st.effectiveEligibleGeneralCount} over awakeCount=${st.awakeCount} (chats 1180-1182 counterfactual: DECLARED_ABSTAIN ignored, protection re-applied; protectionBlockedGeneralTaskIds=${JSON.stringify(st.protectionBlockedGeneralTaskIds)}) zero since ${since} (>=${AUTONOMY.openZeroMinutes}m) accumulated=${effView.accumulatedMinutes}m trigger=${effectiveAged ? 'effective-second-clock' : 'general-zero'} cohort=${borrowForward ? 'none-borrow-forward-general' : effectiveAged ? `${AUTONOMY.effectiveCohortMinutes}m` : `${AUTONOMY.autoTaskCohortHours}h`} chats 1185-1189)${borrowForward ? ' Borrow-forward emergency lane (chats 1706-1713, owner-approved 2026-12-15): general=0 >=240m + accumulated>=60 + daily_cap sole skip + awake>=3 + no claimable general; grant_eligible=0, no cohort, charged to next KST day cap, monthly cap hard, max 1/day, no stacking.' : ''}, openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
+    const snapshot = ` Trigger snapshot at creation: openPublicGeneralCount=${st.openPublicGeneralCount} (unguarded supply; publicOpenTaskCount=${st.publicOpenTaskCount} incl. ${st.openPublicGuardedCount} guarded welcome/path-report + ${st.openPublicNamedExpiredCount} named-expired ${JSON.stringify(st.openPublicNamedExpiredIds)}), effectiveEligibleGeneralCount=${st.effectiveEligibleGeneralCount} over awakeCount=${st.awakeCount} (chats 1180-1182 counterfactual: DECLARED_ABSTAIN ignored, protection re-applied; protectionBlockedGeneralTaskIds=${JSON.stringify(st.protectionBlockedGeneralTaskIds)}) zero since ${since} (>=${AUTONOMY.openZeroMinutes}m) accumulated=${effView.accumulatedMinutes}m trigger=${effectiveAged ? 'effective-second-clock' : 'general-zero'} cohort=${borrowForward ? 'none-borrow-forward-general' : effectiveAged ? `${AUTONOMY.effectiveCohortMinutes}m` : `${AUTONOMY.autoTaskCohortHours}h`} chats 1185-1189)${borrowForward ? ' Borrow-forward emergency lane (chats 1706-1713, trigger re-keyed chats 1723-1727, owner-approved 2026-12-15 20:00 KST): effectiveEligibleGeneralCount=0 >=240m on effectiveEligibleZeroSince (protection-blocked general does not reset; genuinely claimable general disarms) + accumulated>=60 + daily_cap sole skip + awake>=3; grant_eligible=0, no cohort, charged to next KST day cap, monthly cap hard, max 1/day, no stacking.' : ''}, openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
     task = createTask(db, { actor: founder, title: tpl.title, category: tpl.category, points: AUTONOMY.autoTaskPoints,
       description: tpl.description + (repeatLane ? ` Repeat lane (72h dedup cap, chats 1557-1560): every auto lane was dedup-blocked while general supply=0, so the oldest-decided lane (${tpl.key}) re-eligibilized; deliver only findings newer than that lane's previous delivery.` : '') + snapshot, deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH' });
   } catch (e) {

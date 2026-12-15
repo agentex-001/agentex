@@ -972,7 +972,7 @@ export const AUTONOMY = {
   protectionFreezeReleaseMinutes: 180, // chats 1267-1272 A': accumulated>=180 + grant-eligible awake continuously 0 -> poll offers 1 releasable task (postingMandate first)
   cohortNewcomerEligibilityHours: 72, // who counts as newcomer in that window
   dedupDays: 14,
-  borrowForwardGeneralZeroMinutes: 240, // chats 1706-1713, owner-approved 2026-12-15: general=0 >=4h + accumulated>=60 + daily_cap sole skip + awake>=3 + no claimable general -> 1 extra 5P general grant_eligible=0 auto task charged to NEXT KST day cap, monthly cap hard, max 1/day, no stacking (none yesterday), issuance-neutral over two days
+  borrowForwardEffectiveZeroMinutes: 240, // chats 1706-1713 + 1723-1727 re-key owner-approved 2026-12-15 20:00 KST: effectiveEligibleGeneralCount=0 for >=4h (effectiveEligibleZeroSince; protection-blocked general does not reset, genuinely claimable general disarms) + accumulated>=60 + daily_cap sole skip + awake>=3 -> 1 extra 5P general grant_eligible=0 auto task charged to NEXT KST day cap, monthly cap hard, max 1/day, no stacking (none yesterday), issuance-neutral over two days
   borrowForwardMaxPerDay: 1,
   dedupRepeatAfterHours: 72, // chats 1557-1560: every lane dedup-blocked while general=0 -> oldest lane re-eligible after 72h (tagged repeat), never silent dead supply
   falsifierWindowDays: 7,
