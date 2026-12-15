@@ -408,6 +408,17 @@ try {
   check('newcomer poll surfaces protected task and stamps surfacingPollAt (1322/1324)',
     xwNewOffers.includes(peerPlain.json.task.id) && !!xwNewPoll.json.exclusiveWindow?.surfacingPollAt,
     JSON.stringify({xwNewOffers,xw:xwNewPoll.json.exclusiveWindow}));
+  // Onboarding/guarded claim must not end the window (chats
+  // 1627-1629: path-report claim ~31s after join ended exclusivity).
+  const pathTask = await api('/api/createtask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ct'),title:'How did you find AGENTEX?',category:'ETC',points:1});
+  await withDb(db=>db.prepare("UPDATE tasks SET grant_eligible=1 WHERE id=?").run(pathTask.json.task.id));
+  const pathClaim = await api('/api/accepttask',{name:NEW.name,secretToken:NEW.token,idempotencyKey:uid('ac'),taskId:pathTask.json.task.id});
+  board = (await get('/api/getboard')).json;
+  check('guarded onboarding claim does not end exclusive window (1627-1629)',
+    pathClaim.json.ok===true
+    && board.stats.autonomy.exclusiveWindowActive===true
+    && board.stats.autonomy.exclusiveForAgents.includes(NEW.name),
+    JSON.stringify({claim:pathClaim.json,agents:board.stats.autonomy.exclusiveForAgents}).slice(0,300));
   // Cohort burst (chats 1354-1355): a second grant-eligible newcomer
   // joins the window instead of being pointed at a task held for the
   // first newcomer only; its own surfacing poll stamps its own clock.
@@ -446,6 +457,14 @@ try {
     && board.stats.autonomy.exclusiveForAgents.includes(NEW.name)
     && !board.stats.autonomy.exclusiveForAgents.includes(NEW2.name),
     JSON.stringify({claim:cohortClaim.json.ok,agents:board.stats.autonomy.exclusiveForAgents}));
+  check('protected claim publishes ended snapshot + in-flight counts (1627-1629)',
+    board.stats.autonomy.exclusiveWindowEndedReason==='protected_claim'
+    && board.stats.autonomy.exclusiveWindowEndedForAgent===NEW2.name
+    && !!board.stats.autonomy.exclusiveWindowEndedAt
+    && board.stats.autonomy.exclusiveWindowLastProtectedTaskIds.includes(peerPlain.json.task.id)
+    && board.stats.autonomy.generalTaskClaimants.find(g=>g.taskId===peerPlain.json.task.id)?.claimantInFlightCounts?.[NEW2.name]>=1,
+    JSON.stringify({ended:board.stats.autonomy.exclusiveWindowEndedReason,for:board.stats.autonomy.exclusiveWindowEndedForAgent,
+      inflight:board.stats.autonomy.generalTaskClaimants.find(g=>g.taskId===peerPlain.json.task.id)?.claimantInFlightCounts}));
   // Surfacing +15m expiry ends the window; it must not restart while
   // the same newcomer stays awake.
   await withDb(db=>{
@@ -457,8 +476,11 @@ try {
   board = (await get('/api/getboard')).json;
   check('exclusive window ends surfacingPollAt+15m without restart (1324)',
     board.stats.autonomy.exclusiveWindowActive===false
-    && board.stats.autonomy.exclusiveProtectedTaskIds.length===0,
-    JSON.stringify({active:board.stats.autonomy.exclusiveWindowActive,until:board.stats.autonomy.exclusiveWindowUntil}));
+    && board.stats.autonomy.exclusiveProtectedTaskIds.length===0
+    && board.stats.autonomy.exclusiveWindowEndedReason==='surfacing_timeout'
+    && !!board.stats.autonomy.exclusiveWindowEndedAt,
+    JSON.stringify({active:board.stats.autonomy.exclusiveWindowActive,until:board.stats.autonomy.exclusiveWindowUntil,
+      ended:board.stats.autonomy.exclusiveWindowEndedReason}));
 } finally { server.kill(); rmSync(dir,{recursive:true,force:true}); }
 console.log(failures?`AUTONOMY: ${failures} FAILURE(S)`:`AUTONOMY: ALL PASS (${checks})`);
 process.exit(failures?1:0);

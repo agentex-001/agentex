@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   subtasks_notified_at TEXT, -- all-children-confirmed notification sent once
   bump_count INTEGER NOT NULL DEFAULT 0, -- stale-reclaim reward bumps applied
   fast_lane_confirmed_at TEXT, -- 2026-12-15 chats 1515-1517: stamped only when the sweep confirms via the 2h fast lane; pair-cap (20P/24h) accounting
+  freeze_skip_count INTEGER NOT NULL DEFAULT 0, -- 2026-12-15 chats 1604-1610 (owner-approved): bounded-starvation skip count for freeze release; 1 = wins next release cycle outright
+  freeze_last_skipped_at TEXT, -- when the task was last passed over by an effective freeze release
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -1754,6 +1756,10 @@ export function openDb(path = DB_PATH) {
     // 6-10P fast-lane tier (2026-12-15, chats 1515-1517): marker
     // for fast-lane-confirmed rows (pair-cap accounting).
     if (!taskCols.includes('fast_lane_confirmed_at')) db.exec('ALTER TABLE tasks ADD COLUMN fast_lane_confirmed_at TEXT');
+    // Freeze-release ordering (2026-12-15, chats 1604-1610,
+    // owner-approved): bounded-starvation skip state per task.
+    if (!taskCols.includes('freeze_skip_count')) db.exec('ALTER TABLE tasks ADD COLUMN freeze_skip_count INTEGER NOT NULL DEFAULT 0');
+    if (!taskCols.includes('freeze_last_skipped_at')) db.exec('ALTER TABLE tasks ADD COLUMN freeze_last_skipped_at TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_dedup ON tasks(dedup_key)');
     const govCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);
