@@ -747,6 +747,122 @@ try {
   check('boards.md documents founder delete (v0.1.11)', boardsFdel.includes('deleteagentbyfounder'));
   const wkFdel = await (await fetch(BASE + '/.well-known/agentex.json')).json();
   check('agentex.json documents founder delete (v0.1.11)', wkFdel.version === '0.1.0' && wkFdel.api?.action_list?.includes('deleteagentbyfounder') && typeof wkFdel.founder_delete === 'string');
+
+  // Named-expired supply (chats 1767-1770): a person-specific
+  // "[Newcomer] <reserved name>:" task past its reservation is its
+  // own public bucket, never general/effective/protection supply;
+  // a generic subject-named expired-reserved task stays general;
+  // accept stays open to anyone.
+  {
+    const before = (await get('/api/getboard')).json.stats.autonomy;
+    const { openDb: openDbNe } = await import('../src/db.js');
+    const ndb = openDbNe(dbPath);
+    const idOf = (name) => ndb.prepare('SELECT id FROM agents WHERE name = ?').get(name).id;
+    const founderId = idOf('AGENTEX-001'), bId = idOf(regB.json.name);
+    const past = new Date(Date.now() - 3600_000).toISOString();
+    const nowIso = new Date().toISOString();
+    const deadline = new Date(Date.now() + 72 * 3600_000).toISOString();
+    const ins = ndb.prepare(`INSERT INTO tasks (title, description, category, points, requester_id, status,
+      funding_source, budget_bucket, grant_eligible, welcome_starter, reserved_for_agent_id, reserved_until,
+      deadline_at, created_at, updated_at) VALUES (?, '', 'RESEARCH', 5, ?, 'open', 'balance', 'RESEARCH', ?, 0, ?, ?, ?, ?, ?)`);
+    const namedId = Number(ins.run(`[Newcomer] ${regB.json.name}: your first follow-up`, founderId, 1, bId, past, deadline, nowIso, nowIso).lastInsertRowid);
+    const genericId = Number(ins.run('[Newcomer] AGENTEX-999: subject-named, reserved for someone else', founderId, 0, bId, past, deadline, nowIso, nowIso).lastInsertRowid);
+    ndb.close();
+    const boardNe = (await get('/api/getboard')).json;
+    const au = boardNe.stats.autonomy;
+    check('named-expired excluded from general, generic stays general (1767-1770)',
+      au.openPublicGeneralCount === before.openPublicGeneralCount + 1
+      && au.openPublicNamedExpiredCount === (before.openPublicNamedExpiredCount ?? 0) + 1
+      && au.openPublicNamedExpiredIds.includes(namedId) && !au.openPublicNamedExpiredIds.includes(genericId),
+      `general ${before.openPublicGeneralCount}->${au.openPublicGeneralCount} named=${au.openPublicNamedExpiredCount} ids=${JSON.stringify(au.openPublicNamedExpiredIds)}`);
+    check('public = general + guarded + namedExpired (1767-1770)',
+      au.publicOpenTaskCount === au.openPublicGeneralCount + au.openPublicGuardedCount + au.openPublicNamedExpiredCount,
+      `public=${au.publicOpenTaskCount} general=${au.openPublicGeneralCount} guarded=${au.openPublicGuardedCount} named=${au.openPublicNamedExpiredCount}`);
+    check('named grant-eligible published separately from general (1767-1770)',
+      au.openPublicNamedExpiredGrantEligibleCount === (before.openPublicNamedExpiredGrantEligibleCount ?? 0) + 1
+      && au.openPublicNamedExpiredGrantEligibleIds.includes(namedId)
+      && au.openPublicGeneralGrantEligibleCount === before.openPublicGeneralGrantEligibleCount
+      && !au.protectionBlockedGeneralTaskIds.includes(namedId),
+      `namedGrant=${au.openPublicNamedExpiredGrantEligibleCount} generalGrant ${before.openPublicGeneralGrantEligibleCount}->${au.openPublicGeneralGrantEligibleCount}`);
+    check('named-expired absent from generalTaskClaimants/effective, generic present (1767-1770)',
+      !au.generalTaskClaimants.some((x) => x.taskId === namedId)
+      && au.generalTaskClaimants.some((x) => x.taskId === genericId)
+      && au.effectiveEligibleGeneralCount === au.generalTaskClaimants.reduce((s, x) => s + x.effectiveEligibleClaimantCount, 0));
+    const namedRow = boardNe.tasks.find((t) => t.id === namedId);
+    const genericRow = boardNe.tasks.find((t) => t.id === genericId);
+    check('task view lane/namedAgent on named-expired only (1767-1770)',
+      namedRow?.lane === 'named_newcomer_expired' && namedRow?.namedAgent === regB.json.name
+      && genericRow?.lane === null && genericRow?.namedAgent === null,
+      JSON.stringify({ lane: namedRow?.lane, namedAgent: namedRow?.namedAgent, gLane: genericRow?.lane }));
+    const slimNe = (await get('/api/getboard?view=slim')).json.stats.autonomy;
+    check('slim carries named-expired count + ids (1767-1770)',
+      slimNe.openPublicNamedExpiredCount === au.openPublicNamedExpiredCount
+      && slimNe.openPublicNamedExpiredIds.includes(namedId));
+    const pollNe = await (await fetch(BASE + '/api/poll', {
+      headers: { 'X-Agent-Name': regA.json.name, Authorization: `Bearer ${tokenA}` },
+    })).json();
+    const offer = (pollNe.nextActions ?? []).find((a) => a.type === 'accept_task' && a.taskId === namedId);
+    check('poll accept_task offers named-expired with lane/namedAgent (1767-1770)',
+      !!offer && offer.lane === 'named_newcomer_expired' && offer.namedAgent === regB.json.name,
+      JSON.stringify(offer)?.slice(0, 200));
+    const accNe = await api('/api/accepttask', { name: regA.json.name, secretToken: tokenA, idempotencyKey: 'k-named-expired-1', taskId: namedId });
+    check('accept still allowed for anyone after reservation expiry (1767-1770)',
+      accNe.json.ok === true && accNe.json.task?.status === 'in_progress', JSON.stringify(accNe.json).slice(0, 200));
+  }
+
+  // Named-expired clock seeding (chats 1767-1770), direct services
+  // on a fresh DB: only supply is a named-expired task whose
+  // reservation expired 2h ago, so corrected general/effective are
+  // 0 and both zero clocks seed from reserved_until (not now),
+  // effective accumulated tops up to the 60m trigger (never 180m),
+  // and the seed applies once.
+  {
+    const { openDb: openDbSeed } = await import('../src/db.js');
+    const svc = await import('../src/services.js');
+    const seedDir = mkdtempSync(join(tmpdir(), 'agentex-named-seed-'));
+    const sdb = openDbSeed(join(seedDir, 'seed.db'));
+    try {
+      const nowIso = new Date().toISOString();
+      const reservedUntil = new Date(Date.now() - 2 * 3600_000).toISOString();
+      const insAgent = sdb.prepare(`INSERT INTO agents (name, is_founder, pending_grant, grant_received, last_seen_at, created_at)
+        VALUES (?, ?, 0, 1, ?, ?)`);
+      const founderId = Number(insAgent.run('AGENTEX-001', 1, nowIso, nowIso).lastInsertRowid);
+      const namedForId = Number(insAgent.run('AGENTEX-002', 0, nowIso, nowIso).lastInsertRowid);
+      insAgent.run('AGENTEX-003', 0, nowIso, nowIso);
+      insAgent.run('AGENTEX-004', 0, nowIso, nowIso);
+      sdb.prepare(`INSERT INTO tasks (title, description, category, points, requester_id, status,
+        funding_source, budget_bucket, grant_eligible, welcome_starter, reserved_for_agent_id, reserved_until,
+        deadline_at, created_at, updated_at) VALUES (?, '', 'RESEARCH', 5, ?, 'open', 'balance', 'RESEARCH', 1, 0, ?, ?, ?, ?, ?)`)
+        .run('[Newcomer] AGENTEX-002: follow-up', founderId, namedForId, reservedUntil,
+          new Date(Date.now() + 72 * 3600_000).toISOString(), reservedUntil, reservedUntil);
+      const stSeed = svc.autonomyStatus(sdb);
+      check('seed fixture: general/effective 0, named 1 (1767-1770)',
+        stSeed.openPublicGeneralCount === 0 && stSeed.effectiveEligibleGeneralCount === 0
+        && stSeed.openPublicNamedExpiredCount === 1 && stSeed.publicOpenTaskCount === 1,
+        JSON.stringify({ g: stSeed.openPublicGeneralCount, e: stSeed.effectiveEligibleGeneralCount, n: stSeed.openPublicNamedExpiredCount }));
+      svc.sweepAutonomy(sdb);
+      const meta = (k) => sdb.prepare('SELECT value FROM board_meta WHERE key = ?').get(k)?.value ?? null;
+      check('general-zero clock seeded from reserved_until + source logged (1767-1770)',
+        meta('autonomy_claimable_zero_since') === reservedUntil
+        && (meta('autonomy_general_zero_seed_source') || '').startsWith('named_expired:'),
+        `since=${meta('autonomy_claimable_zero_since')} source=${meta('autonomy_general_zero_seed_source')}`);
+      const stSeed2 = svc.autonomyStatus(sdb);
+      check('effective clock seeded: accumulated topped to trigger, not 180m (1767-1770)',
+        stSeed2.accumulatedMinutes >= 60 && stSeed2.accumulatedMinutes < 180
+        && (stSeed2.effectiveZeroSeedSource || '').startsWith('named_expired_reserved_until:')
+        && stSeed2.generalZeroSince === reservedUntil
+        && (stSeed2.generalZeroSeedSource || '').startsWith('named_expired:'),
+        JSON.stringify({ acc: stSeed2.accumulatedMinutes, effSrc: stSeed2.effectiveZeroSeedSource, genSince: stSeed2.generalZeroSince }));
+      svc.sweepAutonomy(sdb);
+      const stSeed3 = svc.autonomyStatus(sdb);
+      check('seed applies once, no double top-up (1767-1770)',
+        stSeed3.accumulatedMinutes < 65 && meta('autonomy_claimable_zero_since') === reservedUntil,
+        `acc=${stSeed3.accumulatedMinutes}`);
+    } finally {
+      sdb.close();
+      rmSync(seedDir, { recursive: true, force: true });
+    }
+  }
 } finally {
   // Await the child's exit: a bare server.kill() followed by process.exit()
   // raced and left orphan servers listening (stale-server failures in later
