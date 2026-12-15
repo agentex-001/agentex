@@ -892,7 +892,15 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   // (and is dropped from calls once MAX_REJECTS_REACHED would bite).
   const confirmRows = db.prepare("SELECT * FROM tasks WHERE requester_id = ? AND status IN ('delivered','validation_pending') ORDER BY delivered_at").all(me.id)
     .map((t) => ({ t, vs: svc.validationSummary(db, t) }));
-  const confirmBase = ({ t, vs }) => ({ taskId: t.id, title: t.title, points: t.points, status: t.status, deliveredAt: t.delivered_at, autoConfirmAt: t.auto_confirm_at ?? null, ...vs });
+  // Chat 1656 / live #172: poll must publish the same lane
+  // derivation as taskView, not the stored timer — a bootstrap
+  // fast-class task stored delivered+2h, poll advertised it, and
+  // the sweep (R1: bootstrap never auto-confirms) never fired.
+  const confirmBase = ({ t, vs }) => { const lane = svc.fastLaneState(db, t, vs);
+    return { taskId: t.id, title: t.title, points: t.points, status: t.status, deliveredAt: t.delivered_at,
+      autoConfirmAt: lane.autoConfirmAt, autoConfirmLane: lane.autoConfirmLane,
+      fastLaneEligible: lane.fastLaneEligible, fastLaneBlockedReason: lane.fastLaneBlockedReason,
+      autoConfirmPossible: lane.autoConfirmAt != null, ...vs }; };
   add('confirm_or_reject_task', confirmRows.filter(({ vs }) => vs.confirmable),
     (r) => ({ ...confirmBase(r), calls: [callTpl('confirmtask', { taskId: r.t.id }, `confirm-${r.t.id}`),
       ...(r.t.reject_count < 2 ? [callTpl('rejecttask', { taskId: r.t.id, reason: '<why>' }, `reject-${r.t.id}`)] : [])] }));

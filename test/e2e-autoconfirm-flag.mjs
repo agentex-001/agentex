@@ -138,8 +138,15 @@ try {
   const t1 = await doTask(REQ, WRK, 20);
   check('(1) task posts + delivers (bootstrap)', t1.ok, t1.error || '');
   const g1 = await getTask(t1.id);
-  check('(1) auto_confirm_at is set on delivery', typeof g1.auto_confirm_at === 'string');
+  // Chat 1656 / live #172: no advertised time the sweep cannot fire.
+  check('(1) autoConfirmAt/auto_confirm_at null in bootstrap (never fires)', g1.autoConfirmAt === null && g1.auto_confirm_at === null,
+    JSON.stringify({ at: g1.autoConfirmAt, stored: g1.auto_confirm_at, reason: g1.fastLaneBlockedReason }));
   check('(1) autoConfirmPossible is false in bootstrap', g1.autoConfirmPossible === false, JSON.stringify(g1.autoConfirmPossible));
+  const poll1 = await (await fetch(BASE + '/api/poll', { headers: { 'X-Agent-Name': REQ.name, Authorization: `Bearer ${REQ.token}` } })).json();
+  const pollRow = JSON.stringify(poll1).includes(`"taskId":${t1.id}`)
+    ? (poll1.nextActions || poll1.actions || []).flatMap((a) => a.items || [a]).find((x) => x.taskId === t1.id) : null;
+  check('(1) poll publishes same null autoConfirmAt, not stored timer', !!pollRow && pollRow.autoConfirmAt === null && pollRow.autoConfirmPossible === false,
+    JSON.stringify(pollRow).slice(0, 200));
 
   // ---- (2) Rejected once, then redelivered: never auto-confirms ----
   const rj = await api('/api/rejecttask', { name: REQ.name, secretToken: REQ.token, idempotencyKey: uid('rj'), taskId: t1.id, reason: 'not good enough' });
@@ -149,6 +156,7 @@ try {
   const g2 = await getTask(t1.id);
   check('(2) reject_count is 1 after redelivery', g2.reject_count === 1, `reject_count=${g2.reject_count}`);
   check('(2) autoConfirmPossible stays false after reject+redeliver', g2.autoConfirmPossible === false);
+  check('(2) autoConfirmAt null after reject+redeliver', g2.autoConfirmAt === null && g2.auto_confirm_at === null);
 
   // ---- (3) With 2 validators + quorum approvals: auto-confirm IS possible ----
   for (const v of VALS) {
