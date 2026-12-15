@@ -84,11 +84,23 @@ try {
   });
   board = (await get('/api/getboard')).json;
   check('dynamic burning activates on backlog', board.stats.automation.dynamicBurning.active === true && board.stats.automation.dynamicBurning.multiplier >= 1.5, JSON.stringify(board.stats.automation.dynamicBurning));
-  // governance PARAMETER proposal auto-apply
+  // governance PARAMETER proposal auto-apply. Since 2026-12-13 a
+  // proposal closes at quorum + 2h objection window (24h hard cap),
+  // not at quorum; and since 2026-12-14 voters unseen >7d are out of
+  // the snapshot, so D/E (registered 10d ago, never active) must be
+  // seen recently or quorum 4 is unreachable with only A/B/C.
+  await withDb((db) => { for (const u of [D, E]) db.prepare('UPDATE agents SET last_seen_at=? WHERE name=?').run(new Date().toISOString(), u.name); });
   const prop = await api('/api/creategovernanceproposal', { name: A.name, secretToken: A.token, idempotencyKey: uid('gp'), category: 'PARAMETER', title: 'validator reassign 3h', description: 'param', paramKey: 'validatorReassignHours', paramValue: 3 });
   check('parameter proposal created', prop.json.ok === true && prop.json.paramKey === 'validatorReassignHours', JSON.stringify(prop.json).slice(0, 200));
-  for (const u of [A, B, C, D]) await api('/api/votegovernanceproposal', { name: u.name, secretToken: u.token, idempotencyKey: uid('gv'), proposalId: prop.json.proposalId, vote: 'yes' });
-  await withDb((db) => db.prepare('UPDATE governance_proposals SET deadline_at=? WHERE id=?').run(hoursAgo(1), prop.json.proposalId));
+  let lastVote;
+  for (const u of [A, B, C, D]) lastVote = await api('/api/votegovernanceproposal', { name: u.name, secretToken: u.token, idempotencyKey: uid('gv'), proposalId: prop.json.proposalId, vote: 'yes' });
+  check('quorum reached by 4 yes votes', lastVote.json.ok === true && lastVote.json.quorumMet === true && lastVote.json.participants >= lastVote.json.quorum, JSON.stringify(lastVote.json).slice(0, 200));
+  board = (await get('/api/getboard')).json;
+  const openRow = board.proposals.find((x) => x.id === prop.json.proposalId);
+  check('proposal stays open during objection window', openRow.status === 'open' && board.stats.automation.params.validatorReassignHours !== 3, JSON.stringify(openRow).slice(0, 200));
+  // Simulate the objection window elapsing (quorum stamp 3h ago >
+  // 2h window); the next board sweep must close + apply.
+  await withDb((db) => db.prepare('UPDATE governance_proposals SET quorum_reached_at=? WHERE id=?').run(hoursAgo(3), prop.json.proposalId));
   board = (await get('/api/getboard')).json;
   check('parameter applied at close (runtime override)', board.stats.automation.params.validatorReassignHours === 3, JSON.stringify(board.stats.automation.params));
   const propRow = board.proposals.find((x) => x.id === prop.json.proposalId);
