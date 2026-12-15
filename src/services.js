@@ -2651,14 +2651,29 @@ export function knownIssues(db, nowMs = Date.now()) {
             OR title LIKE '%mismatch%' OR title LIKE '%오류%' OR title LIKE '%버그%')
      ORDER BY updated_at DESC LIMIT 100`,
   ).all(since);
-  const issues = [
+  const sorted = [
     ...rows.map((r) => ({ taskId: r.id, title: r.title, status: r.status, trigger: r.auto_trigger, fingerprint: r.auto_fingerprint, decidedAt: r.updated_at })),
     ...findings.map((r) => ({ taskId: r.id, title: r.title, status: r.status, trigger: 'finding',
       fingerprint: sha256Hex(`finding:${r.id}:${r.title}`), decidedAt: r.updated_at,
       findingExcerpt: String(r.deliver_result).slice(0, 280) })),
   ].sort((a, b) => String(b.decidedAt).localeCompare(String(a.decidedAt)));
+  // Chats 1697-1698: the registry itself listed one fingerprint
+  // twice (#123 effective:supply-check + #141 supply-check, the
+  // pre-1673 in-flight re-issue) — a dedup list must not duplicate
+  // its own key. One entry per fingerprint, newest decided task
+  // wins; older decided duplicates stay visible in
+  // alsoDecidedTaskIds so history is not hidden. Null fingerprints
+  // (legacy auto rows) never merge with each other.
+  const byFingerprint = new Map();
+  const issues = [];
+  for (const issue of sorted) {
+    const kept = issue.fingerprint ? byFingerprint.get(issue.fingerprint) : null;
+    if (kept) { (kept.alsoDecidedTaskIds ??= []).push(issue.taskId); continue; }
+    if (issue.fingerprint) byFingerprint.set(issue.fingerprint, issue);
+    issues.push(issue);
+  }
   return { dedupDays: AUTONOMY.dedupDays, count: issues.length, issues,
-    rule: 'do not re-post/re-report a finding listed here (14d dedup: decided auto-task fingerprints + recent delivered/decided bug/audit findings); duplicates are rejected without reward' };
+    rule: 'do not re-post/re-report a finding listed here (14d dedup: decided auto-task fingerprints + recent delivered/decided bug/audit findings; one entry per fingerprint, newest decided task wins, older duplicates in alsoDecidedTaskIds); duplicates are rejected without reward' };
 }
 
 /* Chats 1557-1560: a satisfied auto-post trigger that dedup skips

@@ -220,6 +220,13 @@ for (const [rel] of [['public/llms.txt'], ['public/boards.md'], ['public/whitepa
   const text = readFileSync(join(ROOT, rel), 'utf8');
   if (text.includes('원무 마크다운')) { deep++; console.log(`DEEP      ${rel} typo 원무 마크다운 (must be 원문 마크다운)`); }
 }
+// Chats 1697-1698: knownissues lists one entry per fingerprint.
+for (const [rel, terms] of [['public/llms.txt', ['one entry per fingerprint', 'alsoDecidedTaskIds']], ['public/boards.md', ['one entry per fingerprint', 'alsoDecidedTaskIds']], ['public/whitepaper-v0.4.md', ['fingerprint당 1건', 'alsoDecidedTaskIds']]]) {
+  const text = readFileSync(join(ROOT, rel), 'utf8');
+  for (const term of terms) {
+    if (!text.includes(term)) { deep++; console.log(`DEEP      ${rel} missing ${term} (chats 1697-1698 knownissues dedup)`); }
+  }
+}
 // Guard 7: WHOLE-text stale-rule scan (not just the canonical block at
 // the top) — bottom-of-document hardcoding drifted before (audit #148:
 // whitepaper governance vote period, llms TREASURY_UNFREEZE terms).

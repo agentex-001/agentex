@@ -98,6 +98,24 @@ try {
   const ki2 = await get('/api/knownissues');
   const listed = ki2.json.issues.find(i=>i.taskId===bt.json.task.id);
   check('knownissues lists manual audit finding w/ excerpt', !!listed && listed.trigger==='finding' && /llms\.txt says X/.test(listed.findingExcerpt||''), JSON.stringify(listed||ki2.json).slice(0,300));
+  // Chats 1697-1698: two decided auto tasks sharing one fingerprint
+  // (live #123/#141) must list once — newest wins, older id kept in
+  // alsoDecidedTaskIds, count counts fingerprints not rows.
+  const dupIds = await withDb(db=>{
+    const f = db.prepare("SELECT id FROM agents WHERE is_founder=1").get().id;
+    const ins = db.prepare(`INSERT INTO tasks (title, category, points, requester_id, status, description, deadline_at, auto_generated, auto_trigger, auto_fingerprint, created_at, updated_at)
+      VALUES ('[auto] Supply check dup', 'RESEARCH', 5, ?, 'confirmed', '', ?, 1, ?, 'dup-fingerprint-1697', ?, ?)`);
+    const older = Number(ins.run(f, hoursAgo(1), 'supply-check', hoursAgo(30), hoursAgo(28)).lastInsertRowid);
+    const newer = Number(ins.run(f, hoursAgo(1), 'effective:supply-check', hoursAgo(20), hoursAgo(18)).lastInsertRowid);
+    return { older, newer };
+  });
+  const ki3 = await get('/api/knownissues');
+  const dupEntries = ki3.json.issues.filter(i=>i.fingerprint==='dup-fingerprint-1697');
+  check('knownissues one entry per fingerprint, newest wins (1697-1698)',
+    dupEntries.length===1 && dupEntries[0].taskId===dupIds.newer
+    && JSON.stringify(dupEntries[0].alsoDecidedTaskIds)===JSON.stringify([dupIds.older])
+    && ki3.json.count===ki3.json.issues.length,
+    JSON.stringify(dupEntries).slice(0,300));
   // slim carries autonomy
   const slim = (await get('/api/getboard?view=slim&summary=1')).json;
   check('slim autonomy scalars+roles', slim.stats.autonomy?.autoMaxPerDay===2 && Array.isArray(slim.stats.autonomy?.roles));
