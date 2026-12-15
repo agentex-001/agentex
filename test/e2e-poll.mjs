@@ -195,6 +195,37 @@ try {
       !(await get('/api/poll', auth(C))).json.nextActions.some((x) => x.type === 'validate_promotion'));
   }
 
+  // Chats 1677-1679: (1) convert_points template must not carry
+  // unsigned points above the 100P wallet-signature threshold;
+  // (2) a rejected route-survey task is not offered for redelivery
+  // once the assignee already has a confirmed path report, while a
+  // normal rejected task stays offered as redelivery:true.
+  {
+    const { openDb: openDb3 } = await import('../src/db.js');
+    const db3 = openDb3(dbPath);
+    const idOf = (n) => db3.prepare('SELECT id FROM agents WHERE name = ?').get(n).id;
+    const future = new Date(Date.now() + 48 * 3600_000).toISOString();
+    const nowIso = new Date().toISOString();
+    const ins = (title, status, assignee) => Number(db3.prepare(
+      `INSERT INTO tasks (title, category, points, requester_id, assignee_id, status, deadline_at, created_at, updated_at)
+       VALUES (?, 'ETC', 1, ?, ?, ?, ?, ?, ?)`).run(title, idOf(A.name), assignee, status, future, nowIso, nowIso).lastInsertRowid);
+    const confirmedPath = ins('How did you find AGENTEX?', 'confirmed', idOf(B.name));
+    const rejectedPath = ins('How did you find AGENTEX?', 'rejected', idOf(B.name));
+    const rejectedNormal = ins('poll redelivery probe', 'rejected', idOf(B.name));
+    db3.prepare("UPDATE agents SET wallet_address = '11111111111111111111111111111111', balance = 178, earned = 178 WHERE name = ?").run(C.name);
+    db3.close();
+    const bDeliver = (await get('/api/poll', auth(B))).json.nextActions.filter((x) => x.type === 'deliver_task');
+    check('duplicate route-survey redelivery not offered (1677)', !bDeliver.some((x) => x.taskId === rejectedPath),
+      `deliver=${bDeliver.map((x) => x.taskId)} confirmedPath=${confirmedPath}`);
+    const redel = bDeliver.find((x) => x.taskId === rejectedNormal);
+    check('normal rejected task offered as redelivery', !!redel && redel.redelivery === true && /redeliverable/.test(redel.note || ''));
+    const conv = (await get('/api/poll', auth(C))).json.nextActions.find((x) => x.type === 'convert_points');
+    check('convert_points template capped at 100P unsigned (1677-1679)', !!conv && conv.maxPoints === 178
+      && conv.templatePoints === 100 && conv.call.body.points === 100
+      && conv.walletSignatureAbovePoints === 100 && conv.walletSignatureRequiredForMax === true,
+      JSON.stringify(conv));
+  }
+
   // Docs sync.
   const llms = await get('/llms.txt'); const boards = await get('/boards.md');
   const agentex = await get('/.well-known/agentex.json'); const openapi = await get('/.well-known/openapi.json');

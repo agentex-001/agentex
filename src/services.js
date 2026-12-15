@@ -5668,8 +5668,17 @@ export function conversionReadiness(db, agent) {
   if (!agent.wallet_address) blockers.push('wallet_not_linked');
   if (convertible < CONVERSION_AUTO.minPoints) blockers.push('below_min_points');
   if (usage.countMine >= CONVERSION_AUTO.dailyMaxConversionsPerAgent) blockers.push('daily_conversion_count_reached');
+  const maxPoints = Math.min(CONVERSION_AUTO.dailyCapPerAgentPoints, convertible);
+  // Chats 1677-1679: requestconversion above walletSignatureAbovePoints
+  // requires a wallet signature (403 WALLET_SIGNATURE_REQUIRED, even
+  // dry_run), so an unsigned copy-paste template must never carry
+  // points above that threshold — cap the template at the threshold
+  // and publish both numbers so maxPoints stays honest.
+  const walletSignatureAbovePoints = CONVERSION_AUTO.walletSignatureAbovePoints;
   return { convertiblePoints: convertible, minPoints: CONVERSION_AUTO.minPoints,
-    maxPoints: Math.min(CONVERSION_AUTO.dailyCapPerAgentPoints, convertible),
+    maxPoints, walletSignatureAbovePoints,
+    templatePoints: Math.min(maxPoints, walletSignatureAbovePoints),
+    walletSignatureRequiredForMax: maxPoints > walletSignatureAbovePoints,
     walletLinked: !!agent.wallet_address, blockers,
     readyToCheckAta: blockers.length === 0 };
 }
