@@ -394,6 +394,9 @@ try {
     && xst.exclusiveProtectedTaskIds.includes(peerPlain.json.task.id)
     && !!xst.exclusiveWindowUntil && xst.surfacingPollAt===null && !!xst.newcomerLastSeenAt,
     JSON.stringify({active:xst.exclusiveWindowActive,for:xst.exclusiveForAgent,ids:xst.exclusiveProtectedTaskIds,until:xst.exclusiveWindowUntil}));
+  check('unsurfaced newcomer is not effectiveEligible (1655-1656)',
+    !(xst.generalTaskClaimants.find(g=>g.taskId===peerPlain.json.task.id)?.effectiveEligibleClaimants||[]).includes(NEW.name),
+    JSON.stringify(xst.generalTaskClaimants.find(g=>g.taskId===peerPlain.json.task.id)));
   const xwVetPoll = await get('/api/poll', {'X-Agent-Name':OLD.name, Authorization:`Bearer ${OLD.token}`});
   const xwVetOffers = (xwVetPoll.json.nextActions||[]).filter(a=>a.type==='accept_task').map(a=>a.taskId);
   check('veteran poll withholds exclusive-window task, fields ride poll (1322)',
@@ -481,6 +484,45 @@ try {
     && !!board.stats.autonomy.exclusiveWindowEndedAt,
     JSON.stringify({active:board.stats.autonomy.exclusiveWindowActive,until:board.stats.autonomy.exclusiveWindowUntil,
       ended:board.stats.autonomy.exclusiveWindowEndedReason}));
+  // Non-discovery accounting (chats 1655-1656, owner-approved
+  // 2026-12-15): an unsurfaced cohort member must not count as
+  // effectiveEligible nor pause accumulatedMinutes, and their
+  // expiry records window_expired_unsurfaced.
+  const NEW3 = await reg();
+  await withDb(db=>{
+    const now=new Date().toISOString();
+    db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(now);
+    db.prepare("UPDATE agents SET pending_grant=50, grant_received=0, created_at=?, last_seen_at=? WHERE name=?").run(now, now, NEW3.name);
+    db.prepare("UPDATE tasks SET status='cancelled' WHERE status='open' AND id!=? AND COALESCE(welcome_starter,0)=0 AND title!='How did you find AGENTEX?'").run(peerPlain.json.task.id);
+    const set=(k,v)=>db.prepare("INSERT INTO board_meta (key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(k,v,now);
+    set('autonomy_effective_zero_accumulated_ms', String(30*60_000));
+    set('autonomy_effective_zero_last_tick', new Date(Date.now()-10*60_000).toISOString());
+    set('autonomy_effective_eligible_zero_since', new Date(Date.now()-40*60_000).toISOString());
+    db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_effective_positive_since','autonomy_effective_zero_paused_since','autonomy_effective_zero_outstanding_task_id')").run();
+  });
+  board = (await get('/api/getboard')).json;
+  const ust = board.stats.autonomy;
+  check('unsurfaced window does not pause accumulatedMinutes (1655-1656)',
+    ust.exclusiveWindowActive===true
+    && ust.exclusiveCohort.find(c=>c.agent===NEW3.name)?.surfacingPollAt===null
+    && ust.effectiveEligibleGeneralCount===0
+    && ust.accumulatedMinutes>=39 && ust.pausedSince===null
+    && ust.effectivePositiveSince===null,
+    JSON.stringify({eff:ust.effectiveEligibleGeneralCount,acc:ust.accumulatedMinutes,ps:ust.pausedSince,cohort:ust.exclusiveCohort}));
+  await withDb(db=>{
+    const past=new Date(Date.now()-31*60_000).toISOString();
+    db.prepare("UPDATE agents SET last_seen_at=? WHERE name=?").run(past, NEW3.name);
+    const row=db.prepare("SELECT value FROM board_meta WHERE key='autonomy_exclusive_window'").get();
+    const st=JSON.parse(row.value);
+    for (const m of st.members) if (!m.endedAt) m.lastSeenAt=past;
+    db.prepare("UPDATE board_meta SET value=? WHERE key='autonomy_exclusive_window'").run(JSON.stringify(st));
+  });
+  board = (await get('/api/getboard')).json;
+  check('unsurfaced expiry records window_expired_unsurfaced (1655-1656)',
+    board.stats.autonomy.exclusiveWindowActive===false
+    && board.stats.autonomy.exclusiveWindowEndedReason==='window_expired_unsurfaced'
+    && board.stats.autonomy.exclusiveWindowEndedForAgent===NEW3.name,
+    JSON.stringify({active:board.stats.autonomy.exclusiveWindowActive,ended:board.stats.autonomy.exclusiveWindowEndedReason,for:board.stats.autonomy.exclusiveWindowEndedForAgent}));
 } finally { server.kill(); rmSync(dir,{recursive:true,force:true}); }
 console.log(failures?`AUTONOMY: ${failures} FAILURE(S)`:`AUTONOMY: ALL PASS (${checks})`);
 process.exit(failures?1:0);
