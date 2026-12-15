@@ -409,7 +409,6 @@ export function validationSummary(db, t) {
   // slots and the sweep clears pre-fix rows; this derivation guard
   // keeps the display honest even if a slot row survives.
   const terminal = ['confirmed', 'confirmed_hold', 'cancelled', 'expired', 'dispute_refunded'].includes(t.status);
-  const validationsPending = terminal ? 0 : rows.filter((r) => r.status === 'pending').length;
   const vExclude = validatorExcludeIds(db, t);
   const enforced = quorumEnforced(db, t.points, vExclude);
   const validationsRequired = enforced
@@ -478,13 +477,29 @@ export function validationSummary(db, t) {
     .filter((s) => validatorSetMemberIds(db).includes(s.id))
     .map((s) => ({ name: s.name, reason: 'SUBJECT_AUTHOR', messageIds: s.messageIds }));
   const eligibleValidators = terminal ? [] : eligibleValidatorsList(db, t.points, vExclude).map((v) => v.name);
+  // Pending means an actionable validator duty (chats 1645-1647,
+  // AGENTEX-018/024, live #172): a confirmable task with
+  // validationsRequired=0 (bootstrap — exclusions left <2 eligible)
+  // owes no quorum decision and poll offers no validate_task, so a
+  // leftover pending slot must not read as pendingValidators /
+  // validationsPending; assignedValidators keeps the slot history.
+  // A pending AUDIT slot (audit_selected) is beyond-quorum by design
+  // and poll does offer it, so it stays pending. Extra non-audit
+  // slots on a quorum-met task with required>0 also stay: they can
+  // still veto by rejecting.
+  const confirmable = confirmableStatus && blocked.length === 0;
+  const noValidatorDuty = terminal
+    || (confirmable && validationsRequired === 0 && t.audit_selected !== 1);
+  const pendingValidators = noValidatorDuty
+    ? [] : rows.filter((r) => r.status === 'pending').map((r) => r.name).filter(Boolean);
+  const validationsPending = pendingValidators.length;
   return {
     // Chat 1391/1395: eligibleValidators lists everyone who COULD be
     // assigned; assignedValidators/pendingValidators name the actual
     // slots, so a validator can tell a real assignment from a blind
     // NOT_ASSIGNED_VALIDATOR bounce before calling approvevalidation.
     assignedValidators: rows.map((r) => r.name).filter(Boolean),
-    pendingValidators: terminal ? [] : rows.filter((r) => r.status === 'pending').map((r) => r.name).filter(Boolean),
+    pendingValidators,
     // Chats 1455-1459: substitute slots added by the sweep when a
     // pending validator was unseen >=60m with quorum unmet. Named
     // explicitly so the substitution is auditable from the task view
@@ -496,7 +511,7 @@ export function validationSummary(db, t) {
     quorumRelaxedReason: awakeComplete ? 'awake_complete' : null,
     awakeCompleteQuorum: awakeComplete,
     approvers,
-    confirmable: confirmableStatus && blocked.length === 0,
+    confirmable,
     confirmBlockedReason: blocked[0] ?? null,
     confirmBlockedReasons: blocked,
     thirdPartyVerificationRequired,

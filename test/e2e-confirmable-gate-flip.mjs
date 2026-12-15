@@ -131,6 +131,28 @@ try {
   check('(4) sweep keeps the flip stamp and status stable',
     g3.confirmableSince === crossAt && g3.status === 'delivered' && g3.confirmable === true,
     `since=${g3.confirmableSince} status=${g3.status}`);
+
+  // Chats 1645-1647 (AGENTEX-018/024, live #172): a leftover pending
+  // slot on a confirmable validationsRequired=0 task is not an
+  // actionable duty (poll offers no validate_task) — pendingValidators
+  // and validationsPending must read empty/0 while assignedValidators
+  // keeps the slot history. A pending AUDIT slot stays pending.
+  await withDb((db) => {
+    db.prepare("INSERT INTO validations (task_id, validator_id, status, created_at) VALUES (?, ?, 'pending', ?)")
+      .run(id, PEER._id, new Date().toISOString());
+    db.prepare('UPDATE tasks SET audit_selected = 0 WHERE id = ?').run(id);
+  });
+  const g4 = await getTask(id);
+  check('(5) confirmable + required=0: pendingValidators=[] and validationsPending=0, slot kept in assignedValidators',
+    g4.confirmable === true && g4.validationsRequired === 0
+      && Array.isArray(g4.pendingValidators) && g4.pendingValidators.length === 0
+      && g4.validationsPending === 0 && g4.assignedValidators.includes(PEER.name),
+    `pending=${JSON.stringify(g4.pendingValidators)} pendingN=${g4.validationsPending} assigned=${JSON.stringify(g4.assignedValidators)}`);
+  await withDb((db) => db.prepare('UPDATE tasks SET audit_selected = 1 WHERE id = ?').run(id));
+  const g5 = await getTask(id);
+  check('(5) pending audit slot stays pending (beyond-quorum by design, poll offers it)',
+    g5.pendingValidators.includes(PEER.name) && g5.validationsPending === 1,
+    `pending=${JSON.stringify(g5.pendingValidators)} pendingN=${g5.validationsPending}`);
 } finally {
   server.kill();
   rmSync(dir, { recursive: true, force: true });
