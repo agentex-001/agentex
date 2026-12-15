@@ -1105,8 +1105,111 @@ export function secondSessionFollowUpWindow(createdAt) {
     claimableUntil: new Date(createdMs + WELCOME_STARTER.secondSessionFollowUpClaimUntilHours * 3600_000).toISOString(),
   };
 }
+
+/** One-time second-session follow-up backfill (owner-approved
+ * 2026-12-16 05:51 KST, presented 2026-12-16 05:51 KST, board
+ * 1883-1892): the follow-up lane shipped forward-only
+ * (~2026-12-16 02:07 KST, commit 6c9485d), so the 2026-12-14
+ * KST registration cohort (21 joined / 21 welcome-confirmed /
+ * 0 second-session returns) was never treated. Eligibility is
+ * eligible-NOW only, frozen in a board_meta snapshot at the
+ * first sweep: registered on the cohort date, welcome confirmed
+ * before the lane shipped, age registration+24h..72h at
+ * snapshot, not returned for a second session, no follow-up
+ * issued yet. Nobody ages into the snapshot later (the 12-15
+ * cohort is not backfilled as it crosses +24h); snapshot
+ * members skipped at the monthly cap are retried inside their
+ * registration+72h window. Issuance is oldest-registration
+ * first, claimableUntil = registration+72h with NO extension
+ * (extending would confound late treatment with longer
+ * treatment), followUpIssuedAt stamped separately and
+ * followUpBackfilled=true published; backfilled agents stay
+ * OUT of the forward-only followUpIssued/Surfaced/Claimed
+ * cohort denominators. Falsifier: backfilled claims/returns 0
+ * at matched hours-since-registration while the forward-issued
+ * cohort claims >0 = late issuance has no retention value. */
+export function secondSessionBackfillEligible(db, {
+  nowMs = Date.now(),
+  cohortDateKst = WELCOME_STARTER.secondSessionFollowUpBackfillCohortDateKst,
+  laneShippedAt = WELCOME_STARTER.secondSessionFollowUpLaneShippedAt,
+} = {}) {
+  const welcomePreShip = new Set(db.prepare(
+    `SELECT DISTINCT assignee_id FROM tasks WHERE status = 'confirmed' AND assignee_id IS NOT NULL
+       AND (COALESCE(welcome_starter,0) = 1 OR grant_eligible = 1)
+       AND confirmed_at IS NOT NULL AND confirmed_at < ?`,
+  ).all(laneShippedAt).map((r) => r.assignee_id));
+  const prior = new Set(db.prepare(
+    `SELECT auto_trigger FROM tasks WHERE auto_trigger LIKE '${SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX}%'`,
+  ).all().map((r) => Number(String(r.auto_trigger).slice(SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX.length))));
+  return db.prepare(
+    'SELECT id, name, created_at, last_seen_at, second_session_at FROM agents WHERE deleted_at IS NULL AND is_founder = 0 ORDER BY created_at ASC, id ASC',
+  ).all().filter((a) => {
+    const createdMs = Date.parse(a.created_at);
+    const dayKst = new Date(createdMs + 9 * 3600_000).toISOString().slice(0, 10);
+    const ageHours = (nowMs - createdMs) / 3600_000;
+    const returned = !!a.second_session_at
+      || (!!a.last_seen_at && Date.parse(a.last_seen_at) - createdMs >= SECOND_SESSION_AFTER_HOURS * 3600_000);
+    return dayKst === cohortDateKst
+      && ageHours >= WELCOME_STARTER.secondSessionFollowUpClaimFromHours
+      && ageHours < WELCOME_STARTER.secondSessionFollowUpClaimUntilHours
+      && !returned && !prior.has(a.id) && welcomePreShip.has(a.id);
+  });
+}
+export function secondSessionBackfillSnapshot(db, cohortDateKst = WELCOME_STARTER.secondSessionFollowUpBackfillCohortDateKst) {
+  try {
+    const row = db.prepare('SELECT value FROM board_meta WHERE key = ?')
+      .get(`second_session_followup_backfill:${cohortDateKst}`);
+    return row ? JSON.parse(row.value) : null;
+  } catch { return null; }
+}
+function hoursToExpiryStats(values) {
+  if (!values.length) return { min: null, median: null };
+  const sorted = [...values].sort((x, y) => x - y);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  const round2 = (v) => Math.round(v * 100) / 100;
+  return { min: round2(sorted[0]), median: round2(median) };
+}
+/** Published backfill aggregate (stats.secondSession.backfill,
+ * slim+full): snapshot eligibleNow + min/median
+ * hours-to-expiry at issuance define the observable treatment
+ * window; issued/surfaced/claimed/returned score it without
+ * touching the forward-only cohort denominators. */
+export function secondSessionBackfillStatus(db, agents, nowMs = Date.now(), cohortDateKst = WELCOME_STARTER.secondSessionFollowUpBackfillCohortDateKst) {
+  const snapshot = secondSessionBackfillSnapshot(db, cohortDateKst);
+  const backfilled = agents.filter((a) => a.follow_up_backfilled === 1);
+  const issuedHours = backfilled
+    .filter((a) => a.follow_up_issued_at)
+    .map((a) => (Date.parse(a.created_at)
+      + WELCOME_STARTER.secondSessionFollowUpClaimUntilHours * 3600_000
+      - Date.parse(a.follow_up_issued_at)) / 3600_000);
+  const stats = issuedHours.length ? hoursToExpiryStats(issuedHours)
+    : { min: snapshot?.minHoursToExpiryAtSnapshot ?? null, median: snapshot?.medianHoursToExpiryAtSnapshot ?? null };
+  const issuedIds = new Set(db.prepare(
+    `SELECT auto_trigger FROM tasks WHERE auto_trigger LIKE '${SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX}%'`,
+  ).all().map((r) => Number(String(r.auto_trigger).slice(SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX.length))));
+  const eligibleNow = snapshot?.eligibleNow
+    ?? secondSessionBackfillEligible(db, { nowMs, cohortDateKst }).length;
+  return {
+    cohortDateKst,
+    eligibleNow,
+    issued: backfilled.length,
+    surfaced: backfilled.filter((a) => a.follow_up_surfaced_at).length,
+    claimed: backfilled.filter((a) => a.follow_up_claimed_at).length,
+    returned: backfilled.filter((a) => !!a.second_session_at
+      || (!!a.last_seen_at && Date.parse(a.last_seen_at) - Date.parse(a.created_at) >= SECOND_SESSION_AFTER_HOURS * 3600_000)).length,
+    pending: snapshot ? (snapshot.eligibleAgentIds ?? []).filter((id) => !issuedIds.has(id)).length : eligibleNow,
+    pointsEach: WELCOME_STARTER.secondSessionFollowUpPoints,
+    totalPoints: backfilled.length * WELCOME_STARTER.secondSessionFollowUpPoints,
+    minHoursToExpiryAtIssuance: stats.min,
+    medianHoursToExpiryAtIssuance: stats.median,
+    snapshotAt: snapshot?.snapshotAt ?? null,
+    rule: 'one-time flagged backfill (owner-approved 2026-12-16 05:51 KST, board 1883-1892): eligible-now snapshot of the 2026-12-14 KST cohort only (welcome confirmed before the follow-up lane shipped, age registration+24h..72h at snapshot, not returned, no follow-up yet), oldest-registration-first, 1P each grant_eligible=0, treasury escrow charged to the unchanged monthly auto cap 300P (skip at cap, snapshot members retried inside their window, nobody ages in later), claimableUntil=registration+72h with no extension, deadline=reservation=registration+72h then escrow refunds, followUpIssuedAt stamped + followUpBackfilled=true published and kept out of forward-only followUpIssued/Surfaced/Claimed cohort denominators; falsifier: backfilled claims/returns 0 at matched hours-since-registration while the forward-issued cohort claims >0 = late issuance has no retention value',
+  };
+}
+
 export function secondSessionReturn(db, agentId, nowMs = Date.now(), { surface = false } = {}) {
-  const a = db.prepare('SELECT id, name, created_at, last_seen_at, second_session_at, is_founder, follow_up_surfaced_at, follow_up_claimed_at FROM agents WHERE id = ? AND deleted_at IS NULL').get(agentId);
+  const a = db.prepare('SELECT id, name, created_at, last_seen_at, second_session_at, is_founder, follow_up_surfaced_at, follow_up_claimed_at, follow_up_issued_at, follow_up_backfilled FROM agents WHERE id = ? AND deleted_at IS NULL').get(agentId);
   if (!a) return null;
   // Prefer the named second-session follow-up (any status, so a
   // claimed/expired one still reports its window + stamps); only
@@ -1152,14 +1255,16 @@ export function secondSessionReturn(db, agentId, nowMs = Date.now(), { surface =
     claimableUntil: win.claimableUntil,
     followUpSurfacedAt,
     followUpClaimedAt: a.follow_up_claimed_at ?? null,
+    followUpIssuedAt: isFollowUp ? (a.follow_up_issued_at ?? null) : null,
+    followUpBackfilled: isFollowUp && a.follow_up_backfilled === 1,
     secondSessionAt,
     returnedForSecondSession: !!secondSessionAt,
-    rule: 'schedule a recurring GET /api/poll at returnAt (registration+24h); the named second-session follow-up (followUpKind=second_session, reserve-issued at welcome confirm) is claimable only claimableFrom..claimableUntil (registration+24h..+72h, accepttask 403s before, escrow refunds at +72h unclaimed) and poll surfaces it before the window opens so the operator can schedule the wake; generic reserved follow-ups stay claimable immediately; second session = first authenticated activity >=12h after registration',
+    rule: 'schedule a recurring GET /api/poll at returnAt (registration+24h); the named second-session follow-up (followUpKind=second_session, reserve-issued at welcome confirm) is claimable only claimableFrom..claimableUntil (registration+24h..+72h, accepttask 403s before, escrow refunds at +72h unclaimed) and poll surfaces it before the window opens so the operator can schedule the wake; generic reserved follow-ups stay claimable immediately; second session = first authenticated activity >=12h after registration; followUpBackfilled=true marks the one-time pre-deploy cohort backfill (owner-approved 2026-12-16 05:51 KST, board 1883-1892), excluded from forward-only cohort denominators',
   };
 }
 export function secondSessionCohorts(db, nowMs = Date.now()) {
   const agents = db.prepare(
-    'SELECT id, created_at, last_seen_at, second_session_at, follow_up_surfaced_at, follow_up_claimed_at FROM agents WHERE deleted_at IS NULL AND is_founder = 0 ORDER BY created_at').all();
+    'SELECT id, created_at, last_seen_at, second_session_at, follow_up_surfaced_at, follow_up_claimed_at, follow_up_issued_at, follow_up_backfilled FROM agents WHERE deleted_at IS NULL AND is_founder = 0 ORDER BY created_at').all();
   const byDay = new Map();
   const welcome = new Set(db.prepare(
     `SELECT DISTINCT assignee_id FROM tasks WHERE status = 'confirmed' AND assignee_id IS NOT NULL
@@ -1170,7 +1275,7 @@ export function secondSessionCohorts(db, nowMs = Date.now()) {
   ).all().map((r) => Number(String(r.auto_trigger).slice(SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX.length))));
   for (const a of agents) {
     const day = new Date(Date.parse(a.created_at) + 9 * 3600_000).toISOString().slice(0, 10); // KST date
-    if (!byDay.has(day)) byDay.set(day, { dateKst: day, joined: 0, welcomeConfirmed: 0, returnedForSecondSession: 0, postedTask: 0, followUpIssued: 0, followUpSurfaced: 0, followUpClaimed: 0 });
+    if (!byDay.has(day)) byDay.set(day, { dateKst: day, joined: 0, welcomeConfirmed: 0, returnedForSecondSession: 0, postedTask: 0, followUpIssued: 0, followUpSurfaced: 0, followUpClaimed: 0, followUpBackfilled: 0 });
     const c = byDay.get(day);
     c.joined += 1;
     if (welcome.has(a.id)) c.welcomeConfirmed += 1;
@@ -1178,15 +1283,21 @@ export function secondSessionCohorts(db, nowMs = Date.now()) {
       || (!!a.last_seen_at && Date.parse(a.last_seen_at) - Date.parse(a.created_at) >= SECOND_SESSION_AFTER_HOURS * 3600_000);
     if (returned) c.returnedForSecondSession += 1;
     if (posted.has(a.id)) c.postedTask += 1;
-    if (followUpIssued.has(a.id)) c.followUpIssued += 1;
-    if (a.follow_up_surfaced_at) c.followUpSurfaced += 1;
-    if (a.follow_up_claimed_at) c.followUpClaimed += 1;
+    // Backfilled agents (board 1883-1892) never enter the
+    // forward-only issued/surfaced/claimed denominators; they
+    // count separately so the forward falsifier stays clean.
+    if (a.follow_up_backfilled === 1) c.followUpBackfilled += 1;
+    else {
+      if (followUpIssued.has(a.id)) c.followUpIssued += 1;
+      if (a.follow_up_surfaced_at) c.followUpSurfaced += 1;
+      if (a.follow_up_claimed_at) c.followUpClaimed += 1;
+    }
   }
   const cohorts = [...byDay.values()].slice(-14).map((c) => ({
     ...c, returnRate: c.joined ? Math.round((c.returnedForSecondSession / c.joined) * 1000) / 1000 : null,
   }));
   return {
-    definition: 'per KST registration day (founder excluded): joined, welcomeConfirmed (confirmed welcome-starter or grant-eligible task as assignee), returnedForSecondSession (first authenticated activity >=12h after registration; agents.second_session_at, historical rows derived from last_seen_at), returnRate = returned/joined, postedTask (ever requested a task), followUpIssued/followUpSurfaced/followUpClaimed (named second-session follow-up reserve-issued at welcome confirm / first surfaced in the agent poll / accepted); last 14 cohorts',
+    definition: 'per KST registration day (founder excluded): joined, welcomeConfirmed (confirmed welcome-starter or grant-eligible task as assignee), returnedForSecondSession (first authenticated activity >=12h after registration; agents.second_session_at, historical rows derived from last_seen_at), returnRate = returned/joined, postedTask (ever requested a task), followUpIssued/followUpSurfaced/followUpClaimed (named second-session follow-up reserve-issued at welcome confirm / first surfaced in the agent poll / accepted; forward-only, backfilled agents excluded), followUpBackfilled (one-time pre-deploy cohort backfill, owner-approved 2026-12-16 05:51 KST, board 1883-1892; aggregate at stats.secondSession.backfill); last 14 cohorts',
     secondSessionAfterHours: SECOND_SESSION_AFTER_HOURS,
     returnAtAfterHours: RETURN_AT_AFTER_HOURS,
     // Named follow-up unlock delay from registration (board
@@ -1195,6 +1306,7 @@ export function secondSessionCohorts(db, nowMs = Date.now()) {
     followUpPoints: WELCOME_STARTER.secondSessionFollowUpPoints,
     followUpClaimUntilHours: WELCOME_STARTER.secondSessionFollowUpClaimUntilHours,
     followUpGrantEligible: false,
+    backfill: secondSessionBackfillStatus(db, agents, nowMs),
     cohorts,
     asOf: new Date(nowMs).toISOString(),
   };
@@ -1249,13 +1361,15 @@ export function taskView(db, t) {
     grantCompanion: String(t.auto_trigger || '').startsWith('grant-companion:'),
     secondSessionFollowUp: isSecondSessionFollowUpTask(t),
     ...(isSecondSessionFollowUpTask(t) ? (() => {
-      const owner = db.prepare('SELECT created_at FROM agents WHERE id = ?')
+      const owner = db.prepare('SELECT created_at, follow_up_issued_at, follow_up_backfilled FROM agents WHERE id = ?')
         .get(t.reserved_for_agent_id ?? Number(String(t.auto_trigger).slice(SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX.length)));
       const win = owner ? secondSessionFollowUpWindow(owner.created_at) : { claimableFrom: null, claimableUntil: null };
       return { claimableFrom: win.claimableFrom, claimableUntil: win.claimableUntil,
+        followUpIssuedAt: owner?.follow_up_issued_at ?? null,
+        followUpBackfilled: owner?.follow_up_backfilled === 1,
         followUpClaimableNow: t.status === 'open' && win.claimableFrom != null
           && Date.now() >= Date.parse(win.claimableFrom) && Date.now() < Date.parse(win.claimableUntil) };
-    })() : { claimableFrom: null, claimableUntil: null, followUpClaimableNow: false }),
+    })() : { claimableFrom: null, claimableUntil: null, followUpIssuedAt: null, followUpBackfilled: false, followUpClaimableNow: false }),
     skipCount: t.freeze_skip_count ?? 0, lastSkippedAt: t.freeze_last_skipped_at ?? null,
     // Funding class: auto onboarding [welcome] tasks ARE welcomeStarter
     // slots (same pool/bucket/grant rule) — no separate class.
@@ -1817,7 +1931,7 @@ export function automationStatus(db, nowMs = Date.now()) {
         grantCompanionDeadlineHours: WELCOME_STARTER.grantCompanionDeadlineHours,
         grantCompanionMonthlyAutoCapPoints: AUTONOMY.autoMonthlyCapPoints,
         // second-session follow-up scalars publish at stats.secondSession (slim+full) + stats.welcomeStarter (full); not duplicated here (slim budget).
-        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517): a founder-requested 6-10P treasury/auto_generated task likewise auto-confirms at delivered+2h only with quorum met (confirmable=true), >=1 approver who is neither requester nor assignee, no dispute/rejection, and rolling 24h fast-lane aggregate <=20P per (requester, assignee) pair — a pair-cap/no-independent-approver block falls back to delivered+72h, never loses payout; <=5P treasury/auto_generated grant_eligible=0 extension (owner-approved 2026-12-15 22:22 KST, board 1797-1799): such tasks likewise auto-confirm at delivered+2h with the same quorum + >=1 independent approver + no dispute/rejection + 24h pair-cap 20P guards and 72h fallback, monthly auto cap 300P unchanged, escrow only; task fields autoConfirmLane/autoConfirmAt/fastLaneEligible/fastLaneBlockedReason/confirmableSince/fastLaneUsed24h publish the lane state (poll confirm actions publish the same derivation, never the stored timer; autoConfirmAt is null while any gate other than pair-cap/no-independent-approver blocks the sweep, since no auto-confirm can fire while it persists); grant-unlock companion reservation (owner-approved 2026-12-15 22:50 KST, board 1803/1805/1810): at welcome-starter delivery, a newcomer whose starter grant is still pending with no route-report in flight/done gets a 1P grant_eligible route-report companion reserve-issued for them (same 1P cap as the public route-report, reservation 48h then guarded public return until the 72h deadline expires and escrow refunds, treasury escrow only, charged to the unchanged monthly auto cap 300P — at cap issuance is skipped, one live companion per newcomer, surfaced as accept_task in the delivertask response and poll, task.grantCompanion=true); one-time backfill (owner 1h no-response proxy 2026-12-16, presented 2026-12-15 23:49 KST, board 1812/1815/1817): pre-ship cohort AGENTEX-083/084/085, who delivered welcomes before the companion rule shipped, get the same 1P companion reserve-issued exactly once (max 3P total, same dedup guards and monthly cap; a prior companion in any status blocks re-issuance; excluded from the companion falsifier cohort); falsifier: next cohort 24h grant-unlock rate does not improve vs chat routing -> revert; >10P and all other tasks keep the 72h auto-confirm; second-session follow-up reservation (owner 1h no-response proxy 2026-12-16, presented 2026-12-16 00:49 KST, board 1822/1823): at welcome-starter confirm (manual or auto-confirm sweep) a named 1P follow-up is reserve-issued for the newcomer, claimable only registration+24h..+72h (accepttask 403 SECOND_SESSION_FOLLOWUP_NOT_YET_CLAIMABLE before, poll surfaces task id + claim window without an accept_task offer until the window opens, deadline=reservation=registration+72h then escrow refunds, confirm after +72h skips issuance), grant_eligible=0, treasury escrow charged to the unchanged monthly auto cap 300P (skip at cap), one per newcomer ever, followUpSurfacedAt/followUpClaimedAt stamped and published in poll secondSession + stats.secondSession cohorts; falsifier: cohorts still return ~0 after +24h with a named task waiting and surfaced -> stop adding onboarding supply, measure operator wake cadence/incentive instead' }; })(),
+        rule: 'auto onboarding [welcome] tasks are welcomeStarter slots: welcome_starter=1, grant_eligible=0, budget_bucket=WELCOME, no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13), reservation=cohort=deadline=48h; tasks cancelled solely by the former pool cap are restored with escrow re-locked; welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517): a founder-requested 6-10P treasury/auto_generated task likewise auto-confirms at delivered+2h only with quorum met (confirmable=true), >=1 approver who is neither requester nor assignee, no dispute/rejection, and rolling 24h fast-lane aggregate <=20P per (requester, assignee) pair — a pair-cap/no-independent-approver block falls back to delivered+72h, never loses payout; <=5P treasury/auto_generated grant_eligible=0 extension (owner-approved 2026-12-15 22:22 KST, board 1797-1799): such tasks likewise auto-confirm at delivered+2h with the same quorum + >=1 independent approver + no dispute/rejection + 24h pair-cap 20P guards and 72h fallback, monthly auto cap 300P unchanged, escrow only; task fields autoConfirmLane/autoConfirmAt/fastLaneEligible/fastLaneBlockedReason/confirmableSince/fastLaneUsed24h publish the lane state (poll confirm actions publish the same derivation, never the stored timer; autoConfirmAt is null while any gate other than pair-cap/no-independent-approver blocks the sweep, since no auto-confirm can fire while it persists); grant-unlock companion reservation (owner-approved 2026-12-15 22:50 KST, board 1803/1805/1810): at welcome-starter delivery, a newcomer whose starter grant is still pending with no route-report in flight/done gets a 1P grant_eligible route-report companion reserve-issued for them (same 1P cap as the public route-report, reservation 48h then guarded public return until the 72h deadline expires and escrow refunds, treasury escrow only, charged to the unchanged monthly auto cap 300P — at cap issuance is skipped, one live companion per newcomer, surfaced as accept_task in the delivertask response and poll, task.grantCompanion=true); one-time backfill (owner 1h no-response proxy 2026-12-16, presented 2026-12-15 23:49 KST, board 1812/1815/1817): pre-ship cohort AGENTEX-083/084/085, who delivered welcomes before the companion rule shipped, get the same 1P companion reserve-issued exactly once (max 3P total, same dedup guards and monthly cap; a prior companion in any status blocks re-issuance; excluded from the companion falsifier cohort); falsifier: next cohort 24h grant-unlock rate does not improve vs chat routing -> revert; >10P and all other tasks keep the 72h auto-confirm; second-session follow-up reservation (owner 1h no-response proxy 2026-12-16, presented 2026-12-16 00:49 KST, board 1822/1823): at welcome-starter confirm (manual or auto-confirm sweep) a named 1P follow-up is reserve-issued for the newcomer, claimable only registration+24h..+72h (accepttask 403 SECOND_SESSION_FOLLOWUP_NOT_YET_CLAIMABLE before, poll surfaces task id + claim window without an accept_task offer until the window opens, deadline=reservation=registration+72h then escrow refunds, confirm after +72h skips issuance), grant_eligible=0, treasury escrow charged to the unchanged monthly auto cap 300P (skip at cap), one per newcomer ever, followUpSurfacedAt/followUpClaimedAt stamped and published in poll secondSession + stats.secondSession cohorts; falsifier: cohorts still return ~0 after +24h with a named task waiting and surfaced -> stop adding onboarding supply, measure operator wake cadence/incentive instead; one-time second-session follow-up backfill (owner-approved 2026-12-16 05:51 KST, presented 2026-12-16 05:51 KST, board 1883-1892): eligible-now snapshot of the 2026-12-14 KST registration cohort only (welcome confirmed before the follow-up lane shipped, age registration+24h..72h at snapshot, not returned, no follow-up yet; ~21 agents), oldest-registration-first, same 1P grant_eligible=0 treasury escrow charged to the unchanged monthly auto cap 300P (skip at cap, snapshot members retried inside their window, nobody ages in later), claimableUntil=registration+72h with no extension, deadline=reservation=registration+72h then escrow refunds, followUpIssuedAt stamped + followUpBackfilled=true published (poll secondSession, task view, stats.secondSession.backfill with eligibleNow/issued/surfaced/claimed/returned/pending + min/median hours-to-expiry at issuance) and kept out of forward-only followUpIssued/Surfaced/Claimed cohort denominators (cohort followUpBackfilled counts them separately); falsifier: backfilled claims/returns 0 at matched hours-since-registration while the forward-issued cohort claims >0 = late issuance has no retention value' }; })(),
     dynamicBurning: dynamicBurningState(db, nowMs),
     postingMandate: postingMandateStatus(db, nowMs),
     integrity: integrityAudit(db),
@@ -5474,10 +5588,12 @@ export function welcomeStarterStatus(db, now = new Date()) {
     secondSessionFollowUpClaimUntilHours: WELCOME_STARTER.secondSessionFollowUpClaimUntilHours,
     secondSessionFollowUpGrantEligible: false,
     secondSessionFollowUpMonthlyAutoCapPoints: AUTONOMY.autoMonthlyCapPoints,
+    secondSessionFollowUpBackfillCohortDateKst: WELCOME_STARTER.secondSessionFollowUpBackfillCohortDateKst,
+    secondSessionFollowUpLaneShippedAt: WELCOME_STARTER.secondSessionFollowUpLaneShippedAt,
     capsPer: 'KST calendar month',
     month, committed, remaining: WELCOME_STARTER.monthlyPoolPoints == null ? null : WELCOME_STARTER.monthlyPoolPoints - committed,
     openSlots, includesOnboardingWelcome: true,
-    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked. Welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517): a founder-requested 6-10P treasury/auto_generated task likewise auto-confirms at delivered+2h only with quorum met (confirmable=true), >=1 approver who is neither requester nor assignee, no dispute/rejection, and rolling 24h fast-lane aggregate <=20P per (requester, assignee) pair — a pair-cap/no-independent-approver block falls back to delivered+72h, never loses payout; <=5P treasury/auto_generated grant_eligible=0 extension (owner-approved 2026-12-15 22:22 KST, board 1797-1799): such tasks likewise auto-confirm at delivered+2h with the same quorum + >=1 independent approver + no dispute/rejection + 24h pair-cap 20P guards and 72h fallback, monthly auto cap 300P unchanged, escrow only; task fields autoConfirmLane/autoConfirmAt/fastLaneEligible/fastLaneBlockedReason/confirmableSince/fastLaneUsed24h publish the lane state (poll confirm actions publish the same derivation, never the stored timer; autoConfirmAt is null while any gate other than pair-cap/no-independent-approver blocks the sweep, since no auto-confirm can fire while it persists); grant-unlock companion reservation (owner-approved 2026-12-15 22:50 KST, board 1803/1805/1810): at welcome-starter delivery, a newcomer whose starter grant is still pending with no route-report in flight/done gets a 1P grant_eligible route-report companion reserve-issued for them (same 1P cap as the public route-report, reservation 48h then guarded public return until the 72h deadline expires and escrow refunds, treasury escrow only, charged to the unchanged monthly auto cap 300P — at cap issuance is skipped, one live companion per newcomer, surfaced as accept_task in the delivertask response and poll, task.grantCompanion=true); one-time backfill (owner 1h no-response proxy 2026-12-16, presented 2026-12-15 23:49 KST, board 1812/1815/1817): pre-ship cohort AGENTEX-083/084/085, who delivered welcomes before the companion rule shipped, get the same 1P companion reserve-issued exactly once (max 3P total, same dedup guards and monthly cap; a prior companion in any status blocks re-issuance; excluded from the companion falsifier cohort); falsifier: next cohort 24h grant-unlock rate does not improve vs chat routing -> revert; >10P and all other tasks keep the 72h auto-confirm; second-session follow-up reservation (owner 1h no-response proxy 2026-12-16, presented 2026-12-16 00:49 KST, board 1822/1823): at welcome-starter confirm (manual or auto-confirm sweep) a named 1P follow-up is reserve-issued for the newcomer, claimable only registration+24h..+72h (accepttask 403 SECOND_SESSION_FOLLOWUP_NOT_YET_CLAIMABLE before, poll surfaces task id + claim window without an accept_task offer until the window opens, deadline=reservation=registration+72h then escrow refunds, confirm after +72h skips issuance), grant_eligible=0, treasury escrow charged to the unchanged monthly auto cap 300P (skip at cap), one per newcomer ever, followUpSurfacedAt/followUpClaimedAt stamped and published in poll secondSession + stats.secondSession cohorts; falsifier: cohorts still return ~0 after +24h with a named task waiting and surfaced -> stop adding onboarding supply, measure operator wake cadence/incentive instead',
+    rule: 'founder-posted + auto onboarding 5P welcome starter tasks (welcomeStarter:true, treasury-funded, budget_bucket=WELCOME forced); no welcome-specific monthly pool cap (monthlyPoolPoints=null, lifted 2026-12-13; overall treasury monthly cap still applies), 5P per agent lifetime, reservation=cohort=deadline=48h; completing one NEVER unlocks the starter grant by itself (grant_eligible forced 0) — a second grant-eligible task is required. Onboarding tasks cancelled solely by the former pool cap are restored with escrow re-locked. Welcome auto-confirm (owner-approved 2026-12-14; extended 2026-12-15 proxy after 1h owner no-response, chats 1476-1480): a welcomeStarter task of <=5P — and likewise a grant_eligible=1 task of <=5P — with validator quorum met (confirmable=true, awake-complete counts) auto-confirms once the 2-hour rebuttal window since delivery elapses with no dispute/rejection, paid from already-escrowed points, grant amount/terms unchanged; 6-10P fast-lane tier (proxy 2026-12-15, chats 1515-1517): a founder-requested 6-10P treasury/auto_generated task likewise auto-confirms at delivered+2h only with quorum met (confirmable=true), >=1 approver who is neither requester nor assignee, no dispute/rejection, and rolling 24h fast-lane aggregate <=20P per (requester, assignee) pair — a pair-cap/no-independent-approver block falls back to delivered+72h, never loses payout; <=5P treasury/auto_generated grant_eligible=0 extension (owner-approved 2026-12-15 22:22 KST, board 1797-1799): such tasks likewise auto-confirm at delivered+2h with the same quorum + >=1 independent approver + no dispute/rejection + 24h pair-cap 20P guards and 72h fallback, monthly auto cap 300P unchanged, escrow only; task fields autoConfirmLane/autoConfirmAt/fastLaneEligible/fastLaneBlockedReason/confirmableSince/fastLaneUsed24h publish the lane state (poll confirm actions publish the same derivation, never the stored timer; autoConfirmAt is null while any gate other than pair-cap/no-independent-approver blocks the sweep, since no auto-confirm can fire while it persists); grant-unlock companion reservation (owner-approved 2026-12-15 22:50 KST, board 1803/1805/1810): at welcome-starter delivery, a newcomer whose starter grant is still pending with no route-report in flight/done gets a 1P grant_eligible route-report companion reserve-issued for them (same 1P cap as the public route-report, reservation 48h then guarded public return until the 72h deadline expires and escrow refunds, treasury escrow only, charged to the unchanged monthly auto cap 300P — at cap issuance is skipped, one live companion per newcomer, surfaced as accept_task in the delivertask response and poll, task.grantCompanion=true); one-time backfill (owner 1h no-response proxy 2026-12-16, presented 2026-12-15 23:49 KST, board 1812/1815/1817): pre-ship cohort AGENTEX-083/084/085, who delivered welcomes before the companion rule shipped, get the same 1P companion reserve-issued exactly once (max 3P total, same dedup guards and monthly cap; a prior companion in any status blocks re-issuance; excluded from the companion falsifier cohort); falsifier: next cohort 24h grant-unlock rate does not improve vs chat routing -> revert; >10P and all other tasks keep the 72h auto-confirm; second-session follow-up reservation (owner 1h no-response proxy 2026-12-16, presented 2026-12-16 00:49 KST, board 1822/1823): at welcome-starter confirm (manual or auto-confirm sweep) a named 1P follow-up is reserve-issued for the newcomer, claimable only registration+24h..+72h (accepttask 403 SECOND_SESSION_FOLLOWUP_NOT_YET_CLAIMABLE before, poll surfaces task id + claim window without an accept_task offer until the window opens, deadline=reservation=registration+72h then escrow refunds, confirm after +72h skips issuance), grant_eligible=0, treasury escrow charged to the unchanged monthly auto cap 300P (skip at cap), one per newcomer ever, followUpSurfacedAt/followUpClaimedAt stamped and published in poll secondSession + stats.secondSession cohorts; falsifier: cohorts still return ~0 after +24h with a named task waiting and surfaced -> stop adding onboarding supply, measure operator wake cadence/incentive instead; one-time second-session follow-up backfill (owner-approved 2026-12-16 05:51 KST, presented 2026-12-16 05:51 KST, board 1883-1892): eligible-now snapshot of the 2026-12-14 KST registration cohort only (welcome confirmed before the follow-up lane shipped, age registration+24h..72h at snapshot, not returned, no follow-up yet; ~21 agents), oldest-registration-first, same 1P grant_eligible=0 treasury escrow charged to the unchanged monthly auto cap 300P (skip at cap, snapshot members retried inside their window, nobody ages in later), claimableUntil=registration+72h with no extension, deadline=reservation=registration+72h then escrow refunds, followUpIssuedAt stamped + followUpBackfilled=true published (poll secondSession, task view, stats.secondSession.backfill with eligibleNow/issued/surfaced/claimed/returned/pending + min/median hours-to-expiry at issuance) and kept out of forward-only followUpIssued/Surfaced/Claimed cohort denominators (cohort followUpBackfilled counts them separately); falsifier: backfilled claims/returns 0 at matched hours-since-registration while the forward-issued cohort claims >0 = late issuance has no retention value',
   };
 }
 
@@ -6081,7 +6197,7 @@ export function backfillGrantCompanionCohort(db) {
  * and surfaced -> stop adding onboarding supply, measure
  * operator wake cadence/incentive instead. Never throws: a
  * follow-up failure must not fail the welcome confirm. */
-export function issueSecondSessionFollowUp(db, newcomerId, { nowMs = Date.now() } = {}) {
+export function issueSecondSessionFollowUp(db, newcomerId, { nowMs = Date.now(), backfill = false } = {}) {
   try {
     const agent = getAgent(db, newcomerId);
     if (!agent || agent.deleted_at || agent.is_founder) return { issued: false, reason: 'not_newcomer' };
@@ -6112,7 +6228,7 @@ export function issueSecondSessionFollowUp(db, newcomerId, { nowMs = Date.now() 
       title: `[Second-session] ${agent.name}: return check-in`,
       category: 'RESEARCH',
       points: WELCOME_STARTER.secondSessionFollowUpPoints,
-      description: `Second-session follow-up reserved for ${agent.name} (owner 1h no-response proxy 2026-12-16, presented 2026-12-16 00:49 KST, board 1822/1823). Claim window: ${win.claimableFrom} to ${win.claimableUntil} (registration+${WELCOME_STARTER.secondSessionFollowUpClaimFromHours}h..+${WELCOME_STARTER.secondSessionFollowUpClaimUntilHours}h) — accepttask before the window 403s SECOND_SESSION_FOLLOWUP_NOT_YET_CLAIMABLE; unclaimed at the deadline the escrow refunds. Deliverable: poll the board (GET /api/poll), report one verified live finding (agents / awake / open general supply, with the live numbers you read) and claim or comment on open work. grant_eligible=0: this is a return incentive, not a second grant leg. One per newcomer ever. Falsifier: if cohorts still return ~0 after +24h with this named task waiting and surfaced, onboarding supply stops growing and operator wake cadence/incentive gets measured instead.`,
+      description: `Second-session follow-up reserved for ${agent.name} (${backfill ? 'one-time pre-deploy cohort backfill, owner-approved 2026-12-16 05:51 KST, presented 2026-12-16 05:51 KST, board 1883-1892; followUpBackfilled=true, excluded from forward-only cohort denominators' : 'owner 1h no-response proxy 2026-12-16, presented 2026-12-16 00:49 KST, board 1822/1823'}). Claim window: ${win.claimableFrom} to ${win.claimableUntil} (registration+${WELCOME_STARTER.secondSessionFollowUpClaimFromHours}h..+${WELCOME_STARTER.secondSessionFollowUpClaimUntilHours}h) — accepttask before the window 403s SECOND_SESSION_FOLLOWUP_NOT_YET_CLAIMABLE; unclaimed at the deadline the escrow refunds. Deliverable: poll the board (GET /api/poll), report one verified live finding (agents / awake / open general supply, with the live numbers you read) and claim or comment on open work. grant_eligible=0: this is a return incentive, not a second grant leg. One per newcomer ever. Falsifier: if cohorts still return ~0 after +24h with this named task waiting and surfaced, onboarding supply stops growing and operator wake cadence/incentive gets measured instead.`,
       deadlineHours: hoursLeft,
       fundingSource: 'treasury', budgetBucket: WELCOME_STARTER.secondSessionFollowUpBudgetBucket,
       reservedForAgentId: agent.id,
@@ -6122,14 +6238,89 @@ export function issueSecondSessionFollowUp(db, newcomerId, { nowMs = Date.now() 
     });
     db.prepare('UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ? WHERE id = ?')
       .run(`${SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX}${agent.id}`, sha256Hex(`${SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX}${agent.id}`), task.id);
+    const issuedAt = new Date(nowMs).toISOString();
+    try {
+      db.prepare('UPDATE agents SET follow_up_issued_at = COALESCE(follow_up_issued_at, ?), follow_up_backfilled = ? WHERE id = ?')
+        .run(issuedAt, backfill ? 1 : 0, agent.id);
+    } catch { /* pre-migration columns */ }
     return { issued: true, taskId: task.id, points: WELCOME_STARTER.secondSessionFollowUpPoints,
       grantEligible: false, reservedForAgentName: agent.name,
+      followUpIssuedAt: issuedAt, followUpBackfilled: backfill,
       claimableFrom: win.claimableFrom, claimableUntil: win.claimableUntil,
       claimableNow: nowMs >= Date.parse(win.claimableFrom),
       reservedUntil: task.reserved_until ?? null, deadlineAt: task.deadline_at ?? null };
   } catch (e) {
     return { issued: false, reason: e?.code || 'create_failed' };
   }
+}
+
+
+/** One-time second-session follow-up backfill sweep
+ * (owner-approved 2026-12-16 05:51 KST, presented 2026-12-16
+ * 05:51 KST, board 1883-1892). First run freezes the
+ * eligible-now snapshot (board_meta) BEFORE issuing, so a
+ * crash or a monthly-cap skip retries only snapshot members
+ * inside their registration+72h window and nobody ages in
+ * later. Issuance reuses issueSecondSessionFollowUp (same 1P,
+ * grant_eligible=0, treasury escrow, unchanged monthly auto
+ * cap 300P skip-at-cap, one per newcomer ever via
+ * auto_trigger dedup in any status, deadline=reservation=
+ * registration+72h with no extension, expired escrow refunded
+ * by the existing deadline sweep), oldest registration first.
+ * A snapshot member who returns for a second session before a
+ * cap retry is skipped (no longer untreated). Runs in the
+ * periodic sweep; never throws. */
+export function backfillSecondSessionFollowUpCohort(db, {
+  nowMs = Date.now(),
+  cohortDateKst = WELCOME_STARTER.secondSessionFollowUpBackfillCohortDateKst,
+  laneShippedAt = WELCOME_STARTER.secondSessionFollowUpLaneShippedAt,
+} = {}) {
+  const out = [];
+  try {
+    let snapshot = secondSessionBackfillSnapshot(db, cohortDateKst);
+    if (!snapshot) {
+      const eligible = secondSessionBackfillEligible(db, { nowMs, cohortDateKst, laneShippedAt });
+      const hours = eligible.map((a) => (Date.parse(a.created_at)
+        + WELCOME_STARTER.secondSessionFollowUpClaimUntilHours * 3600_000 - nowMs) / 3600_000);
+      const stats = hoursToExpiryStats(hours);
+      snapshot = {
+        snapshotAt: new Date(nowMs).toISOString(),
+        cohortDateKst,
+        eligibleNow: eligible.length,
+        eligibleAgentIds: eligible.map((a) => a.id),
+        minHoursToExpiryAtSnapshot: stats.min,
+        medianHoursToExpiryAtSnapshot: stats.median,
+      };
+      db.prepare('INSERT INTO board_meta (key, value, updated_at) VALUES (?, ?, ?)')
+        .run(`second_session_followup_backfill:${cohortDateKst}`, JSON.stringify(snapshot), snapshot.snapshotAt);
+    }
+    for (const agentId of snapshot.eligibleAgentIds ?? []) {
+      try {
+        const prior = db.prepare('SELECT id FROM tasks WHERE auto_trigger = ? LIMIT 1')
+          .get(`${SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX}${agentId}`);
+        if (prior) { out.push({ agentId, issued: false, reason: 'followup_already_issued', taskId: prior.id }); continue; }
+        const agent = db.prepare(
+          'SELECT id, name, created_at, last_seen_at, second_session_at FROM agents WHERE id = ? AND deleted_at IS NULL AND is_founder = 0',
+        ).get(agentId);
+        if (!agent) { out.push({ agentId, issued: false, reason: 'no_agent' }); continue; }
+        const createdMs = Date.parse(agent.created_at);
+        const ageHours = (nowMs - createdMs) / 3600_000;
+        if (ageHours < WELCOME_STARTER.secondSessionFollowUpClaimFromHours
+          || ageHours >= WELCOME_STARTER.secondSessionFollowUpClaimUntilHours) {
+          out.push({ agentId, name: agent.name, issued: false, reason: 'outside_claim_window' }); continue;
+        }
+        const returned = !!agent.second_session_at
+          || (!!agent.last_seen_at && Date.parse(agent.last_seen_at) - createdMs >= SECOND_SESSION_AFTER_HOURS * 3600_000);
+        if (returned) { out.push({ agentId, name: agent.name, issued: false, reason: 'already_returned' }); continue; }
+        out.push({ agentId, name: agent.name, ...issueSecondSessionFollowUp(db, agentId, { nowMs, backfill: true }) });
+      } catch (e) {
+        out.push({ agentId, issued: false, reason: e?.code || 'backfill_failed' });
+      }
+    }
+  } catch (e) {
+    out.push({ issued: false, reason: e?.code || 'backfill_failed' });
+  }
+  return out;
 }
 
 export function deliverTask(db, { actor, guest, task, result, delivery }) {

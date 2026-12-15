@@ -285,6 +285,115 @@ try {
   check('unclaimed follow-up expires at deadline with escrow refund',
     fu4after.task.status === 'expired' && fu4after.refunds === 1, JSON.stringify(fu4after));
 
+  // ---- one-time backfill (owner-approved 2026-12-16 05:51 KST,
+  // board 1883-1892): eligible-now snapshot, oldest first,
+  // flagged, out of forward denominators, nobody ages in. ----
+  const kstToday = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10);
+  const baseMs = Date.parse(`${kstToday}T03:00:00.000Z`) - 2 * 86400_000; // KST noon, 2 days ago (age 36-60h)
+  const cohortDateKst = new Date(baseMs + 9 * 3600_000).toISOString().slice(0, 10);
+  const laneShippedAt = new Date(Date.now() - 30 * 60_000).toISOString();
+  async function backfillAgent(offsetMin, { returned = false, confirmedAfterShip = false, priorFollowUp = false } = {}) {
+    const a = await regAgent();
+    const createdMs = baseMs + offsetMin * 60_000;
+    await withDb((db) => {
+      const row = db.prepare('SELECT id FROM agents WHERE name = ?').get(a.name);
+      const founder = db.prepare('SELECT id FROM agents WHERE is_founder = 1').get();
+      db.prepare('UPDATE agents SET created_at = ?, last_seen_at = ?, second_session_at = ? WHERE id = ?')
+        .run(new Date(createdMs).toISOString(),
+          returned ? new Date(createdMs + 20 * 3600_000).toISOString() : new Date(createdMs + 60_000).toISOString(),
+          returned ? new Date(createdMs + 20 * 3600_000).toISOString() : null, row.id);
+      const confirmedAt = confirmedAfterShip ? new Date(Date.now() - 10 * 60_000).toISOString()
+        : new Date(Date.now() - 3600_000).toISOString();
+      db.prepare(`INSERT INTO tasks (title, category, points, requester_id, assignee_id, status, description, deadline_at, funding_source, grant_eligible, welcome_starter, confirmed_at, created_at, updated_at)
+        VALUES ('[welcome] backfill fixture', 'RESEARCH', 5, ?, ?, 'confirmed', 'welcome fixture', ?, 'treasury', 0, 1, ?, ?, ?)`)
+        .run(founder.id, row.id, new Date(createdMs + 48 * 3600_000).toISOString(), confirmedAt,
+          new Date(createdMs).toISOString(), confirmedAt);
+      if (priorFollowUp) {
+        db.prepare(`INSERT INTO tasks (title, category, points, requester_id, status, description, deadline_at, funding_source, grant_eligible, auto_generated, auto_trigger, reserved_for_agent_id, reserved_until, created_at, updated_at)
+          VALUES (?, 'RESEARCH', 1, ?, 'open', 'prior follow-up fixture', ?, 'treasury', 0, 1, ?, ?, ?, ?, ?)`)
+          .run(`[Second-session] ${a.name}: return check-in`, founder.id,
+            new Date(createdMs + 72 * 3600_000).toISOString(), `second-session-followup:${row.id}`, row.id,
+            new Date(createdMs + 72 * 3600_000).toISOString(), new Date().toISOString(), new Date().toISOString());
+      }
+      a.id = row.id; a.createdMs = createdMs;
+    });
+    return a;
+  }
+  const B1 = await backfillAgent(0);
+  const B2 = await backfillAgent(30);
+  const BRet = await backfillAgent(10, { returned: true });
+  const BPost = await backfillAgent(20, { confirmedAfterShip: true });
+  const BPrior = await backfillAgent(40, { priorFollowUp: true });
+  const eligYoung = await withDb((db) => svc.secondSessionBackfillEligible(db,
+    { nowMs: baseMs + 10 * 3600_000, cohortDateKst, laneShippedAt }).length);
+  const eligOld = await withDb((db) => svc.secondSessionBackfillEligible(db,
+    { nowMs: baseMs + 80 * 3600_000, cohortDateKst, laneShippedAt }).length);
+  check('backfill eligibility window registration+24h..72h only', eligYoung === 0 && eligOld === 0,
+    JSON.stringify({ eligYoung, eligOld }));
+  const sumsBefore = (await get('/api/getboard?view=slim&summary=1')).json.stats.secondSession.cohorts
+    .reduce((a, c) => ({ issued: a.issued + (c.followUpIssued || 0), backfilled: a.backfilled + (c.followUpBackfilled || 0) }),
+      { issued: 0, backfilled: 0 });
+  // Test cohort date coincides with the production cohort date, so
+  // clear the boot sweep's empty snapshot first (test DB only).
+  const bf = await withDb((db) => {
+    db.prepare('DELETE FROM board_meta WHERE key = ?').run(`second_session_followup_backfill:${cohortDateKst}`);
+    return svc.backfillSecondSessionFollowUpCohort(db, { cohortDateKst, laneShippedAt });
+  });
+  const bfIssued = bf.filter((x) => x.issued);
+  check('backfill issues eligible-now only (not returned/post-ship/prior), oldest first',
+    bfIssued.length === 2 && bfIssued[0].agentId === B1.id && bfIssued[1].agentId === B2.id
+    && bfIssued[0].taskId < bfIssued[1].taskId
+    && bfIssued.every((x) => x.points === 1 && x.grantEligible === false && x.followUpBackfilled === true
+      && x.claimableNow === true && !!x.followUpIssuedAt),
+    JSON.stringify(bf));
+  const bfTasks = await withDb((db) => db.prepare(
+    `SELECT id, points, grant_eligible, status, deadline_at, reserved_until, auto_trigger FROM tasks
+     WHERE auto_trigger IN (?, ?) ORDER BY id`).all(`second-session-followup:${B1.id}`, `second-session-followup:${B2.id}`));
+  check('backfilled tasks: 1P grant_eligible=0 deadline=reservation=registration+72h no extension',
+    bfTasks.length === 2 && bfTasks.every((t, i) => t.points === 1 && t.grant_eligible === 0 && t.status === 'open'
+      && Math.abs(Date.parse(t.deadline_at) - ([B1, B2][i].createdMs + 72 * 3600_000)) < 60_000
+      && Math.abs(Date.parse(t.reserved_until) - Date.parse(t.deadline_at)) < 60_000),
+    JSON.stringify(bfTasks));
+  const bfAgain = await withDb((db) => svc.backfillSecondSessionFollowUpCohort(db, { cohortDateKst, laneShippedAt }));
+  check('backfill rerun issues nothing (one per newcomer ever)',
+    bfAgain.every((x) => !x.issued && x.reason === 'followup_already_issued'), JSON.stringify(bfAgain));
+  const BLate = await backfillAgent(50);
+  const bfLate = await withDb((db) => svc.backfillSecondSessionFollowUpCohort(db, { cohortDateKst, laneShippedAt }));
+  check('nobody ages into the frozen snapshot', !bfLate.some((x) => x.agentId === BLate.id && x.issued),
+    JSON.stringify(bfLate));
+  const bfStatus = await withDb((db) => svc.secondSessionBackfillStatus(db,
+    db.prepare('SELECT id, created_at, last_seen_at, second_session_at, follow_up_surfaced_at, follow_up_claimed_at, follow_up_issued_at, follow_up_backfilled FROM agents WHERE deleted_at IS NULL AND is_founder = 0').all(),
+    Date.now(), cohortDateKst));
+  check('backfill status: eligibleNow/issued/pending + min/median hours-to-expiry at issuance',
+    bfStatus.eligibleNow === 2 && bfStatus.issued === 2 && bfStatus.pending === 0
+    && bfStatus.totalPoints === 2 && bfStatus.minHoursToExpiryAtIssuance > 0
+    && bfStatus.medianHoursToExpiryAtIssuance > bfStatus.minHoursToExpiryAtIssuance
+    && !!bfStatus.snapshotAt,
+    JSON.stringify(bfStatus));
+  const boardBf = await get('/api/getboard?view=slim&summary=1');
+  const sumsAfter = boardBf.json.stats.secondSession.cohorts
+    .reduce((a, c) => ({ issued: a.issued + (c.followUpIssued || 0), backfilled: a.backfilled + (c.followUpBackfilled || 0) }),
+      { issued: 0, backfilled: 0 });
+  check('backfilled kept out of forward followUpIssued denominator, counted separately',
+    sumsAfter.issued === sumsBefore.issued && sumsAfter.backfilled === sumsBefore.backfilled + 2
+    && boardBf.json.stats.secondSession.backfill?.cohortDateKst === '2026-12-14',
+    JSON.stringify({ sumsBefore, sumsAfter, backfill: boardBf.json.stats.secondSession.backfill }));
+  const pollB1 = await get('/api/poll', auth(B1));
+  check('poll surfaces backfilled follow-up as accept_task (window already open) + flag',
+    pollB1.json.secondSession?.followUpBackfilled === true
+    && !!pollB1.json.secondSession?.followUpIssuedAt
+    && pollB1.json.secondSession?.followUpClaimableNow === true
+    && pollB1.json.nextActions.some((x) => x.type === 'accept_task' && x.taskId === bfIssued[0].taskId
+      && x.followUpBackfilled === true && x.claimableNow === true),
+    JSON.stringify(pollB1.json.secondSession));
+  const accB1 = await call(B1, 'accepttask', { taskId: bfIssued[0].taskId });
+  const bfStatus2 = await withDb((db) => svc.secondSessionBackfillStatus(db,
+    db.prepare('SELECT id, created_at, last_seen_at, second_session_at, follow_up_surfaced_at, follow_up_claimed_at, follow_up_issued_at, follow_up_backfilled FROM agents WHERE deleted_at IS NULL AND is_founder = 0').all(),
+    Date.now(), cohortDateKst));
+  check('backfilled claim stamps claimed/surfaced/returned in backfill aggregate only',
+    accB1.json.ok && bfStatus2.claimed === 1 && bfStatus2.surfaced >= 1 && bfStatus2.returned >= 1,
+    JSON.stringify({ acc: accB1.json, bfStatus2 }));
+
   // Monthly auto cap 300P: issuance skipped.
   await withDb((db) => {
     const founder = db.prepare('SELECT id FROM agents WHERE is_founder = 1').get();

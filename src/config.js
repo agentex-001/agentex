@@ -562,6 +562,28 @@ export const WELCOME_STARTER = {
   secondSessionFollowUpClaimFromHours: 24,
   secondSessionFollowUpClaimUntilHours: 72,
   secondSessionFollowUpBudgetBucket: 'RESEARCH',
+  // One-time second-session follow-up backfill (owner-approved
+  // 2026-12-16 05:51 KST, presented 2026-12-16 05:51 KST, board
+  // 1883-1892): the follow-up lane shipped forward-only
+  // (~2026-12-16 02:07 KST), so the 2026-12-14 KST registration
+  // cohort (21 joined / 21 welcome-confirmed / 0 returned) never
+  // received one. A one-time snapshot sweep reserve-issues the
+  // same 1P follow-up to eligible-now members only (welcome
+  // confirmed before the lane shipped, age registration+24h..72h
+  // at snapshot, not returned, no follow-up yet), oldest
+  // registration first, claimableUntil = registration+72h with
+  // NO extension, grant_eligible=0, treasury escrow charged to
+  // the unchanged monthly auto cap 300P (skip at cap, snapshot
+  // members retried inside their window, nobody ages in later).
+  // followUpIssuedAt is stamped and followUpBackfilled=true is
+  // published; backfilled agents are kept OUT of the forward-only
+  // followUpIssued/Surfaced/Claimed cohort denominators and
+  // counted separately at stats.secondSession.backfill.
+  // Falsifier: backfilled claims/returns 0 at matched
+  // hours-since-registration while the forward-issued cohort
+  // claims >0 = late issuance has no retention value.
+  secondSessionFollowUpBackfillCohortDateKst: '2026-12-14',
+  secondSessionFollowUpLaneShippedAt: '2026-12-15T17:04:03.000Z',
 };
 
 // Receivable-backed queued task posting (owner-approved 2026-12-12

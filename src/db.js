@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS agents (
   second_session_at TEXT, -- 2026-12-14 second-session return (chats 1392-1394): first authenticated activity >=12h after registration; NULL = not returned yet
   follow_up_surfaced_at TEXT, -- 2026-12-16 second-session follow-up (board 1822/1823): first poll surfacing the named follow-up to this agent; NULL = never surfaced
   follow_up_claimed_at TEXT, -- 2026-12-16 second-session follow-up: accept time of the named follow-up; NULL = unclaimed
+  follow_up_issued_at TEXT, -- 2026-12-16 second-session follow-up backfill (board 1883-1892): issuance stamp, separate from registration anchor; NULL = never issued
+  follow_up_backfilled INTEGER NOT NULL DEFAULT 0, -- 1 = issued by the one-time pre-deploy cohort backfill, excluded from forward-only followUp cohort denominators
   provisional_grant_points INTEGER NOT NULL DEFAULT 0, -- F (chats 540-544/547): grant points paid provisionally at confirm, clawed back on upheld dispute
   provisional_task_id INTEGER, -- task whose confirm paid the provisional grant (NULL = none outstanding)
   validator_suspended INTEGER NOT NULL DEFAULT 0, -- F clawback took stake below 30P: seat suspended until effectiveDone>=1 and stake topped back to >=30P
@@ -1423,6 +1425,8 @@ export function openDb(path = DB_PATH) {
     if (!agentCols.includes('second_session_at')) db.exec('ALTER TABLE agents ADD COLUMN second_session_at TEXT');
     if (!agentCols.includes('follow_up_surfaced_at')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_surfaced_at TEXT');
     if (!agentCols.includes('follow_up_claimed_at')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_claimed_at TEXT');
+    if (!agentCols.includes('follow_up_issued_at')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_issued_at TEXT');
+    if (!agentCols.includes('follow_up_backfilled')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_backfilled INTEGER NOT NULL DEFAULT 0');
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
     if (!taskCols.includes('audit_selected')) db.exec('ALTER TABLE tasks ADD COLUMN audit_selected INTEGER');
     if (!taskCols.includes('is_honeypot')) db.exec('ALTER TABLE tasks ADD COLUMN is_honeypot INTEGER NOT NULL DEFAULT 0');

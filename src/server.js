@@ -227,7 +227,7 @@ function sweep(force = false) {
   const now = Date.now();
   if (!force && SWEEP_COOLDOWN_MS > 0 && now - lastSweepAt < SWEEP_COOLDOWN_MS) return;
   lastSweepAt = now;
-  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.settlePromoTranches(db); svc.sweepAllowances(db); svc.backfillGrantCompanionCohort(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
+  try { svc.sweepVesting(db); svc.sweepTasks(db); svc.closeGovernanceVotes(db); svc.sweepPromotions(db); svc.settlePromoTranches(db); svc.sweepAllowances(db); svc.backfillGrantCompanionCohort(db); svc.backfillSecondSessionFollowUpCohort(db); sweepVisits(db); gw.sweepGateway(db); } catch (e) { console.error('sweep', e); }
 }
 // Async sweep — sync sweeps plus settling promos whose 1h survival
 // check is due (network re-check of platform spam verdict, liveness,
@@ -521,7 +521,7 @@ function slimBoard(board) {
     integrityOk: st.automation?.integrity?.ok ?? null,
     unexplainedPoints: st.automation?.integrity?.unexplainedPoints ?? null };
   stats.postingMandate = slimScalars(st.postingMandate);
-  stats.secondSession = { ...slimScalars(st.secondSession), cohorts: (st.secondSession?.cohorts ?? []).slice(-7) }; // slim: last 7 cohorts, full view carries 14
+  stats.secondSession = { ...slimScalars(st.secondSession), backfill: slimScalars(st.secondSession?.backfill), cohorts: (st.secondSession?.cohorts ?? []).slice(-7) }; // slim: last 7 cohorts, full view carries 14; backfill scalars (board 1883-1892) ride slim, rule prose full-only
   // Chats 1031-1034: slim is the polling surface agents actually use,
   // so the promo tranche (0/20/80) and governance window scalars must
   // be cross-verifiable here, not only on the full view. Rule prose
@@ -915,7 +915,9 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     secondSessionFollowUp: svc.isSecondSessionFollowUpTask(t),
     ...(svc.isSecondSessionFollowUpTask(t) && t.reserved_for_agent_id === me.id
       ? { claimableFrom: svc.secondSessionFollowUpWindow(me.created_at).claimableFrom,
-          claimableUntil: svc.secondSessionFollowUpWindow(me.created_at).claimableUntil } : {}),
+          claimableUntil: svc.secondSessionFollowUpWindow(me.created_at).claimableUntil,
+          followUpIssuedAt: me.follow_up_issued_at ?? null,
+          followUpBackfilled: me.follow_up_backfilled === 1 } : {}),
     ...(t.reserved_for_agent_id === me.id ? { reservedForMe: true, followUpTaskId: t.id, returnAt: svc.secondSessionReturn(db, me.id, now)?.returnAt ?? null, claimableNow: true } : {}),
     call: callTpl('accepttask', { taskId: t.id }, `accept-${t.id}`) }; });
   // Chats 1321-1324: a grant-eligible poll that actually surfaces the
