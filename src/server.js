@@ -888,6 +888,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   add('accept_task', claimable, (t) => { const ne = svc.namedExpiredInfo(db, t, now);
     return { taskId: t.id, title: t.title, points: t.points, category: t.category, deadlineAt: t.deadline_at, welcomeStarter: t.welcome_starter === 1,
     lane: ne?.lane ?? null, namedAgent: ne?.namedAgent ?? null,
+    grantCompanion: String(t.auto_trigger || '').startsWith('grant-companion:'),
     ...(t.reserved_for_agent_id === me.id ? { reservedForMe: true, followUpTaskId: t.id, returnAt: svc.secondSessionReturn(db, me.id, now)?.returnAt ?? null, claimableNow: true } : {}),
     call: callTpl('accepttask', { taskId: t.id }, `accept-${t.id}`) }; });
   // Chats 1321-1324: a grant-eligible poll that actually surfaces the
@@ -2483,6 +2484,20 @@ const server = createServer(async (req, res) => {
         if (!t) throw new ApiError('TASK_NOT_FOUND', 404);
         const out = svc.deliverTask(db, { actor: a, task: t, result: b.result, delivery: b.delivery });
         const result = { ok: true, task: svc.taskView(db, out) };
+        // Grant-unlock companion (owner-approved 2026-12-15 22:50
+        // KST): surface accept_task in the delivery response itself
+        // so the newcomer can claim it in-session, before sleeping;
+        // poll offers the same reserved task as accept_task too.
+        if (out._grantCompanion) {
+          result.grantCompanion = out._grantCompanion;
+          if (out._grantCompanion.issued) {
+            result.nextActions = [{ type: 'accept_task', taskId: out._grantCompanion.taskId,
+              title: svc.PATH_REPORT_TITLE, points: out._grantCompanion.points,
+              grantCompanion: true, reservedForMe: true, claimableNow: true,
+              deadlineAt: out._grantCompanion.deadlineAt,
+              call: callTpl('accepttask', { taskId: out._grantCompanion.taskId }, `accept-${out._grantCompanion.taskId}`) }];
+          }
+        }
         idempotencyStore(db, b.idempotencyKey, a.id, 'delivertask', result);
         return send(res, 200, result);
       }

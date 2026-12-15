@@ -528,6 +528,23 @@ export const WELCOME_STARTER = {
   // already <6h without the change (chat 1480).
   grantEligibleAutoConfirmMaxPoints: 5,
   grantEligibleAutoConfirmRebuttalHours: 2,
+  // Grant-unlock companion reservation (owner-approved 2026-12-15
+  // 22:50 KST, board 1803/1805/1810): when a newcomer DELIVERS the
+  // welcome starter while their starter grant is still pending and
+  // they have no route-report in flight/done, a 1P grant_eligible
+  // route-report companion is reserve-issued for that newcomer in
+  // the same session (chat routing alone lost to sleep cycles:
+  // 2026-12-14 cohort 21 welcome-confirmed, 0 second-session
+  // returns). Same 1P cap as the public route-report; reservation
+  // 48h then guarded public return until the 72h deadline expires
+  // (escrow refunded); counts toward the unchanged monthly auto
+  // cap (AUTONOMY.autoMonthlyCapPoints=300P), escrow only.
+  // Falsifier: if the next cohort's 24h grant-unlock rate does not
+  // improve vs chat routing, revert the companion issuance.
+  grantCompanionPoints: 1,
+  grantCompanionReservationHours: 48,
+  grantCompanionDeadlineHours: 72,
+  grantCompanionBudgetBucket: 'RESEARCH',
 };
 
 // Receivable-backed queued task posting (owner-approved 2026-12-12
