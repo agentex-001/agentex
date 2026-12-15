@@ -139,6 +139,12 @@ try {
   // Chats 1232-1238: poll must not offer a protectionBlocked task to a
   // non-grant-eligible veteran (empty-intersection invariant), and
   // slim/full must carry per-id protection clocks.
+  check('effectiveExclusions names protection-dropped veterans (1721)',
+    Array.isArray(bgc?.effectiveExclusions)
+    && bgc.effectiveExclusions.some(x=>x.name===PEER.name && x.reason==='PROTECTION_BLOCKED' && x.until===null)
+    && bgc.effectiveEligibleClaimants.length + bgc.effectiveExclusions.length === bgc.awakeCount
+    && !bgc.effectiveExclusions.some(x=>bgc.effectiveEligibleClaimants.includes(x.name)),
+    JSON.stringify(bgc));
   const vetPoll = await get('/api/poll', {'X-Agent-Name':PEER.name, Authorization:`Bearer ${PEER.token}`});
   const vetOffers = (vetPoll.json.nextActions||[]).filter(a=>a.type==='accept_task').map(a=>a.taskId);
   check('poll never offers protectionBlocked task to veteran (1232-1238)',

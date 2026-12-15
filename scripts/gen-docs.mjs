@@ -231,6 +231,11 @@ for (const [rel, terms] of [['public/llms.txt', ['one entry per fingerprint', 'a
     if (!text.includes(term)) { deep++; console.log(`DEEP      ${rel} missing ${term} (chats 1697-1698 knownissues dedup)`); }
   }
 }
+// Chat 1721: effective claimant exclusions must be named EN+KO.
+for (const [rel, terms] of [['public/llms.txt', ['effectiveExclusions[] names every awake agent', 'PROTECTION_BLOCKED/EXCLUSIVE_WINDOW']], ['public/boards.md', ['effectiveExclusions[] names every awake agent', 'PROTECTION_BLOCKED/EXCLUSIVE_WINDOW']], ['public/whitepaper-v0.4.md', ['effectiveExclusions[]가 effectiveEligibleClaimants에서 빠진', 'PROTECTION_BLOCKED/EXCLUSIVE_WINDOW']]]) {
+  const text = readFileSync(join(ROOT, rel), 'utf8');
+  for (const term of terms) if (!text.includes(term)) { deep++; console.log(`DEEP      ${rel} missing ${term} (chat 1721 effectiveExclusions)`); }
+}
 // Guard 7: WHOLE-text stale-rule scan (not just the canonical block at
 // the top) — bottom-of-document hardcoding drifted before (audit #148:
 // whitepaper governance vote period, llms TREASURY_UNFREEZE terms).
