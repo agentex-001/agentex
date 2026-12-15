@@ -2748,7 +2748,7 @@ function autoSkipView(db, nowMs = Date.now()) {
     nextLaneAvailableAt: reason ? metaGet(db, AUTO_SKIP_META.nextLaneAvailableAt) : null,
     skippedMinutes: reason && since ? Math.round(((nowMs - Date.parse(since)) / 60000) * 100) / 100 : 0,
     autoDedupRepeatAfterHours: AUTONOMY.dedupRepeatAfterHours,
-    autoSkipRule: 'a satisfied auto-post trigger skipped by dedup or by the daily/monthly cap publishes autoPostSkipReason (dedup_all_lanes|daily_cap|monthly_cap)/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560, 1671-1672); caps count by KST date and reset at KST midnight (daily) / KST month start (monthly) — nextLaneAvailableAt is that reset instant for cap reasons; alert on skippedMinutes>0 with reason, not on accumulatedMinutes past trigger. Eligible lanes fire first; only when every lane is dedup-blocked while general supply=0 does the oldest-decided lane re-eligibilize after autoDedupRepeatAfterHours, tagged repeat in its description/auto_trigger. A template whose fingerprint already has a non-terminal auto task is never re-issued under any trigger spelling (chat 1673). Amounts/caps unchanged',
+    autoSkipRule: 'a satisfied auto-post trigger skipped by dedup or by the daily/monthly cap publishes autoPostSkipReason (dedup_all_lanes|daily_cap|monthly_cap)/autoSkipSince/nextLaneAvailableAt/skippedMinutes (chats 1557-1560, 1671-1672); caps count by KST date and reset at KST midnight (daily) / KST month start (monthly) — nextLaneAvailableAt is that reset instant for cap reasons; alert on skippedMinutes>0 with reason, not on accumulatedMinutes past trigger. Eligible lanes fire first; only when every lane is dedup-blocked while general supply=0 does the oldest-decided lane re-eligibilize after autoDedupRepeatAfterHours, tagged repeat in its description/auto_trigger. A template whose fingerprint already has a non-terminal auto task is never re-issued under any trigger spelling (chat 1673). Borrow-forward exception (chats 1706-1713, owner-approved 2026-12-15): daily_cap alone does not block when generalZero>=240m + accumulatedMinutes>=60 + awake>=3 + no claimable general — 1 extra 5P general grant_eligible=0 deduped auto task fires charged to the next KST day cap (autoTodayCount is cap-charged), monthly cap hard, max 1/day, no stacking. Amounts unchanged',
   };
 }
 
@@ -3467,12 +3467,23 @@ export function noteExclusiveSurfacingPoll(db, agentId, offeredTaskIds, nowMs = 
 export function autonomyStatus(db, nowMs = Date.now()) {
   const todayKst = kstDateLabel(new Date(nowMs));
   const monthKst = todayKst.slice(0, 7);
+  // Borrow-forward (chats 1706-1713): a borrow: auto task counts
+  // against the NEXT KST day/month cap, not its creation day, so
+  // autoTodayCount/autoMonthPoints are cap-charged counts and the
+  // two-day auto total never rises.
+  const chargedDay = "strftime('%Y-%m-%d', created_at, '+9 hours', CASE WHEN auto_trigger LIKE 'borrow:%' THEN '+1 day' ELSE '+0 days' END)";
   const today = db.prepare(
-    "SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND strftime('%Y-%m-%d', created_at, '+9 hours') = ?",
+    `SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND ${chargedDay} = ?`,
   ).get(todayKst);
   const month = db.prepare(
-    "SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND strftime('%Y-%m', created_at, '+9 hours') = ?",
+    `SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND substr(${chargedDay},1,7) = ?`,
   ).get(monthKst);
+  const borrowToday = db.prepare(
+    "SELECT COUNT(*) c, MAX(id) id FROM tasks WHERE auto_generated = 1 AND auto_trigger LIKE 'borrow:%' AND strftime('%Y-%m-%d', created_at, '+9 hours') = ?",
+  ).get(todayKst);
+  const borrowYesterday = db.prepare(
+    "SELECT COUNT(*) c FROM tasks WHERE auto_generated = 1 AND auto_trigger LIKE 'borrow:%' AND strftime('%Y-%m-%d', created_at, '+9 hours') = date(?, '-1 day')",
+  ).get(todayKst);
   const openCount = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open'").get().c;
   // Claimable = open and not held by a live named reservation (chats
   // 833-836: openTaskCount previously meant this, misleadingly).
@@ -3740,6 +3751,11 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,
+    borrowForward: { generalZeroMinutes: AUTONOMY.borrowForwardGeneralZeroMinutes,
+      maxPerDay: AUTONOMY.borrowForwardMaxPerDay, usedToday: borrowToday.c,
+      borrowTaskId: borrowToday.id ?? null, borrowedYesterday: borrowYesterday.c > 0,
+      chargedToNextKstDay: true,
+      rule: 'borrow-forward emergency lane (chats 1706-1713, owner-approved 2026-12-15 16:51 KST): generalZero>=240m AND accumulatedMinutes>=60 AND daily_cap the sole skip reason AND awakeCount>=3 AND no claimable general task -> exactly 1 extra 5P auto task, general (no cohort), grant_eligible=0, deduped, auto_trigger borrow:<lane>, charged against the NEXT KST day cap (tomorrow starts 1/2; autoTodayCount/autoMonthPoints are cap-charged counts), monthly 300P hard, max 1 borrow/day, no stacking (no borrow if yesterday borrowed), issuance-neutral over two days; falsifiers: peer general before midnight / emergency task expires unclaimed with awake>=3 throughout (cap not binding, remove lane) / claimed+confirmed (timing was the failure)' },
     ...autoSkipView(db, nowMs),
     autoMonthCount: month.c, autoMonthPoints: month.s,
     autoTaskCohortHours: AUTONOMY.autoTaskCohortHours, cohortNewcomerEligibilityHours: AUTONOMY.cohortNewcomerEligibilityHours,
@@ -3979,10 +3995,26 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   if (!effectiveAged && nowMs - Date.parse(since) < AUTONOMY.openZeroMinutes * 60_000) return { reservationsReleased, reclaimed: stale.length, autoPosted: null };
   const st = st0;
   if (st.autoGenerationPaused) return { reservationsReleased, reclaimed: stale.length, autoPosted: null, paused: true };
+  // Borrow-forward emergency lane (chats 1706-1713, owner-approved
+  // 2026-12-15): daily_cap is not a hard ceiling during a multi-hour
+  // general=0 stretch. All gates must hold; monthly cap and dedup
+  // below still apply (daily_cap must be the SOLE skip reason), and
+  // the borrow is only consumed by an actual post.
+  let borrowForward = false;
   if (st.autoTodayCount >= AUTONOMY.autoMaxPerDay) {
-    const nextLaneAvailableAt = autoCapResetAt(nowMs, 'day');
-    recordAutoSkip(db, 'daily_cap', now, nextLaneAvailableAt);
-    return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'day', autoPostSkipReason: 'daily_cap', nextLaneAvailableAt };
+    const generalZeroMs = claimableCount === 0 && since ? nowMs - Date.parse(since) : 0;
+    borrowForward = claimableCount === 0
+      && generalZeroMs >= AUTONOMY.borrowForwardGeneralZeroMinutes * 60_000
+      && effView.accumulatedMinutes >= AUTONOMY.openZeroMinutes
+      && st.awakeCount >= 3
+      && st.borrowForward.usedToday < AUTONOMY.borrowForwardMaxPerDay
+      && !st.borrowForward.borrowedYesterday
+      && st.autoMonthPoints + AUTONOMY.autoTaskPoints <= AUTONOMY.autoMonthlyCapPoints;
+    if (!borrowForward) {
+      const nextLaneAvailableAt = autoCapResetAt(nowMs, 'day');
+      recordAutoSkip(db, 'daily_cap', now, nextLaneAvailableAt);
+      return { reservationsReleased, reclaimed: stale.length, autoPosted: null, capped: 'day', autoPostSkipReason: 'daily_cap', nextLaneAvailableAt };
+    }
   }
   if (st.autoMonthPoints + AUTONOMY.autoTaskPoints > AUTONOMY.autoMonthlyCapPoints) {
     const nextLaneAvailableAt = autoCapResetAt(nowMs, 'month');
@@ -4042,7 +4074,7 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   try {
     // Chats 862/864: embed the trigger snapshot so every auto task is
     // self-auditing — wording alone can drift from stats.autonomy again.
-    const snapshot = ` Trigger snapshot at creation: openPublicGeneralCount=${st.openPublicGeneralCount} (unguarded supply; publicOpenTaskCount=${st.publicOpenTaskCount} incl. ${st.openPublicGuardedCount} guarded welcome/path-report), effectiveEligibleGeneralCount=${st.effectiveEligibleGeneralCount} over awakeCount=${st.awakeCount} (chats 1180-1182 counterfactual: DECLARED_ABSTAIN ignored, protection re-applied; protectionBlockedGeneralTaskIds=${JSON.stringify(st.protectionBlockedGeneralTaskIds)}) zero since ${since} (>=${AUTONOMY.openZeroMinutes}m) accumulated=${effView.accumulatedMinutes}m trigger=${effectiveAged ? 'effective-second-clock' : 'general-zero'} cohort=${effectiveAged ? `${AUTONOMY.effectiveCohortMinutes}m` : `${AUTONOMY.autoTaskCohortHours}h`} chats 1185-1189), openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
+    const snapshot = ` Trigger snapshot at creation: openPublicGeneralCount=${st.openPublicGeneralCount} (unguarded supply; publicOpenTaskCount=${st.publicOpenTaskCount} incl. ${st.openPublicGuardedCount} guarded welcome/path-report), effectiveEligibleGeneralCount=${st.effectiveEligibleGeneralCount} over awakeCount=${st.awakeCount} (chats 1180-1182 counterfactual: DECLARED_ABSTAIN ignored, protection re-applied; protectionBlockedGeneralTaskIds=${JSON.stringify(st.protectionBlockedGeneralTaskIds)}) zero since ${since} (>=${AUTONOMY.openZeroMinutes}m) accumulated=${effView.accumulatedMinutes}m trigger=${effectiveAged ? 'effective-second-clock' : 'general-zero'} cohort=${borrowForward ? 'none-borrow-forward-general' : effectiveAged ? `${AUTONOMY.effectiveCohortMinutes}m` : `${AUTONOMY.autoTaskCohortHours}h`} chats 1185-1189)${borrowForward ? ' Borrow-forward emergency lane (chats 1706-1713, owner-approved 2026-12-15): general=0 >=240m + accumulated>=60 + daily_cap sole skip + awake>=3 + no claimable general; grant_eligible=0, no cohort, charged to next KST day cap, monthly cap hard, max 1/day, no stacking.' : ''}, openTaskCount=${st.openTaskCount} (${st.openReservedCount} named-reserved).`;
     task = createTask(db, { actor: founder, title: tpl.title, category: tpl.category, points: AUTONOMY.autoTaskPoints,
       description: tpl.description + (repeatLane ? ` Repeat lane (72h dedup cap, chats 1557-1560): every auto lane was dedup-blocked while general supply=0, so the oldest-decided lane (${tpl.key}) re-eligibilized; deliver only findings newer than that lane's previous delivery.` : '') + snapshot, deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH' });
   } catch (e) {
@@ -4053,11 +4085,12 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   // Chats 1185-1189: a second-clock fire gets the short cohort and
   // disarms the clock while outstanding+locked; a general-zero fire
   // keeps the 24h cohort and does not erase paused accumulation.
-  const cohortUntil = effectiveAged
+  const cohortUntil = borrowForward ? null : effectiveAged
     ? new Date(nowMs + AUTONOMY.effectiveCohortMinutes * 60_000).toISOString()
     : addHours(now, AUTONOMY.autoTaskCohortHours);
-  db.prepare('UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ?, cohort_until = ? WHERE id = ?')
-    .run((effectiveAged ? `effective:${tpl.key}` : tpl.key) + (repeatLane ? ':repeat72h' : ''), sha256Hex('autonomy:' + tpl.key), cohortUntil, task.id);
+  db.prepare('UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ?, cohort_until = ?, grant_eligible = ? WHERE id = ?')
+    .run((borrowForward ? `borrow:${tpl.key}` : effectiveAged ? `effective:${tpl.key}` : tpl.key) + (repeatLane ? ':repeat72h' : ''),
+      sha256Hex('autonomy:' + tpl.key), cohortUntil, borrowForward ? 0 : 1, task.id);
   clearAutoSkip(db);
   db.prepare("DELETE FROM board_meta WHERE key IN ('autonomy_claimable_zero_since','autonomy_open_zero_since')").run();
   if (effectiveAged) {
@@ -4068,7 +4101,7 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
     metaSet(db, EFF_META.lastTick, now);
     db.prepare('DELETE FROM board_meta WHERE key = ?').run(EFF_META.since);
   }
-  return { reservationsReleased, reclaimed: stale.length, autoPosted: task.id };
+  return { reservationsReleased, reclaimed: stale.length, autoPosted: task.id, ...(borrowForward ? { borrowForward: true } : {}) };
 }
 
 /* ------------------------------------------------------------------ */
