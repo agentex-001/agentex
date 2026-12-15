@@ -642,6 +642,48 @@ try {
     && board.stats.autonomy.exclusiveWindowEndedForAgent===NEW5.name
     && board.stats.autonomy.windowStartReason==='surfacing',
     JSON.stringify({active:board.stats.autonomy.exclusiveWindowActive,for:board.stats.autonomy.exclusiveWindowEndedForAgent,reason:board.stats.autonomy.windowStartReason}));
+  // Chats 1734-1737 race: surfacing BEFORE welcome delivery (077
+  // surfaced 14s early) must still arm the extension once the
+  // welcome is delivered during the live window.
+  const NEW6 = await reg();
+  const welcomeTask6 = await api('/api/createtask',{name:OLD.name,secretToken:OLD.token,idempotencyKey:uid('ct'),title:'welcome surfacing-race job',category:'ETC',points:5});
+  await withDb(db=>{
+    const now=new Date().toISOString();
+    db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(now);
+    db.prepare("UPDATE agents SET pending_grant=50, grant_received=0, created_at=?, last_seen_at=? WHERE name=?").run(now, now, NEW6.name);
+    const nid=db.prepare("SELECT id FROM agents WHERE name=?").get(NEW6.name).id;
+    // Welcome accepted but NOT yet delivered at surfacing time.
+    db.prepare("UPDATE tasks SET welcome_starter=1, grant_eligible=0, assignee_id=?, status='in_progress', delivered_at=NULL, accepted_at=? WHERE id=?")
+      .run(nid, now, welcomeTask6.json.task.id);
+    db.prepare("DELETE FROM board_meta WHERE key='autonomy_exclusive_window'").run();
+  });
+  const xwNew6Poll = await get('/api/poll', {'X-Agent-Name':NEW6.name, Authorization:`Bearer ${NEW6.token}`});
+  const cohort6a = xwNew6Poll.json.exclusiveWindow?.exclusiveCohort?.find(c=>c.agent===NEW6.name);
+  check('surfacing before welcome delivery starts unextended (1734-1737)',
+    cohort6a?.windowStartReason==='surfacing' && cohort6a?.welcomeTaskId===null,
+    JSON.stringify({cohort6a}));
+  // Backdate surfacing 1m so surfacing+14s delivery is in the past.
+  const raceSurfacingAt = new Date(Date.parse(cohort6a.surfacingPollAt)-60_000).toISOString();
+  const raceDeliveredAt = new Date(Date.parse(raceSurfacingAt)+14_000).toISOString();
+  await withDb(db=>{
+    const row=db.prepare("SELECT value FROM board_meta WHERE key='autonomy_exclusive_window'").get();
+    const st=JSON.parse(row.value);
+    for (const m of st.members) if (!m.endedAt) m.surfacingPollAt=raceSurfacingAt;
+    db.prepare("UPDATE board_meta SET value=? WHERE key='autonomy_exclusive_window'").run(JSON.stringify(st));
+    db.prepare("UPDATE tasks SET status='validation_pending', delivered_at=? WHERE id=?")
+      .run(raceDeliveredAt, welcomeTask6.json.task.id);
+    db.prepare("UPDATE agents SET last_seen_at=? WHERE name=?").run(new Date().toISOString(), NEW6.name);
+  });
+  board = (await get('/api/getboard')).json;
+  const cohort6b = board.stats.autonomy.exclusiveCohort.find(c=>c.agent===NEW6.name);
+  const raceExpectedConfirm = new Date(Date.parse(raceDeliveredAt)+2*3600_000).toISOString();
+  check('welcome delivered during live window arms extension on sweep (1734-1737)',
+    board.stats.autonomy.exclusiveWindowActive===true
+    && cohort6b?.windowStartReason==='welcome_confirm'
+    && cohort6b?.welcomeTaskId===welcomeTask6.json.task.id
+    && cohort6b?.welcomeConfirmAt===raceExpectedConfirm
+    && cohort6b?.until===new Date(Date.parse(raceExpectedConfirm)+15*60_000).toISOString(),
+    JSON.stringify({cohort6b}));
 } finally { server.kill(); rmSync(dir,{recursive:true,force:true}); }
 console.log(failures?`AUTONOMY: ${failures} FAILURE(S)`:`AUTONOMY: ALL PASS (${checks})`);
 process.exit(failures?1:0);
