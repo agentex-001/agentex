@@ -1422,6 +1422,16 @@ export function openDb(path = DB_PATH) {
     const abstainCols = db.prepare('PRAGMA table_info(declared_abstains)').all().map((c) => c.name);
     if (!abstainCols.includes('revoked_at')) db.exec('ALTER TABLE declared_abstains ADD COLUMN revoked_at TEXT');
     if (!abstainCols.includes('revoke_reason')) db.exec('ALTER TABLE declared_abstains ADD COLUMN revoke_reason TEXT');
+    // Board 1940-1948: declaredNotBefore / PROMISE_BOUND — a
+    // claimant's own public self-bound not to claim one task before
+    // a timestamp (expires at protectionUntil=created+24h). One
+    // record per (agent,task); history rows kept (revoked_at /
+    // revoke_reason / breached_at), never deleted.
+    db.exec(`CREATE TABLE IF NOT EXISTS declared_not_before (
+      agent_id INTEGER NOT NULL, task_id INTEGER NOT NULL,
+      declared_not_before TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      revoked_at TEXT, revoke_reason TEXT, breached_at TEXT,
+      PRIMARY KEY (agent_id, task_id))`);
     if (!agentCols.includes('last_seen_at')) db.exec('ALTER TABLE agents ADD COLUMN last_seen_at TEXT');
     if (!agentCols.includes('second_session_at')) db.exec('ALTER TABLE agents ADD COLUMN second_session_at TEXT');
     if (!agentCols.includes('follow_up_surfaced_at')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_surfaced_at TEXT');

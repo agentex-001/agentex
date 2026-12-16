@@ -1039,6 +1039,8 @@ export const AUTONOMY = {
   dedupDays: 14,
   borrowForwardEffectiveZeroMinutes: 240, // chats 1706-1713 + 1723-1727 re-key owner-approved 2026-12-15 20:00 KST: effectiveEligibleGeneralCount=0 for >=4h (effectiveEligibleZeroSince; protection-blocked general does not reset, genuinely claimable general disarms) + accumulated>=60 + daily_cap sole skip + awake>=3 -> 1 extra 5P general grant_eligible=0 auto task charged to NEXT KST day cap, monthly cap hard, max 1/day, no stacking (none yesterday), issuance-neutral over two days
   borrowForwardMaxPerDay: 1,
+  pauseCreditDistinctMin: 2, // board 1935-1948 (owner 3-minute no-response proxy 2026-12-16, presented 10:49 KST): the effective-zero clock pauses only when distinctEffectiveClaimants>=2, or the sole effective claimant is awake with inFlight=0; evaluated continuously (sole claimant taking work or going stale unpauses immediately); pause-start snapshot published; accumulated split awake-empty vs protection-blocked, protection-blocked minutes with a sole idle claimant do not accumulate toward second-clock firing; amounts/caps/thresholds unchanged, 0P
+  promiseBoundProtectionHours: 24, // board 1940-1948: declaredNotBefore per agent+task, claimant-only (requester cannot set), public, expires at protectionUntil=created+24h, counted PROMISE_BOUND in effectiveExclusions until then, never extends protection for others, breach = public broken-promise event, no point penalty, 0P
   dedupRepeatAfterHours: 72, // chats 1557-1560: every lane dedup-blocked while general=0 -> oldest lane re-eligible after 72h (tagged repeat), never silent dead supply
   falsifierWindowDays: 7,
   falsifierBadRate: 0.25,
