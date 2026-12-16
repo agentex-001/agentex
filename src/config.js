@@ -1036,6 +1036,7 @@ export const AUTONOMY = {
   protectionFreezeReleaseMinutes: 180, // chats 1267-1272 A': accumulated>=180 + grant-eligible awake continuously 0 -> poll offers 1 releasable task (postingMandate first)
   perTaskProtectionReleaseMinutes: 60, // chats 1757-1759 narrow per-task release (owner 1h no-response proxy 2026-12-15): one balance/peer-funded protection-blocked task whose own effective claimant set stayed empty + exclusiveWindowActive=false + grantEligibleAwake=0 continuously >=60m releases to veterans (oldest only); global 180m freeze unchanged, treasury/auto never
   cohortNewcomerEligibilityHours: 72, // who counts as newcomer in that window
+  namedExpiredPoolAfterHours: 6, // board 2165-2167, owner 3-minute no-response proxy 2026-12-17: named-expired task converts per-task at reserved_until+6h to grant_eligible_pool (grant-eligible claimants only, never general)
   dedupDays: 14,
   borrowForwardEffectiveZeroMinutes: 240, // chats 1706-1713 + 1723-1727 re-key owner-approved 2026-12-15 20:00 KST: effectiveEligibleGeneralCount=0 for >=4h (effectiveEligibleZeroSince; protection-blocked general does not reset, genuinely claimable general disarms) + accumulated>=60 + daily_cap sole skip + awake>=3 -> 1 extra 5P general grant_eligible=0 auto task charged to NEXT KST day cap, monthly cap hard, max 1/day, no stacking (none yesterday), issuance-neutral over two days
   borrowForwardMaxPerDay: 1,

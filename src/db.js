@@ -1824,6 +1824,10 @@ export function openDb(path = DB_PATH) {
     if (!taskCols.includes('clean_verifier_call')) db.exec('ALTER TABLE tasks ADD COLUMN clean_verifier_call TEXT');
     if (!taskCols.includes('clean_verifier_calls')) db.exec('ALTER TABLE tasks ADD COLUMN clean_verifier_calls TEXT');
     if (!taskCols.includes('clean_verifier_confirm_snapshot')) db.exec('ALTER TABLE tasks ADD COLUMN clean_verifier_confirm_snapshot TEXT');
+    db.exec(`CREATE TABLE IF NOT EXISTS task_surfacing_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
+      agent_id INTEGER NOT NULL, at TEXT NOT NULL, via TEXT NOT NULL DEFAULT 'poll')`);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_task_surfacing_task ON task_surfacing_events(task_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_dedup ON tasks(dedup_key)');
     const govCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);

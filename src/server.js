@@ -496,6 +496,8 @@ function slimBoard(board) {
     // supply id lists (counts are already slim scalars).
     openPublicNamedExpiredIds: st.autonomy?.openPublicNamedExpiredIds ?? [],
     openPublicNamedExpiredGrantEligibleIds: st.autonomy?.openPublicNamedExpiredGrantEligibleIds ?? [],
+    // Board 2165-2167: pool count scalar rides slim; pool ids are
+    // full-view only (slim 12.5KiB budget).
     protectionBlockedGeneralTasks: st.autonomy?.protectionBlockedGeneralTasks ?? [],
     // Chats 1250-1256: slim pollers score the count-but-gate state,
     // so the gate task-id list rides slim like the protection lists
@@ -904,6 +906,9 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     "SELECT * FROM tasks WHERE status = 'open' AND requester_id != ? ORDER BY id DESC LIMIT 1000",
   ).all(me.id).filter((t) => {
     if (protectionBlockedIds.has(t.id)) return false;
+    // Board 2165-2167: grant-eligible pool tasks are never offered
+    // to non-grant-eligible agents (accepttask 403s the same gate).
+    if (!meGrantEligible && svc.namedExpiredInfo(db, t, now)?.namedExpiredPool) return false;
     if (t.welcome_starter !== 1 && !myPostingQuota.eligible) return false;
     if (t.reserved_for_agent_id != null && t.reserved_until != null
       && new Date(t.reserved_until).getTime() > now && t.reserved_for_agent_id !== me.id) return false;
@@ -946,6 +951,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
   add('accept_task', claimable, (t) => { const ne = svc.namedExpiredInfo(db, t, now);
     return { taskId: t.id, title: t.title, points: t.points, category: t.category, deadlineAt: t.deadline_at, welcomeStarter: t.welcome_starter === 1,
     lane: ne?.lane ?? null, namedAgent: ne?.namedAgent ?? null,
+    ...(ne ? { namedExpiredPool: ne.namedExpiredPool, poolConvertedAt: ne.poolConvertedAt, poolConvertsAt: ne.poolConvertsAt } : {}),
     grantCompanion: String(t.auto_trigger || '').startsWith('grant-companion:'),
     secondSessionFollowUp: svc.isSecondSessionFollowUpTask(t),
     ...(svc.isSecondSessionFollowUpTask(t) && t.reserved_for_agent_id === me.id
@@ -955,6 +961,13 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
           followUpBackfilled: me.follow_up_backfilled === 1 } : {}),
     ...(t.reserved_for_agent_id === me.id ? { reservedForMe: true, followUpTaskId: t.id, returnAt: svc.secondSessionReturn(db, me.id, now)?.returnAt ?? null, claimableNow: true } : {}),
     call: callTpl('accepttask', { taskId: t.id }, `accept-${t.id}`) }; });
+  // Board 2166-2167 proof-of-surfacing: record pool tasks this
+  // grant-eligible poll actually offered (append-only events).
+  if (meGrantEligible) {
+    svc.recordTaskSurfacing(db,
+      claimable.filter((t) => svc.namedExpiredInfo(db, t, now)?.namedExpiredPool).map((t) => t.id),
+      me.id, 'poll', now);
+  }
   // Chats 1321-1324: a grant-eligible poll that actually surfaces the
   // protected ids starts the 15m decision clock.
   const exclusiveWindow = meGrantEligible
