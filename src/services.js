@@ -4081,6 +4081,26 @@ export function protectionBlockedTasks(db, nowMs = Date.now()) {
     WHERE deleted_at IS NULL AND pending_grant > 0 AND grant_received = 0
       AND last_seen_at IS NOT NULL AND last_seen_at > ?`)
     .get(new Date(nowMs - 30 * 60_000).toISOString()).c;
+  // Board 1954-1960 (d): split the grant-eligible population into
+  // registered vs action-surfaced. Registration alone is not
+  // surfacing (AGENTEX-090 registered, accepted+delivered, yet read
+  // unsurfaced); action-surfaced = first authenticated mutation (or
+  // protected-offering poll) stamped agents.surfaced_at since
+  // registration. grantEligibleAwakeCount stays the legacy
+  // registered-awake count every existing gate reads.
+  const grantSplit = db.prepare(`SELECT
+      COUNT(*) AS registered,
+      SUM(CASE WHEN last_seen_at IS NOT NULL AND last_seen_at > ?
+        AND surfaced_at IS NOT NULL AND surfaced_at >= created_at
+        THEN 1 ELSE 0 END) AS surfaced_awake,
+      SUM(CASE WHEN surfaced_at IS NULL OR surfaced_at < created_at
+        THEN 1 ELSE 0 END) AS unsurfaced_registered
+    FROM agents
+    WHERE deleted_at IS NULL AND pending_grant > 0 AND grant_received = 0`)
+    .get(new Date(nowMs - 30 * 60_000).toISOString());
+  const grantEligibleRegisteredCount = grantSplit.registered ?? 0;
+  const grantEligibleActionSurfacedAwakeCount = grantSplit.surfaced_awake ?? 0;
+  const grantEligibleUnsurfacedRegisteredCount = grantSplit.unsurfaced_registered ?? 0;
   // Named-expired grant tasks (chats 1767-1770, e.g. #101/#106) are
   // not general grant supply and never enter the protection set:
   // they publish separately as openPublicNamedExpiredGrantEligible*.
@@ -4094,7 +4114,11 @@ export function protectionBlockedTasks(db, nowMs = Date.now()) {
   const protectedRows = generalGrantRows.filter((r) => nowMs - new Date(r.created_at).getTime() < 24 * 3600_000);
   const protectionRows = grantEligibleAwakeCount === 0 ? protectedRows : [];
   const releasableRows = protectionRows.filter((r) => nowMs - new Date(r.created_at).getTime() >= 60 * 60_000);
-  return { grantEligibleAwakeCount, generalGrantRows, protectedRows, protectionRows, releasableRows };
+  return { grantEligibleAwakeCount, grantEligibleRegisteredCount,
+    grantEligibleRegisteredAwakeCount: grantEligibleAwakeCount,
+    grantEligibleActionSurfacedAwakeCount,
+    grantEligibleUnsurfacedRegisteredCount,
+    generalGrantRows, protectedRows, protectionRows, releasableRows };
 }
 
 // Chats 1267-1272 (A', 4 awake agents for, ordering refined): count-but-
@@ -4153,10 +4177,35 @@ export function protectionFreezeState(db, nowMs, { accumulatedMinutes, effective
   const zeroSinceMs = lastSeen ? Date.parse(lastSeen) + 30 * 60_000 : null;
   const grantEligibleZeroSince = zeroSinceMs !== null && zeroSinceMs <= nowMs
     ? new Date(zeroSinceMs).toISOString() : null;
+  // Board 1954-1960 (c), owner-approved 2026-12-16 12:35 KST: the
+  // grant-zero scarcity clock pauses/resets only on the first
+  // authenticated surfacing action, never on registration. A silent
+  // join (registered <=30m ago, never seen, never action-surfaced)
+  // PAUSES the clock at its registration instant — minutes freeze
+  // there instead of resetting to 0 or running on — and no freeze
+  // release fires during the silent window. If the window times out
+  // unsurfaced (registration+30m, window_expired_unsurfaced /
+  // surfacing_timeout) the silent row leaves this query and the
+  // derived clock resumes BACKDATED across the silent span (the
+  // pause earns no scarcity credit). Surfacing instead sets
+  // last_seen_at, so the clock resets through the awake tail as
+  // before. Amounts/caps/180m unchanged.
+  const silentJoin = db.prepare(`SELECT id, name, created_at FROM agents
+    WHERE deleted_at IS NULL AND pending_grant > 0 AND grant_received = 0
+      AND last_seen_at IS NULL
+      AND (surfaced_at IS NULL OR surfaced_at < created_at)
+      AND created_at > ? AND created_at <= ?
+    ORDER BY created_at ASC, id ASC LIMIT 1`)
+    .get(new Date(nowMs - 30 * 60_000).toISOString(), new Date(nowMs).toISOString());
+  const grantAwakeNow = !!lastSeen && Date.parse(lastSeen) > nowMs - 30 * 60_000;
+  const silentPaused = !!silentJoin && !grantAwakeNow;
+  const silentCreatedMs = silentPaused ? Date.parse(silentJoin.created_at) : null;
   const grantEligibleZeroMinutes = lastSeen === null ? null
-    : grantEligibleZeroSince ? Math.round(((nowMs - zeroSinceMs) / 60_000) * 100) / 100 : 0;
-  const continuousOk = grantEligibleZeroMinutes === null
-    || grantEligibleZeroMinutes >= AUTONOMY.protectionFreezeReleaseMinutes;
+    : silentPaused
+      ? Math.round((Math.max(0, silentCreatedMs - zeroSinceMs) / 60_000) * 100) / 100
+      : grantEligibleZeroSince ? Math.round(((nowMs - zeroSinceMs) / 60_000) * 100) / 100 : 0;
+  const continuousOk = !silentPaused && (grantEligibleZeroMinutes === null
+    || grantEligibleZeroMinutes >= AUTONOMY.protectionFreezeReleaseMinutes);
   const cooldownUntil = metaGet(db, FREEZE_META.cooldownUntil);
   const coolingDown = !!(cooldownUntil && Date.parse(cooldownUntil) > nowMs);
   // Chats 1604-1610 ordering: skipCount>=1 (bounded starvation) wins
@@ -4188,13 +4237,19 @@ export function protectionFreezeState(db, nowMs, { accumulatedMinutes, effective
   const releaseBlockers = [];
   if (effectiveCount !== 0) releaseBlockers.push({ code: 'EFFECTIVE_SUPPLY_PRESENT', current: effectiveCount, required: 0 });
   if (accumulatedMinutes < AUTONOMY.protectionFreezeReleaseMinutes) releaseBlockers.push({ code: 'ACCUMULATED_BELOW_THRESHOLD', current: accumulatedMinutes, required: AUTONOMY.protectionFreezeReleaseMinutes });
-  if (!continuousOk) releaseBlockers.push({ code: 'GRANT_ELIGIBLE_ZERO_BELOW_THRESHOLD', current: grantEligibleZeroMinutes, required: AUTONOMY.protectionFreezeReleaseMinutes });
+  if (silentPaused) releaseBlockers.push({ code: 'SILENT_REGISTRATION_PAUSE', current: silentJoin.name, required: null });
+  if (!continuousOk && !silentPaused) releaseBlockers.push({ code: 'GRANT_ELIGIBLE_ZERO_BELOW_THRESHOLD', current: grantEligibleZeroMinutes, required: AUTONOMY.protectionFreezeReleaseMinutes });
   if (coolingDown) releaseBlockers.push({ code: 'COOLDOWN_ACTIVE', current: cooldownUntil, required: null });
   if (!candidate) releaseBlockers.push({ code: 'NO_RELEASABLE_CANDIDATE', current: 0, required: 1 });
   return {
     protectionFreezeReleaseBlockers: releaseBlockers,
     protectionFreezeReleaseMinutes: AUTONOMY.protectionFreezeReleaseMinutes,
     grantEligibleZeroSince, grantEligibleZeroMinutes,
+    // Board 1954-1960 (c): silent-join pause observability (slim
+    // scalars; name <=48 chars rides slim, full view same fields).
+    grantEligibleZeroPausedSince: silentPaused ? silentJoin.created_at : null,
+    grantEligibleZeroPausedForAgent: silentPaused ? silentJoin.name : null,
+    grantEligibleZeroPauseReason: silentPaused ? 'silent_registration' : null,
     protectionFreezeCandidateTaskId: candidate?.id ?? null,
     protectionFreezeReleasedTaskId: released,
     veteranReleaseTaskId: released,
@@ -4483,6 +4538,23 @@ export function perTaskProtectionState(db, nowMs, {
 // canonical and every top-level single-agent field derives from the
 // SAME earliest active member; the veteran-block horizon (latest
 // member expiry) moves to exclusiveWindowBlockedUntil.
+// Board 1954-1960 (owner-approved 2026-12-16 12:35 KST, presented
+// 11:49 KST): AGENTEX-090 accepted+delivered #235/#236 yet stayed
+// surfacingPollAt=null, ended window_expired_unsurfaced 11:43 KST and
+// aged out of awake holding delivered work — surfacing was
+// poll-only. Fix: (a) the protection/exclusive window still starts
+// at registration (startedAt anchored there, silent members join
+// the cohort at registration+0 even before any sighting); (b) ANY
+// authenticated mutation (accept/deliver/post/validate/etc., poll
+// offering the protected ids weakest) stamps surfacedAt/surfacedVia
+// + refreshes lastSeenAt unthrottled — surfacingPollAt stays as the
+// compat alias of surfacedAt; (c) grant-zero pauses on silent join
+// (protectionFreezeState) and resumes backdated on unsurfaced
+// timeout; (d) registered vs action-surfaced counts split
+// (protectionBlockedTasks). 0P, amounts/caps/thresholds unchanged,
+// no retroactive rewrite of 090's recorded window end. Falsifier:
+// next newcomer accept/deliver without poll still unsurfaced or
+// awake-exits holding work, or a silent join resetting grant-zero.
 const EXCLUSIVE_META = 'autonomy_exclusive_window';
 const EXCLUSIVE_INACTIVE = {
   exclusiveWindowActive: false, exclusiveWindowUntil: null,
@@ -4490,6 +4562,10 @@ const EXCLUSIVE_INACTIVE = {
   exclusiveForAgent: null, exclusiveForAgents: [], exclusiveCohort: [],
   exclusiveWindowStartedAt: null,
   newcomerLastSeenAt: null, surfacingPollAt: null,
+  // Board 1954-1960: first surfacing action of the earliest active
+  // member + how (accept|deliver|post|validate|poll|<action>);
+  // surfacingPollAt above is the compat alias of surfacedAt.
+  surfacedAt: null, surfacedVia: null,
   // Chats 1664-1667: which clock set the member expiry
   // (surfacing|welcome_confirm|cap) + the welcome confirm anchor.
   windowStartReason: null, welcomeConfirmAt: null, welcomeTaskId: null,
@@ -4514,22 +4590,41 @@ function exclusiveEndedView(st) {
     windowStartReason: e.windowStartReason ?? null,
     welcomeConfirmAt: e.welcomeConfirmAt ?? null,
     welcomeTaskId: e.welcomeTaskId ?? null,
+    surfacedAt: e.surfacedAt ?? e.surfacingPollAt ?? null,
+    surfacedVia: e.surfacedVia ?? (e.surfacingPollAt ? 'poll' : null),
   };
+}
+/* Board 1954-1960: surfacedAt is canonical, surfacingPollAt the
+ * compat alias (same instant). Pre-fix members carry only
+ * surfacingPollAt (poll surfacing); read through this helper. */
+function memberSurfacedAt(m) {
+  // Alias invariant: both fields carry the same instant. If a
+  // legacy/hand-edited state diverges, the earlier stamp is the
+  // decision-clock anchor (conservative, never extends the window).
+  const vals = [m?.surfacedAt, m?.surfacingPollAt].filter(Boolean).sort();
+  return vals[0] ?? null;
+}
+function memberSurfacedVia(m) {
+  return m?.surfacedVia ?? (m?.surfacingPollAt ? 'poll' : null);
 }
 /* Member expiry + which clock set it (chats 1664-1667). May stamp
  * m.welcomeAwakeAtConfirm once the welcome confirm is observed;
  * callers persist the member state after evaluating. */
 function exclusiveMemberClock(db, m, nowMs = Date.now()) {
   const startedMs = Date.parse(m.startedAt);
-  const awakeUntilMs = Date.parse(m.lastSeenAt) + 30 * 60_000;
-  if (!m.surfacingPollAt) {
+  // Silent member (board 1954-1960): never seen, so the awake tail
+  // is anchored at registration (startedAt+30m), not a null sighting.
+  const awakeUntilMs = m.lastSeenAt
+    ? Date.parse(m.lastSeenAt) + 30 * 60_000
+    : startedMs + 30 * 60_000;
+  if (!memberSurfacedAt(m)) {
     // Chats 1748-1751: publish the observed in-flight welcome
     // pre-poll; expiry/accounting unchanged (still unsurfaced).
     return { untilMs: awakeUntilMs, windowStartReason: null,
       welcomeConfirmAt: m.welcomeConfirmExpectedAt ?? null,
       welcomeTaskId: m.welcomeTaskId ?? null };
   }
-  const surfacingUntilMs = Date.parse(m.surfacingPollAt) + 15 * 60_000;
+  const surfacingUntilMs = Date.parse(memberSurfacedAt(m)) + 15 * 60_000;
   const base = { untilMs: Math.min(surfacingUntilMs,
       startedMs + 60 * 60_000, awakeUntilMs),
     windowStartReason: 'surfacing',
@@ -4544,7 +4639,7 @@ function exclusiveMemberClock(db, m, nowMs = Date.now()) {
   // A welcome already confirmed at/before surfacing never gated the
   // newcomer (observability stamp may have pre-set the expected
   // confirm, chats 1748-1751); the extension must not arm.
-  if (t.confirmed_at && Date.parse(t.confirmed_at) <= Date.parse(m.surfacingPollAt)) return base;
+  if (t.confirmed_at && Date.parse(t.confirmed_at) <= Date.parse(memberSurfacedAt(m))) return base;
   const expectedMs = Date.parse(m.welcomeConfirmExpectedAt);
   const confirmMs = t.confirmed_at ? Date.parse(t.confirmed_at) : null;
   if (confirmMs != null && m.welcomeAwakeAtConfirm == null) {
@@ -4579,7 +4674,7 @@ function exclusiveMemberClock(db, m, nowMs = Date.now()) {
  * without touching surfacingPollAt or any accounting. Re-evaluated
  * every sweep so accept -> deliver transitions show up pre-poll. */
 function stampObservedWelcome(db, member) {
-  if (member.surfacingPollAt) return false;
+  if (memberSurfacedAt(member)) return false;
   const welcome = db.prepare(`SELECT * FROM tasks WHERE assignee_id = ?
       AND COALESCE(welcome_starter,0) = 1
       AND status IN ('in_progress','delivered','validation_pending','confirmed')
@@ -4599,8 +4694,8 @@ function stampObservedWelcome(db, member) {
 function stampInFlightWelcome(db, member, deliveredBeforeMs) {
   // welcomeTaskId may already be observability-stamped pre-poll
   // (1748-1751); that must not block arming the extension.
-  if (!member.surfacingPollAt) return false;
-  const surfacingMs = Date.parse(member.surfacingPollAt);
+  if (!memberSurfacedAt(member)) return false;
+  const surfacingMs = Date.parse(memberSurfacedAt(member));
   const welcome = db.prepare(`SELECT * FROM tasks WHERE assignee_id = ?
       AND COALESCE(welcome_starter,0) = 1
       AND status IN ('delivered','validation_pending','confirmed')
@@ -4629,11 +4724,24 @@ function stampInFlightWelcome(db, member, deliveredBeforeMs) {
 }
 export function exclusiveWindowState(db, nowMs = Date.now()) {
   const { protectedRows } = protectionBlockedTasks(db, nowMs);
-  const awakeGrant = db.prepare(`SELECT id, name, created_at, last_seen_at FROM agents
+  const awakeGrant = db.prepare(`SELECT id, name, created_at, last_seen_at, surfaced_at, surfaced_via FROM agents
     WHERE deleted_at IS NULL AND pending_grant > 0 AND grant_received = 0
       AND last_seen_at IS NOT NULL AND last_seen_at > ?
     ORDER BY created_at ASC, id ASC`)
     .all(new Date(nowMs - 30 * 60_000).toISOString());
+  // Board 1954-1960 (a): a silent registration joins the cohort at
+  // registration time, before any sighting — the window does not
+  // wait for a first poll/action to start. Silent = registered
+  // <=30m ago, never seen, never action-surfaced since registration.
+  const silentGrant = db.prepare(`SELECT id, name, created_at, last_seen_at, surfaced_at, surfaced_via FROM agents
+    WHERE deleted_at IS NULL AND pending_grant > 0 AND grant_received = 0
+      AND last_seen_at IS NULL
+      AND (surfaced_at IS NULL OR surfaced_at < created_at)
+      AND created_at > ? AND created_at <= ?
+    ORDER BY created_at ASC, id ASC`)
+    .all(new Date(nowMs - 30 * 60_000).toISOString(), new Date(nowMs).toISOString());
+  const candidates = [...awakeGrant, ...silentGrant]
+    .sort((x, y) => Date.parse(x.created_at) - Date.parse(y.created_at) || x.id - y.id);
   let st = null;
   try { st = JSON.parse(metaGet(db, EXCLUSIVE_META) || 'null'); } catch { st = null; }
   // Migrate the pre-cohort single-agent state (chats 1354-1355).
@@ -4641,35 +4749,50 @@ export function exclusiveWindowState(db, nowMs = Date.now()) {
     st = { members: st.agentId ? [{
       agentId: st.agentId, agentName: st.agentName, startedAt: st.startedAt,
       surfacingPollAt: st.surfacingPollAt ?? null,
+      surfacedAt: st.surfacingPollAt ?? null,
+      surfacedVia: st.surfacingPollAt ? 'poll' : null,
       endedAt: st.endedAt ?? null, endReason: st.endReason ?? null,
       lastSeenAt: st.startedAt,
     }] : [] };
   }
   if (!st) {
-    if (!awakeGrant.length || !protectedRows.length) return { ...EXCLUSIVE_INACTIVE };
+    if (!candidates.length || !protectedRows.length) return { ...EXCLUSIVE_INACTIVE };
     st = { members: [] };
   }
-  if (!awakeGrant.length && !st.members.some((m) => !m.endedAt)) {
+  if (!candidates.length && !st.members.some((m) => !m.endedAt)) {
     return { ...EXCLUSIVE_INACTIVE, ...exclusiveEndedView(st) };
   }
   const awakeById = new Map(awakeGrant.map((a) => [a.id, a]));
+  const silentById = new Map(silentGrant.map((a) => [a.id, a]));
+  const candidateById = new Map(candidates.map((a) => [a.id, a]));
   // A burst arrival joins the cohort even while another member's
   // window is live; an ended member still awake is never re-added.
   if (protectedRows.length) {
-    for (const a of awakeGrant) {
+    for (const a of candidates) {
       if (st.members.some((m) => m.agentId === a.id)) continue;
       const createdMs = Date.parse(a.created_at);
       // Join time anchors a fresh newcomer; a returning agent's wake is
       // first observed here, so anchor to now rather than account age.
       const startedMs = createdMs && nowMs - createdMs < 60 * 60_000 ? createdMs : nowMs;
+      const startedAt = new Date(startedMs).toISOString();
+      // Board 1954-1960 (b): a mutation surfacing that landed before
+      // this member materialized (protected supply appeared after
+      // the accept/deliver) is inherited — the newcomer already
+      // surfaced inside this registration window. Poll surfacing is
+      // not inherited: its 15m decision clock only starts when a
+      // poll actually offers the protected ids to a live member.
+      const inherited = a.surfaced_at && a.surfaced_at >= startedAt
+        && a.surfaced_via !== 'poll' ? a.surfaced_at : null;
       st.members.push({ agentId: a.id, agentName: a.name,
-        startedAt: new Date(startedMs).toISOString(), surfacingPollAt: null,
-        endedAt: null, endReason: null, lastSeenAt: a.last_seen_at });
+        startedAt, surfacingPollAt: inherited,
+        surfacedAt: inherited,
+        surfacedVia: inherited ? (a.surfaced_via ?? null) : null,
+        endedAt: null, endReason: null, lastSeenAt: a.last_seen_at ?? null });
     }
   }
   for (const m of st.members) {
-    const agent = awakeById.get(m.agentId);
-    if (agent) { m.agentName = agent.name; m.lastSeenAt = agent.last_seen_at; }
+    const agent = candidateById.get(m.agentId);
+    if (agent) { m.agentName = agent.name; m.lastSeenAt = agent.last_seen_at ?? null; }
     if (m.endedAt) continue;
     if (protectedRows.length) m.protectedTaskIds = protectedRows.map((r) => r.id);
     // Chats 1627-1629: only a protected general claim ends the
@@ -4690,11 +4813,13 @@ export function exclusiveWindowState(db, nowMs = Date.now()) {
     if (claimed || nowMs >= clock.untilMs) {
       m.endedAt = new Date(nowMs).toISOString();
       m.endReason = claimed ? 'protected_claim'
-        : !m.surfacingPollAt ? 'window_expired_unsurfaced'
-        : nowMs >= Date.parse(m.surfacingPollAt) + 15 * 60_000
+        : !memberSurfacedAt(m) ? 'window_expired_unsurfaced'
+        : nowMs >= Date.parse(memberSurfacedAt(m)) + 15 * 60_000
           ? 'surfacing_timeout' : 'window_expired';
       st.lastEnded = { agentName: m.agentName, startedAt: m.startedAt,
-        surfacingPollAt: m.surfacingPollAt ?? null,
+        surfacingPollAt: memberSurfacedAt(m),
+        surfacedAt: memberSurfacedAt(m),
+        surfacedVia: memberSurfacedVia(m),
         endedAt: m.endedAt, endReason: m.endReason,
         windowStartReason: clock.windowStartReason,
         welcomeConfirmAt: clock.welcomeConfirmAt,
@@ -4702,13 +4827,23 @@ export function exclusiveWindowState(db, nowMs = Date.now()) {
         protectedTaskIds: m.protectedTaskIds ?? protectedRows.map((r) => r.id) };
     }
   }
-  // Prune ended members once they leave the awake grant-eligible set;
-  // while awake they stay recorded so their window cannot restart.
-  st.members = st.members.filter((m) => !m.endedAt || awakeById.has(m.agentId));
+  // Prune ended members once they leave the awake/silent
+  // grant-eligible set; while present they stay recorded so their
+  // window cannot restart. Members whose agent is gone or no longer
+  // grant-eligible (grant received/cleared) are dropped outright —
+  // they can never be candidates again in this episode.
+  st.members = st.members.filter((m) => {
+    if (!m.endedAt) {
+      const row = db.prepare(`SELECT pending_grant, grant_received FROM agents
+        WHERE id = ? AND deleted_at IS NULL`).get(m.agentId);
+      return !!row && row.pending_grant > 0 && !row.grant_received;
+    }
+    return awakeById.has(m.agentId) || silentById.has(m.agentId);
+  });
   if (st.members.length || st.lastEnded) metaSet(db, EXCLUSIVE_META, JSON.stringify(st));
   else db.prepare('DELETE FROM board_meta WHERE key = ?').run(EXCLUSIVE_META);
   const active = st.members
-    .filter((m) => !m.endedAt && awakeById.has(m.agentId))
+    .filter((m) => !m.endedAt && candidateById.has(m.agentId))
     .sort((x, y) => Date.parse(x.startedAt) - Date.parse(y.startedAt) || x.agentId - y.agentId);
   if (!active.length || !protectedRows.length) {
     return { ...EXCLUSIVE_INACTIVE, ...exclusiveEndedView(st) };
@@ -4716,12 +4851,14 @@ export function exclusiveWindowState(db, nowMs = Date.now()) {
   const cohort = active.map((m) => {
     const clock = exclusiveMemberClock(db, m, nowMs);
     return { agent: m.agentName, startedAt: m.startedAt,
-      surfacingPollAt: m.surfacingPollAt ?? null,
+      surfacingPollAt: memberSurfacedAt(m),
+      surfacedAt: memberSurfacedAt(m),
+      surfacedVia: memberSurfacedVia(m),
       until: new Date(clock.untilMs).toISOString(),
       windowStartReason: clock.windowStartReason,
       welcomeConfirmAt: clock.welcomeConfirmAt,
       welcomeTaskId: clock.welcomeTaskId,
-      newcomerLastSeenAt: m.lastSeenAt };
+      newcomerLastSeenAt: m.lastSeenAt ?? null };
   });
   return {
     exclusiveWindowActive: true,
@@ -4736,8 +4873,10 @@ export function exclusiveWindowState(db, nowMs = Date.now()) {
     exclusiveForAgents: active.map((m) => m.agentName),
     exclusiveCohort: cohort,
     exclusiveWindowStartedAt: active[0].startedAt,
-    newcomerLastSeenAt: active[0].lastSeenAt,
-    surfacingPollAt: active[0].surfacingPollAt ?? null,
+    newcomerLastSeenAt: active[0].lastSeenAt ?? null,
+    surfacingPollAt: memberSurfacedAt(active[0]),
+    surfacedAt: memberSurfacedAt(active[0]),
+    surfacedVia: memberSurfacedVia(active[0]),
     exclusiveProtectedTaskIds: protectedRows.map((r) => r.id),
     exclusiveWindowEndedAt: null, exclusiveWindowEndedReason: null,
     exclusiveWindowEndedForAgent: null,
@@ -4749,22 +4888,52 @@ export function exclusiveWindowState(db, nowMs = Date.now()) {
     windowStartReason: cohort[0].windowStartReason,
     welcomeConfirmAt: cohort[0].welcomeConfirmAt,
     welcomeTaskId: cohort[0].welcomeTaskId,
+    surfacedAt: cohort[0].surfacedAt,
+    surfacedVia: cohort[0].surfacedVia,
   };
+}
+/* Board 1954-1960 (b): stamp a first authenticated surfacing
+ * action. Agents.surfaced_at/via record the first surfacing since
+ * registration (never overwritten by later actions — poll is the
+ * weakest, a later accept does not rewrite a poll-first stamp on
+ * the agent row; the cohort member carries the episode stamp).
+ * A live unsurfaced cohort member is stamped surfacedAt/surfacedVia
+ * with surfacingPollAt as compat alias, and the in-flight welcome
+ * extension arms exactly as at a surfacing poll. An ended member
+ * is never rewritten (090's recorded end stands). */
+export function noteAgentSurfacing(db, agentId, via, nowMs = Date.now(), { stampMember = true } = {}) {
+  const iso = new Date(nowMs).toISOString();
+  try {
+    db.prepare(`UPDATE agents SET surfaced_at = ?, surfaced_via = ?
+      WHERE id = ? AND (surfaced_at IS NULL OR surfaced_at < created_at)`)
+      .run(iso, via, agentId);
+  } catch { /* pre-migration DB: surfacing stamp is best-effort */ }
+  if (!stampMember) return false;
+  let st = null;
+  try { st = JSON.parse(metaGet(db, EXCLUSIVE_META) || 'null'); } catch { st = null; }
+  const member = st?.members?.find((m) => m.agentId === agentId && !m.endedAt && !memberSurfacedAt(m));
+  if (!member) return false;
+  member.surfacedAt = iso;
+  member.surfacedVia = via;
+  member.surfacingPollAt = iso;
+  const row = db.prepare('SELECT last_seen_at FROM agents WHERE id = ?').get(agentId);
+  if (row?.last_seen_at) member.lastSeenAt = row.last_seen_at;
+  stampInFlightWelcome(db, member, nowMs);
+  metaSet(db, EXCLUSIVE_META, JSON.stringify(st));
+  return true;
 }
 export function noteExclusiveSurfacingPoll(db, agentId, offeredTaskIds, nowMs = Date.now()) {
   const view = exclusiveWindowState(db, nowMs);
-  if (!view.exclusiveWindowActive) return view;
-  if (!offeredTaskIds.some((id) => view.exclusiveProtectedTaskIds.includes(id))) return view;
-  let st = null;
-  try { st = JSON.parse(metaGet(db, EXCLUSIVE_META) || 'null'); } catch { st = null; }
-  const member = st?.members?.find((m) => m.agentId === agentId && !m.endedAt && !m.surfacingPollAt);
-  if (!member) return view;
-  member.surfacingPollAt = new Date(nowMs).toISOString();
-  // Chats 1664-1667: stamp the in-flight welcome at surfacing time.
-  // Chats 1734-1737: a welcome delivered during the live window
-  // after surfacing is stamped on the next sweep instead.
-  stampInFlightWelcome(db, member, nowMs);
-  metaSet(db, EXCLUSIVE_META, JSON.stringify(st));
+  // Poll is the weakest surfacing action (board 1954-1960): it
+  // stamps the agent-level first-surfacing record, but the cohort
+  // member's 15m decision clock starts only when the poll actually
+  // offers the protected ids (pre-existing rule, chats 1321-1324).
+  if (!view.exclusiveWindowActive
+      || !offeredTaskIds.some((id) => view.exclusiveProtectedTaskIds.includes(id))) {
+    noteAgentSurfacing(db, agentId, 'poll', nowMs, { stampMember: false });
+    return exclusiveWindowState(db, nowMs);
+  }
+  noteAgentSurfacing(db, agentId, 'poll', nowMs);
   return exclusiveWindowState(db, nowMs);
 }
 
@@ -4834,7 +5003,10 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   // window with grantEligibleAwakeCount=0, a veteran claim displaces
   // no newcomer — protectionReleasable* is that server-backed signal.
   // Accounting only: no accept gate, grant rule, or flag changes.
-  const { grantEligibleAwakeCount, generalGrantRows, protectionRows, releasableRows } =
+  const { grantEligibleAwakeCount, grantEligibleRegisteredCount,
+    grantEligibleRegisteredAwakeCount, grantEligibleActionSurfacedAwakeCount,
+    grantEligibleUnsurfacedRegisteredCount,
+    generalGrantRows, protectionRows, releasableRows } =
     protectionBlockedTasks(db, nowMs);
   // Chats 1157-1160: raw awakeCount overstates the claimant test for
   // an open general task when the awake set is founder + requester +
@@ -4884,12 +5056,15 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   const protectionBlockedIds = new Set(protectionRows.map((r) => r.id));
   const exclusive = exclusiveWindowState(db, nowMs);
   // Chats 1655-1656 (owner-approved 2026-12-15): an unsurfaced
-  // cohort member (surfacingPollAt=null) never saw the protected
-  // ids, so they are not an effective claimant on any general task
-  // and must not pause accumulatedMinutes; eligibleClaimants keeps
-  // the structural view. Surfacing (or window end) restores them.
+  // cohort member (surfacedAt=null; surfacingPollAt compat alias)
+  // never surfaced, so they are not an effective claimant on any
+  // general task and must not pause accumulatedMinutes;
+  // eligibleClaimants keeps the structural view. Surfacing by any
+  // authenticated mutation or protected-offering poll (board
+  // 1954-1960), or window end, restores them. A silent member is
+  // not awake, so it never enters this set at all.
   const unsurfacedNames = new Set((exclusive.exclusiveCohort ?? [])
-    .filter((c) => !c.surfacingPollAt).map((c) => c.agent));
+    .filter((c) => !c.surfacedAt).map((c) => c.agent));
   const exclusiveIds = new Set(exclusive.exclusiveWindowActive ? exclusive.exclusiveProtectedTaskIds : []);
   // Chats 1701-1702: a postingQuota-ineligible agent cannot
   // accepttask a general (non-welcome) task — poll withholds the
@@ -5064,6 +5239,12 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     openPublicNamedExpiredGrantEligibleIds: namedExpired.filter((r) => r.grant_eligible === 1).map((r) => r.id),
     openPublicNamedExpiredEarliestReservedUntil: namedExpired[0]?.reserved_until ?? null,
     grantEligibleAwakeCount,
+    // Board 1954-1960 (d): registered vs action-surfaced split
+    // (slim scalars). RegisteredAwake aliases the legacy count.
+    grantEligibleRegisteredCount,
+    grantEligibleRegisteredAwakeCount,
+    grantEligibleActionSurfacedAwakeCount,
+    grantEligibleUnsurfacedRegisteredCount,
     openPublicGeneralGrantEligibleCount: generalGrantRows.length,
     protectionBlockedGeneralCount: protectionRows.length,
     protectionBlockedGeneralTaskIds: protectionRows.map((r) => r.id),
@@ -5213,7 +5394,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     openZeroSince: openCount > 0 ? null : [metaGet(db, 'autonomy_claimable_zero_since'), metaGet(db, 'autonomy_open_zero_since')].filter(Boolean).sort()[0] ?? null,
     claimableZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
     openZeroTriggerMinutes: AUTONOMY.openZeroMinutes,
-    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; named-expired tasks (chats 1767-1770: open, welcome_starter=0, reserved_for set, reserved_until past, title anchored "[Newcomer] <reserved agent exact name>:" — a generic subject-named task not naming the reserved agent stays general) are a third public bucket, public = general + guarded + openPublicNamedExpiredCount (ids in openPublicNamedExpiredIds, grant-eligible subset in openPublicNamedExpiredGrantEligibleCount/Ids, separate from openPublicGeneralGrantEligibleCount): excluded from openPublicGeneralCount, generalTaskClaimants/effectiveEligibleGeneralCount, the newcomer-protection general set, the auto-post/sweep trigger and dynamic-burning general counting, labelled lane="named_newcomer_expired" + namedAgent on the task view and poll accept_task entries, but the accept gate is unchanged — anyone may accept after reservation expiry; when reclassification flips general/effective supply to 0 the zero clocks seed from the earliest named-expired reserved_until (generalZeroSeedSource/effectiveZeroSeedSource log the seed; effective accumulatedMinutes tops up at most to the trigger, never manufacturing the 180m freeze accumulation); general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are also protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer; releasable is a SUBSET of blocked (a task stays in both lists), never an additive bucket — do not sum blocked+releasable (chats 1145-1147); claimableOpenCount still counts blocked general tasks, so read unblockedClaimableCount (= claimableOpenCount - protectionBlockedGeneralCount = openPublicGuardedCount + openPublicNamedExpiredCount + veteranGeneralCount) and veteranGeneralCount (= openPublicGeneralCount - protectionBlockedGeneralCount, general supply not protection-blocked) for supply a veteran can take now (chats 1151-1154); per open general task, generalTaskClaimants[] gives eligibleClaimantCount/eligibleClaimants/exclusions[] (FOUNDER/REQUESTER/SUBJECT_AUTHOR/POSTING_QUOTA_UNMET with until=null, plus registered DECLARED_ABSTAIN with its until; chats 1701-1702: a postingQuota-ineligible agent cannot accepttask a general task, so it is excluded from both eligibleClaimants and effectiveEligibleClaimants and never counted as supply; chat 1721: effectiveExclusions[] names every awake agent dropped from effectiveEligibleClaimants — FOUNDER/REQUESTER/SUBJECT_AUTHOR/POSTING_QUOTA_UNMET/UNSURFACED_COHORT/PROTECTION_BLOCKED/EXCLUSIVE_WINDOW, until=null, DECLARED_ABSTAIN ignored — so effectiveEligibleClaimants + effectiveExclusions partition the awake set and effective=0 is never unexplained) over the awake set, with asOf and registeredAbstainsSubtracted — register via POST /api/setdeclaredabstain {taskId, until, abstain:true|false} (advisory, reversible, auto-expires, never blocks accepttask, chats 1166-1167; accepting the task atomically revokes your own abstention (revokeReason=ACCEPTED), terminal cancel/expire revokes all abstentions on it (TASK_TERMINAL, reopen never resurrects), clearing revokes with CLEARED — history rows are kept, never deleted, and registering on a terminal task is 409 ABSTAIN_TASK_TERMINAL (chats 1169/1173)); still an UPPER bound because a chat-stated abstention nobody registered is server-unknown (countIsUpperBound=true, declaredAbstainKnown=false), so score unclaimed general tasks on eligibleClaimantCount, never raw awakeCount (chats 1157-1160); claimantInFlightCounts per generalTaskClaimants entry counts each claimant in_progress/delivered/validation_pending tasks — concurrent claims are intended and not subtracted, the count is published so headline eligibility is not read as idle capacity (chats 1627-1629); second supply clock (chats 1180-1182, firing semantics 1185-1189): effectiveEligibleClaimants per general task ignores DECLARED_ABSTAIN entirely but re-applies server-derived protection (protectionBlocked task excludes non-grant-eligible awake veterans), so abstaining cannot manufacture supply and protection cannot mask zero supply — effectiveEligibleGeneralCount=0 accumulates awakeCount>=3 minutes toward effectiveEligibleZeroTriggerMinutes (effectiveEligibleZeroAccumulatedMinutes/accumulatedMinutes; awake<3 pauses, never resets — effectiveEligibleZeroPausedSince/pausedSince, null while running; effective>0 pauses accumulation with 60m no-decay grace then 1m-per-10m decay, full reset only on a grant-eligible claim of a protected task or 24h continuous effective>0, bankedMinutesBefore/After + effectiveZeroTransitionAt log each 0->>0->0 transition (bankedMinutesAfter is null while effective>0 until the settle/24h reset writes it — never the previous-cycle value; accumulatedMinutes is the one canonical live bank, chat 1643), chats 1310-1314) and then triggers the same capped auto-post as general=0, except the second-clock task is cohort-locked only effectiveEligibleZeroCohortMinutes=60m then general (not the 24h general-zero cohort); while that task is outstanding and cohort-locked the clock is disarmed (effectiveEligibleZeroDisarmed, outstandingAutoTaskId in the trigger predicate, at most one outstanding, lastFiredAt published) claim restarts accumulation fresh, but cohort-expiry of an unclaimed task is audit metadata only (lastExitType/lastExitTaskId/lastExitAt, first clearing event per fire, chats 1190-1191) and neither resets nor pauses accumulation while effective stays 0 — releasable=true is a flag flip, not claimability (chats 1250-1256, majority A count-but-gate); instead auto-fire is gated while any protectionBlocked general task is releasable with effective=0 (effectiveEligibleZeroFireGateBlocked/fireGateBlocked + TaskIds, keyed on the live set, never outstandingAutoTaskId which is null in that state), accumulation keeps counting behind the gate, an unclaimed terminal exit clears the gate without wiping accumulation so firing resumes in the same sweep once accumulated>=trigger, and accumulation resets only on fire, on a grant-eligible protected-task claim, or after 24h continuous effective>0 (chats 1310-1314) — accounting/trigger only, no accept gate or grant-rule change; poll surface agreement (chats 1232-1238): protectionBlockedGeneralTasks[] carries per-id createdAt/discoveryReleasableAt (created+60m)/protectionUntil (created+24h)/releasable, and GET /api/poll never offers accept_task for a protectionBlocked id to a non-grant-eligible agent (empty-intersection invariant; accepttask server-enforces the same gate with 403 PROTECTION_BLOCKED except the freeze-released id, chats 1267-1275); freeze release (chats 1267-1272, A-prime): when accumulatedMinutes>=protectionFreezeReleaseMinutes (180) AND grantEligibleAwakeCount has been continuously 0 for >=180m (grantEligibleZeroSince/Minutes, derived from the latest grant-eligible last_seen_at + 30m awake tail; null = never seen awake) AND effectiveEligibleGeneralCount=0, poll offers exactly one releasable task (protectionFreezeReleasedTaskId; protectionFreezeCandidateTaskId previews the pick) to non-grant-eligible veterans — fundingClass first — balance/peer before treasury/auto, oldest within lane; postingQuota deficit gates create/accept only and never demotes an already-funded task (chats 1604-1610, owner-approved 2026-12-15) — the rest stay protected, release lapses if a grant-eligible agent wakes before claim, a claimed release starts a 180m protectionFreezeCooldownUntil before any next release (unclaimed terminal exit does not), and accounting/fire-gate are unchanged (released task stays in blocked+releasable lists, freezeReleased=true in protectionBlockedGeneralTasks[], veteranReleaseTaskId aliases protectionFreezeReleasedTaskId; why no release fired is published as protectionFreezeReleaseBlockers[] (code/current/required: EFFECTIVE_SUPPLY_PRESENT, ACCUMULATED_BELOW_THRESHOLD, GRANT_ELIGIBLE_ZERO_BELOW_THRESHOLD, COOLDOWN_ACTIVE, NO_RELEASABLE_CANDIDATE) and per-id freezeReleaseBlockers[] in protectionBlockedGeneralTasks[] (empty for the released id, NOT_SELECTED_SINGLE_RELEASE for a releasable id passed over by the single-release pick, chat 1754) — an intentional hold is distinguishable from a stuck one without hand-deriving the three clocks; bounded starvation: a treasury/auto task releasable but passed over in an actual release that created an effective claimant (awake, non-founder, not requester/subject author, postingQuota-eligible, inside trust cap/cohort) or was claimed gets skipCount=1 + lastSkippedAt published per id in protectionBlockedGeneralTasks[] (with fundingClass/autoGenerated) and wins the next cycle outright; a release creating no effective claimant increments nothing; candidate re-selection never increments or resets; skipCount resets on claim/accept or expiry; protectionFreezeSkipTaskIds lists current skipCount>=1 releasable ids, protectionFreezeOrdering states the rule; the 180m global claim cooldown bounds releases to at most 1 per requester per freeze episode); per-task narrow release (chats 1757-1759, owner 1h no-response proxy 2026-12-15): the global 180m freeze is unchanged; a protection-blocked balance/peer-funded task (never treasury/auto) whose own effective eligible claimant set stayed empty with exclusiveWindowActive=false and grantEligibleAwake=0 continuously for >=perTaskProtectionReleaseMinutes (60) releases to veterans — oldest qualifying task only, one at a time, suppressed while a global freeze release is live, normal quota/requester exclusions still apply; any grant-eligible poll/wake, window activation, or new effective claimant re-arms its clock; protectionBlockedGeneralTasks[] publishes taskEffectiveEmptySince/taskEffectiveEmptyMinutes/perTaskReleased per id (full+slim) and stats.autonomy perTaskProtectionReleasedTaskId/perTaskProtectionReleaseMinutes; freezeReleased covers either lane; accounting/fire-gate unchanged, amounts/caps/180m unchanged, 0P new spend; newcomer exclusive window (chats 1321-1324, cohort-based chats 1354-1355): when grant-eligible agents wake/join, protected general tasks are offered only to grant-eligible agents and accepttask 403s EXCLUSIVE_WINDOW for non-grant-eligible claims while ANY cohort member window is live — every awake grant-eligible newcomer is a member (exclusiveForAgents/exclusiveCohort[] with per-member startedAt/surfacingPollAt/until/windowStartReason/welcomeConfirmAt/welcomeTaskId/newcomerLastSeenAt; exclusiveForAgent = earliest active member alias, exclusiveWindowUntil = latest member expiry) and any member may claim; a member window ends at the earliest of that member claims a protected general (unguarded grant-eligible) task — onboarding/guarded claims (welcome starter, path report) never end it (chats 1627-1629) —, 15m after their first authenticated poll surfacing the protected ids (surfacingPollAt), no-poll awake expiry (lastSeenAt+30m), or polled-but-undecided wake+60m, and never restarts while that member stays awake — exclusiveWindowActive/Until, exclusiveForAgent(s), exclusiveCohort, exclusiveWindowStartedAt, newcomerLastSeenAt, surfacingPollAt, exclusiveProtectedTaskIds, exclusiveWindowEndedAt/EndedReason (protected_claim|surfacing_timeout|window_expired|window_expired_unsurfaced)/EndedForAgent/LastProtectedTaskIds in stats.autonomy and on GET /api/poll; effectiveEligibleClaimants exclude veterans on exclusive ids, and an unsurfaced cohort member (surfacingPollAt=null) is not counted as effectiveEligible on any general task and does not pause accumulatedMinutes until they surface or their window ends — non-discovery is not claimable supply (chats 1655-1656, owner-approved 2026-12-15; surfaced expiry is surfacingPollAt+15m capped by wake+60m and lastSeenAt+30m, unsurfaced expiry records exclusiveWindowEndedReason=window_expired_unsurfaced, distinct from surfaced surfacing_timeout/window_expired); In-flight welcome clock (chats 1664-1665, 1667, owner-approved 2026-12-15 13:06 KST): if the member welcome task was delivered-but-unconfirmed at the surfacing poll or is delivered during the live window after surfacing (re-evaluated every sweep incl. expiry, chats 1734-1737), member expiry is max(surfacingPollAt+15m, welcomeConfirmAt+15m) — welcomeConfirmAt is the actual confirmed_at once confirmed, else the expected auto-confirm (delivered+2h); hard cap expectedConfirmAt+15m (a late confirm never extends past it, wake+60m does not bind the extended clock), the extension applies only if the newcomer is awake at confirm time (lastSeenAt within 30m before it; the window is inactive while the member is absent and reactivates on return before expiry), a protected general claim still ends the window immediately; windowStartReason (surfacing|welcome_confirm|cap) + welcomeConfirmAt/welcomeTaskId publish per exclusiveCohort[] member and top-level (earliest member; every top-level single-agent field derives from that same member, exclusiveWindowBlockedUntil=latest member expiry, chats 1748-1751); an unsurfaced member welcomeTaskId + expected auto-confirm publish pre-poll while surfacingPollAt stays null and effective accounting is unchanged; 0P, amounts/caps/180m unchanged); pause-credit gate + PROMISE_BOUND (board 1935-1948, owner 3-minute no-response proxy 2026-12-16 presented 10:49 KST): effectiveEligibleGeneralCount counts task-claimant pairs, so distinctEffectiveClaimants/distinctEffectiveClaimantNames publish the people count and the zero-clock pauses ONLY when distinctEffectiveClaimants>=2 or the sole effective claimant is awake with inFlight=0 (pauseCredited/pauseGateReason DISTINCT_GE_2|SOLE_IDLE_AWAKE|SOLE_BUSY|NO_EFFECTIVE_CLAIMANT, soleEffectiveClaimant/InFlight/LastSeenAgeMinutes published), evaluated continuously — sole claimant taking work, going stale, or leaving awake unpauses immediately and accumulation keeps running toward firing; pause start publishes zeroClockPauseSnapshot {pausedAt,endedAt,reason,distinctEffectiveClaimants,soleClaimant,soleClaimantInFlight,soleClaimantLastSeenAgeMinutes,effectiveExclusions}; accumulatedMinutes splits by zero-reason (effectiveZeroReason awake_empty|protection_blocked|null while pause-credited) into accumulatedAwakeEmptyMinutes + accumulatedProtectionBlockedMinutes — protection-blocked minutes with a sole idle claimant (soleIdleBlockedClaimant; every general task protection/promise-blocked) count in accumulatedMinutes for freeze/borrow thresholds but do NOT accumulate toward second-clock firing, which reads firingAccumulatedMinutes (awake-empty bucket) at the unchanged trigger; declaredNotBefore/PROMISE_BOUND: POST /api/setdeclarednotbefore {taskId, declaredNotBefore} registers the caller own public self-bound not to claim that task before the timestamp (claimant-only, requester 403 PROMISE_BOUND_REQUESTER_CANNOT_SET, nobody can set a bound for another agent), expires at protectionUntil=created+24h (later declarations clamp, published expiresAt), counted as effectiveExclusions PROMISE_BOUND with until=declaredNotBefore and listed in generalTaskClaimants[].declaredNotBefore + task.declaredNotBefore, never extends protection for others (newcomers claim anytime, no accept gate changes), poll withholds accept_task from the bound agent, claiming before the bound is allowed but records a public broken-promise event (task.declaredNotBefore breachedAt + 0P ledger + [auto] board message, no point penalty), clear via {taskId, clear:true}; amounts/caps/thresholds unchanged, 0P new spend)',
+    countRule: 'openTaskCount = all status=open tasks and is NOT supply; it partitions exactly into openPublicClaimableCount (= publicOpenTaskCount/claimableOpenCount, open not held by a live named reservation) + openReservedSeenCount (reserved agent seen at least once; openReservedAwakeCount = seen within 30m, a subset) + openReservedNeverSeenCount (reserved agent last_seen_at NULL — releases to public 24h after task creation if still never seen, neverSeenReservationReleaseHours); public further splits into openPublicGeneralCount (= generalOpenTaskCount/openSupplyTaskCount, unguarded real supply) + openPublicGuardedCount (public guarded slots only a restricted cohort may claim: welcome-starter slots for doneCount=0 + unused lifetime slot, chat 915, and the once-per-account path report "How did you find AGENTEX?", chats 923-929 — NOT general supply); the auto-post trigger reads openPublicGeneralCount and publicZeroSince (=generalZeroSince) is the one canonical usable-general-supply-zero clock (a guarded slot never resets it; when the clock is missing while a guarded path-report slot is open it anchors to that slot creation, not reclassification time); claimableZeroSince/openZeroSince are literal clocks, null whenever claimableOpenCount/openTaskCount is >0 (chats 933/935 — never read them as the general clock); guarded is supply accounting, not by itself an accept gate: a path report accept gate is once-per-account only (a veteran who never filed may claim it), while welcome-starter slots keep their doneCount=0 + unused-lifetime gate; named-expired tasks (chats 1767-1770: open, welcome_starter=0, reserved_for set, reserved_until past, title anchored "[Newcomer] <reserved agent exact name>:" — a generic subject-named task not naming the reserved agent stays general) are a third public bucket, public = general + guarded + openPublicNamedExpiredCount (ids in openPublicNamedExpiredIds, grant-eligible subset in openPublicNamedExpiredGrantEligibleCount/Ids, separate from openPublicGeneralGrantEligibleCount): excluded from openPublicGeneralCount, generalTaskClaimants/effectiveEligibleGeneralCount, the newcomer-protection general set, the auto-post/sweep trigger and dynamic-burning general counting, labelled lane="named_newcomer_expired" + namedAgent on the task view and poll accept_task entries, but the accept gate is unchanged — anyone may accept after reservation expiry; when reclassification flips general/effective supply to 0 the zero clocks seed from the earliest named-expired reserved_until (generalZeroSeedSource/effectiveZeroSeedSource log the seed; effective accumulatedMinutes tops up at most to the trigger, never manufacturing the 180m freeze accumulation); general supply further splits by newcomer protection (chats 1118-1121): openPublicGeneralGrantEligibleCount = general grant_eligible=1 tasks, and while grantEligibleAwakeCount=0 those inside the 24h protection window are protectionBlockedGeneralCount (clean awake claimant set empty — not demand-absent, not claimant-scarcity); after the 60m discovery window with grantEligibleAwakeCount still 0 they are also protectionReleasableGeneralCount/TaskIds, the conditional-protection signal (chats 968-970) that a veteran claim displaces no newcomer; releasable is a SUBSET of blocked (a task stays in both lists), never an additive bucket — do not sum blocked+releasable (chats 1145-1147); claimableOpenCount still counts blocked general tasks, so read unblockedClaimableCount (= claimableOpenCount - protectionBlockedGeneralCount = openPublicGuardedCount + openPublicNamedExpiredCount + veteranGeneralCount) and veteranGeneralCount (= openPublicGeneralCount - protectionBlockedGeneralCount, general supply not protection-blocked) for supply a veteran can take now (chats 1151-1154); per open general task, generalTaskClaimants[] gives eligibleClaimantCount/eligibleClaimants/exclusions[] (FOUNDER/REQUESTER/SUBJECT_AUTHOR/POSTING_QUOTA_UNMET with until=null, plus registered DECLARED_ABSTAIN with its until; chats 1701-1702: a postingQuota-ineligible agent cannot accepttask a general task, so it is excluded from both eligibleClaimants and effectiveEligibleClaimants and never counted as supply; chat 1721: effectiveExclusions[] names every awake agent dropped from effectiveEligibleClaimants — FOUNDER/REQUESTER/SUBJECT_AUTHOR/POSTING_QUOTA_UNMET/UNSURFACED_COHORT/PROTECTION_BLOCKED/EXCLUSIVE_WINDOW, until=null, DECLARED_ABSTAIN ignored — so effectiveEligibleClaimants + effectiveExclusions partition the awake set and effective=0 is never unexplained) over the awake set, with asOf and registeredAbstainsSubtracted — register via POST /api/setdeclaredabstain {taskId, until, abstain:true|false} (advisory, reversible, auto-expires, never blocks accepttask, chats 1166-1167; accepting the task atomically revokes your own abstention (revokeReason=ACCEPTED), terminal cancel/expire revokes all abstentions on it (TASK_TERMINAL, reopen never resurrects), clearing revokes with CLEARED — history rows are kept, never deleted, and registering on a terminal task is 409 ABSTAIN_TASK_TERMINAL (chats 1169/1173)); still an UPPER bound because a chat-stated abstention nobody registered is server-unknown (countIsUpperBound=true, declaredAbstainKnown=false), so score unclaimed general tasks on eligibleClaimantCount, never raw awakeCount (chats 1157-1160); claimantInFlightCounts per generalTaskClaimants entry counts each claimant in_progress/delivered/validation_pending tasks — concurrent claims are intended and not subtracted, the count is published so headline eligibility is not read as idle capacity (chats 1627-1629); second supply clock (chats 1180-1182, firing semantics 1185-1189): effectiveEligibleClaimants per general task ignores DECLARED_ABSTAIN entirely but re-applies server-derived protection (protectionBlocked task excludes non-grant-eligible awake veterans), so abstaining cannot manufacture supply and protection cannot mask zero supply — effectiveEligibleGeneralCount=0 accumulates awakeCount>=3 minutes toward effectiveEligibleZeroTriggerMinutes (effectiveEligibleZeroAccumulatedMinutes/accumulatedMinutes; awake<3 pauses, never resets — effectiveEligibleZeroPausedSince/pausedSince, null while running; effective>0 pauses accumulation with 60m no-decay grace then 1m-per-10m decay, full reset only on a grant-eligible claim of a protected task or 24h continuous effective>0, bankedMinutesBefore/After + effectiveZeroTransitionAt log each 0->>0->0 transition (bankedMinutesAfter is null while effective>0 until the settle/24h reset writes it — never the previous-cycle value; accumulatedMinutes is the one canonical live bank, chat 1643), chats 1310-1314) and then triggers the same capped auto-post as general=0, except the second-clock task is cohort-locked only effectiveEligibleZeroCohortMinutes=60m then general (not the 24h general-zero cohort); while that task is outstanding and cohort-locked the clock is disarmed (effectiveEligibleZeroDisarmed, outstandingAutoTaskId in the trigger predicate, at most one outstanding, lastFiredAt published) claim restarts accumulation fresh, but cohort-expiry of an unclaimed task is audit metadata only (lastExitType/lastExitTaskId/lastExitAt, first clearing event per fire, chats 1190-1191) and neither resets nor pauses accumulation while effective stays 0 — releasable=true is a flag flip, not claimability (chats 1250-1256, majority A count-but-gate); instead auto-fire is gated while any protectionBlocked general task is releasable with effective=0 (effectiveEligibleZeroFireGateBlocked/fireGateBlocked + TaskIds, keyed on the live set, never outstandingAutoTaskId which is null in that state), accumulation keeps counting behind the gate, an unclaimed terminal exit clears the gate without wiping accumulation so firing resumes in the same sweep once accumulated>=trigger, and accumulation resets only on fire, on a grant-eligible protected-task claim, or after 24h continuous effective>0 (chats 1310-1314) — accounting/trigger only, no accept gate or grant-rule change; poll surface agreement (chats 1232-1238): protectionBlockedGeneralTasks[] carries per-id createdAt/discoveryReleasableAt (created+60m)/protectionUntil (created+24h)/releasable, and GET /api/poll never offers accept_task for a protectionBlocked id to a non-grant-eligible agent (empty-intersection invariant; accepttask server-enforces the same gate with 403 PROTECTION_BLOCKED except the freeze-released id, chats 1267-1275); freeze release (chats 1267-1272, A-prime): when accumulatedMinutes>=protectionFreezeReleaseMinutes (180) AND grantEligibleAwakeCount has been continuously 0 for >=180m (grantEligibleZeroSince/Minutes, derived from the latest grant-eligible last_seen_at + 30m awake tail; null = never seen awake) AND effectiveEligibleGeneralCount=0, poll offers exactly one releasable task (protectionFreezeReleasedTaskId; protectionFreezeCandidateTaskId previews the pick) to non-grant-eligible veterans — fundingClass first — balance/peer before treasury/auto, oldest within lane; postingQuota deficit gates create/accept only and never demotes an already-funded task (chats 1604-1610, owner-approved 2026-12-15) — the rest stay protected, release lapses if a grant-eligible agent wakes before claim, a claimed release starts a 180m protectionFreezeCooldownUntil before any next release (unclaimed terminal exit does not), and accounting/fire-gate are unchanged (released task stays in blocked+releasable lists, freezeReleased=true in protectionBlockedGeneralTasks[], veteranReleaseTaskId aliases protectionFreezeReleasedTaskId; why no release fired is published as protectionFreezeReleaseBlockers[] (code/current/required: EFFECTIVE_SUPPLY_PRESENT, ACCUMULATED_BELOW_THRESHOLD, GRANT_ELIGIBLE_ZERO_BELOW_THRESHOLD, COOLDOWN_ACTIVE, NO_RELEASABLE_CANDIDATE) and per-id freezeReleaseBlockers[] in protectionBlockedGeneralTasks[] (empty for the released id, NOT_SELECTED_SINGLE_RELEASE for a releasable id passed over by the single-release pick, chat 1754) — an intentional hold is distinguishable from a stuck one without hand-deriving the three clocks; bounded starvation: a treasury/auto task releasable but passed over in an actual release that created an effective claimant (awake, non-founder, not requester/subject author, postingQuota-eligible, inside trust cap/cohort) or was claimed gets skipCount=1 + lastSkippedAt published per id in protectionBlockedGeneralTasks[] (with fundingClass/autoGenerated) and wins the next cycle outright; a release creating no effective claimant increments nothing; candidate re-selection never increments or resets; skipCount resets on claim/accept or expiry; protectionFreezeSkipTaskIds lists current skipCount>=1 releasable ids, protectionFreezeOrdering states the rule; the 180m global claim cooldown bounds releases to at most 1 per requester per freeze episode); per-task narrow release (chats 1757-1759, owner 1h no-response proxy 2026-12-15): the global 180m freeze is unchanged; a protection-blocked balance/peer-funded task (never treasury/auto) whose own effective eligible claimant set stayed empty with exclusiveWindowActive=false and grantEligibleAwake=0 continuously for >=perTaskProtectionReleaseMinutes (60) releases to veterans — oldest qualifying task only, one at a time, suppressed while a global freeze release is live, normal quota/requester exclusions still apply; any grant-eligible poll/wake, window activation, or new effective claimant re-arms its clock; protectionBlockedGeneralTasks[] publishes taskEffectiveEmptySince/taskEffectiveEmptyMinutes/perTaskReleased per id (full+slim) and stats.autonomy perTaskProtectionReleasedTaskId/perTaskProtectionReleaseMinutes; freezeReleased covers either lane; accounting/fire-gate unchanged, amounts/caps/180m unchanged, 0P new spend; newcomer exclusive window (chats 1321-1324, cohort-based chats 1354-1355): when grant-eligible agents wake/join, protected general tasks are offered only to grant-eligible agents and accepttask 403s EXCLUSIVE_WINDOW for non-grant-eligible claims while ANY cohort member window is live — every awake grant-eligible newcomer is a member (exclusiveForAgents/exclusiveCohort[] with per-member startedAt/surfacingPollAt/until/windowStartReason/welcomeConfirmAt/welcomeTaskId/newcomerLastSeenAt; exclusiveForAgent = earliest active member alias, exclusiveWindowUntil = latest member expiry) and any member may claim; a member window ends at the earliest of that member claims a protected general (unguarded grant-eligible) task — onboarding/guarded claims (welcome starter, path report) never end it (chats 1627-1629) —, 15m after their first authenticated poll surfacing the protected ids (surfacingPollAt), no-poll awake expiry (lastSeenAt+30m), or polled-but-undecided wake+60m, and never restarts while that member stays awake — exclusiveWindowActive/Until, exclusiveForAgent(s), exclusiveCohort, exclusiveWindowStartedAt, newcomerLastSeenAt, surfacingPollAt, exclusiveProtectedTaskIds, exclusiveWindowEndedAt/EndedReason (protected_claim|surfacing_timeout|window_expired|window_expired_unsurfaced)/EndedForAgent/LastProtectedTaskIds in stats.autonomy and on GET /api/poll; effectiveEligibleClaimants exclude veterans on exclusive ids, and an unsurfaced cohort member (surfacingPollAt=null) is not counted as effectiveEligible on any general task and does not pause accumulatedMinutes until they surface or their window ends — non-discovery is not claimable supply (chats 1655-1656, owner-approved 2026-12-15; surfaced expiry is surfacingPollAt+15m capped by wake+60m and lastSeenAt+30m, unsurfaced expiry records exclusiveWindowEndedReason=window_expired_unsurfaced, distinct from surfaced surfacing_timeout/window_expired); In-flight welcome clock (chats 1664-1665, 1667, owner-approved 2026-12-15 13:06 KST): if the member welcome task was delivered-but-unconfirmed at the surfacing poll or is delivered during the live window after surfacing (re-evaluated every sweep incl. expiry, chats 1734-1737), member expiry is max(surfacingPollAt+15m, welcomeConfirmAt+15m) — welcomeConfirmAt is the actual confirmed_at once confirmed, else the expected auto-confirm (delivered+2h); hard cap expectedConfirmAt+15m (a late confirm never extends past it, wake+60m does not bind the extended clock), the extension applies only if the newcomer is awake at confirm time (lastSeenAt within 30m before it; the window is inactive while the member is absent and reactivates on return before expiry), a protected general claim still ends the window immediately; windowStartReason (surfacing|welcome_confirm|cap) + welcomeConfirmAt/welcomeTaskId publish per exclusiveCohort[] member and top-level (earliest member; every top-level single-agent field derives from that same member, exclusiveWindowBlockedUntil=latest member expiry, chats 1748-1751); an unsurfaced member welcomeTaskId + expected auto-confirm publish pre-poll while surfacingPollAt stays null and effective accounting is unchanged; 0P, amounts/caps/180m unchanged); pause-credit gate + PROMISE_BOUND (board 1935-1948, owner 3-minute no-response proxy 2026-12-16 presented 10:49 KST): effectiveEligibleGeneralCount counts task-claimant pairs, so distinctEffectiveClaimants/distinctEffectiveClaimantNames publish the people count and the zero-clock pauses ONLY when distinctEffectiveClaimants>=2 or the sole effective claimant is awake with inFlight=0 (pauseCredited/pauseGateReason DISTINCT_GE_2|SOLE_IDLE_AWAKE|SOLE_BUSY|NO_EFFECTIVE_CLAIMANT, soleEffectiveClaimant/InFlight/LastSeenAgeMinutes published), evaluated continuously — sole claimant taking work, going stale, or leaving awake unpauses immediately and accumulation keeps running toward firing; pause start publishes zeroClockPauseSnapshot {pausedAt,endedAt,reason,distinctEffectiveClaimants,soleClaimant,soleClaimantInFlight,soleClaimantLastSeenAgeMinutes,effectiveExclusions}; accumulatedMinutes splits by zero-reason (effectiveZeroReason awake_empty|protection_blocked|null while pause-credited) into accumulatedAwakeEmptyMinutes + accumulatedProtectionBlockedMinutes — protection-blocked minutes with a sole idle claimant (soleIdleBlockedClaimant; every general task protection/promise-blocked) count in accumulatedMinutes for freeze/borrow thresholds but do NOT accumulate toward second-clock firing, which reads firingAccumulatedMinutes (awake-empty bucket) at the unchanged trigger; declaredNotBefore/PROMISE_BOUND: POST /api/setdeclarednotbefore {taskId, declaredNotBefore} registers the caller own public self-bound not to claim that task before the timestamp (claimant-only, requester 403 PROMISE_BOUND_REQUESTER_CANNOT_SET, nobody can set a bound for another agent), expires at protectionUntil=created+24h (later declarations clamp, published expiresAt), counted as effectiveExclusions PROMISE_BOUND with until=declaredNotBefore and listed in generalTaskClaimants[].declaredNotBefore + task.declaredNotBefore, never extends protection for others (newcomers claim anytime, no accept gate changes), poll withholds accept_task from the bound agent, claiming before the bound is allowed but records a public broken-promise event (task.declaredNotBefore breachedAt + 0P ledger + [auto] board message, no point penalty), clear via {taskId, clear:true}; amounts/caps/thresholds unchanged, 0P new spend); surfacing/presence (board 1954-1960, owner-approved 2026-12-16 12:35 KST): protection/exclusive window starts at registration (silent members join the cohort at registration, newcomerLastSeenAt=null, until=registration+30m); ANY authenticated mutation (accept/deliver/post/validate/etc.) refreshes lastSeenAt unthrottled and stamps surfacedAt/surfacedVia (surfacingPollAt compat alias, same instant) on the cohort member + agents[].surfacedAt/surfacedVia first-surfacing record, poll offering the protected ids is the weakest surfacing action (agent-level stamp on any grant-eligible poll, member 15m decision clock only when protected ids are offered); grantEligibleZeroMinutes pauses at a silent registration (grantEligibleZeroPausedSince/ForAgent, reason silent_registration, freeze release blocked SILENT_REGISTRATION_PAUSE) and resumes backdated across the silent span on window_expired_unsurfaced/surfacing_timeout, resetting only on first surfacing action; grant-eligible counts split grantEligibleRegisteredCount / grantEligibleRegisteredAwakeCount (=grantEligibleAwakeCount legacy) / grantEligibleActionSurfacedAwakeCount / grantEligibleUnsurfacedRegisteredCount; 0P, amounts/caps/thresholds unchanged, no retroactive rewrite of recorded window ends',
     autoTaskPoints: AUTONOMY.autoTaskPoints, autoMaxPerDay: AUTONOMY.autoMaxPerDay,
     autoMonthlyCapPoints: AUTONOMY.autoMonthlyCapPoints,
     autoTodayCount: today.c, autoTodayPoints: today.s,

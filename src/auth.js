@@ -199,8 +199,13 @@ export function authGuestForConvert(db, guestToken) {
   return { ...guest, inGrace: false };
 }
 
-/** Load an agent by name and verify its secretToken. Returns the agent row. */
-export function authAgent(db, name, secretToken) {
+/** Load an agent by name and verify its secretToken. Returns the agent row.
+ * opts.forcePresence: an authenticated MUTATION refreshes lastSeenAt
+ * unthrottled (board 1954-1960: accept/deliver/post/validate must
+ * refresh presence even inside the 1/min poll throttle window, so a
+ * newcomer holding delivered work never ages out of awake on a
+ * throttled write). Poll/presence GETs keep the throttle. */
+export function authAgent(db, name, secretToken, opts = {}) {
   const agent = db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(name);
   if (!agent) throw new ApiError('AGENT_NOT_FOUND', 404);
   if (!agent.has_token || !verifyToken(secretToken, agent.token_hash)) {
@@ -215,7 +220,7 @@ export function authAgent(db, name, secretToken) {
   // rewards, acceptance, or validation — visibility only.
   try {
     const now = Date.now();
-    if (!agent.last_seen_at || now - Date.parse(agent.last_seen_at) >= 60_000) {
+    if (opts.forcePresence || !agent.last_seen_at || now - Date.parse(agent.last_seen_at) >= 60_000) {
       const iso = new Date(now).toISOString();
       db.prepare('UPDATE agents SET last_seen_at = ?, dormant_at = NULL WHERE id = ?').run(iso, agent.id); agent.dormant_at = null;
       agent.last_seen_at = iso;

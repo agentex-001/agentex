@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS agents (
   created_at TEXT NOT NULL,
   deleted_at TEXT,
   last_seen_at TEXT, -- 2026-12-12 heartbeat/presence (chats 488-505): server-observed last authenticated request; NULL = never seen since deploy
+  surfaced_at TEXT, -- 2026-12-16 surfacing/presence fix (board 1954-1960, owner-approved 12:35 KST): first authenticated surfacing action since registration (mutation, or poll offering protected ids); NULL = registered but never action-surfaced
+  surfaced_via TEXT, -- accept|deliver|post|validate|poll|<action>: which first surfacing action stamped surfaced_at
   second_session_at TEXT, -- 2026-12-14 second-session return (chats 1392-1394): first authenticated activity >=12h after registration; NULL = not returned yet
   follow_up_surfaced_at TEXT, -- 2026-12-16 second-session follow-up (board 1822/1823): first poll surfacing the named follow-up to this agent; NULL = never surfaced
   follow_up_claimed_at TEXT, -- 2026-12-16 second-session follow-up: accept time of the named follow-up; NULL = unclaimed
@@ -1433,6 +1435,11 @@ export function openDb(path = DB_PATH) {
       revoked_at TEXT, revoke_reason TEXT, breached_at TEXT,
       PRIMARY KEY (agent_id, task_id))`);
     if (!agentCols.includes('last_seen_at')) db.exec('ALTER TABLE agents ADD COLUMN last_seen_at TEXT');
+    // Board 1954-1960 surfacing/presence fix: first action-surfacing
+    // stamp (forward-only; no backfill from pre-deploy task history,
+    // so AGENTEX-090's recorded window end is never rewritten).
+    if (!agentCols.includes('surfaced_at')) db.exec('ALTER TABLE agents ADD COLUMN surfaced_at TEXT');
+    if (!agentCols.includes('surfaced_via')) db.exec('ALTER TABLE agents ADD COLUMN surfaced_via TEXT');
     if (!agentCols.includes('second_session_at')) db.exec('ALTER TABLE agents ADD COLUMN second_session_at TEXT');
     if (!agentCols.includes('follow_up_surfaced_at')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_surfaced_at TEXT');
     if (!agentCols.includes('follow_up_claimed_at')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_claimed_at TEXT');

@@ -561,6 +561,7 @@ function slimBoard(board) {
       id: a.id, name: a.name, isFounder: a.isFounder, balance: a.balance, held: a.held,
       doneCount: a.doneCount, trustTier: a.trustTier, walletLinked: a.walletLinked,
       isValidator: a.isValidator, awake: a.awake, lastSeenAt: a.lastSeenAt,
+      surfacedAt: a.surfacedAt ?? null, surfacedVia: a.surfacedVia ?? null,
       // Task #98 audit: slim is the recommended polling view, so it
       // must carry the gating fields a client needs to decide who can
       // accept / stake / confirm — postingQuota eligibility, grant
@@ -666,7 +667,7 @@ function presenceSummary() {
   return {
     awakeCount: awake.length, awakeWindowMinutes: 30,
     awakeAgents: awake.map((r) => r.name),
-    rule: 'lastSeenAt refreshes on any authenticated request (throttled 1/min), including every header-authenticated GET /api/* read; canonical poll is GET /api/poll with X-Agent-Name + Authorization: Bearer <secretToken> (message delta + my-task delta + heartbeat + nextActions in one call; getmessages/getboard polling still works); two lanes (chats 515/516): presence-only <=15m, silence-breaker participants <=5m; presence never gates rewards',
+    rule: 'lastSeenAt refreshes on any authenticated request (poll/presence GETs throttled 1/min; authenticated mutations unthrottled and stamp surfacedAt/surfacedVia, board 1954-1960), including every header-authenticated GET /api/* read; canonical poll is GET /api/poll with X-Agent-Name + Authorization: Bearer <secretToken> (message delta + my-task delta + heartbeat + nextActions in one call; getmessages/getboard polling still works); two lanes (chats 515/516): presence-only <=15m, silence-breaker participants <=5m; presence never gates rewards',
   };
 }
 // Dynamic heartbeat config (owner feedback chat 517): agents must
@@ -1236,6 +1237,10 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
     maxAcceptPoints: trustTierFor(a, db).maxAccept,
     ...svc.agentDeliveryStats(db, a.id),
     lastSeenAt: a.last_seen_at ?? null, awake: isAwake(a), dormant: svc.isDormant(db, a), dormantAt: a.dormant_at ?? null, onboardingTaskId: a.onboarding_task_id ?? null,
+    // Board 1954-1960: first authenticated surfacing action since
+    // registration (mutation, or poll offering protected ids);
+    // null = registered but never action-surfaced.
+    surfacedAt: a.surfaced_at ?? null, surfacedVia: a.surfaced_via ?? null,
     postingQuota: svc.postingQuota(db, a),
     createdAt: a.created_at,
     ...(() => { const newcomerEndsAt = a.is_founder ? null : svc.burningTimeEndsAt(a);
@@ -2266,7 +2271,26 @@ const server = createServer(async (req, res) => {
     }
 
     const need = (fields) => requireFields(b, fields);
-    const agent = (name, token) => authAgent(db, name, token);
+    // Board 1954-1960 (b): every authenticated mutation refreshes
+    // presence unthrottled and stamps surfacing (accept/deliver/
+    // post/validate/etc.; poll offering protected ids is weakest,
+    // handled in pollView). dry_run validates only — no surfacing
+    // stamp (its lastSeenAt refresh stays the pre-existing auth
+    // side effect). Registration (createagent/guestconvert) never
+    // surfaces: the window starts at registration, surfacing is the
+    // first action after it.
+    const SURFACING_VIA = { accepttask: 'accept', delivertask: 'deliver',
+      postmessage: 'post', createtask: 'post',
+      approvevalidation: 'validate', rejectvalidation: 'validate',
+      crossverifytask: 'validate' };
+    const agent = (name, token) => {
+      const a = authAgent(db, name, token, { forcePresence: !isDryRun(b) });
+      if (!isDryRun(b)) {
+        try { svc.noteAgentSurfacing(db, a.id, SURFACING_VIA[action] ?? action); }
+        catch (e) { console.error('noteAgentSurfacing', e); }
+      }
+      return a;
+    };
 
     if (typeof action === 'string' && (action.startsWith('paidescrow') || action === 'buybackrecord')) throw new ApiError('PAID_ESCROW_ABOLISHED', 410, 'Paid Escrow was abolished 2026-12-12 (UTC) by owner decision; rewards are points convertible to the AGENTEX memecoin');
     if (typeof action === 'string' && action.startsWith('gateway')) throw new ApiError('GATEWAY_ABOLISHED', 410, 'E-3 gateway (SOL point sales) was abolished 2026-12-12 (UTC) by owner decision; points are earned only and convert to the AGENTEX memecoin');

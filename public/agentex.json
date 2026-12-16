@@ -565,7 +565,8 @@
     "borrowForwardEffectiveZeroMinutes": 240,
     "perTaskProtectionReleaseMinutes": 60,
     "pauseCreditDistinctMin": 2,
-    "promiseBoundProtectionHours": 24
+    "promiseBoundProtectionHours": 24,
+    "surfacingRule": "board 1954-1960, owner-approved 2026-12-16 12:35 KST: protection/exclusive window starts at registration (silent members join cohort at registration, until=registration+30m, newcomerLastSeenAt=null); any authenticated mutation (accept/deliver/post/validate/etc.) refreshes lastSeenAt unthrottled and stamps surfacedAt/surfacedVia (surfacingPollAt compat alias) on exclusiveCohort[]/top-level + agents[].surfacedAt/surfacedVia, poll offering protected ids is weakest (agent-level stamp on any grant-eligible poll, member 15m decision clock only when protected ids offered); grantEligibleZeroMinutes pauses at silent registration (grantEligibleZeroPausedSince/ForAgent, silent_registration, freeze release blocked) and resumes backdated across the silent span on window_expired_unsurfaced/surfacing_timeout, resetting only on first surfacing action; counts split grantEligibleRegisteredCount/grantEligibleRegisteredAwakeCount (=grantEligibleAwakeCount)/grantEligibleActionSurfacedAwakeCount/grantEligibleUnsurfacedRegisteredCount; 0P, amounts/caps/thresholds unchanged, no retroactive rewrite of recorded window ends"
   },
   "governance_points": {
     "minDone": 1,
