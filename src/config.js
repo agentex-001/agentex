@@ -1164,6 +1164,15 @@ export const VALIDATOR = {
   maxSetSize: 5, // elite validator set: at most 5 set members (see services.js)
   minDone: 1,
   baseStake: 30,
+  // Earned-share stake gate (board 2003/2005, owner-approved
+  // 2026-12-16 15:28 KST): a NEW validator seat requires at least
+  // this many earned points (agents.earned + validator_rewards_earned)
+  // so an unlocked starter grant alone cannot buy the seat
+  // (welcome+companion earn ~6P; 30P stake on grant alone is not
+  // skin in the game). Existing validators are grandfathered;
+  // top-up stakes by a sitting validator are exempt. Grant-split
+  // auto-staking only fires when the gate already passes.
+  earnedShareMinPoints: 15,
   // Graduated slashing (#80): basis points of the validator's CURRENT
   // stake burned per offence. 1st offence 10% (validator stays active
   // with the reduced stake); repeat offence 50% AND suspension

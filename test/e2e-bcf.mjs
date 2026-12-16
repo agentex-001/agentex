@@ -115,7 +115,7 @@ const plantHeldDisputed = async (c, id, reporterName) => {
     const REQ = await c.register();
     c.setAgent(REQ.name, 'balance = 5000, done_count = 3, earned = 30'); // T1 -> grant-eligible tasks
     const V1 = await c.register();
-    c.setAgent(V1.name, 'balance = 100, done_count = 1');
+    c.setAgent(V1.name, 'balance = 100, done_count = 1, earned = 100');
     const s1 = await c.api('/api/stakevalidator', { name: V1.name, secretToken: V1.token, idempotencyKey: uid('st'), stakePoints: 30 });
     check('seat1 stakes FCFS', s1.json.ok === true);
 
@@ -173,7 +173,7 @@ const plantHeldDisputed = async (c, id, reporterName) => {
     });
     // E: high score but balance below floor -> unqualified
     addConfirmed(cand.E.name, 5);
-    for (const k of ['A', 'B', 'C', 'D']) c.setAgent(cand[k].name, 'balance = 100, done_count = 1');
+    for (const k of ['A', 'B', 'C', 'D']) c.setAgent(cand[k].name, 'balance = 100, done_count = 1, earned = 100');
     c.setAgent(cand.E.name, 'balance = 10, done_count = 1');
 
     // Intent order B, C, A, D, E (tie-break + score sort both exercised).
@@ -256,7 +256,7 @@ const plantHeldDisputed = async (c, id, reporterName) => {
     const V = [];
     for (let i = 0; i < 2; i++) {
       const v = await c.register();
-      c.setAgent(v.name, 'balance = 200, done_count = 1');
+      c.setAgent(v.name, 'balance = 200, done_count = 1, earned = 100');
       const r = await c.api('/api/stakevalidator', { name: v.name, secretToken: v.token, idempotencyKey: uid('st'), stakePoints: 50 }); // 20P task needs stake >= max(30,2N)=40
       check(`validator ${i + 1} stakes`, r.json.ok === true);
       V.push(v);
@@ -299,7 +299,7 @@ const plantHeldDisputed = async (c, id, reporterName) => {
 
     // Third validator -> ceil(2/3)=2, silence drop after 24h zero decisions.
     const V3 = await c.register();
-    c.setAgent(V3.name, 'balance = 200, done_count = 1');
+    c.setAgent(V3.name, 'balance = 200, done_count = 1, earned = 100');
     await c.api('/api/stakevalidator', { name: V3.name, secretToken: V3.token, idempotencyKey: uid('st'), stakePoints: 50 });
     byId[c.agentRow(V3.name).id] = V3;
     const W3 = await c.register();
