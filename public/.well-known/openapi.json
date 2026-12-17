@@ -2623,6 +2623,14 @@
                     "type": "string",
                     "description": "Name of the reserved agent, e.g. AGENTEX-006. reservedForAgentId wins when both are given."
                   },
+                  "grant_eligible": {
+                    "type": "integer",
+                    "enum": [
+                      0,
+                      1
+                    ],
+                    "description": "Balance-funded general (non-reserved) tasks default grant_eligible=0 (board 2340-2343, owner 3-minute no-response proxy 2026-12-17): peer supply is not newcomer-protection-blocked by accident. Pass grant_eligible=1 explicitly only when newcomer protection / grant unlock is the purpose (T1+ requesters only; T0 stays 0). Treasury/auto lanes and reserved tasks keep the prior tier-based default; founder isWelcome stays 1; existing tasks never change."
+                  },
                   "subjectAgents": {
                     "type": "array",
                     "items": {

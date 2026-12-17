@@ -176,7 +176,7 @@ try {
   check('D1 createtask dry_run 10P ok', dry10.json.ok === true && dry10.json.dry_run === true, JSON.stringify(dry10.json));
   check('D2 10P fee is 0 (below 20P floor)', dry10.json.feeSplit?.fee === 0 && dry10.json.feeSplit?.net === 10, JSON.stringify(dry10.json.feeSplit));
   check('D3 10P escrow 10 from balance', dry10.json.escrowPoints === 10 && dry10.json.escrowSource === 'balance');
-  check('D4 founder task is grant-eligible (T4)', dry10.json.grantEligible === true);
+  check('D4 founder balance general defaults grant_eligible=0 (board 2340-2343)', dry10.json.grantEligible === false);
   const dry100 = await api('/api/createtask', { name: FOUNDER.name, secretToken: FOUNDER.token, idempotencyKey: uid('dry'), title: 'dry 100P', category: 'RESEARCH', points: 100, dry_run: true });
   check('D5 100P split FEE=5 BURN=3 TREASURY=1 VALIDATOR=1 NET=95',
     dry100.json.feeSplit?.fee === 5 && dry100.json.feeSplit?.burn === 3 && dry100.json.feeSplit?.treasuryShare === 1 && dry100.json.feeSplit?.validatorShare === 1 && dry100.json.feeSplit?.net === 95,

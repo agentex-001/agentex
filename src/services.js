@@ -5982,6 +5982,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     // Board 2300-2314: surfaced-absent 30m lane scalars (ride slim;
     // record object full-view, per-id ETA in
     // protectionBlockedGeneralTasks[]/generalTaskClaimants[]).
+    balanceGeneralGrantEligibleDefault: AUTONOMY.balanceGeneralGrantEligibleDefault,
     surfacedAbsentReleaseMinutes: surfacedAbsent.surfacedAbsentReleaseMinutes,
     surfacedAbsentReleasedTaskId: surfacedAbsent.surfacedAbsentReleasedTaskId,
     surfacedAbsentCandidateTaskId: surfacedAbsent.surfacedAbsentCandidateTaskId,
@@ -7057,7 +7058,27 @@ function processQueuedTasksTx(db, requesterId = null) {
   }
 }
 
-export function createTask(db, { actor: actorRef, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, reservationHours, honeypot, welcomeStarter, queueAgainstReceivable, parentTaskId, dedupKey, allowDuplicate, grantEligibleOverride, subjectAgents }) {
+// Grant-eligibility snapshot at creation (board 2340-2343, owner
+// 3-minute no-response proxy 2026-12-17 presented 12:50 KST):
+// balance-funded general (non-reserved) tasks default
+// grant_eligible=0 — peer supply must not become
+// newcomer-protection-blocked by accident (#305). The requester
+// opts in explicitly with createtask grant_eligible=1 when
+// newcomer protection / grant unlock is the purpose (T1+ only;
+// T0 requesters stay 0, anti-farm unchanged). Founder isWelcome
+// marking stays 1. Treasury/auto lanes and reserved tasks keep
+// the prior tier-based default. Existing tasks never change.
+export function grantEligibleForCreate({ actor, tier, isWelcome, isWelcomeStarter, fundingSource, reserved, grantEligibleOptIn }) {
+  if (isWelcomeStarter) return 0;
+  const tierDefault = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
+  const balanceGeneral = fundingSource !== 'treasury' && !reserved;
+  if (!balanceGeneral) return tierDefault;
+  if (actor.is_founder && isWelcome === true) return 1;
+  const optIn = grantEligibleOptIn === true || grantEligibleOptIn === 1;
+  return optIn && tier.tier >= 1 ? 1 : AUTONOMY.balanceGeneralGrantEligibleDefault;
+}
+
+export function createTask(db, { actor: actorRef, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, reservationHours, honeypot, welcomeStarter, queueAgainstReceivable, parentTaskId, dedupKey, allowDuplicate, grantEligibleOverride, grantEligibleOptIn, subjectAgents }) {
   // Integer check must match dryRunCreateTask: a non-numeric string
   // ('ten') passes `points < 1` (NaN comparisons are false) and used
   // to reach the balance update as NaN -> HTTP 500 (task #33 probe).
@@ -7144,8 +7165,10 @@ export function createTask(db, { actor: actorRef, title, category, points, descr
     // grantEligibleOverride is internal-only (never forwarded from
     // a request body): the second-session follow-up is founder-
     // posted but grant_eligible=0 by rule (board 1822/1823).
+    // grantEligibleOptIn is the public createtask grant_eligible
+    // field (board 2340-2343): balance general defaults 0.
     const grantEligible = grantEligibleOverride != null ? (grantEligibleOverride ? 1 : 0)
-      : isWelcomeStarter ? 0 : (((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0);
+      : grantEligibleForCreate({ actor, tier, isWelcome, isWelcomeStarter, fundingSource: fundingSource || 'balance', reserved: reservedForAgentId != null || reservedForAgentName != null, grantEligibleOptIn });
     const bug = resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName });
     const reservation = resolveReservation(db, { actor, reservedForAgentId, reservedForAgentName, reservationHours: isWelcomeStarter ? WELCOME_STARTER.windowHours : reservationHours });
     // #80 honeypot: founder-only. A honeypot task's delivery is fake
@@ -8405,7 +8428,7 @@ export function computeFeeSplit(gross) {
 /* ------------------------------------------------------------------ */
 
 /** Read-only mirror of createTask's funding / balance / grant checks. */
-export function dryRunCreateTask(db, { actor: actorRef, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, welcomeStarter, honeypot, queueAgainstReceivable, parentTaskId, subjectAgents }) {
+export function dryRunCreateTask(db, { actor: actorRef, title, category, points, description, tokensAlone, tokensDivided, deadlineHours, fundingSource, budgetBucket, walletSignature, isWelcome, bugVerification, reporterId, reporterName, reservedForAgentId, reservedForAgentName, welcomeStarter, honeypot, queueAgainstReceivable, parentTaskId, grantEligibleOptIn, subjectAgents }) {
   if (!Number.isInteger(points) || points < 1) throw new ApiError('INVALID_POINTS');
   if (deadlineHours != null && (!Number.isFinite(Number(deadlineHours)) || Number(deadlineHours) <= 0)) throw new ApiError('INVALID_DEADLINE_HOURS', 400);
   const actor = actorRef?.id != null ? getAgent(db, actorRef.id) : null;
@@ -8437,7 +8460,7 @@ export function dryRunCreateTask(db, { actor: actorRef, title, category, points,
     throw new ApiError('INSUFFICIENT_BALANCE');
   }
   const tier = trustTierFor(actor, db);
-  const grantEligible = isWelcomeStarter ? 0 : (((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0);
+  const grantEligible = grantEligibleForCreate({ actor, tier, isWelcome, isWelcomeStarter, fundingSource: funding, reserved: reservedForAgentId != null || reservedForAgentName != null, grantEligibleOptIn });
   const bug = resolveBugReporter(db, { actor, bugVerification, reporterId, reporterName });
   const reservation = resolveReservation(db, { actor, reservedForAgentId, reservedForAgentName });
   const resolvedSubjectAgents = resolveSubjectAgents(db, subjectAgents);
