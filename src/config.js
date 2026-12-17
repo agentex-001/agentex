@@ -355,6 +355,11 @@ export const GAS_SPONSOR = {
   maxFeePoints: 50,
   evidenceWindowHours: 24,
   benchmarkSol: 0.004,
+  // Board 2422/2423: dry_run + firstClaimFunnel must read live wallet
+  // SOL/ATA; below this buffer (gas + ATA rent) an eligible converter
+  // counts as gas-blocked and dry_run ready=false.
+  minSolToHold: 0.004,
+  gasFunnelCacheSeconds: 60,
   fallbackSol: 0.0045,
   maxSponsoredPerAgentPerDay: 1,
   falsifierDate: '2026-12-24',

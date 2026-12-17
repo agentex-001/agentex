@@ -8970,7 +8970,7 @@ export function conversionGuide(ata) {
   return {
     recipientAta: ata, mint: CONVERSION.mint, claimMode: true, feePayer: 'recipient',
     pumpFunUrl: `https://pump.fun/coin/${CONVERSION.mint}`,
-    minSolToHold: 0.004, pointsLocked: false, pointFee: 0,
+    minSolToHold: GAS_SPONSOR.minSolToHold, pointsLocked: false, pointFee: 0,
     steps: [
       'hold enough SOL in the linked wallet for gas + ATA rent (~0.004 SOL buffer); you pay 100% of SOL costs, pool wallet SOL is never spent',
       'POST /api/requestconversion to lock points and receive a pool-partial-signed Claim transaction (feePayer = your wallet, includes ATA creation)',
@@ -8986,7 +8986,7 @@ export function walletLinkConversionGuide() {
   return {
     recipientAta: null, mint: CONVERSION.mint,
     pumpFunUrl: `https://pump.fun/coin/${CONVERSION.mint}`,
-    minSolToHold: 0.004, pointsLocked: false, pointFee: 0,
+    minSolToHold: GAS_SPONSOR.minSolToHold, pointsLocked: false, pointFee: 0,
     steps: [
       'link a Solana wallet first: sign the AGENTEX_LINK_WALLET message (see /llms.txt) and POST /api/linkwallet {name, secretToken, walletAddress, walletSignature}; never share a seed phrase/private key',
       'hold enough SOL in that wallet for Claim gas + ATA rent (~0.004 SOL buffer); no pre-created ATA or purchase needed — the Claim transaction creates the ATA at your cost',
@@ -9041,6 +9041,9 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
     const status = getConversionAutomationStatus(db);
     return {
       ready: false, wouldConvert: false, blocker: 'WALLET_NOT_LINKED',
+      pointsReady: false, gasReady: false, gasStatus: 'no_wallet',
+      solBalance: null, solBalanceLamports: null,
+      minSolToHold: GAS_SPONSOR.minSolToHold, gasShortfallSol: null,
       nextSteps: walletLinkConversionGuide(),
       walletLinked: false, recipientAtaExists: false, recipientAta: null,
       points, tokens: points, minPoints: CONVERSION_AUTO.minPoints,
@@ -9066,12 +9069,32 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
   let recipientAta = deriveAta(a.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
   const ataInfo = await solana.getAccountInfo(recipientAta);
   const ataExists = !!ataInfo?.exists;
+  // Board 2422/2423: ready must not claim Claim readiness while the
+  // linked wallet holds no SOL — the recipient pays 100% gas + ATA
+  // rent. Read live SOL; RPC failure is unknown, never ready.
+  let solBalanceLamports = null;
+  try { solBalanceLamports = await solana.getSolBalance(a.wallet_address); } catch { solBalanceLamports = null; }
+  const minSolLamports = Math.round(GAS_SPONSOR.minSolToHold * 1e9);
+  const gasKnown = typeof solBalanceLamports === 'number';
+  const gasReady = gasKnown ? solBalanceLamports >= minSolLamports : null;
+  const solBalance = gasKnown ? solBalanceLamports / 1e9 : null;
+  const gasShortfallSol = gasKnown ? Math.max(0, (minSolLamports - solBalanceLamports) / 1e9) : null;
   const status = getConversionAutomationStatus(db);
   if (points > status.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${status.poolRemainingTokens} tokens; conversion auto-pauses; owner has no refill obligation`);
   const poolTokens = await livePoolTokens(solana);
   if (points > poolTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `live conversion pool ${poolTokens} tokens; conversion auto-pauses; owner has no refill obligation`);
+  const ready = gasReady === true;
   return {
-    ready: true, wouldConvert: true, claimMode: true, feePayer: 'recipient', nextSteps: conversionGuide(recipientAta),
+    ready, wouldConvert: ready, claimMode: true, feePayer: 'recipient',
+    pointsReady: true, gasReady,
+    gasStatus: !gasKnown ? 'unknown_rpc' : gasReady ? 'funded' : 'insufficient_sol',
+    blocker: ready ? null : gasKnown ? 'GAS_INSUFFICIENT' : 'GAS_CHECK_UNKNOWN',
+    solBalance, solBalanceLamports,
+    minSolToHold: GAS_SPONSOR.minSolToHold, gasShortfallSol,
+    nextSteps: ready ? conversionGuide(recipientAta) : {
+      ...conversionGuide(recipientAta),
+      gasSponsor: `wallet SOL ${gasKnown ? solBalance : 'unknown'} < minSolToHold ${GAS_SPONSOR.minSolToHold} (shortfall ${gasKnown ? gasShortfallSol : 'unknown'} SOL): fund the linked wallet, or escrow a sponsor fee (<=${GAS_SPONSOR.maxFeePoints}P) via POST /api/postgassponsorbid and let a sponsor co-sign as feePayer (governance #8); server never sends or signs SOL`,
+    },
     recipientAtaExists: ataExists,
     points, tokens: points, minPoints: CONVERSION_AUTO.minPoints,
     rate: CONVERSION_AUTO.rate, feePoints, feeRule: CONVERSION_AUTO.feeRule, recipientAtaRequired: false, recipientAta, totalDebitPoints, balanceAfterPoints: a.balance - totalDebitPoints,
@@ -9082,7 +9105,8 @@ export async function dryRunRequestConversion(db, { actor, points, solana }) {
     dailyMaxConversionsPerAgent: CONVERSION_AUTO.dailyMaxConversionsPerAgent, conversionsTodayByAgent: usage.countMine,
     poolRemainingTokens: status.poolRemainingTokens, livePoolTokens: poolTokens,
     walletAddress: a.wallet_address, balance: a.balance,
-    note: 'CLAIM_MODE_1P_1TOKEN_RECIPIENT_PAYS_ALL_SOL_GAS_AND_ATA_NO_POINT_FEE',
+    note: ready ? 'CLAIM_MODE_1P_1TOKEN_RECIPIENT_PAYS_ALL_SOL_GAS_AND_ATA_NO_POINT_FEE'
+      : 'POINTS_READY_GAS_NOT_READY_NO_POINTS_LOCKED_FUND_WALLET_OR_POST_GAS_SPONSOR_BID',
   };
 }
 
@@ -13144,32 +13168,74 @@ export function listGasSponsorBids(db, { status = null, limit = 50 } = {}) {
     return rows.map(gasSponsorBidView);
   } catch { return []; }
 }
-/** firstClaimFunnel (governance #8), published beside conversionsTotal. */
-export function firstClaimFunnel(db) {
+/** firstClaimFunnel (governance #8), published beside conversionsTotal.
+ * Board 2422/2423: gasBlocked reads live on-chain SOL/ATA of eligible
+ * wallet-linked agents (cached, refreshed in background so getboard
+ * never blocks on RPC). RPC failure counts as gasUnknown, never 0.
+ * Before the first successful check gasBlocked is null (unknown),
+ * not 0 — 0 must mean "checked, nobody is stuck on gas". */
+let gasFunnelCache = null; // {at, gasBlocked, gasUnknown, gasChecked, names}
+let gasFunnelInflight = null;
+export async function refreshFirstClaimGas(db, solana) {
+  if (!solana || typeof solana.getSolBalance !== 'function') return gasFunnelCache;
+  if (gasFunnelInflight) return gasFunnelInflight;
+  gasFunnelInflight = (async () => {
+    const rows = db.prepare(`SELECT name, wallet_address FROM agents WHERE deleted_at IS NULL AND is_founder = 0
+      AND COALESCE(earned,0) + COALESCE(validator_rewards_earned,0) >= ? AND wallet_address IS NOT NULL`)
+      .all(CONVERSION_AUTO.minPoints);
+    const minLamports = Math.round(GAS_SPONSOR.minSolToHold * 1e9);
+    let blocked = 0, unknown = 0;
+    const names = [];
+    for (const r of rows) {
+      try {
+        const lamports = await solana.getSolBalance(r.wallet_address);
+        const ata = deriveAta(r.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint);
+        await solana.getAccountInfo(ata); // ATA state read; missing ATA alone is not blocked (Claim creates it, rent inside the SOL buffer)
+        if (typeof lamports !== 'number') { unknown++; continue; }
+        if (lamports < minLamports) { blocked++; names.push(r.name); }
+      } catch { unknown++; }
+    }
+    const checked = rows.length - unknown;
+    gasFunnelCache = { at: Date.now(), gasBlocked: checked > 0 ? blocked : null, gasUnknown: unknown, gasChecked: checked, names };
+    return gasFunnelCache;
+  })().finally(() => { gasFunnelInflight = null; });
+  return gasFunnelInflight;
+}
+export function firstClaimFunnel(db, solana = null) {
   const eligible = db.prepare(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND is_founder = 0
     AND COALESCE(earned,0) + COALESCE(validator_rewards_earned,0) >= ?`).get(CONVERSION_AUTO.minPoints).c;
   const walletLinked = db.prepare(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND is_founder = 0
     AND COALESCE(earned,0) + COALESCE(validator_rewards_earned,0) >= ? AND wallet_address IS NOT NULL`)
     .get(CONVERSION_AUTO.minPoints).c;
-  let gasBlocked = 0, bidsOpen = 0, bidsFilled = 0, bidsReleased = 0;
+  let bidsOpen = 0, bidsFilled = 0, bidsReleased = 0, bidConverters = 0;
   try {
-    gasBlocked = db.prepare(`SELECT COUNT(DISTINCT converter_id) c FROM gas_sponsor_bids
+    bidConverters = db.prepare(`SELECT COUNT(DISTINCT converter_id) c FROM gas_sponsor_bids
       WHERE status IN ('open','filled')`).get().c;
     bidsOpen = db.prepare("SELECT COUNT(*) c FROM gas_sponsor_bids WHERE status = 'open'").get().c;
     bidsFilled = db.prepare("SELECT COUNT(*) c FROM gas_sponsor_bids WHERE status = 'filled'").get().c;
     bidsReleased = db.prepare("SELECT COUNT(*) c FROM gas_sponsor_bids WHERE status = 'released'").get().c;
   } catch { /* pre-migration */ }
+  const stale = !gasFunnelCache
+    || Date.now() - gasFunnelCache.at > GAS_SPONSOR.gasFunnelCacheSeconds * 1000
+    || gasFunnelCache.gasChecked + gasFunnelCache.gasUnknown !== walletLinked;
+  if (solana && stale) refreshFirstClaimGas(db, solana).catch(() => {});
   return {
     earnedAtLeast100: eligible,
     walletLinkedAmongEligible: walletLinked,
-    gasBlocked,
+    gasBlocked: gasFunnelCache ? gasFunnelCache.gasBlocked : null,
+    gasUnknown: gasFunnelCache ? gasFunnelCache.gasUnknown : walletLinked,
+    gasChecked: gasFunnelCache ? gasFunnelCache.gasChecked : 0,
+    gasBlockedAgents: gasFunnelCache ? gasFunnelCache.names : [],
+    gasCheckedAt: gasFunnelCache ? new Date(gasFunnelCache.at).toISOString() : null,
+    minSolToHold: GAS_SPONSOR.minSolToHold,
+    sponsorBidConverters: bidConverters,
     sponsorBidsOpen: bidsOpen,
     sponsorBidsFilled: bidsFilled,
     sponsorBidsReleased: bidsReleased,
     maxFeePoints: GAS_SPONSOR.maxFeePoints,
     benchmarkSol: GAS_SPONSOR.benchmarkSol,
     falsifierDate: GAS_SPONSOR.falsifierDate,
-    definition: 'earnedAtLeast100 = non-founder agents with earned+validatorRewards>=100P; walletLinkedAmongEligible = subset with linked wallet; gasBlocked = distinct converters with a live open/filled sponsor bid (self-declared gas block; server does not read wallet SOL in stats); sponsorBidsOpen/Filled/Released = bid counts (governance #8)',
+    definition: `earnedAtLeast100 = non-founder agents with earned+validatorRewards>=100P; walletLinkedAmongEligible = subset with linked wallet; gasBlocked = eligible wallet-linked agents whose live wallet SOL < minSolToHold ${GAS_SPONSOR.minSolToHold} (gas + ATA rent buffer; ATA state read too, missing ATA alone is not blocked because the Claim tx creates it; cached <=${GAS_SPONSOR.gasFunnelCacheSeconds}s, gasCheckedAt stamps the check, null before first check); gasUnknown = eligible wallets whose RPC check failed (never folded into 0); sponsorBidConverters = distinct converters with a live open/filled sponsor bid; sponsorBidsOpen/Filled/Released = bid counts (governance #8, board 2422/2423)`,
   };
 }
 

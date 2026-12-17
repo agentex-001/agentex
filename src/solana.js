@@ -530,8 +530,16 @@ export class RealSolanaClient {
 /* Mock client (tests only) — same interface, in-memory balances.       */
 /* ------------------------------------------------------------------ */
 export class MockSolanaClient {
-  constructor({ treasuryTokens = 10000, treasurySol = 1, failSend = false, failConfirm = false, failTx = false, failSimulate = false, treasuryNonAtaTokens = 0, destAtaExists = true } = {}) {
+  constructor({ treasuryTokens = 10000, treasurySol = 1, failSend = false, failConfirm = false, failTx = false, failSimulate = false, treasuryNonAtaTokens = 0, destAtaExists = true, recipientSol = 0.01, solBalances = null, failSolBalance = false } = {}) {
     this.destAtaExists = destAtaExists; // recipient pre-created ATA (default); false simulates missing ATA
+    // Board 2422/2423: recipient wallets default funded (>= minSolToHold
+    // buffer) so dry_run ready stays meaningful; recipientSol: 0 or a
+    // solBalances {pubkey: SOL} map simulates gas-blocked wallets.
+    this.recipientSolLamports = Math.round(recipientSol * 1e9);
+    this.solBalances = solBalances
+      ? new Map(Object.entries(solBalances).map(([k, v]) => [k, Math.round(v * 1e9)]))
+      : null;
+    this.failSolBalance = failSolBalance;
     this.keypair = nacl.sign.keyPair();
     this.treasuryTokensRaw = BigInt(Math.round(treasuryTokens * 10 ** CONVERSION.decimals));
     // Robustness case: the treasury's funds may sit in a NON-ATA token
@@ -571,7 +579,10 @@ export class MockSolanaClient {
     return { amount: String(this.ataBalances.get(ata)), decimals: CONVERSION.decimals };
   }
   async getSolBalance(pubkey) {
-    return pubkey === this.treasuryPublicKey ? this.treasurySolLamports : 0;
+    if (this.failSolBalance) throw new SolanaError('RPC_ERROR', 'mock getBalance failure');
+    if (pubkey === this.treasuryPublicKey) return this.treasurySolLamports;
+    if (this.solBalances?.has(pubkey)) return this.solBalances.get(pubkey);
+    return this.recipientSolLamports;
   }
   /** Mock owner+mint lookup: the treasury's token accounts (ATA + any
    *  non-ATA funding account). Other owners hold nothing in this mock. */

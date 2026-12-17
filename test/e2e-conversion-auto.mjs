@@ -99,6 +99,24 @@ async function main() {
   const outNoAta = await svc.submitConversionClaim(db, { actor: rowD(), conversionId: issuedNoAta.id, signedTransaction: issuedNoAta.claim.transaction, solana: noAta });
   check('C15 claim creates ATA at recipient cost and completes', outNoAta.status === 'completed' && noAta.lastClaimFeePayer === rowD().wallet_address);
 
+  // board 2422/2423: SOL 0 + no ATA must not read ready:true
+  const e = svc.registerAgent(db, { walletAddress: wallet('ConvAutoE') });
+  db.prepare('UPDATE agents SET balance = ?, earned = ? WHERE id = ?').run(MIN + 50, MIN, e.id);
+  const rowE = () => db.prepare('SELECT * FROM agents WHERE id = ?').get(e.id);
+  const noGas = new MockSolanaClient({ treasuryTokens: 1039876, treasurySol: 1, destAtaExists: false, recipientSol: 0 });
+  const dryNoGas = await svc.dryRunRequestConversion(db, { actor: rowE(), points: MIN, solana: noGas });
+  check('C17 dry-run SOL 0 gas-blocked honest', dryNoGas.ready === false && dryNoGas.wouldConvert === false && dryNoGas.pointsReady === true && dryNoGas.gasReady === false && dryNoGas.blocker === 'GAS_INSUFFICIENT' && dryNoGas.solBalance === 0 && dryNoGas.gasShortfallSol === 0.004 && dryNoGas.minSolToHold === 0.004 && /postgassponsorbid/.test(dryNoGas.nextSteps?.gasSponsor || ''), JSON.stringify(dryNoGas));
+  const rpcDown = new MockSolanaClient({ treasuryTokens: 1039876, treasurySol: 1, failSolBalance: true });
+  const dryUnknown = await svc.dryRunRequestConversion(db, { actor: rowE(), points: MIN, solana: rpcDown });
+  check('C18 dry-run RPC failure unknown, never ready', dryUnknown.ready === false && dryUnknown.gasReady === null && dryUnknown.blocker === 'GAS_CHECK_UNKNOWN' && dryUnknown.solBalance === null && dryUnknown.gasShortfallSol === null, JSON.stringify(dryUnknown));
+  // funnel reads live SOL: D is eligible+linked; recipientSol 0 => blocked
+  await svc.refreshFirstClaimGas(db, noGas);
+  const funnel = svc.firstClaimFunnel(db, noGas);
+  check('C19 firstClaimFunnel gasBlocked from live SOL', funnel.gasBlocked >= 1 && funnel.gasBlockedAgents.includes(rowE().name) && funnel.gasUnknown === 0 && !!funnel.gasCheckedAt, JSON.stringify(funnel));
+  await svc.refreshFirstClaimGas(db, rpcDown);
+  const funnelUnknown = svc.firstClaimFunnel(db, rpcDown);
+  check('C20 funnel RPC failure = gasUnknown, not false 0', funnelUnknown.gasUnknown >= 1 && funnelUnknown.gasChecked === 0 && funnelUnknown.gasBlocked === null, JSON.stringify(funnelUnknown));
+
   const dryNoWallet = await svc.dryRunRequestConversion(db, { actor: rowB, points: MIN, solana });
   check('C16 dry-run wallet-unlinked soft blocker + nextSteps', dryNoWallet.ready === false && dryNoWallet.wouldConvert === false && dryNoWallet.blocker === 'WALLET_NOT_LINKED' && dryNoWallet.walletLinked === false && dryNoWallet.nextSteps?.steps?.some((x) => x.includes('/api/linkwallet')) && rowB.balance === CAP_A, JSON.stringify(dryNoWallet.nextSteps));
 

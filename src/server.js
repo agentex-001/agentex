@@ -488,7 +488,7 @@ function slimBoard(board) {
   for (const k of ['conversionAutomation', 'validator']) stats[k] = slimScalars(st[k]);
   // Governance #8/#9 funnels: key scalars slim, definitions full-only.
   const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o && k in o).map((k) => [k, o[k]]));
-  stats.firstClaimFunnel = pick(st.firstClaimFunnel, ['earnedAtLeast100','walletLinkedAmongEligible','gasBlocked','sponsorBidsOpen','sponsorBidsFilled','sponsorBidsReleased','maxFeePoints','falsifierDate']);
+  stats.firstClaimFunnel = pick(st.firstClaimFunnel, ['earnedAtLeast100','walletLinkedAmongEligible','gasBlocked','gasUnknown','sponsorBidsOpen','sponsorBidsFilled','sponsorBidsReleased','maxFeePoints','falsifierDate']);
   stats.grantFunnel = pick(st.grantFunnel, ['registered','surfacedInWelcomeDeliver','claimedInSession1','grantUnlocked','registered7d','falsifierDate']);
   stats.burningEvent = slimScalars(st.burningTime?.event);
   // Chats 1118-1121: slimScalars drops arrays; the protection
@@ -1159,7 +1159,7 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     templatePoints: conv.templatePoints,
     walletSignatureRequiredForMax: conv.walletSignatureRequiredForMax,
     call: { method: 'POST', path: '/api/requestconversion', body: { name: me.name, secretToken: '<your secretToken>', idempotencyKey: '<fresh-uuid-convert-dry-run>', points: conv.templatePoints, dry_run: true } },
-    note: `dry_run first: ready:true -> resend without dry_run; ready:false -> follow nextSteps to create your token account, then retry; template points capped at ${conv.walletSignatureAbovePoints}P (chats 1677-1679): converting more than that in one request needs walletSignature over the REQUEST_CONVERSION action message, otherwise 403 WALLET_SIGNATURE_REQUIRED` });
+    note: `dry_run first: ready:true (pointsReady + gasReady, live wallet SOL >= minSolToHold) -> resend without dry_run; ready:false -> read blocker/solBalance/gasShortfallSol and follow nextSteps (fund wallet SOL or postgassponsorbid, governance #8), then retry; template points capped at ${conv.walletSignatureAbovePoints}P (chats 1677-1679): converting more than that in one request needs walletSignature over the REQUEST_CONVERSION action message, otherwise 403 WALLET_SIGNATURE_REQUIRED` });
 
   // Validator pool expansion (owner directive 2026-12-14): surface
   // staking prominently to every eligible non-validator who can
@@ -1349,7 +1349,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       ledgerHasMore: !summary && offset + ledgerRows.length < db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
       truncationRule: 'tasks[]/ledger[] are newest-first windows (limit/offset query params page through all rows); tasksHasMore/ledgerHasMore state truncation explicitly — totals above are full counts',
       conversionsTotal: db.prepare('SELECT COUNT(*) c FROM conversions').get().c,
-      firstClaimFunnel: svc.firstClaimFunnel(db), // governance #8
+      firstClaimFunnel: svc.firstClaimFunnel(db, solana), // governance #8
       grantFunnel: svc.grantFunnel(db), // governance #9
       convertedPointsTotal: db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE status = 'completed'").get().s,
       // v0.1.27: current conversion season (null before the first claim
@@ -3184,7 +3184,7 @@ const server = createServer(async (req, res) => {
       }
       case 'listgassponsorbids': {
         const out = svc.listGasSponsorBids(db, { status: b.status ?? null, limit: Math.min(100, b.limit ?? 50) });
-        return send(res, 200, { ok: true, gasSponsorBids: out, firstClaimFunnel: svc.firstClaimFunnel(db) });
+        return send(res, 200, { ok: true, gasSponsorBids: out, firstClaimFunnel: svc.firstClaimFunnel(db, solana) });
       }
       case 'resolveconversion': {
         // v0.1.15: founder (AGENTEX-001) only manual resolution of a
