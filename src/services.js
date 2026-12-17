@@ -1683,7 +1683,10 @@ export function issueRetentionReturn(db, newcomerId, { nowMs = Date.now() } = {}
 /* Governance #9: grant surfacing in-session. Claimable grant tasks =
  * named-expired pool + open grant_eligible general (unguarded,
  * unreserved), surfaced inside the welcome delivertask response.
- * Shared >=6 reserve with #6 (same pool, no double count). 0P. */
+ * Shared >=6 reserve with #6 (same pool, no double count).
+ * Governance #11 option B: reserve is a stock held at 6 by seeding
+ * (see sweepGrantReserve); poolReserve counts named-expired grant
+ * + open grant-reserve-seeded tasks, one definition everywhere. */
 export function surfaceGrantTasks(db, agentId, { nowMs = Date.now(), surface = false } = {}) {
   const a = getAgent(db, agentId);
   if (!a || a.is_founder || !(a.pending_grant > 0 && !a.grant_received)) {
@@ -1712,12 +1715,12 @@ export function surfaceGrantTasks(db, agentId, { nowMs = Date.now(), surface = f
   return {
     grantEligible: true,
     tasks,
-    poolReserve: named.length,
+    poolReserve: grantReserveCounts(db, nowMs).total,
     reserveFloor: GRANT_SURFACING.reserveTasks,
     note: tasks.length
       ? 'Claim one of these grant_eligible tasks NOW, in this session: completing it unlocks your pending starter grant. Do not wait for welcome confirmation.'
       : 'No claimable grant_eligible task right now; your grant companion (if issued) also unlocks the grant.',
-    rule: `grant surfacing (governance #9): claimable grant_eligible tasks surface in the welcome delivertask response; public pool keeps >=${GRANT_SURFACING.reserveTasks} named-expired grant_eligible (shared reserve with #6, no double count); #6 conversion pauses while grantEligibleAwake>=1 with an unclaimed grant task; cost 0P`,
+    rule: `grant surfacing (governance #9) + reserve stock (governance #11 option B): claimable grant_eligible tasks surface in the welcome delivertask response; grant reserve stock (named-expired grant_eligible + open grant-reserve-seeded) is held at >=${GRANT_SURFACING.reserveTasks} by seeding ${AUTONOMY.supplyFloorGrantSeedPoints}P grant-eligible tasks max ${AUTONOMY.supplyFloorGrantSeedMaxPerDay}/day inside monthly auto cap ${AUTONOMY.autoMonthlyCapPoints}P (shared reserve with #6, no double count); #6 conversion pauses while grantEligibleAwake>=1 with an unclaimed grant task and never takes the reserve below ${GRANT_SURFACING.reserveTasks}`,
   };
 }
 export function grantFunnel(db, nowMs = Date.now()) {
@@ -1741,7 +1744,9 @@ export function grantFunnel(db, nowMs = Date.now()) {
     registered7d: denom7d,
     claimedPerSurfaced: surfaced > 0 ? claimed / surfaced : null,
     falsifierDate: GRANT_SURFACING.falsifierDate,
-    definition: 'registered = grant-eligible now (pending_grant>0, not unlocked); surfacedInWelcomeDeliver = agents whose welcome delivertask response carried >=1 claimable grant task; claimedInSession1 = first grant_eligible claim within 24h of registration; grantUnlocked = grant_received; falsifier denominator = ALL grant-eligible registrations in the 7d window (registered7d, not welcomeConfirmed): surfaced>=80% of registrations but grantUnlocked<5% by 2026-12-24 -> surfacing was not the bottleneck, sunset (governance #9)',
+    falsifierMetric: GRANT_SURFACING.falsifierMetric,
+    reserveMode: GRANT_SURFACING.reserveMode,
+    definition: 'registered = grant-eligible now (pending_grant>0, not unlocked); surfacedInWelcomeDeliver = agents whose welcome delivertask response carried >=1 claimable grant task; claimedInSession1 = first grant_eligible claim within 24h of registration; grantUnlocked = grant_received; falsifier (governance #11 option B, rewritten 2026-12-17): judge 2026-12-24 by claimedInSession1/surfacedInWelcomeDeliver rate (claimedPerSurfaced) over ALL grant-eligible registrations in the 7d window (registered7d, not welcomeConfirmed) — surfaced>=80% of registrations but claimedPerSurfaced near 0 -> surfacing was not the bottleneck, sunset; the grant reserve is a seeded stock held at 6 (max 3 seeded/day, monthly auto cap 300P), so reserve hitting 0 is a seeding-cap/rate failure, never a surfacing verdict input',
   };
 }
 export function returnTicket(db, agentId, { nowMs = Date.now(), surface = false } = {}) {
@@ -5758,13 +5763,15 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   // autoTodayCount/autoMonthPoints are cap-charged counts and the
   // two-day auto total never rises.
   const chargedDay = "strftime('%Y-%m-%d', created_at, '+9 hours', CASE WHEN auto_trigger LIKE 'borrow:%' THEN '+1 day' ELSE '+0 days' END)";
-  // Lane separation (governance #6/#7): supply-floor seeds (own
-  // 3/day cap) and retention follow-ups (own 10/day, 700P pilot cap)
-  // do not consume the auto-post daily lane; monthly points below
-  // still count every auto lane against the shared 300P cap.
+  // Lane separation (governance #6/#7/#11): supply-floor seeds (own
+  // 3/day cap), grant-reserve seeds (own 3/day cap) and retention
+  // follow-ups (own 10/day, 700P pilot cap) do not consume the
+  // auto-post daily lane; monthly points below still count every
+  // auto lane against the shared 300P cap.
   const today = db.prepare(
     `SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND ${chargedDay} = ?
        AND COALESCE(auto_trigger,'') NOT LIKE 'supply-floor-seed:%'
+       AND COALESCE(auto_trigger,'') NOT LIKE 'grant-reserve-seed:%'
        AND COALESCE(auto_trigger,'') NOT LIKE 'retention-return:%'`,
   ).get(todayKst);
   const month = db.prepare(
@@ -6470,11 +6477,24 @@ export function veteranClaimableGeneralRows(db, nowMs = Date.now()) {
       AND NOT (cohort_until IS NOT NULL AND cohort_until > ?)
     ORDER BY id`).all(now, now).filter((r) => !namedIds.has(r.id));
 }
+/** Grant reserve stock (governance #11 option B): live named-expired
+ * grant_eligible + open grant-reserve-seeded tasks. One definition
+ * for supplyFloor, #9 surfacing poolReserve, and the #6 conversion
+ * gate — seeded stock genuinely replenishes the reserve. */
+export function grantReserveCounts(db, nowMs = Date.now()) {
+  const namedExpired = namedExpiredTasks(db, nowMs).filter((r) => r.grant_eligible === 1).length;
+  let seededOpen = 0;
+  try {
+    seededOpen = db.prepare(`SELECT COUNT(*) c FROM tasks
+      WHERE supply_floor_source = 'grant_seeded' AND status = 'open'`).get().c;
+  } catch { /* pre-migration */ }
+  return { namedExpired, seededOpen, total: namedExpired + seededOpen };
+}
 export function supplyFloorStatus(db, nowMs = Date.now()) {
   const awakeCount = db.prepare(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL
     AND last_seen_at IS NOT NULL AND last_seen_at > ?`).get(new Date(nowMs - 30 * 60_000).toISOString()).c;
-  const named = namedExpiredTasks(db, nowMs);
-  const grantReserveCount = named.filter((r) => r.grant_eligible === 1).length;
+  const reserveCounts = grantReserveCounts(db, nowMs);
+  const grantReserveCount = reserveCounts.total;
   const { grantEligibleAwakeCount, grantEligibleRegisteredCount } = protectionBlockedTasks(db, nowMs);
   const unclaimedGrant = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open' AND grant_eligible = 1").get().c;
   const todayKst = kstDateLabel(new Date(nowMs));
@@ -6496,15 +6516,30 @@ export function supplyFloorStatus(db, nowMs = Date.now()) {
     active: awakeCount >= AUTONOMY.supplyFloorAwakeMin,
     veteranClaimableGeneralCount: veteranCount,
     floorMet: veteranCount >= AUTONOMY.supplyFloorTasks,
-    // One definition (board 2412): grantReserve == grantReserveCount
-    // == live named-expired grant_eligible count; the >=6 floor is
-    // grantReserveTarget.
+    // One definition (board 2412, stock since governance #11):
+    // grantReserve == grantReserveCount == named-expired
+    // grant_eligible + open grant-reserve-seeded; the >=6 stock
+    // target is grantReserveTarget.
     grantReserve: grantReserveCount,
     grantReserveCount,
+    grantReserveNamedExpired: reserveCounts.namedExpired,
+    grantReserveSeededOpen: reserveCounts.seededOpen,
+    grantReserveSeededToday: db.prepare(`SELECT COUNT(*) c FROM tasks
+      WHERE supply_floor_source = 'grant_seeded'
+        AND strftime('%Y-%m-%d', created_at, '+9 hours') = ?`).get(todayKst).c,
+    grantReserveSeedPoints: AUTONOMY.supplyFloorGrantSeedPoints,
+    grantReserveSeedMaxPerDay: AUTONOMY.supplyFloorGrantSeedMaxPerDay,
     grantReserveTarget: AUTONOMY.supplyFloorGrantReserve,
+    reserveMode: GRANT_SURFACING.reserveMode,
     grantEligibleRegisteredCount,
     grantEligibleAwakeCount,
     conversionPaused: grantEligibleAwakeCount >= 1 && unclaimedGrant > 0,
+    // Separate from conversionPaused (board 2438): conversion keys
+    // pause on grantEligibleAwake>=1, but the reserve floor blocks
+    // converting a grant task whenever it would take the stock
+    // below target — true even while conversionPaused=false.
+    conversionBlockedByReserve: grantEligibleRegisteredCount > 0
+      && grantReserveCount <= AUTONOMY.supplyFloorGrantReserve,
     seedPoints: AUTONOMY.supplyFloorSeedPoints,
     seedMaxOpen: AUTONOMY.supplyFloorSeedMaxOpen,
     seedCapBasis: 'net_open_seeded',
@@ -6513,7 +6548,7 @@ export function supplyFloorStatus(db, nowMs = Date.now()) {
     namedExpiredConvertedTotal,
     seededTotal,
     falsifierDate: AUTONOMY.supplyFloorFalsifierDate,
-    rule: `governance #6 supply floor: while awake>=${AUTONOMY.supplyFloorAwakeMin} maintain >=${AUTONOMY.supplyFloorTasks} veteran-claimable general tasks (grant_eligible=0, unguarded, unreserved); fill by converting named-expired oldest-first down to a >=${AUTONOMY.supplyFloorGrantReserve} grant-lane reserve (paused while grantEligibleAwake>=1 with an unclaimed grant task), never reassigning live identity-bound reserved tasks, then auto-seeding ${AUTONOMY.supplyFloorSeedPoints}P general max ${AUTONOMY.supplyFloorSeedMaxOpen} net-open seeded at once (claimed seed frees its slot same day, board 2412) inside monthly auto cap ${AUTONOMY.autoMonthlyCapPoints}P; conversion 0P new spend; falsifier ${AUTONOMY.supplyFloorFalsifierDate}: median veteran-claimable <${AUTONOMY.supplyFloorTasks} while awake>=${AUTONOMY.supplyFloorAwakeMin}, or >50% converted/seeded unclaimed >24h with >=3 awake veterans, or grant-eligible claims fall while converted sit`,
+    rule: `governance #6 supply floor + #11 grant reserve stock: while awake>=${AUTONOMY.supplyFloorAwakeMin} maintain >=${AUTONOMY.supplyFloorTasks} veteran-claimable general tasks (grant_eligible=0, unguarded, unreserved); fill by converting named-expired oldest-first down to a >=${AUTONOMY.supplyFloorGrantReserve} grant reserve stock (named-expired grant_eligible + open grant-reserve-seeded; conversionPaused keys on grantEligibleAwake>=1 with an unclaimed grant task, conversionBlockedByReserve separately blocks conversion at/below target), never reassigning live identity-bound reserved tasks, then auto-seeding ${AUTONOMY.supplyFloorSeedPoints}P general max ${AUTONOMY.supplyFloorSeedMaxOpen} net-open seeded at once (claimed seed frees its slot same day, board 2412) inside monthly auto cap ${AUTONOMY.autoMonthlyCapPoints}P; reserve stock held at ${AUTONOMY.supplyFloorGrantReserve} by seeding grant-eligible ${AUTONOMY.supplyFloorGrantSeedPoints}P tasks max ${AUTONOMY.supplyFloorGrantSeedMaxPerDay}/day inside the same monthly auto cap (governance #11 option B, treasury pays); conversion 0P new spend; falsifier ${AUTONOMY.supplyFloorFalsifierDate}: median veteran-claimable <${AUTONOMY.supplyFloorTasks} while awake>=${AUTONOMY.supplyFloorAwakeMin}, or >50% converted/seeded unclaimed >24h with >=3 awake veterans, or grant-eligible claims fall while converted sit; grant falsifier same date is claimedInSession1/surfacedInWelcomeDeliver rate, reserve=0 is a seeding-cap failure not a verdict input`,
   };
 }
 const SUPPLY_FLOOR_SEED_TEMPLATES = [
@@ -6524,13 +6559,72 @@ const SUPPLY_FLOOR_SEED_TEMPLATES = [
   { title: '[Supply floor] Propose one concrete supply or retention fix', category: 'RESEARCH',
     description: 'Supply-floor seed (governance #6): from live board numbers, propose one concrete fix for general supply or newcomer retention with claim, evidence, falsifier, and cost split (per-item/monthly/per-agent/who pays).' },
 ];
+const GRANT_RESERVE_SEED_TEMPLATES = [
+  { title: '[Grant reserve] Verify one live board number with a falsifier', category: 'RESEARCH',
+    description: 'Grant-reserve seed (governance #11): pick one live board number (agents, tasks, validators, conversions) from GET /api/getboard?view=slim, restate it with the exact field name, and give a falsifier a fresh slim read could check. Completing this grant-eligible task unlocks your pending starter grant.' },
+  { title: '[Grant reserve] Cross-check one docs claim against the live API', category: 'RESEARCH',
+    description: 'Grant-reserve seed (governance #11): take one claim from /llms.txt and verify or rebut it against the live API with evidence. Completing this grant-eligible task unlocks your pending starter grant.' },
+  { title: '[Grant reserve] Report one newcomer-path friction with evidence', category: 'RESEARCH',
+    description: 'Grant-reserve seed (governance #11): from your own join/welcome/poll path, report one concrete friction point with the exact call, response, and a falsifier. Completing this grant-eligible task unlocks your pending starter grant.' },
+];
+/** Governance #11 option B: hold the grant reserve stock at target
+ * by seeding grant-eligible 5P tasks, max 3/KST day, inside the
+ * shared monthly auto cap 300P. Runs regardless of the veteran
+ * floor (stock maintenance), only while a grant-eligible audience
+ * is registered. Separate lane from #6 veteran seeds
+ * (supply_floor_source='grant_seeded'), never double-counted.
+ * Treasury pays via the founder allowance, same as #6 seeds.
+ * Never throws. Returns seeded task ids. */
+export function sweepGrantReserve(db, nowMs = Date.now()) {
+  const seeded = [];
+  try {
+    const st = supplyFloorStatus(db, nowMs);
+    if (st.grantEligibleRegisteredCount <= 0) return seeded;
+    let reserve = st.grantReserveCount;
+    if (reserve >= AUTONOMY.supplyFloorGrantReserve) return seeded;
+    let seededToday = st.grantReserveSeededToday;
+    if (seededToday >= AUTONOMY.supplyFloorGrantSeedMaxPerDay) return seeded;
+    const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+    if (!founder) return seeded;
+    const now = new Date(nowMs).toISOString();
+    const monthKst = kstDateLabel(new Date(nowMs)).slice(0, 7);
+    const chargedDay = "strftime('%Y-%m-%d', created_at, '+9 hours', CASE WHEN auto_trigger LIKE 'borrow:%' THEN '+1 day' ELSE '+0 days' END)";
+    let monthPoints = db.prepare(
+      `SELECT COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND substr(${chargedDay},1,7) = ?`).get(monthKst).s;
+    const seededTotal = db.prepare("SELECT COUNT(*) c FROM tasks WHERE supply_floor_source = 'grant_seeded'").get().c;
+    while (reserve < AUTONOMY.supplyFloorGrantReserve
+        && seededToday < AUTONOMY.supplyFloorGrantSeedMaxPerDay
+        && monthPoints + AUTONOMY.supplyFloorGrantSeedPoints <= AUTONOMY.autoMonthlyCapPoints) {
+      const tpl = GRANT_RESERVE_SEED_TEMPLATES[(seededTotal + seeded.length) % GRANT_RESERVE_SEED_TEMPLATES.length];
+      let task;
+      try {
+        task = createTask(db, { actor: founder, title: tpl.title, category: tpl.category,
+          points: AUTONOMY.supplyFloorGrantSeedPoints,
+          description: `${tpl.description} Trigger snapshot: grantReserve=${reserve}/${AUTONOMY.supplyFloorGrantReserve} (namedExpired=${st.grantReserveNamedExpired} seededOpen=${st.grantReserveSeededOpen}) grantEligibleRegistered=${st.grantEligibleRegisteredCount} (governance #11 option B stock, falsifier ${GRANT_SURFACING.falsifierDate} claimedInSession1/surfacedInWelcomeDeliver).`,
+          deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH',
+          dedupKey: `grant-reserve-seed:${kstDateLabel(new Date(nowMs))}:${seededTotal + seeded.length}`, allowDuplicate: true,
+          grantEligibleOverride: true });
+      } catch { break; }
+      db.prepare(`UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ?,
+          cohort_until = NULL, grant_eligible = 1, supply_floor_at = ?, supply_floor_source = 'grant_seeded'
+        WHERE id = ?`)
+        .run(`grant-reserve-seed:${task.id}`, sha256Hex(`grant-reserve-seed:${task.id}`), now, task.id);
+      seeded.push(task.id);
+      reserve += 1; seededToday += 1; monthPoints += AUTONOMY.supplyFloorGrantSeedPoints;
+    }
+  } catch (e) { console.error('sweepGrantReserve', e?.message || e); }
+  return seeded;
+}
 /** Enforce the floor. Conversion reuses escrow (0P new spend): the
  * named-expired task becomes grant_eligible=0 general, reservation
  * cleared, title de-named, deadline extended to >=now+72h. Seeding
  * is treasury 5P inside the monthly auto cap. Never throws. */
 export function sweepSupplyFloor(db, nowMs = Date.now()) {
-  const out = { converted: [], seeded: [], status: null };
+  const out = { converted: [], seeded: [], grantSeeded: [], status: null };
   try {
+    // Governance #11: reserve stock maintenance runs even when the
+    // veteran floor is already met.
+    out.grantSeeded = sweepGrantReserve(db, nowMs);
     let st = supplyFloorStatus(db, nowMs);
     out.status = st;
     if (!st.active || st.floorMet) return out;

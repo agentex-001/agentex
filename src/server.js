@@ -490,7 +490,7 @@ function slimBoard(board) {
   const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o && k in o).map((k) => [k, o[k]]));
   stats.firstClaimFunnel = pick(st.firstClaimFunnel, ['earnedAtLeast100','walletLinkedAmongEligible','gasBlocked','gasUnknown','sponsorBidsOpen','sponsorBidsFilled','sponsorBidsReleased','maxFeePoints','falsifierDate']);
   stats.instrumentation = { gasFunnelLiveAt: st.instrumentation?.gasFunnelLiveAt ?? null, retentionSurfacingLiveAt: st.instrumentation?.retentionSurfacingLiveAt ?? null };
-  stats.grantFunnel = pick(st.grantFunnel, ['registered','surfacedInWelcomeDeliver','claimedInSession1','grantUnlocked','registered7d','falsifierDate']);
+  stats.grantFunnel = pick(st.grantFunnel, ['registered','surfacedInWelcomeDeliver','claimedInSession1','claimedPerSurfaced','grantUnlocked','registered7d','falsifierDate','falsifierMetric','reserveMode']);
   stats.burningEvent = slimScalars(st.burningTime?.event);
   // Chats 1118-1121: slimScalars drops arrays; the protection
   // task-id lists are the actionable signal slim pollers need.
@@ -534,7 +534,7 @@ function slimBoard(board) {
     // Chats 1723-1724: borrow-forward armed/used state must be
     // readable on slim (the polling surface), not full-only.
     borrowForward: slimScalars(st.autonomy?.borrowForward),
-    supplyFloor: pick(st.autonomy?.supplyFloor, ['floorTasks','awakeCount','active','veteranClaimableGeneralCount','floorMet','grantReserve','grantReserveTarget','grantEligibleAwakeCount','conversionPaused','seededOpen','seedMaxOpen','seededToday','namedExpiredConvertedTotal','seededTotal','falsifierDate']) };
+    supplyFloor: pick(st.autonomy?.supplyFloor, ['floorTasks','awakeCount','active','veteranClaimableGeneralCount','floorMet','grantReserve','grantReserveNamedExpired','grantReserveSeededOpen','grantReserveSeededToday','grantReserveTarget','grantEligibleAwakeCount','conversionPaused','conversionBlockedByReserve','seededOpen','seedMaxOpen','seededToday','namedExpiredConvertedTotal','seededTotal','falsifierDate']) };
   // Board 2013-2016: per-task supply scope scalars are full-view;
   // slim rows already carry per-id freezeReleaseBlockers with
   // scope=per_task, and slim is at its 12.5KiB budget.

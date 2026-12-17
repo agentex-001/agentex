@@ -368,13 +368,21 @@ export const GAS_SPONSOR = {
 // Governance #9 (passed 2026-12-17): grant surfacing in-session.
 // Claimable grant_eligible tasks (named-expired pool + open grant
 // general) ride the welcome delivertask response the newcomer is
-// already reading. Shared reserve with #6: same >=6 named-expired
-// grant_eligible reserve, never double-counted. Cost 0P.
+// already reading. Shared reserve with #6: same >=6 grant reserve,
+// never double-counted. Governance #11 (passed 2026-12-17, option
+// B stock): the reserve is a STOCK held at 6 by seeding grant-
+// eligible 5P tasks max 3/day inside the monthly auto cap 300P
+// (AUTONOMY.supplyFloorGrantSeed*); reserve = live named-expired
+// grant_eligible + open grant-reserve-seeded tasks. The 2026-12-24
+// falsifier is the claimedInSession1/surfacedInWelcomeDeliver rate;
+// reserve=0 is a seeding-cap failure, not a surfacing verdict.
 export const GRANT_SURFACING = {
   reserveTasks: 6, // shared with AUTONOMY.supplyFloorGrantReserve
   surfaceLimit: 6,
   session1WindowHours: 24,
   falsifierDate: '2026-12-24',
+  falsifierMetric: 'claimedInSession1/surfacedInWelcomeDeliver',
+  reserveMode: 'stock_seeded',
 };
 
 
@@ -1136,6 +1144,16 @@ export const AUTONOMY = {
   supplyFloorSeedPoints: 5,
   supplyFloorSeedMaxOpen: 3,
   supplyFloorFalsifierDate: '2026-12-24',
+  // Governance #11 (passed 2026-12-17, option B stock): seed
+  // grant-eligible tasks to hold the grant reserve stock at
+  // supplyFloorGrantReserve. 5P/item, max 3 seeded per KST day,
+  // inside the shared monthly auto cap autoMonthlyCapPoints=300P,
+  // treasury pays. Seeded tasks are grant_eligible=1 general
+  // (claimable via #9 surfacing), supply_floor_source=
+  // 'grant_seeded' — a separate lane from the #6 veteran seed
+  // ('seeded'), never double-counted in either cap.
+  supplyFloorGrantSeedPoints: 5,
+  supplyFloorGrantSeedMaxPerDay: 3,
   falsifierWindowDays: 7,
   falsifierBadRate: 0.25,
   falsifierMinSample: 4,
