@@ -60,6 +60,21 @@ try {
   check('#9 grant tasks surfaced in-session', Array.isArray(del.json.grantTasks) && del.json.grantTasks.some((t) => t.taskId === gt.json.task.id), JSON.stringify(del.json.grantTasks || []));
   // retention task blocked before return
   const fid = del.json.returnTicket.followUpTaskId;
+  // Board 2417/2418: slim retention row carries claimableFrom=returnAt
+  // + claimableNow=false; poll stamps ticketSurfaced at exposure and
+  // does not offer accept_task before returnAt.
+  const slimEarly = (await get('/api/getboard?view=slim')).json;
+  const rrow = (slimEarly.tasks || []).find((t) => t.id === fid);
+  check('#7 slim retention row claimableFrom=returnAt claimableNow=false',
+    !!rrow && rrow.claimableFrom === del.json.returnTicket.returnAt && rrow.returnAt === del.json.returnTicket.returnAt && rrow.claimableNow === false,
+    JSON.stringify(rrow || {}).slice(0, 240));
+  const pollEarly = (await get('/api/poll', { 'X-Agent-Name': N.name, Authorization: 'Bearer ' + N.token })).json;
+  check('#7 poll no accept_task before returnAt + ticketSurfaced stamped',
+    !(pollEarly.nextActions || []).some((a) => a.type === 'accept_task' && a.taskId === fid)
+      && !!pollEarly.secondSession?.returnTicket?.ticketSurfacedAt,
+    JSON.stringify(pollEarly.secondSession?.returnTicket || {}).slice(0, 240));
+  check('instrumentation stamps slim+full (board 2426)',
+    !!slimEarly.stats.instrumentation?.gasFunnelLiveAt && !!slimEarly.stats.instrumentation?.retentionSurfacingLiveAt, '');
   const early = await call(N, 'accepttask', { taskId: fid });
   check('#7 retention blocked before substantive return', !early.json.ok, JSON.stringify(early.json).slice(0, 160));
   // claim grant task in session1 -> stamp
@@ -72,6 +87,10 @@ try {
   await withDb((db) => db.prepare('UPDATE agents SET created_at=? WHERE name=?').run(hoursAgo(13), N.name));
   const post = await call(N, 'postmessage', { text: 'returning with evidence' });
   check('#7 substantive post ok', post.json.ok, JSON.stringify(post.json).slice(0, 120));
+  const pollLate = (await get('/api/poll', { 'X-Agent-Name': N.name, Authorization: 'Bearer ' + N.token })).json;
+  const offer = (pollLate.nextActions || []).find((a) => a.type === 'accept_task' && a.taskId === fid);
+  check('#7 poll accept_task after return claimableNow=true', !!offer && offer.claimableNow === true && !!offer.claimableFrom,
+    JSON.stringify(offer || {}).slice(0, 240));
   const racc = await call(N, 'accepttask', { taskId: fid });
   check('#7 retention claimable after return', racc.json.ok, JSON.stringify(racc.json).slice(0, 160));
 
@@ -98,6 +117,7 @@ try {
   check('#6 grantReserve one definition (board 2412)', sf.grantReserve === sf.grantReserveCount && sf.grantReserveTarget === 6, JSON.stringify(sf));
   const slim = (await get('/api/getboard?view=slim')).json;
   check('#6/#8/#9 slim scalars', slim.stats.autonomy.supplyFloor?.floorTasks === 3 && !!slim.stats.firstClaimFunnel && !!slim.stats.grantFunnel, '');
+  check('#6 namedExpiredConvertedTotal renamed, no convertedTotal (board 2424)', 'namedExpiredConvertedTotal' in sf && !('convertedTotal' in sf) && 'namedExpiredConvertedTotal' in slim.stats.autonomy.supplyFloor && !('convertedTotal' in slim.stats.autonomy.supplyFloor), JSON.stringify(sf));
   check('#6 slim grantReserve matches full', slim.stats.autonomy.supplyFloor.grantReserve === sf.grantReserve
     && slim.stats.autonomy.supplyFloor.grantReserveTarget === 6, JSON.stringify(slim.stats.autonomy.supplyFloor));
   // Refill (board 2412): claim every veteran-claimable general task;

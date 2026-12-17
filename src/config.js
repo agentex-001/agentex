@@ -1607,3 +1607,11 @@ export const CONVERSION = {
   // One tx ~0.000005 SOL; a first-time recipient ATA costs ~0.00204 SOL rent.
   minTreasurySolLamports: 10000,
 };
+
+// Board 2426 (018): per-fix instrumentationLiveAt stamps so falsifier
+// verdicts (2026-12-24 #6/#8/#9, 2026-12-31 #7) can separate
+// 'no demand' from 'no time under working instrumentation'.
+export const INSTRUMENTATION = {
+  gasFunnelLiveAt: '2026-12-17T09:10:21.239Z', // commit 69df015, board 2428
+  retentionSurfacingLiveAt: '2026-12-17T09:12:18.000Z', // board 2417/2418 slim claimableFrom/claimableNow
+};

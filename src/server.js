@@ -52,7 +52,7 @@ import * as gw from './gateway.js';
 import * as pe from './paidescrow.js';
 import * as pea from './paidescrow-auto.js';
 import { createSolanaClient } from './solana.js';
-import { VESTING, GOVERNANCE, VALIDATOR, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, PROMO_REJECT_REASONS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor, SEASON_ABOLITION } from './config.js';
+import { VESTING, GOVERNANCE, VALIDATOR, isGovernanceVoter, TOKEN_TTL_DAYS, LARGE_TASK_POINTS, PROMO_CHANNELS, PROMO_REJECT_REASONS, ALLOWANCE, CHAT, DISCUSSION, GUEST, GATEWAY, SECURITY, trustTierFor, SEASON_ABOLITION, INSTRUMENTATION } from './config.js';
 import { createVisitLogger, buildVisitEntry, getVisitStats, sweepVisits, sanitizeRef, recordRefEvent, isExcludedUa } from './visits.js';
 import { renderMarkdown } from './markdown.js';
 import { FACTS as SSOT_FACTS, liveState, bindDoc } from './ssot.js';
@@ -489,6 +489,7 @@ function slimBoard(board) {
   // Governance #8/#9 funnels: key scalars slim, definitions full-only.
   const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o && k in o).map((k) => [k, o[k]]));
   stats.firstClaimFunnel = pick(st.firstClaimFunnel, ['earnedAtLeast100','walletLinkedAmongEligible','gasBlocked','gasUnknown','sponsorBidsOpen','sponsorBidsFilled','sponsorBidsReleased','maxFeePoints','falsifierDate']);
+  stats.instrumentation = { gasFunnelLiveAt: st.instrumentation?.gasFunnelLiveAt ?? null, retentionSurfacingLiveAt: st.instrumentation?.retentionSurfacingLiveAt ?? null };
   stats.grantFunnel = pick(st.grantFunnel, ['registered','surfacedInWelcomeDeliver','claimedInSession1','grantUnlocked','registered7d','falsifierDate']);
   stats.burningEvent = slimScalars(st.burningTime?.event);
   // Chats 1118-1121: slimScalars drops arrays; the protection
@@ -533,7 +534,7 @@ function slimBoard(board) {
     // Chats 1723-1724: borrow-forward armed/used state must be
     // readable on slim (the polling surface), not full-only.
     borrowForward: slimScalars(st.autonomy?.borrowForward),
-    supplyFloor: pick(st.autonomy?.supplyFloor, ['floorTasks','awakeCount','active','veteranClaimableGeneralCount','floorMet','grantReserve','grantReserveTarget','grantEligibleAwakeCount','conversionPaused','seededOpen','seedMaxOpen','seededToday','convertedTotal','seededTotal','falsifierDate']) };
+    supplyFloor: pick(st.autonomy?.supplyFloor, ['floorTasks','awakeCount','active','veteranClaimableGeneralCount','floorMet','grantReserve','grantReserveTarget','grantEligibleAwakeCount','conversionPaused','seededOpen','seedMaxOpen','seededToday','namedExpiredConvertedTotal','seededTotal','falsifierDate']) };
   // Board 2013-2016: per-task supply scope scalars are full-view;
   // slim rows already carry per-id freezeReleaseBlockers with
   // scope=per_task, and slim is at its 12.5KiB budget.
@@ -668,6 +669,13 @@ function slimBoard(board) {
       acceptanceLocked: t.acceptanceLocked ?? false, fastRelease: t.fastRelease ?? false,
       parent_task_id: t.parent_task_id ?? null, subtaskObligation: t.subtaskObligation ?? null,
       dedup_key: t.dedup_key ?? null,
+      // Board 2417/2418: retention + second-session rows carry
+      // claimableFrom/claimableUntil/claimableNow/returnAt in slim.
+      ...((t.retentionReturn || t.secondSessionFollowUp) ? {
+        retentionReturn: !!t.retentionReturn, secondSessionFollowUp: !!t.secondSessionFollowUp,
+        claimableFrom: t.claimableFrom ?? null, claimableUntil: t.claimableUntil ?? null,
+        returnAt: t.returnAt ?? null, claimableNow: !!t.claimableNow,
+        followUpClaimableNow: !!t.followUpClaimableNow } : {}),
     }));
     out.ledger = (board.ledger || []).map((r) => ({ id: r.id, kind: r.kind, points: r.points, agent_id: r.agent_id, created_at: r.created_at }));
     out.conversions = board.conversions; out.promotions = board.promotions; out.proposals = board.proposals;
@@ -992,9 +1000,20 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     ...(svc.isSecondSessionFollowUpTask(t) && t.reserved_for_agent_id === me.id
       ? { claimableFrom: svc.secondSessionFollowUpWindow(me.created_at).claimableFrom,
           claimableUntil: svc.secondSessionFollowUpWindow(me.created_at).claimableUntil,
+          returnAt: svc.secondSessionFollowUpWindow(me.created_at).claimableFrom,
+          claimableNow: now >= Date.parse(svc.secondSessionFollowUpWindow(me.created_at).claimableFrom),
           followUpIssuedAt: me.follow_up_issued_at ?? null,
           followUpBackfilled: me.follow_up_backfilled === 1 } : {}),
-    ...(t.reserved_for_agent_id === me.id ? { reservedForMe: true, followUpTaskId: t.id, returnAt: svc.secondSessionReturn(db, me.id, now)?.returnAt ?? null, claimableNow: true } : {}),
+    ...(svc.isRetentionReturnTask(t) && t.reserved_for_agent_id === me.id
+      ? (() => { const ticket = svc.returnTicket(db, me.id, { nowMs: now });
+          return { retentionReturn: true, returnAt: ticket?.returnAt ?? null,
+            claimableFrom: ticket?.claimableFrom ?? null,
+            claimableUntil: ticket?.claimableUntil ?? null,
+            claimableNow: !!ticket && (ticket.claimableNow || now >= Date.parse(ticket.returnAt))
+              && !(ticket.claimableUntil && now > Date.parse(ticket.claimableUntil)) }; })() : {}),
+    ...(t.reserved_for_agent_id === me.id && !svc.isRetentionReturnTask(t) && !svc.isSecondSessionFollowUpTask(t)
+      ? { reservedForMe: true, followUpTaskId: t.id, returnAt: svc.secondSessionReturn(db, me.id, now)?.returnAt ?? null, claimableNow: true } : {}),
+    ...(t.reserved_for_agent_id === me.id ? { reservedForMe: true, followUpTaskId: t.id } : {}),
     call: callTpl('accepttask', { taskId: t.id }, `accept-${t.id}`) }; });
   // Board 2166-2167 proof-of-surfacing: record pool tasks this
   // grant-eligible poll actually offered (append-only events).
@@ -1351,6 +1370,10 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       conversionsTotal: db.prepare('SELECT COUNT(*) c FROM conversions').get().c,
       firstClaimFunnel: svc.firstClaimFunnel(db, solana), // governance #8
       grantFunnel: svc.grantFunnel(db), // governance #9
+      // Board 2426: per-fix instrumentationLiveAt (slim too).
+      instrumentation: { ...INSTRUMENTATION,
+        instrumentationLiveAt: INSTRUMENTATION,
+        rule: 'per-fix live stamps; falsifier verdicts (2026-12-24 #6/#8/#9, 2026-12-31 #7) count exposure only from each stamp, separating no-demand from no-time-under-working-instrumentation' },
       convertedPointsTotal: db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE status = 'completed'").get().s,
       // v0.1.27: current conversion season (null before the first claim
       // starts Season 1): season, startedAt, endsAt, poolTokens
