@@ -1828,6 +1828,22 @@ export function openDb(path = DB_PATH) {
       id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
       agent_id INTEGER NOT NULL, at TEXT NOT NULL, via TEXT NOT NULL DEFAULT 'poll')`);
     db.exec('CREATE INDEX IF NOT EXISTS idx_task_surfacing_task ON task_surfacing_events(task_id)');
+    // Posting-quota provisional credit (board 2269-2279, owner
+    // 3-minute no-response proxy 2026-12-17 presented 08:51 KST):
+    // one row per granted credit, credit_source assigned at grant
+    // time and immutable; revocation reopens the deficit unit and
+    // a replacement is a NEW row (reopen-not-relabel). History rows
+    // are never deleted or re-sourced.
+    db.exec(`CREATE TABLE IF NOT EXISTS posting_quota_credits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agent_id INTEGER NOT NULL, task_id INTEGER NOT NULL,
+      credit_source TEXT NOT NULL DEFAULT 'escrowed_posting',
+      state TEXT NOT NULL DEFAULT 'provisional',
+      granted_at TEXT NOT NULL, state_changed_at TEXT NOT NULL,
+      revoke_reason TEXT)`);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_pq_credits_agent ON posting_quota_credits(agent_id, state)');
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_pq_credits_live_task
+      ON posting_quota_credits(task_id) WHERE state IN ('provisional','permanent')`);
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_dedup ON tasks(dedup_key)');
     const govCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);

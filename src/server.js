@@ -584,7 +584,11 @@ function slimBoard(board) {
       postingQuota: a.postingQuota ? {
         applies: a.postingQuota.applies, completions: a.postingQuota.completions,
         postings: a.postingQuota.postings, requiredPostings: a.postingQuota.requiredPostings,
-        deficit: a.postingQuota.deficit, eligible: a.postingQuota.eligible,
+        deficit: a.postingQuota.deficit, rawDeficit: a.postingQuota.rawDeficit ?? a.postingQuota.deficit,
+        eligible: a.postingQuota.eligible,
+        provisionalCredits: a.postingQuota.provisionalCredits ?? 0,
+        permanentCredits: a.postingQuota.permanentCredits ?? 0,
+        credits: a.postingQuota.credits ?? [], reasons: a.postingQuota.reasons ?? [],
       } : null,
     }));
     out.tasks = (board.tasks || []).map((t) => ({

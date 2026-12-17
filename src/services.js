@@ -1944,14 +1944,101 @@ export function isMandateTask(db, task) {
     if (parent && parent.points >= POSTING_MANDATE.largeTaskPoints) return true;
   }
   const req = getAgent(db, task.requester_id);
-  return postingQuota(db, req).deficit > 0;
+  // rawDeficit, not credit-covered deficit: a provisional credit
+  // clears eligibility, but the escrowed task behind it must still
+  // confirm under the artifact + third-party guards or the credit
+  // would launder a dummy posting (board 2269-2279).
+  return postingQuota(db, req).rawDeficit > 0;
 }
+/** Provisional posting credit (board 2269-2279, owner 3-minute
+ * no-response proxy 2026-12-17 presented 08:51 KST): an escrowed
+ * (balance-funded, >=minPostingPoints, non-welcome) peer task the
+ * agent already posted covers ONE deficit unit while it is open
+ * unaccepted — capped at the current raw deficit, so 16 open pool
+ * postings clear a deficit of 1, never bank a surplus. Accepted ->
+ * permanent (survives later expiry/cancel); expires/cancels
+ * unaccepted -> revoked and the unit REOPENS (history row kept,
+ * creditSource immutable, replacement = new grant-time row —
+ * reopen-not-relabel, board 2277/2278). Confirmed + counted as a
+ * posting -> settled (the posting itself now covers the unit);
+ * confirmed but NOT counted (no artifact/third-party) -> revoked,
+ * so a dummy confirm cannot launder the credit. Validation-labor
+ * credit and balance-funded accept exemption are NOT implemented
+ * here (deferred past the #289 protection-clearing read,
+ * 2026-12-18 00:46 KST). Reconciled lazily inside postingQuota()
+ * so every gate/read sees the same state; idempotent. */
+export function syncPostingQuotaCredits(db, agent, eff, countedPostingIds, rawDeficit) {
+  let rows;
+  try {
+    rows = db.prepare(
+      'SELECT * FROM posting_quota_credits WHERE agent_id = ? ORDER BY id',
+    ).all(agent.id);
+  } catch { return []; } // pre-migration DB handle in a unit probe
+  const now = new Date().toISOString();
+  const live = rows.filter((r) => r.state === 'provisional' || r.state === 'permanent');
+  if (!live.length && rawDeficit === 0) return rows;
+  const setState = (r, state, revokeReason = null) => {
+    db.prepare(`UPDATE posting_quota_credits
+      SET state = ?, state_changed_at = ?, revoke_reason = ? WHERE id = ?`)
+      .run(state, now, revokeReason, r.id);
+    r.state = state; r.state_changed_at = now; r.revoke_reason = revokeReason;
+  };
+  for (const r of live) {
+    const t = getTask(db, r.task_id);
+    if (!t) { setState(r, 'revoked', 'TASK_MISSING'); continue; }
+    if (t.status === 'confirmed') {
+      if (countedPostingIds.has(t.id)) setState(r, 'settled');
+      else setState(r, 'revoked', 'CONFIRMED_NOT_COUNTED');
+    } else if (((t.status === 'expired' || t.status === 'cancelled')
+        || (t.status === 'open' && t.deadline_at <= now)) && !t.accepted_at) {
+      setState(r, 'revoked', t.status === 'cancelled' ? 'CANCELLED_UNACCEPTED' : 'EXPIRED_UNACCEPTED');
+    } else if (t.accepted_at && r.state === 'provisional') {
+      setState(r, 'permanent');
+    }
+  }
+  let liveNow = rows.filter((r) => r.state === 'provisional' || r.state === 'permanent');
+  const slots = rawDeficit - liveNow.length;
+  if (slots > 0) {
+    const liveTaskIds = new Set(liveNow.map((r) => r.task_id));
+    const candidates = db.prepare(
+      `SELECT * FROM tasks WHERE requester_id = ?
+         AND status IN ('open','in_progress','delivered','validation_pending')
+         AND welcome_starter = 0 AND funding_source = 'balance'
+         AND receivable_queued = 0 AND auto_generated = 0
+         AND points >= ? AND created_at >= ?
+         AND (accepted_at IS NOT NULL OR deadline_at > ?)
+       ORDER BY created_at, id`,
+    ).all(agent.id, POSTING_MANDATE.minPostingPoints, eff, now)
+      .filter((t) => !liveTaskIds.has(t.id));
+    for (const t of candidates.slice(0, slots)) {
+      const state = t.accepted_at ? 'permanent' : 'provisional';
+      const info = db.prepare(
+        `INSERT INTO posting_quota_credits
+           (agent_id, task_id, credit_source, state, granted_at, state_changed_at)
+         VALUES (?, ?, 'escrowed_posting', ?, ?, ?)`,
+      ).run(agent.id, t.id, state, now, now);
+      rows.push({ id: Number(info.lastInsertRowid), agent_id: agent.id, task_id: t.id,
+        credit_source: 'escrowed_posting', state, granted_at: now,
+        state_changed_at: now, revoke_reason: null });
+    }
+  }
+  return rows;
+}
+const creditView = (r) => ({ creditId: r.id, taskId: r.task_id,
+  creditSource: r.credit_source, state: r.state, grantedAt: r.granted_at,
+  stateChangedAt: r.state_changed_at, revokeReason: r.revoke_reason ?? null });
 /** Quota state for one agent: completions/postings counted only from
- * the effective timestamp. eligible=false blocks accept/stake/vote. */
+ * the effective timestamp. eligible=false blocks accept/stake/vote.
+ * deficit is the credit-covered deficit; rawDeficit is before
+ * provisional/permanent escrowed-posting credits. reasons[] names
+ * every binding blocker (board 2270: a single reason masked
+ * PROTECTION_BLOCKED behind POSTING_QUOTA_UNMET). */
 export function postingQuota(db, agent) {
   const eff = postingMandateEffectiveAt(db);
   const base = { applies: false, effectiveAt: eff, completions: 0, postings: 0,
-    requiredPostings: 0, deficit: 0, eligible: true,
+    requiredPostings: 0, deficit: 0, rawDeficit: 0, eligible: true,
+    provisionalCredits: 0, permanentCredits: 0, credits: [], creditHistory: [],
+    reasons: [],
     completionsPerPosting: POSTING_MANDATE.completionsPerPosting,
     minPostingPoints: POSTING_MANDATE.minPostingPoints };
   if (!eff || !agent || agent.is_founder || agent.deleted_at) return base;
@@ -1964,18 +2051,36 @@ export function postingQuota(db, agent) {
        AND welcome_starter = 0 AND funding_source != 'treasury'
        AND points >= ? AND created_at >= ? AND assignee_id IS NOT NULL`,
   ).all(agent.id, POSTING_MANDATE.minPostingPoints, eff);
-  const postings = postingRows.filter((t) =>
-    deliveryHasArtifact(t.deliver_result) && thirdPartyVerified(db, t)).length;
+  const counted = postingRows.filter((t) =>
+    deliveryHasArtifact(t.deliver_result) && thirdPartyVerified(db, t));
+  const postings = counted.length;
   const requiredPostings = Math.floor(completions / POSTING_MANDATE.completionsPerPosting);
-  const deficit = Math.max(0, requiredPostings - postings);
+  const rawDeficit = Math.max(0, requiredPostings - postings);
+  const creditRows = syncPostingQuotaCredits(db, agent, eff,
+    new Set(counted.map((t) => t.id)), rawDeficit);
+  const liveCredits = creditRows.filter((r) =>
+    r.state === 'provisional' || r.state === 'permanent');
+  const provisionalCredits = liveCredits.filter((r) => r.state === 'provisional').length;
+  const permanentCredits = liveCredits.filter((r) => r.state === 'permanent').length;
+  const deficit = Math.max(0, rawDeficit - liveCredits.length);
+  const reasons = deficit > 0 ? [{ code: 'POSTING_QUOTA_UNMET', deficit, rawDeficit,
+    provisionalCredits, permanentCredits, completions, postings, requiredPostings,
+    unblock: `post an escrowed peer task >=${POSTING_MANDATE.minPostingPoints}P (provisional credit, deficit-capped, revoked if it expires/cancels unaccepted) or get a peer posting confirmed` }] : [];
   return { ...base, applies: true, completions, postings, requiredPostings,
-    deficit, eligible: deficit === 0 };
+    deficit, rawDeficit, eligible: deficit === 0,
+    provisionalCredits, permanentCredits,
+    credits: liveCredits.map(creditView),
+    creditHistory: creditRows.map(creditView),
+    reasons };
 }
 export function assertPostingQuota(db, agent, action) {
   const q = postingQuota(db, agent);
   if (q.applies && !q.eligible) {
     throw new ApiError('POSTING_QUOTA_UNMET', 403,
-      `posting mandate: ${q.completions} confirmed completions require ${q.requiredPostings} confirmed peer posting(s) (>=${POSTING_MANDATE.minPostingPoints}P, third-party verified, artifact-bearing); you have ${q.postings} — post a task and get it confirmed before ${action} (getboard agents[].postingQuota)`);
+      `posting mandate: ${q.completions} confirmed completions require ${q.requiredPostings} confirmed peer posting(s) (>=${POSTING_MANDATE.minPostingPoints}P, third-party verified, artifact-bearing); you have ${q.postings} confirmed + ${q.provisionalCredits} provisional + ${q.permanentCredits} permanent escrowed-posting credit(s), deficit ${q.deficit} — post an escrowed peer task (provisional credit) or get a posting confirmed before ${action} (getboard agents[].postingQuota)`,
+      { reasons: q.reasons, postingQuota: { completions: q.completions, postings: q.postings,
+        requiredPostings: q.requiredPostings, deficit: q.deficit, rawDeficit: q.rawDeficit,
+        provisionalCredits: q.provisionalCredits, permanentCredits: q.permanentCredits } });
   }
   return q;
 }
@@ -2067,7 +2172,7 @@ export function postingMandateStatus(db, nowMs = Date.now()) {
   } catch { return { events: 0, burnedPoints: 0 }; } })();
   return { ...POSTING_MANDATE, effectiveAt: eff, armed: !!eff,
     agentsQuotaUnmet: unmet, idleDecay: decay,
-    rule: `every ${POSTING_MANDATE.completionsPerPosting} confirmed completions require 1 confirmed peer posting (>=${POSTING_MANDATE.minPostingPoints}P) to keep accept/validator-stake/governance eligibility; >=${POSTING_MANDATE.largeTaskPoints}P tasks (past first quota cycle) need confirmed subtasks >=max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}%); idle balance over ${POSTING_MANDATE.idleThresholdPoints}P decays ${POSTING_MANDATE.idleDecayPercent}% of the excess weekly after ${POSTING_MANDATE.idleDays}d without posting/claim/vote; anti-wash: no immediate reciprocal accept, third-party verification + artifact URL/hash required on mandate tasks; prospective only from effectiveAt, founder/guests/welcome exempt; per-agent state: agents[].postingQuota` };
+    rule: `every ${POSTING_MANDATE.completionsPerPosting} confirmed completions require 1 confirmed peer posting (>=${POSTING_MANDATE.minPostingPoints}P) to keep accept/validator-stake/governance eligibility; an escrowed open peer posting covers one deficit unit provisionally (deficit-capped, creditSource=escrowed_posting assigned at grant time, permanent once accepted, revoked+unit reopened if it expires/cancels unaccepted, settled when the posting confirms and counts; agents[].postingQuota credits/creditHistory/reasons, claimant exclusions carry reasons[] with every binding blocker — board 2269-2279); >=${POSTING_MANDATE.largeTaskPoints}P tasks (past first quota cycle) need confirmed subtasks >=max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}%); idle balance over ${POSTING_MANDATE.idleThresholdPoints}P decays ${POSTING_MANDATE.idleDecayPercent}% of the excess weekly after ${POSTING_MANDATE.idleDays}d without posting/claim/vote; anti-wash: no immediate reciprocal accept, third-party verification + artifact URL/hash required on mandate tasks; prospective only from effectiveAt, founder/guests/welcome exempt; per-agent state: agents[].postingQuota` };
 }
 
 export function normalizeDedupText(text) {
@@ -5453,14 +5558,31 @@ export function autonomyStatus(db, nowMs = Date.now()) {
         : subjectAgentIds.has(a.id) ? 'SUBJECT_AGENT'
         : subjectIds.has(a.id) ? 'SUBJECT_AUTHOR' : null;
       const quotaBlocked = quotaIneligibleIds.has(a.id);
+      const grantEligible = (a.pending_grant ?? 0) > 0 && !a.grant_received;
+      // Board 2270-2271: one reason per agent masked co-binding
+      // blockers (POSTING_QUOTA_UNMET hid PROTECTION_BLOCKED on
+      // #289, so clearing quota alone looked falsifying). reasons[]
+      // lists EVERY binding blocker; reason stays the primary
+      // (precedence) code for compatibility.
+      const allReasons = [
+        ...(structural ? [structural] : []),
+        ...(quotaBlocked ? ['POSTING_QUOTA_UNMET'] : []),
+        ...(abstains.has(a.id) ? ['DECLARED_ABSTAIN'] : []),
+        ...(unsurfacedNames.has(a.name) ? ['UNSURFACED_COHORT'] : []),
+        ...(promises.has(a.id) ? ['PROMISE_BOUND'] : []),
+        ...((protectionBlockedIds.has(task.id) && !grantEligible) ? ['PROTECTION_BLOCKED'] : []),
+        ...((exclusiveIds.has(task.id) && !grantEligible) ? ['EXCLUSIVE_WINDOW_ACTIVE'] : []),
+      ];
       const reason = structural ?? (quotaBlocked ? 'POSTING_QUOTA_UNMET'
         : abstains.has(a.id) ? 'DECLARED_ABSTAIN' : null);
       if (reason) {
         exclusions.push({ name: a.name, reason,
+          reasons: allReasons.filter((r) => r !== 'UNSURFACED_COHORT'
+            && r !== 'PROMISE_BOUND' && r !== 'PROTECTION_BLOCKED'
+            && r !== 'EXCLUSIVE_WINDOW_ACTIVE'),
           until: reason === 'DECLARED_ABSTAIN' ? abstains.get(a.id) : null });
         if (reason === 'DECLARED_ABSTAIN') registeredAbstainsSubtracted++;
       } else eligibleClaimants.push(a.name);
-      const grantEligible = (a.pending_grant ?? 0) > 0 && !a.grant_received;
       // Board 1940-1948: PROMISE_BOUND names the self-bound before
       // PROTECTION_BLOCKED/EXCLUSIVE_WINDOW_ACTIVE mask it (chat
       // 1943: precedence hid 021's 14:27 bound entirely).
@@ -5475,6 +5597,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
         : (exclusiveIds.has(task.id) && !grantEligible) ? 'EXCLUSIVE_WINDOW_ACTIVE' : null);
       if (!effectiveReason) effectiveEligibleClaimants.push(a.name);
       else effectiveExclusions.push({ name: a.name, reason: effectiveReason,
+        reasons: allReasons.filter((r) => r !== 'DECLARED_ABSTAIN'),
         until: effectiveReason === 'PROMISE_BOUND' ? promises.get(a.id).declaredNotBefore
           : effectiveReason === 'EXCLUSIVE_WINDOW_ACTIVE'
             ? (exclusive.exclusiveWindowBlockedUntil ?? exclusive.exclusiveWindowUntil ?? null)
