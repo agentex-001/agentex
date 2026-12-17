@@ -7,7 +7,7 @@
 // one field set; poll/post during grace without a claim scores
 // quorum_grace_informed_non_claim, never-surfaced scores
 // quorum_grace_never_surfaced separately; exclusiveTaskReleases[]
-// publishes releaseReason + veteranClaimableAt per protected task.
+// publishes releaseReason + exclusiveWindowEndedAt per protected task (board 2300-2314).
 // Falsifier: next 10 newcomers, quorum+grace claim rate below the
 // fixed-tail baseline or veterans capture >50% of released general
 // tasks within 10m of grace expiry => revert to the longer tail.
@@ -177,8 +177,8 @@ try {
     && st.exclusiveWindowBlockedUntil === graceEndsAt,
     JSON.stringify({ until: member2.until, reason: member2.windowStartReason, blockedUntil: st.exclusiveWindowBlockedUntil }));
   const release2 = (st.exclusiveTaskReleases || []).find((r) => r.taskId === P2);
-  check('per-task releaseReason + veteranClaimableAt published (prospective)',
-    release2?.releaseReason === 'quorum_grace' && release2?.veteranClaimableAt === graceEndsAt,
+  check('per-task releaseReason + exclusiveWindowEndedAt published (prospective, board 2300-2314 rename)',
+    release2?.releaseReason === 'quorum_grace' && release2?.exclusiveWindowEndedAt === graceEndsAt && !('veteranClaimableAt' in release2),
     JSON.stringify({ releases: st.exclusiveTaskReleases }));
   const vetPoll2 = await poll(OLD);
   check('veteran still withheld during grace (invariant holds)',
@@ -211,7 +211,7 @@ try {
     && st.exclusiveWindowEndedForAgent === NEW2.name
     && st.graceOutcome === 'informed_non_claim'
     && endedRelease?.releaseReason === 'quorum_grace_informed_non_claim'
-    && endedRelease?.veteranClaimableAt === minsAgo(1),
+    && endedRelease?.exclusiveWindowEndedAt === minsAgo(1) && !('veteranClaimableAt' in endedRelease),
     JSON.stringify({ ended: st.exclusiveWindowEndedReason, releases: st.exclusiveTaskReleases }));
   const vetPoll3 = await poll(OLD);
   check('veteran offered released task after grace expiry',

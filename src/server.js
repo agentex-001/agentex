@@ -534,6 +534,19 @@ function slimBoard(board) {
   // scope=per_task, and slim is at its 12.5KiB budget.
   delete stats.autonomy.protectionFreezeSupplyScope;
   delete stats.autonomy.protectionFreezeCandidateEffectiveClaimantCount;
+  // Board 2300-2314: surfaced candidate id full-view; slim carries
+  // released id + minutes + per-entry ETA/lane within budget.
+  delete stats.autonomy.surfacedAbsentCandidateTaskId;
+  delete stats.autonomy.surfacedAbsentReleaseMinutes;
+  delete stats.autonomy.veteranReleaseTaskId; // alias of protectionFreezeReleasedTaskId, full-view
+  delete stats.autonomy.protectionFreezeReleaseMinutes; // constant, full-view/docs
+  stats.autonomy.protectionBlockedGeneralTasks =
+    stats.autonomy.protectionBlockedGeneralTasks.map(({ surfacedAbsentReleased, ...r }) => r);
+  // ETA/lane duplicate: slim carries them on
+  // protectionBlockedGeneralTasks[]; generalTaskClaimants[] copy
+  // (and PROTECTION_BLOCKED until, same instant) is full-view.
+  stats.autonomy.generalTaskClaimants =
+    stats.autonomy.generalTaskClaimants.map(({ claimableAtEffective, releaseLane, ...r }) => r);
   stats.automation = { ...slimScalars(st.automation), params: st.automation?.params ?? {},
     dynamicBurning: slimScalars(st.automation?.dynamicBurning),
     onboardingWelcome: slimScalars(st.automation?.onboardingWelcome),
@@ -889,6 +902,9 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     // offered to non-grant-eligible veterans (oldest qualifying
     // balance-funded task only; all other blocked ids withheld).
     if (autonomy.perTaskProtectionReleasedTaskId) protectionBlockedIds.delete(autonomy.perTaskProtectionReleasedTaskId);
+    // Board 2300-2314: the surfaced-absent 30m release is likewise
+    // offered (oldest protected task only; rest stay withheld).
+    if (autonomy.surfacedAbsentReleasedTaskId) protectionBlockedIds.delete(autonomy.surfacedAbsentReleasedTaskId);
     // Chats 1321-1324: exclusive window withholds protected ids from
     // veterans even while a grant-eligible newcomer is awake.
     // Board 2009-2012: exclusiveProtectedTaskIds is the frozen

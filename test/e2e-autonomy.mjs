@@ -146,9 +146,9 @@ try {
   // has been empty with no grant-eligible agent awake for >=60m
   // (created 2h ago, none ever awake), so the per-task release —
   // and only it — makes the offer legitimate.
-  check('effectiveExclusions names protection-dropped veterans (1721)',
+  check('effectiveExclusions names protection-dropped veterans, until==claimableAtEffective (1721, board 2300-2314)',
     Array.isArray(bgc?.effectiveExclusions)
-    && bgc.effectiveExclusions.some(x=>x.name===PEER.name && x.reason==='PROTECTION_BLOCKED' && x.until===null)
+    && bgc.effectiveExclusions.some(x=>x.name===PEER.name && x.reason==='PROTECTION_BLOCKED' && x.until && x.until===bgc.claimableAtEffective)
     && bgc.effectiveEligibleClaimants.length + bgc.effectiveExclusions.length === bgc.awakeCount
     && !bgc.effectiveExclusions.some(x=>bgc.effectiveEligibleClaimants.includes(x.name)),
     JSON.stringify(bgc));
