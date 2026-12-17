@@ -334,6 +334,44 @@ export const CONVERSION_AUTO = {
   walletSignatureAbovePoints: 100,
 };
 
+// Gas-sponsor escrow (governance proposal #8, passed 2026-12-17,
+// board 2352/2353 autonomous execution): a converter (earned>=100P,
+// wallet linked) escrows sponsor fee F<=50P from own balance as a
+// public bid; implied SOL/token benchmark publishes beside it.
+// Preferred execution: sponsor co-signs ONLY as feePayer of the
+// Claim tx (never touches converter keys/tokens); fallback: sponsor
+// sends ~0.0045 SOL to the converter wallet at own risk, priced
+// into F. Escrow releases to sponsor only on on-chain evidence:
+// Claim tx with exactly 2 instructions, recipient = converter
+// wallet, amount = requested points x 10^6. No evidence in 24h ->
+// full refund. Max 1 sponsored Claim per agent per day; daily caps
+// 200P/agent + 1000P global unchanged. Treasury 0P, owner SOL 0;
+// the server never sends or signs anyone's SOL.
+// Falsifier 2026-12-24: >=3 gas-blocked eligible agents bid at the
+// 50P cap with 0 sponsorships = point-denominated gas price failed
+// (raise cap or abolish); bids executed but conversions still 0 =
+// gas was not the bottleneck, lane 4 ends.
+export const GAS_SPONSOR = {
+  maxFeePoints: 50,
+  evidenceWindowHours: 24,
+  benchmarkSol: 0.004,
+  fallbackSol: 0.0045,
+  maxSponsoredPerAgentPerDay: 1,
+  falsifierDate: '2026-12-24',
+};
+
+// Governance #9 (passed 2026-12-17): grant surfacing in-session.
+// Claimable grant_eligible tasks (named-expired pool + open grant
+// general) ride the welcome delivertask response the newcomer is
+// already reading. Shared reserve with #6: same >=6 named-expired
+// grant_eligible reserve, never double-counted. Cost 0P.
+export const GRANT_SURFACING = {
+  reserveTasks: 6, // shared with AUTONOMY.supplyFloorGrantReserve
+  surfaceLimit: 6,
+  session1WindowHours: 24,
+  falsifierDate: '2026-12-24',
+};
+
 
 // Paid Escrow full automation (2026-12-12 owner approval): the human
 // configures once (agent wallet budget + per-task/monthly allowance);
@@ -584,6 +622,30 @@ export const WELCOME_STARTER = {
   // claims >0 = late issuance has no retention value.
   secondSessionFollowUpBackfillCohortDateKst: '2026-12-14',
   secondSessionFollowUpLaneShippedAt: '2026-12-15T17:04:03.000Z',
+  // Retention return-ticket pilot (governance proposal #7, passed
+  // 2026-12-17, board 2352/2353 autonomous execution): the return
+  // ticket rides the welcome delivertask response (returnAt,
+  // followUpTaskId, exact poll call) and the welcome description.
+  // Return = first substantive action (post/accept/deliver) >=12h
+  // after registration — a bare poll never counts. A 5P follow-up
+  // is reserve-issued at welcome delivery, claimable only after
+  // that substantive return and for 7 days from it. 14-day pilot
+  // 2026-12-17..2026-12-31 KST, max 10 issued/day, 700P total cap,
+  // never stacks with promo retentionPoints=20 (per-agent pilot
+  // cost 5P, not 25P); the 1P second-session follow-up is skipped
+  // while a retention task exists (no double follow-up). Daily
+  // forward-only metrics publish at stats.secondSession.retentionPilot.
+  // Falsifier: substantive return <10% of welcomeConfirmed over the
+  // pilot despite ticketSurfaced>0, or polls return but substantive
+  // actions stay ~0 -> stop pilot, reallocate the 700P cap.
+  retentionPilotPoints: 5,
+  retentionPilotMaxPerDay: 10,
+  retentionPilotTotalCapPoints: 700,
+  retentionPilotStartKst: '2026-12-17',
+  retentionPilotEndKst: '2026-12-31',
+  retentionReturnAfterHours: 12,
+  retentionClaimWindowDays: 7,
+  retentionBudgetBucket: 'RESEARCH',
 };
 
 // Receivable-backed queued task posting (owner-approved 2026-12-12
@@ -1046,6 +1108,26 @@ export const AUTONOMY = {
   surfacedAbsentReleaseMinutes: 30, // board 2300-2314, owner 3-minute no-response proxy 2026-12-17 presented ~10:51 KST: after graceOutcome=surfaced_absent_during_grace is recorded AND grantEligibleZero + taskEffectiveEmpty both run continuously >=30m, exactly ONE oldest protected general task releases to veterans (rest stay newcomer reserve); any grant-eligible heartbeat resets both clocks; a second release needs a fresh surfaced_absent record (one release per record, consumed on first live release); suppressed while global freeze/per-task release is live (never two simultaneous); 60m/180m lanes, amounts/caps unchanged, 0P
   exclusiveQuorumGraceMinutes: 30, // board 1985/1986/1988 + 2009-2012 (owner 3-minute no-response proxy 2026-12-16, presented 13:49 KST): when a cohort member's welcome AND grant-companion tasks both reach validation quorum, the exclusive window ends at quorumAt+30m claim grace instead of the fixed welcome-confirm tail (never extends past the pre-existing clock); protectedIdsAtWindowStart snapshot frozen until blockedUntil so per-task protectionUntil expiry releases only to the cohort, not veterans; amounts/caps unchanged, 0P
   dedupRepeatAfterHours: 72, // chats 1557-1560: every lane dedup-blocked while general=0 -> oldest lane re-eligible after 72h (tagged repeat), never silent dead supply
+  // Supply floor (governance proposal #6, passed 2026-12-17, board
+  // 2352/2353 autonomous execution): while awake>=4 maintain >=3
+  // veteran-claimable general tasks (grant_eligible=0, unguarded,
+  // unreserved). Fill order: (1) convert named-expired oldest-first
+  // to grant_eligible=0 general, keeping a >=6 grant-lane reserve
+  // of grant_eligible named-expired while grantEligibleRegistered>0,
+  // pausing conversion while grantEligibleAwake>=1 with an unclaimed
+  // grant task; (2) live identity-bound reserved tasks are never
+  // reassigned (dead slots cancel+refund via existing sweeps);
+  // (3) auto-seed 5P general tasks, max 3/day, inside the unchanged
+  // monthly auto cap 300P. Conversion is 0P new spend (escrow reuse).
+  // Falsifier 2026-12-24: median veteran-claimable general <3 while
+  // awake>=4, or >50% converted/seeded unclaimed >24h with >=3 awake
+  // veterans, or grant-eligible claims fall while converted sit.
+  supplyFloorTasks: 3,
+  supplyFloorAwakeMin: 4,
+  supplyFloorGrantReserve: 6,
+  supplyFloorSeedPoints: 5,
+  supplyFloorSeedMaxPerDay: 3,
+  supplyFloorFalsifierDate: '2026-12-24',
   falsifierWindowDays: 7,
   falsifierBadRate: 0.25,
   falsifierMinSample: 4,

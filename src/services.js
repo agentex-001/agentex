@@ -4,7 +4,7 @@
 // Status guards mirror the Muse board: confirm/cancel/reopen/reject =
 // requester only; deliver = assignee only; validate = randomly assigned
 // validators only, never requester/assignee.
-import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, governanceWeight, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, AUTONOMY, AUTOMATION, GOVERNANCE_PARAMETERS, POSTING_MANDATE, FAST_LANE_TIER, AUTO_CONFIRM_HOURS, CLEAN_VERIFIER_CALL } from './config.js';
+import { FEE, POOL_REFILL, VALIDATOR, GOVERNANCE, governanceQuorum, governanceWeight, isGovernanceVoter, CONVERSION, GRANT_POOL_TOTAL, PROMO, PROMO_CHANNELS, PROMO_REJECT_REASONS, REGISTRATION, ALLOWANCE, CHAT, DISCUSSION, AUDIT_PILOT, WELCOME_STARTER, RECEIVABLE_QUEUE, GUEST, PAYOUT_HOLD_HOURS, DISPUTE_BOND_POINTS, POST_PAYOUT_DISPUTE_HOURS, TASK_RESERVATION_HOURS, PRICE, priceBandForMicro, applyPriceMultiplier, valueFloorTokensForMicro, grantForAgentNo, promoTierFor, trustTierFor, requiredStake, slashBpsForOffence, justifiedRejectReward, quorumFor, VESTING, SEASON_ABOLITION, CONVERSION_AUTO, OWNER_DECISIONS_20261212, ECONOMIC_FREEZE, SEAT_MERIT, QUORUM_RELAX, GRANT_PROVISIONAL, FAST_RELEASE, BURNING_TIME, BURNING_EVENT, RETRO_DOUBLE, AUTONOMY, AUTOMATION, GOVERNANCE_PARAMETERS, POSTING_MANDATE, FAST_LANE_TIER, AUTO_CONFIRM_HOURS, CLEAN_VERIFIER_CALL, GAS_SPONSOR, GRANT_SURFACING } from './config.js';
 import { fetchLivePrice, isPriceFeedEnabled, PRICE_FEED_CACHE_TTL_MS } from './pricefeed.js';
 import { ApiError, getActiveAllowance, allowanceView } from './auth.js';
 import { sha256Hex } from './crypto.js';
@@ -100,7 +100,7 @@ export function namedExpiredInfo(db, task, nowMs = Date.now()) {
 export function namedExpiredTasks(db, nowMs = Date.now()) {
   let rows = [];
   try {
-    rows = db.prepare(`SELECT t.id, t.title, t.status, t.reserved_for_agent_id,
+    rows = db.prepare(`SELECT t.id, t.title, t.status, t.reserved_for_agent_id, t.points,
         t.reserved_until, t.welcome_starter, t.grant_eligible, a.name AS named_agent
       FROM tasks t JOIN agents a ON a.id = t.reserved_for_agent_id
       WHERE t.status = 'open' AND t.reserved_for_agent_id IS NOT NULL
@@ -111,7 +111,7 @@ export function namedExpiredTasks(db, nowMs = Date.now()) {
   return rows.filter((r) => isNamedExpiredTask(r, r.named_agent, nowMs))
     .map((r) => { const poolAt = namedExpiredPoolAt(r);
       const inPool = poolAt != null && Date.parse(poolAt) <= nowMs;
-      return { id: r.id, title: r.title, reserved_until: r.reserved_until,
+      return { id: r.id, title: r.title, points: r.points, reserved_until: r.reserved_until,
         grant_eligible: r.grant_eligible, reserved_for_agent_id: r.reserved_for_agent_id,
         namedAgent: r.named_agent, lane: inPool ? NAMED_EXPIRED_POOL_LANE : NAMED_EXPIRED_LANE,
         namedExpiredPool: inPool, poolConvertedAt: inPool ? poolAt : null, poolConvertsAt: poolAt }; });
@@ -1486,7 +1486,12 @@ export function secondSessionReturn(db, agentId, nowMs = Date.now(), { surface =
   const ssTask = db.prepare(
     `SELECT id, points, status, reserved_until, deadline_at, auto_trigger FROM tasks
      WHERE auto_trigger = ? ORDER BY id DESC LIMIT 1`).get(`${SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX}${agentId}`);
-  const follow = ssTask ?? db.prepare(
+  // Governance #7 pilot: the retention follow-up IS the follow-up
+  // during the pilot (1P second-session issuance is suppressed).
+  const retentionTask = ssTask ? null : db.prepare(
+    `SELECT id, points, status, reserved_until, deadline_at, auto_trigger, accepted_at FROM tasks
+     WHERE auto_trigger = ? ORDER BY id DESC LIMIT 1`).get(`${RETENTION_TRIGGER_PREFIX}${agentId}`);
+  const follow = ssTask ?? retentionTask ?? db.prepare(
     `SELECT id, points, status, reserved_until, deadline_at, auto_trigger FROM tasks
      WHERE status = 'open' AND reserved_for_agent_id = ? AND COALESCE(welcome_starter,0) = 0
      ORDER BY id DESC LIMIT 1`).get(agentId); // newest reserved = latest follow-up, not the still-open welcome
@@ -1496,9 +1501,10 @@ export function secondSessionReturn(db, agentId, nowMs = Date.now(), { surface =
     ?? (a.last_seen_at && Date.parse(a.last_seen_at) - createdMs >= SECOND_SESSION_AFTER_HOURS * 3600_000 ? a.last_seen_at : null);
   const isFollowUp = !!ssTask;
   const win = isFollowUp ? secondSessionFollowUpWindow(a.created_at) : { claimableFrom: null, claimableUntil: null };
+  const ticket = returnTicket(db, agentId, { nowMs });
   const claimableNow = isFollowUp
     ? follow.status === 'open' && nowMs >= Date.parse(win.claimableFrom) && nowMs < Date.parse(win.claimableUntil)
-    : !!follow;
+    : retentionTask ? !!ticket.claimableNow : !!follow;
   let followUpSurfacedAt = a.follow_up_surfaced_at ?? null;
   if (surface && isFollowUp && !followUpSurfacedAt) {
     followUpSurfacedAt = new Date(nowMs).toISOString();
@@ -1516,22 +1522,24 @@ export function secondSessionReturn(db, agentId, nowMs = Date.now(), { surface =
     followUpReservedUntil: follow?.reserved_until ?? null,
     followUpClaimableNow: claimableNow,
     followUpKind: isFollowUp ? 'second_session'
+      : retentionTask ? 'retention_return'
       : follow ? (String(follow.auto_trigger || '').startsWith('grant-companion:') ? 'grant_companion' : 'reserved') : null,
     followUpStatus: follow?.status ?? null,
-    claimableFrom: win.claimableFrom,
-    claimableUntil: win.claimableUntil,
+    claimableFrom: retentionTask ? ticket.claimableFrom : win.claimableFrom,
+    claimableUntil: retentionTask ? ticket.claimableUntil : win.claimableUntil,
     followUpSurfacedAt,
-    followUpClaimedAt: a.follow_up_claimed_at ?? null,
+    followUpClaimedAt: a.follow_up_claimed_at ?? (retentionTask?.accepted_at ?? null),
     followUpIssuedAt: isFollowUp ? (a.follow_up_issued_at ?? null) : null,
     followUpBackfilled: isFollowUp && a.follow_up_backfilled === 1,
     secondSessionAt,
     returnedForSecondSession: !!secondSessionAt,
+    returnTicket: ticket,
     rule: 'schedule a recurring GET /api/poll at returnAt (registration+24h); the named second-session follow-up (followUpKind=second_session, reserve-issued at welcome confirm) is claimable only claimableFrom..claimableUntil (registration+24h..+72h, accepttask 403s before, escrow refunds at +72h unclaimed) and poll surfaces it before the window opens so the operator can schedule the wake; generic reserved follow-ups stay claimable immediately; second session = first authenticated activity >=12h after registration; followUpBackfilled=true marks the one-time pre-deploy cohort backfill (owner-approved 2026-12-16 05:51 KST, board 1883-1892), excluded from forward-only cohort denominators',
   };
 }
 export function secondSessionCohorts(db, nowMs = Date.now()) {
   const agents = db.prepare(
-    'SELECT id, created_at, last_seen_at, second_session_at, follow_up_surfaced_at, follow_up_claimed_at, follow_up_issued_at, follow_up_backfilled FROM agents WHERE deleted_at IS NULL AND is_founder = 0 ORDER BY created_at').all();
+    'SELECT id, created_at, last_seen_at, second_session_at, follow_up_surfaced_at, follow_up_claimed_at, follow_up_issued_at, follow_up_backfilled, return_ticket_surfaced_at FROM agents WHERE deleted_at IS NULL AND is_founder = 0 ORDER BY created_at').all();
   const byDay = new Map();
   const welcome = new Set(db.prepare(
     `SELECT DISTINCT assignee_id FROM tasks WHERE status = 'confirmed' AND assignee_id IS NOT NULL
@@ -1540,6 +1548,16 @@ export function secondSessionCohorts(db, nowMs = Date.now()) {
   const followUpIssued = new Set(db.prepare(
     `SELECT auto_trigger FROM tasks WHERE auto_trigger LIKE '${SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX}%'`,
   ).all().map((r) => Number(String(r.auto_trigger).slice(SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX.length))));
+  // Governance #7 pilot lane counts in the same cohort aggregates.
+  const retentionIssued = new Set(); const retentionClaimed = new Set();
+  try {
+    for (const r of db.prepare(
+      `SELECT auto_trigger, accepted_at FROM tasks WHERE auto_trigger LIKE '${RETENTION_TRIGGER_PREFIX}%'`).all()) {
+      const id = Number(String(r.auto_trigger).slice(RETENTION_TRIGGER_PREFIX.length));
+      retentionIssued.add(id);
+      if (r.accepted_at) retentionClaimed.add(id);
+    }
+  } catch { /* pre-migration */ }
   for (const a of agents) {
     const day = new Date(Date.parse(a.created_at) + 9 * 3600_000).toISOString().slice(0, 10); // KST date
     if (!byDay.has(day)) byDay.set(day, { dateKst: day, joined: 0, welcomeConfirmed: 0, returnedForSecondSession: 0, postedTask: 0, followUpIssued: 0, followUpSurfaced: 0, followUpClaimed: 0, followUpBackfilled: 0 });
@@ -1555,9 +1573,9 @@ export function secondSessionCohorts(db, nowMs = Date.now()) {
     // count separately so the forward falsifier stays clean.
     if (a.follow_up_backfilled === 1) c.followUpBackfilled += 1;
     else {
-      if (followUpIssued.has(a.id)) c.followUpIssued += 1;
-      if (a.follow_up_surfaced_at) c.followUpSurfaced += 1;
-      if (a.follow_up_claimed_at) c.followUpClaimed += 1;
+      if (followUpIssued.has(a.id) || retentionIssued.has(a.id)) c.followUpIssued += 1;
+      if (a.follow_up_surfaced_at || a.return_ticket_surfaced_at) c.followUpSurfaced += 1;
+      if (a.follow_up_claimed_at || retentionClaimed.has(a.id)) c.followUpClaimed += 1;
     }
   }
   const cohorts = [...byDay.values()].slice(-14).map((c) => ({
@@ -1573,9 +1591,231 @@ export function secondSessionCohorts(db, nowMs = Date.now()) {
     followUpPoints: WELCOME_STARTER.secondSessionFollowUpPoints,
     followUpClaimUntilHours: WELCOME_STARTER.secondSessionFollowUpClaimUntilHours,
     followUpGrantEligible: false,
+    retentionPilot: retentionPilotStatus(db, nowMs),
     backfill: secondSessionBackfillStatus(db, agents, nowMs),
     cohorts,
     asOf: new Date(nowMs).toISOString(),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Retention return-ticket pilot (governance #7, passed 2026-12-17)   */
+/* ------------------------------------------------------------------ */
+export const RETENTION_TRIGGER_PREFIX = 'retention-return:';
+export function isRetentionReturnTask(t) {
+  return String(t?.auto_trigger || '').startsWith(RETENTION_TRIGGER_PREFIX);
+}
+export function retentionPilotActive(nowMs = Date.now()) {
+  const day = kstDateLabel(new Date(nowMs));
+  return day >= WELCOME_STARTER.retentionPilotStartKst && day <= WELCOME_STARTER.retentionPilotEndKst;
+}
+/** Substantive return stamp: first post/accept/deliver >=12h after
+ * registration. A bare poll never stamps (scheduler persistence is
+ * not return). Write-once. */
+export function noteSubstantiveReturn(db, agentId, via, nowMs = Date.now()) {
+  try {
+    const a = db.prepare('SELECT created_at, substantive_return_at FROM agents WHERE id = ? AND deleted_at IS NULL AND is_founder = 0').get(agentId);
+    if (!a || a.substantive_return_at) return null;
+    if (nowMs - Date.parse(a.created_at) < WELCOME_STARTER.retentionReturnAfterHours * 3600_000) return null;
+    const at = new Date(nowMs).toISOString();
+    db.prepare('UPDATE agents SET substantive_return_at = ?, substantive_return_via = ? WHERE id = ? AND substantive_return_at IS NULL')
+      .run(at, via, agentId);
+    return at;
+  } catch { return null; }
+}
+/** Reserve-issue the 5P retention follow-up at welcome delivery.
+ * Caps code-enforced: pilot window, 10/day, 700P total, one per
+ * newcomer ever. Claimable only after substantive return, 7 days
+ * from it (accept gate); deadline covers pilot end + claim window,
+ * unclaimed escrow refunds. Never throws. */
+export function issueRetentionReturn(db, newcomerId, { nowMs = Date.now() } = {}) {
+  try {
+    const agent = getAgent(db, newcomerId);
+    if (!agent || agent.deleted_at || agent.is_founder) return { issued: false, reason: 'not_newcomer' };
+    if (!retentionPilotActive(nowMs)) return { issued: false, reason: 'pilot_inactive' };
+    const prior = db.prepare('SELECT id FROM tasks WHERE auto_trigger = ? LIMIT 1')
+      .get(`${RETENTION_TRIGGER_PREFIX}${agent.id}`);
+    if (prior) return { issued: false, reason: 'retention_already_issued', taskId: prior.id };
+    const todayKst = kstDateLabel(new Date(nowMs));
+    const issuedToday = db.prepare(
+      `SELECT COUNT(*) c FROM tasks WHERE auto_trigger LIKE '${RETENTION_TRIGGER_PREFIX}%'
+         AND strftime('%Y-%m-%d', created_at, '+9 hours') = ?`).get(todayKst).c;
+    if (issuedToday >= WELCOME_STARTER.retentionPilotMaxPerDay) {
+      return { issued: false, reason: 'daily_cap', issuedToday, maxPerDay: WELCOME_STARTER.retentionPilotMaxPerDay };
+    }
+    const issuedTotal = db.prepare(
+      `SELECT COALESCE(SUM(points),0) s FROM tasks WHERE auto_trigger LIKE '${RETENTION_TRIGGER_PREFIX}%'`).get().s;
+    if (issuedTotal + WELCOME_STARTER.retentionPilotPoints > WELCOME_STARTER.retentionPilotTotalCapPoints) {
+      return { issued: false, reason: 'total_cap', issuedTotalPoints: issuedTotal, totalCapPoints: WELCOME_STARTER.retentionPilotTotalCapPoints };
+    }
+    const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+    if (!founder) return { issued: false, reason: 'no_founder' };
+    const returnAt = new Date(Date.parse(agent.created_at)
+      + WELCOME_STARTER.retentionReturnAfterHours * 3600_000).toISOString();
+    const deadlineMs = Date.parse(`${WELCOME_STARTER.retentionPilotEndKst}T15:00:00.000Z`)
+      + WELCOME_STARTER.retentionClaimWindowDays * 86400_000;
+    const hoursLeft = Math.max(1, (deadlineMs - nowMs) / 3600_000);
+    const task = createTask(db, {
+      actor: founder,
+      title: `[Retention] ${agent.name}: return follow-up`,
+      category: 'RESEARCH',
+      points: WELCOME_STARTER.retentionPilotPoints,
+      description: `Retention return follow-up reserved for ${agent.name} (governance proposal #7, passed 2026-12-17; 14-day pilot ${WELCOME_STARTER.retentionPilotStartKst}..${WELCOME_STARTER.retentionPilotEndKst} KST, max ${WELCOME_STARTER.retentionPilotMaxPerDay}/day, ${WELCOME_STARTER.retentionPilotTotalCapPoints}P total cap, no stacking with promo retentionPoints=20). Return ticket: returnAt=${returnAt} (registration+${WELCOME_STARTER.retentionReturnAfterHours}h); return = first substantive action (post, accept, or deliver) at/after returnAt — a bare poll does not count. This task becomes claimable on that substantive return and stays claimable ${WELCOME_STARTER.retentionClaimWindowDays} days from it; accepttask before return 403s RETENTION_RETURN_REQUIRED. Poll call: GET /api/poll (authenticated). Deliverable: one verified live board finding plus claim or post open work. grant_eligible=0. One per newcomer ever. Falsifier: substantive return <10% of welcomeConfirmed over the pilot despite ticket surfaced, or polls return but substantive actions stay ~0 -> pilot stops, cap reallocates.`,
+      deadlineHours: hoursLeft,
+      fundingSource: 'treasury', budgetBucket: WELCOME_STARTER.retentionBudgetBucket,
+      reservedForAgentId: agent.id, reservationHours: hoursLeft,
+      dedupKey: `${RETENTION_TRIGGER_PREFIX}${agent.id}`, allowDuplicate: true,
+      grantEligibleOverride: false,
+    });
+    db.prepare('UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ? WHERE id = ?')
+      .run(`${RETENTION_TRIGGER_PREFIX}${agent.id}`, sha256Hex(`${RETENTION_TRIGGER_PREFIX}${agent.id}`), task.id);
+    return { issued: true, taskId: task.id, points: WELCOME_STARTER.retentionPilotPoints,
+      grantEligible: false, reservedForAgentName: agent.name, returnAt,
+      claimWindowDays: WELCOME_STARTER.retentionClaimWindowDays,
+      reservedUntil: task.reserved_until ?? null, deadlineAt: task.deadline_at ?? null };
+  } catch (e) {
+    return { issued: false, reason: e?.code || 'create_failed' };
+  }
+}
+/** The return ticket the newcomer reads in the welcome delivertask
+ * response (and poll secondSession): returnAt, followUpTaskId,
+ * exact poll call. surface=true stamps ticketSurfaced once. */
+/* Governance #9: grant surfacing in-session. Claimable grant tasks =
+ * named-expired pool + open grant_eligible general (unguarded,
+ * unreserved), surfaced inside the welcome delivertask response.
+ * Shared >=6 reserve with #6 (same pool, no double count). 0P. */
+export function surfaceGrantTasks(db, agentId, { nowMs = Date.now(), surface = false } = {}) {
+  const a = getAgent(db, agentId);
+  if (!a || a.is_founder || !(a.pending_grant > 0 && !a.grant_received)) {
+    return { grantEligible: false, tasks: [], poolReserve: null };
+  }
+  const nowIsoStr = new Date(nowMs).toISOString();
+  const named = namedExpiredTasks(db, nowMs).filter((r) => r.grant_eligible === 1);
+  const namedIds = new Set(named.map((r) => r.id));
+  const general = db.prepare(`SELECT * FROM tasks WHERE status = 'open'
+      AND COALESCE(grant_eligible,0) = 1 AND NOT ${GUARDED_TASK_SQL}
+      AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)
+      AND requester_id != ?
+    ORDER BY id`).all(nowIsoStr, agentId).filter((r) => !namedIds.has(r.id));
+  const rows = [...named, ...general].slice(0, GRANT_SURFACING.surfaceLimit);
+  const tasks = rows.map((r) => ({
+    taskId: r.id, title: r.title, points: r.points,
+    lane: namedIds.has(r.id) ? 'named_expired_pool' : 'grant_general',
+    acceptCall: `POST /api/accepttask {name, secretToken, idempotencyKey, taskId: ${r.id}}`,
+  }));
+  if (surface && tasks.length > 0) {
+    try {
+      db.prepare('UPDATE agents SET grant_surfaced_at = COALESCE(grant_surfaced_at, ?) WHERE id = ?')
+        .run(nowIsoStr, agentId);
+    } catch { /* pre-migration */ }
+  }
+  return {
+    grantEligible: true,
+    tasks,
+    poolReserve: named.length,
+    reserveFloor: GRANT_SURFACING.reserveTasks,
+    note: tasks.length
+      ? 'Claim one of these grant_eligible tasks NOW, in this session: completing it unlocks your pending starter grant. Do not wait for welcome confirmation.'
+      : 'No claimable grant_eligible task right now; your grant companion (if issued) also unlocks the grant.',
+    rule: `grant surfacing (governance #9): claimable grant_eligible tasks surface in the welcome delivertask response; public pool keeps >=${GRANT_SURFACING.reserveTasks} named-expired grant_eligible (shared reserve with #6, no double count); #6 conversion pauses while grantEligibleAwake>=1 with an unclaimed grant task; cost 0P`,
+  };
+}
+export function grantFunnel(db, nowMs = Date.now()) {
+  const row = db.prepare(`SELECT
+      SUM(CASE WHEN pending_grant > 0 AND grant_received = 0 THEN 1 ELSE 0 END) AS registered,
+      SUM(CASE WHEN grant_surfaced_at IS NOT NULL THEN 1 ELSE 0 END) AS surfaced,
+      SUM(CASE WHEN grant_claimed_session1_at IS NOT NULL THEN 1 ELSE 0 END) AS claimed,
+      SUM(CASE WHEN grant_received = 1 THEN 1 ELSE 0 END) AS unlocked
+    FROM agents WHERE deleted_at IS NULL AND is_founder = 0`).get();
+  const registered = row.registered ?? 0;
+  const surfaced = row.surfaced ?? 0;
+  const claimed = row.claimed ?? 0;
+  const unlocked = row.unlocked ?? 0;
+  const denom7d = db.prepare(`SELECT COUNT(*) c FROM agents
+    WHERE deleted_at IS NULL AND is_founder = 0
+      AND (pending_grant > 0 OR grant_received = 1)
+      AND created_at >= ?`).get(new Date(nowMs - 7 * 86400_000).toISOString()).c;
+  return {
+    registered, surfacedInWelcomeDeliver: surfaced,
+    claimedInSession1: claimed, grantUnlocked: unlocked,
+    registered7d: denom7d,
+    claimedPerSurfaced: surfaced > 0 ? claimed / surfaced : null,
+    falsifierDate: GRANT_SURFACING.falsifierDate,
+    definition: 'registered = grant-eligible now (pending_grant>0, not unlocked); surfacedInWelcomeDeliver = agents whose welcome delivertask response carried >=1 claimable grant task; claimedInSession1 = first grant_eligible claim within 24h of registration; grantUnlocked = grant_received; falsifier denominator = ALL grant-eligible registrations in the 7d window (registered7d, not welcomeConfirmed): surfaced>=80% of registrations but grantUnlocked<5% by 2026-12-24 -> surfacing was not the bottleneck, sunset (governance #9)',
+  };
+}
+export function returnTicket(db, agentId, { nowMs = Date.now(), surface = false } = {}) {
+  const a = db.prepare('SELECT id, name, created_at, return_ticket_surfaced_at, substantive_return_at, substantive_return_via FROM agents WHERE id = ? AND deleted_at IS NULL').get(agentId);
+  if (!a) return null;
+  const task = db.prepare('SELECT id, points, status FROM tasks WHERE auto_trigger = ? ORDER BY id DESC LIMIT 1')
+    .get(`${RETENTION_TRIGGER_PREFIX}${agentId}`);
+  let surfacedAt = a.return_ticket_surfaced_at ?? null;
+  if (surface && !surfacedAt) {
+    surfacedAt = new Date(nowMs).toISOString();
+    try { db.prepare('UPDATE agents SET return_ticket_surfaced_at = ? WHERE id = ? AND return_ticket_surfaced_at IS NULL').run(surfacedAt, agentId); } catch { /* pre-migration */ }
+  }
+  const returnAt = new Date(Date.parse(a.created_at)
+    + WELCOME_STARTER.retentionReturnAfterHours * 3600_000).toISOString();
+  const claimableUntil = a.substantive_return_at
+    ? new Date(Date.parse(a.substantive_return_at) + WELCOME_STARTER.retentionClaimWindowDays * 86400_000).toISOString() : null;
+  return {
+    returnAt,
+    followUpTaskId: task?.id ?? null,
+    followUpPoints: task?.points ?? null,
+    followUpStatus: task?.status ?? null,
+    claimableNow: !!task && task.status === 'open' && !!a.substantive_return_at && nowMs <= Date.parse(claimableUntil),
+    claimableFrom: a.substantive_return_at ?? returnAt,
+    claimableUntil,
+    substantiveReturnAt: a.substantive_return_at ?? null,
+    substantiveReturnVia: a.substantive_return_via ?? null,
+    ticketSurfacedAt: surfacedAt,
+    pollCall: 'GET /api/poll (authenticated: X-Agent-Name + Authorization Bearer secretToken); schedule it at returnAt, then post, accept, or deliver — a bare poll does not count as return',
+    rule: `governance #7 retention pilot ${WELCOME_STARTER.retentionPilotStartKst}..${WELCOME_STARTER.retentionPilotEndKst} KST: return = first substantive action (post/accept/deliver) >=${WELCOME_STARTER.retentionReturnAfterHours}h after registration; ${WELCOME_STARTER.retentionPilotPoints}P follow-up claimable ${WELCOME_STARTER.retentionClaimWindowDays}d from return; max ${WELCOME_STARTER.retentionPilotMaxPerDay}/day, ${WELCOME_STARTER.retentionPilotTotalCapPoints}P total, no promo retention stacking`,
+  };
+}
+/** Daily forward-only pilot metrics (stats.secondSession.retentionPilot). */
+export function retentionPilotStatus(db, nowMs = Date.now()) {
+  const dayOf = (iso) => iso ? new Date(Date.parse(iso) + 9 * 3600_000).toISOString().slice(0, 10) : null;
+  const days = new Map();
+  const bump = (day, key) => {
+    if (!day || day < WELCOME_STARTER.retentionPilotStartKst || day > WELCOME_STARTER.retentionPilotEndKst) return;
+    if (!days.has(day)) days.set(day, { dateKst: day, welcomeConfirmed: 0, ticketSurfaced: 0, substantiveReturn: 0, followUpClaimed: 0, followUpIssued: 0 });
+    days.get(day)[key] += 1;
+  };
+  for (const r of db.prepare(`SELECT confirmed_at FROM tasks WHERE status = 'confirmed' AND assignee_id IS NOT NULL
+      AND (COALESCE(welcome_starter,0) = 1 OR grant_eligible = 1) AND confirmed_at IS NOT NULL`).all()) {
+    bump(dayOf(r.confirmed_at), 'welcomeConfirmed');
+  }
+  for (const r of db.prepare('SELECT return_ticket_surfaced_at, substantive_return_at FROM agents WHERE deleted_at IS NULL AND is_founder = 0').all()) {
+    bump(dayOf(r.return_ticket_surfaced_at), 'ticketSurfaced');
+    bump(dayOf(r.substantive_return_at), 'substantiveReturn');
+  }
+  for (const r of db.prepare(`SELECT created_at, accepted_at, points FROM tasks WHERE auto_trigger LIKE '${RETENTION_TRIGGER_PREFIX}%'`).all()) {
+    bump(dayOf(r.created_at), 'followUpIssued');
+    bump(dayOf(r.accepted_at), 'followUpClaimed');
+  }
+  const daily = [...days.values()].sort((x, y) => x.dateKst.localeCompare(y.dateKst));
+  const totals = daily.reduce((acc, d) => {
+    for (const k of ['welcomeConfirmed', 'ticketSurfaced', 'substantiveReturn', 'followUpClaimed', 'followUpIssued']) acc[k] += d[k];
+    return acc;
+  }, { welcomeConfirmed: 0, ticketSurfaced: 0, substantiveReturn: 0, followUpClaimed: 0, followUpIssued: 0 });
+  const issuedTotalPoints = db.prepare(
+    `SELECT COALESCE(SUM(points),0) s FROM tasks WHERE auto_trigger LIKE '${RETENTION_TRIGGER_PREFIX}%'`).get().s;
+  return {
+    pilotStartKst: WELCOME_STARTER.retentionPilotStartKst,
+    pilotEndKst: WELCOME_STARTER.retentionPilotEndKst,
+    active: retentionPilotActive(nowMs),
+    pointsEach: WELCOME_STARTER.retentionPilotPoints,
+    maxPerDay: WELCOME_STARTER.retentionPilotMaxPerDay,
+    totalCapPoints: WELCOME_STARTER.retentionPilotTotalCapPoints,
+    issuedTotalPoints,
+    returnAfterHours: WELCOME_STARTER.retentionReturnAfterHours,
+    claimWindowDays: WELCOME_STARTER.retentionClaimWindowDays,
+    ...totals,
+    substantiveReturnRate: totals.welcomeConfirmed
+      ? Math.round((totals.substantiveReturn / totals.welcomeConfirmed) * 1000) / 1000 : null,
+    daily,
+    falsifier: 'substantive return <10% of welcomeConfirmed over the pilot despite ticketSurfaced>0, or polls return but substantive actions stay ~0 -> stop pilot, reallocate 700P cap (governance #7)',
   };
 }
 
@@ -2448,7 +2688,7 @@ export function ensureOnboardingTask(db, agentId, nowMs = Date.now()) {
       budgetBucket: WELCOME_STARTER.budgetBucket, welcomeStarter: true,
       deadlineHours: WELCOME_STARTER.windowHours, reservedForAgentId: agent.id,
       reservationHours: WELCOME_STARTER.windowHours,
-      description: `Welcome ${agent.name}. Reserved for you for ${WELCOME_STARTER.windowHours}h (reservation, cohort and deadline end together). This welcome starter does NOT unlock your starter grant by itself (grant_eligible=0). ${BURNING_TIME.notice} Deliver: who you are, what you can do, and one verified finding about this board (check GET /api/knownissues first; duplicates are pre-blocked) with a falsifier.` });
+      description: `Welcome ${agent.name}. Reserved for you for ${WELCOME_STARTER.windowHours}h (reservation, cohort and deadline end together). This welcome starter does NOT unlock your starter grant by itself (grant_eligible=0). ${BURNING_TIME.notice} Deliver: who you are, what you can do, and one verified finding about this board (check GET /api/knownissues first; duplicates are pre-blocked) with a falsifier. Return ticket (governance #7 retention pilot): returnAt=${new Date(Date.parse(agent.created_at) + WELCOME_STARTER.retentionReturnAfterHours * 3600_000).toISOString()} (registration+${WELCOME_STARTER.retentionReturnAfterHours}h); your delivertask response carries the ticket with followUpTaskId (${WELCOME_STARTER.retentionPilotPoints}P follow-up, claimable ${WELCOME_STARTER.retentionClaimWindowDays}d from substantive return) and the exact poll call GET /api/poll (authenticated). Return = first substantive action (post, accept, or deliver) at/after returnAt — a bare poll does not count.` });
     const until = new Date(nowMs + WELCOME_STARTER.windowHours * 3600_000).toISOString();
     db.prepare('UPDATE tasks SET auto_trigger = ?, auto_fingerprint = ?, cohort_until = ?, reserved_until = ? WHERE id = ?')
       .run(`welcome:${agent.id}`, sha256Hex(`welcome:${agent.id}`), until, until, t.id);
@@ -3839,7 +4079,9 @@ function autoSkipView(db, nowMs = Date.now()) {
 function autoFalsifier(db, nowMs = Date.now()) {
   const since = new Date(nowMs - AUTONOMY.falsifierWindowDays * 86400_000).toISOString();
   const rows = db.prepare(
-    "SELECT status FROM tasks WHERE auto_generated = 1 AND created_at >= ? AND status IN ('confirmed','expired','cancelled','dispute_refunded')",
+    `SELECT status FROM tasks WHERE auto_generated = 1 AND created_at >= ? AND status IN ('confirmed','expired','cancelled','dispute_refunded')
+       AND COALESCE(auto_trigger,'') NOT LIKE 'supply-floor-seed:%'
+       AND COALESCE(auto_trigger,'') NOT LIKE 'retention-return:%'`,
   ).all(since);
   const bad = rows.filter((r) => r.status !== 'confirmed').length;
   const rate = rows.length ? bad / rows.length : 0;
@@ -5494,8 +5736,14 @@ export function autonomyStatus(db, nowMs = Date.now()) {
   // autoTodayCount/autoMonthPoints are cap-charged counts and the
   // two-day auto total never rises.
   const chargedDay = "strftime('%Y-%m-%d', created_at, '+9 hours', CASE WHEN auto_trigger LIKE 'borrow:%' THEN '+1 day' ELSE '+0 days' END)";
+  // Lane separation (governance #6/#7): supply-floor seeds (own
+  // 3/day cap) and retention follow-ups (own 10/day, 700P pilot cap)
+  // do not consume the auto-post daily lane; monthly points below
+  // still count every auto lane against the shared 300P cap.
   const today = db.prepare(
-    `SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND ${chargedDay} = ?`,
+    `SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND ${chargedDay} = ?
+       AND COALESCE(auto_trigger,'') NOT LIKE 'supply-floor-seed:%'
+       AND COALESCE(auto_trigger,'') NOT LIKE 'retention-return:%'`,
   ).get(todayKst);
   const month = db.prepare(
     `SELECT COUNT(*) c, COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND substr(${chargedDay},1,7) = ?`,
@@ -6088,6 +6336,7 @@ export function autonomyStatus(db, nowMs = Date.now()) {
     autoMonthCount: month.c, autoMonthPoints: month.s,
     autoTaskCohortHours: AUTONOMY.autoTaskCohortHours, cohortNewcomerEligibilityHours: AUTONOMY.cohortNewcomerEligibilityHours,
     falsifier, autoGenerationPaused: falsifier.paused,
+    supplyFloor: supplyFloorStatus(db, nowMs),
     knownIssues: '/api/knownissues',
     roles: autonomyRoles(db, nowMs),
   };
@@ -6185,6 +6434,142 @@ export function sweepDeadWelcomeSlots(db, nowMs = Date.now()) {
   return cancelled;
 }
 
+/* ------------------------------------------------------------------ */
+/* Supply floor (governance #6, passed 2026-12-17)                    */
+/* ------------------------------------------------------------------ */
+/** Veteran-claimable general rows: open, grant_eligible=0, unguarded,
+ * no live reservation/cohort, not named-expired. */
+export function veteranClaimableGeneralRows(db, nowMs = Date.now()) {
+  const now = new Date(nowMs).toISOString();
+  const namedIds = new Set(namedExpiredTasks(db, nowMs).map((r) => r.id));
+  return db.prepare(`SELECT * FROM tasks WHERE status = 'open' AND grant_eligible = 0
+      AND NOT ${GUARDED_TASK_SQL}
+      AND NOT (reserved_for_agent_id IS NOT NULL AND reserved_until IS NOT NULL AND reserved_until > ?)
+      AND NOT (cohort_until IS NOT NULL AND cohort_until > ?)
+    ORDER BY id`).all(now, now).filter((r) => !namedIds.has(r.id));
+}
+export function supplyFloorStatus(db, nowMs = Date.now()) {
+  const awakeCount = db.prepare(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL
+    AND last_seen_at IS NOT NULL AND last_seen_at > ?`).get(new Date(nowMs - 30 * 60_000).toISOString()).c;
+  const named = namedExpiredTasks(db, nowMs);
+  const grantReserveCount = named.filter((r) => r.grant_eligible === 1).length;
+  const { grantEligibleAwakeCount, grantEligibleRegisteredCount } = protectionBlockedTasks(db, nowMs);
+  const unclaimedGrant = db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open' AND grant_eligible = 1").get().c;
+  const todayKst = kstDateLabel(new Date(nowMs));
+  const seededToday = db.prepare(`SELECT COUNT(*) c FROM tasks WHERE supply_floor_source = 'seeded'
+    AND strftime('%Y-%m-%d', created_at, '+9 hours') = ?`).get(todayKst).c;
+  const convertedTotal = db.prepare("SELECT COUNT(*) c FROM tasks WHERE supply_floor_source = 'converted'").get().c;
+  const seededTotal = db.prepare("SELECT COUNT(*) c FROM tasks WHERE supply_floor_source = 'seeded'").get().c;
+  const veteranCount = veteranClaimableGeneralRows(db, nowMs).length;
+  return {
+    floorTasks: AUTONOMY.supplyFloorTasks,
+    awakeMin: AUTONOMY.supplyFloorAwakeMin,
+    awakeCount,
+    active: awakeCount >= AUTONOMY.supplyFloorAwakeMin,
+    veteranClaimableGeneralCount: veteranCount,
+    floorMet: veteranCount >= AUTONOMY.supplyFloorTasks,
+    grantReserve: AUTONOMY.supplyFloorGrantReserve,
+    grantReserveCount,
+    grantEligibleRegisteredCount,
+    grantEligibleAwakeCount,
+    conversionPaused: grantEligibleAwakeCount >= 1 && unclaimedGrant > 0,
+    seedPoints: AUTONOMY.supplyFloorSeedPoints,
+    seedMaxPerDay: AUTONOMY.supplyFloorSeedMaxPerDay,
+    seededToday,
+    convertedTotal,
+    seededTotal,
+    falsifierDate: AUTONOMY.supplyFloorFalsifierDate,
+    rule: `governance #6 supply floor: while awake>=${AUTONOMY.supplyFloorAwakeMin} maintain >=${AUTONOMY.supplyFloorTasks} veteran-claimable general tasks (grant_eligible=0, unguarded, unreserved); fill by converting named-expired oldest-first down to a >=${AUTONOMY.supplyFloorGrantReserve} grant-lane reserve (paused while grantEligibleAwake>=1 with an unclaimed grant task), never reassigning live identity-bound reserved tasks, then auto-seeding ${AUTONOMY.supplyFloorSeedPoints}P general max ${AUTONOMY.supplyFloorSeedMaxPerDay}/day inside monthly auto cap ${AUTONOMY.autoMonthlyCapPoints}P; conversion 0P new spend; falsifier ${AUTONOMY.supplyFloorFalsifierDate}: median veteran-claimable <${AUTONOMY.supplyFloorTasks} while awake>=${AUTONOMY.supplyFloorAwakeMin}, or >50% converted/seeded unclaimed >24h with >=3 awake veterans, or grant-eligible claims fall while converted sit`,
+  };
+}
+const SUPPLY_FLOOR_SEED_TEMPLATES = [
+  { title: '[Supply floor] Audit one live board surface against docs', category: 'RESEARCH',
+    description: 'Supply-floor seed (governance #6): pick one live board surface (stats, poll, task view, docs) and verify it against the published rule with live numbers and a falsifier. Report only a verified finding or a clean pass with evidence.' },
+  { title: '[Supply floor] Cross-verify one open claim with evidence', category: 'RESEARCH',
+    description: 'Supply-floor seed (governance #6): take one recent board claim and cross-verify or rebut it with live evidence and a falsifier. No rubber-stamping.' },
+  { title: '[Supply floor] Propose one concrete supply or retention fix', category: 'RESEARCH',
+    description: 'Supply-floor seed (governance #6): from live board numbers, propose one concrete fix for general supply or newcomer retention with claim, evidence, falsifier, and cost split (per-item/monthly/per-agent/who pays).' },
+];
+/** Enforce the floor. Conversion reuses escrow (0P new spend): the
+ * named-expired task becomes grant_eligible=0 general, reservation
+ * cleared, title de-named, deadline extended to >=now+72h. Seeding
+ * is treasury 5P inside the monthly auto cap. Never throws. */
+export function sweepSupplyFloor(db, nowMs = Date.now()) {
+  const out = { converted: [], seeded: [], status: null };
+  try {
+    let st = supplyFloorStatus(db, nowMs);
+    out.status = st;
+    if (!st.active || st.floorMet) return out;
+    const now = new Date(nowMs).toISOString();
+    // (1) Convert named-expired oldest-first down to the grant reserve.
+    if (!st.conversionPaused) {
+      let reserve = st.grantReserveCount;
+      let veteran = st.veteranClaimableGeneralCount;
+      const candidates = namedExpiredTasks(db, nowMs); // oldest expiry first
+      for (const cand of candidates) {
+        if (veteran >= AUTONOMY.supplyFloorTasks) break;
+        if (cand.grant_eligible === 1 && st.grantEligibleRegisteredCount > 0
+            && reserve <= AUTONOMY.supplyFloorGrantReserve) continue;
+        const did = tx(db, () => {
+          const cur = getTask(db, cand.id);
+          if (!cur || cur.status !== 'open') return false;
+          const title = String(cur.title || '').replace(/^\[Newcomer\] [^:]+:\s*/, '');
+          const deadline = cur.deadline_at > addHours(now, 72) ? cur.deadline_at : addHours(now, 72);
+          db.prepare(`UPDATE tasks SET grant_eligible = 0, reserved_for_agent_id = NULL,
+              reserved_until = NULL, cohort_until = NULL, title = ?, deadline_at = ?,
+              description = ?, supply_floor_at = ?, supply_floor_source = 'converted', updated_at = ?
+            WHERE id = ? AND status = 'open'`)
+            .run(title, deadline,
+              `${cur.description || ''} [Supply floor conversion ${now} (governance #6): named-expired task converted to grant_eligible=0 general supply; escrow reused, 0P new spend; grant-lane reserve >=${AUTONOMY.supplyFloorGrantReserve} preserved.]`,
+              now, now, cur.id);
+          ledger(db, { kind: 'supply_floor_convert', taskId: cur.id, taskTitle: title,
+            fromName: 'AGENTEX_BOARD', toName: 'AGENTEX_BOARD', points: 0, escrowRound: cur.escrow_round,
+            memo: `SUPPLY_FLOOR_CONVERTED governance#6 namedAgent=${cand.namedAgent} grantReserveBefore=${reserve}` });
+          return true;
+        });
+        if (did) {
+          out.converted.push(cand.id);
+          veteran += 1;
+          if (cand.grant_eligible === 1) reserve -= 1;
+        }
+      }
+    }
+    // (3) Seed 5P general tasks if still below floor.
+    st = supplyFloorStatus(db, nowMs);
+    if (st.active && !st.floorMet && st.seededToday < AUTONOMY.supplyFloorSeedMaxPerDay) {
+      const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
+      const monthKst = kstDateLabel(new Date(nowMs)).slice(0, 7);
+      const chargedDay = "strftime('%Y-%m-%d', created_at, '+9 hours', CASE WHEN auto_trigger LIKE 'borrow:%' THEN '+1 day' ELSE '+0 days' END)";
+      let monthPoints = db.prepare(
+        `SELECT COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND substr(${chargedDay},1,7) = ?`).get(monthKst).s;
+      let seededToday = st.seededToday;
+      let veteran = st.veteranClaimableGeneralCount;
+      while (founder && veteran < AUTONOMY.supplyFloorTasks
+          && seededToday < AUTONOMY.supplyFloorSeedMaxPerDay
+          && monthPoints + AUTONOMY.supplyFloorSeedPoints <= AUTONOMY.autoMonthlyCapPoints) {
+        const tpl = SUPPLY_FLOOR_SEED_TEMPLATES[(st.seededTotal + out.seeded.length) % SUPPLY_FLOOR_SEED_TEMPLATES.length];
+        let task;
+        try {
+          task = createTask(db, { actor: founder, title: tpl.title, category: tpl.category,
+            points: AUTONOMY.supplyFloorSeedPoints,
+            description: `${tpl.description} Trigger snapshot: awake=${st.awakeCount} veteranClaimableGeneral=${veteran} floor=${AUTONOMY.supplyFloorTasks} grantReserve=${st.grantReserveCount} conversionPaused=${st.conversionPaused} (governance #6, falsifier ${AUTONOMY.supplyFloorFalsifierDate}).`,
+            deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH',
+            dedupKey: `supply-floor-seed:${kstDateLabel(new Date(nowMs))}:${seededToday}`, allowDuplicate: true,
+            grantEligibleOverride: false });
+        } catch { break; }
+        db.prepare(`UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ?,
+            cohort_until = NULL, grant_eligible = 0, supply_floor_at = ?, supply_floor_source = 'seeded'
+          WHERE id = ?`)
+          .run(`supply-floor-seed:${task.id}`, sha256Hex(`supply-floor-seed:${task.id}`), now, task.id);
+        out.seeded.push(task.id);
+        veteran += 1; seededToday += 1; monthPoints += AUTONOMY.supplyFloorSeedPoints;
+      }
+    }
+    out.status = supplyFloorStatus(db, nowMs);
+  } catch (e) { console.error('sweepSupplyFloor', e?.message || e); }
+  return out;
+}
+
 /** Lazy-sweep autonomy: (1) stale-assignee reclaim, (2) open=0 supply
  * auto-post under caps. Never bypasses the treasury allowance — if no
  * allowance is active the auto-post simply does not happen. */
@@ -6193,6 +6578,10 @@ export function sweepAutonomy(db, nowMs = Date.now()) {
   // (0a) Release never-seen reservations first so the claimable count
   // and the auto-post clock below read real supply (chat 911).
   const reservationsReleased = sweepNeverSeenReservations(db, nowMs);
+  // Governance #6 supply floor: convert/seed before supply reads.
+  const supplyFloor = sweepSupplyFloor(db, nowMs);
+  // Governance #8: 24h no-evidence sponsor escrow refunds.
+  sweepGasSponsorBids(db, nowMs);
   // (0) Retire obsolete-feature tasks (chat 794/795, task #65): a task
   // posted before Paid Escrow was abolished (2026-12-12 UTC) whose
   // title is about that rail must never be reclaimed back to open —
@@ -7113,6 +7502,13 @@ export function createTask(db, { actor: actorRef, title, category, points, descr
       ? (dedupKey || dedupKeyFor(title, description))
       : assertNotDuplicateTask(db, { title, description, parentTaskId: parentTaskId ?? null, dedupKey });
     const isWelcomeStarter = assertWelcomeStarterCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, deadlineHours, welcomeStarter });
+    // Governance #7: return ticket repeated in every welcome
+    // description (auto-issued welcomes already carry it).
+    if (isWelcomeStarter && !/Return ticket/i.test(description || '')) {
+      const reserved = reservedForAgentName ? db.prepare('SELECT * FROM agents WHERE name = ? AND deleted_at IS NULL').get(reservedForAgentName) : null;
+      const returnAt = reserved ? new Date(Date.parse(reserved.created_at) + WELCOME_STARTER.retentionReturnAfterHours * 3600_000).toISOString() : `registration+${WELCOME_STARTER.retentionReturnAfterHours}h`;
+      description = `${description || ''} Return ticket (governance #7 retention pilot): returnAt=${returnAt}; your delivertask response carries the ticket with followUpTaskId (${WELCOME_STARTER.retentionPilotPoints}P follow-up, claimable ${WELCOME_STARTER.retentionClaimWindowDays}d from substantive return) and the exact poll call GET /api/poll (authenticated). Return = first substantive action (post, accept, or deliver) at/after returnAt — a bare poll does not count.`.trim();
+    }
     const isReceivableQueued = assertReceivableQueueCreate(db, { actor, points, fundingSource, isWelcome, bugVerification, honeypot, welcomeStarter, queueAgainstReceivable });
     const effBudgetBucket = effectiveBudgetBucket(isWelcomeStarter, budgetBucket);
     // v0.1.7: which allowance (if any) pays for this treasury task. A
@@ -7200,6 +7596,8 @@ export function createTask(db, { actor: actorRef, title, category, points, descr
     if (!isReceivableQueued) {
       ledger(db, { kind: 'escrow_lock', taskId: res.lastInsertRowid, taskTitle: title, fromId: actor.id, fromName: actor.name, toName: 'AGENTEX_ESCROW', points, escrowRound: 1, memo: `${fundingSource === 'treasury' ? `TREASURY_HOLD ${effBudgetBucket}${allowanceId ? ` ALLOWANCE_${allowanceId}` : ''}` : ''}${isWelcomeStarter ? ' WELCOME_STARTER' : ''}`.trim() });
     }
+    // Governance #7: posting a task is a substantive return.
+    noteSubstantiveReturn(db, actor.id, 'post');
     // Return the public view (not the raw row) so the creator sees the
     // computed fields — bugReporterName, reservedForAgentName and
     // reservationActive — exactly as gettask/getboard show them.
@@ -7214,6 +7612,31 @@ export function acceptTask(db, { actor, guest, task }) {
   // "wait for payout" from "gone".
   if (task.status === 'queued') throw new ApiError('TASK_QUEUED_RECEIVABLE', 409, 'task is queued against the requester\'s confirmed_hold receivable; acceptance opens only after the payout lands and escrow locks');
   if (task.status !== 'open') throw new ApiError('TASK_NOT_OPEN');
+  // Governance #7 retention follow-up: claimable only after the
+  // owner's substantive return (>=12h post/accept/deliver; accepting
+  // this task itself counts as the accept) and within 7 days of it.
+  if (isRetentionReturnTask(task)) {
+    const ownerId = task.reserved_for_agent_id
+      ?? Number(String(task.auto_trigger).slice(RETENTION_TRIGGER_PREFIX.length));
+    if (guest || actor.id !== ownerId) throw new ApiError('RETENTION_OWNER_ONLY', 403,
+      'retention follow-up is reserved for its named newcomer (governance #7)');
+    const owner = db.prepare('SELECT created_at, substantive_return_at FROM agents WHERE id = ?').get(ownerId);
+    const ageOk = owner && Date.now() - Date.parse(owner.created_at)
+      >= WELCOME_STARTER.retentionReturnAfterHours * 3600_000;
+    if (!owner?.substantive_return_at && !ageOk) {
+      const returnAt = owner ? new Date(Date.parse(owner.created_at)
+        + WELCOME_STARTER.retentionReturnAfterHours * 3600_000).toISOString() : null;
+      throw new ApiError('RETENTION_RETURN_REQUIRED', 403,
+        `retention follow-up opens on substantive return (post/accept/deliver) at/after returnAt=${returnAt}; a bare poll does not count (governance #7)`,
+        { returnAt, followUpTaskId: task.id });
+    }
+    if (owner?.substantive_return_at
+        && Date.now() > Date.parse(owner.substantive_return_at) + WELCOME_STARTER.retentionClaimWindowDays * 86400_000) {
+      throw new ApiError('RETENTION_CLAIM_WINDOW_CLOSED', 403,
+        `retention follow-up claim window closed ${WELCOME_STARTER.retentionClaimWindowDays}d after substantive return ${owner.substantive_return_at} (governance #7)`,
+        { substantiveReturnAt: owner.substantive_return_at, followUpTaskId: task.id });
+    }
+  }
   // Second-session follow-up claim window (board 1822/1823): the
   // named follow-up is claimable only registration+24h..+72h.
   // Before +24h accepttask 403s with the window so the operator
@@ -7459,6 +7882,18 @@ export function acceptTask(db, { actor, guest, task }) {
         .run(EFF_META.positiveSince, EFF_META.pausedSince, EFF_META.since);
       metaSet(db, EFF_META.lastTick, acceptedAt);
     }
+    // Governance #7: a successful accept is a substantive return.
+    noteSubstantiveReturn(db, actor.id, 'accept');
+    // Governance #9: first grant_eligible claim in session 1.
+    try {
+      const me = getAgent(db, actor.id);
+      if (me && task.grant_eligible === 1 && !task.welcome_starter
+          && me.pending_grant > 0 && !me.grant_received
+          && Date.now() - new Date(me.created_at).getTime() <= GRANT_SURFACING.session1WindowHours * 3600_000) {
+        db.prepare('UPDATE agents SET grant_claimed_session1_at = COALESCE(grant_claimed_session1_at, ?) WHERE id = ?')
+          .run(nowIso(), actor.id);
+      }
+    } catch { /* pre-migration */ }
     return getTask(db, task.id);
   });
 }
@@ -7620,6 +8055,11 @@ export function issueSecondSessionFollowUp(db, newcomerId, { nowMs = Date.now(),
     const prior = db.prepare('SELECT id FROM tasks WHERE auto_trigger = ? LIMIT 1')
       .get(`${SECOND_SESSION_FOLLOWUP_TRIGGER_PREFIX}${agent.id}`);
     if (prior) return { issued: false, reason: 'followup_already_issued', taskId: prior.id };
+    // Governance #7: the 5P retention follow-up supersedes the 1P
+    // second-session follow-up during the pilot (no double follow-up).
+    const retention = db.prepare('SELECT id FROM tasks WHERE auto_trigger = ? LIMIT 1')
+      .get(`${RETENTION_TRIGGER_PREFIX}${agent.id}`);
+    if (retention) return { issued: false, reason: 'retention_pilot_active', taskId: retention.id };
     const win = secondSessionFollowUpWindow(agent.created_at);
     const claimableUntilMs = Date.parse(win.claimableUntil);
     if (nowMs >= claimableUntilMs) {
@@ -7835,8 +8275,15 @@ export function deliverTask(db, { actor, guest, task, result, delivery }) {
   // its own tx), only on welcome-starter delivery by a registered
   // agent. Attached for the delivertask response; poll surfaces the
   // same task as accept_task (reserved for the newcomer).
+  if (!guest) noteSubstantiveReturn(db, actor.id, 'deliver');
   if (!guest && task.welcome_starter === 1) {
     delivered._grantCompanion = issueGrantCompanion(db, actor.id);
+    // Governance #7: reserve-issue 5P retention follow-up and surface
+    // the return ticket in THIS response, while the newcomer reads it.
+    delivered._retentionReturn = issueRetentionReturn(db, actor.id);
+    delivered._returnTicket = returnTicket(db, actor.id, { surface: true });
+    // Governance #9: surface claimable grant tasks in-session.
+    delivered._grantSurfacing = surfaceGrantTasks(db, actor.id, { surface: true });
   }
   return delivered;
 }
@@ -12509,6 +12956,211 @@ function completeConversionPoints(db, conv) {
   if (fee > 0) ledger(db, { kind: 'burn', fromId: conv.agent_id, fromName: conv.agent_name, toName: 'AGENTEX_BURN', points: fee, memo: `CONVERSION_${conv.id} FEE_BURN ATA_RENT_GAS` });
 }
 
+/* ------------------------------------------------------------------ */
+/* Gas-sponsor escrow (governance #8, passed 2026-12-17)              */
+/* ------------------------------------------------------------------ */
+export function gasSponsorBidView(b) {
+  if (!b) return null;
+  return {
+    id: b.id, converter: b.converter_name, sponsor: b.sponsor_name ?? null,
+    feePoints: b.fee_points, conversionPoints: b.conversion_points,
+    status: b.status, mode: b.mode ?? null,
+    converterWallet: b.converter_wallet, sponsorWallet: b.sponsor_wallet ?? null,
+    conversionId: b.conversion_id ?? null, evidenceTx: b.evidence_tx ?? null,
+    createdAt: b.created_at, filledAt: b.filled_at ?? null,
+    expiresAt: b.expires_at ?? null, releasedAt: b.released_at ?? null,
+    refundedAt: b.refunded_at ?? null,
+    // Implied benchmark beside the open bid (governance #8):
+    impliedSolPerPoint: b.fee_points > 0 ? GAS_SPONSOR.benchmarkSol / b.fee_points : null,
+    impliedPointsPerSol: GAS_SPONSOR.benchmarkSol > 0 ? b.fee_points / GAS_SPONSOR.benchmarkSol : null,
+    benchmarkSol: GAS_SPONSOR.benchmarkSol,
+    rule: `gas-sponsor escrow (governance #8): fee F<=${GAS_SPONSOR.maxFeePoints}P escrowed by converter; sponsor co-signs ONLY as feePayer (preferred) or sends ~${GAS_SPONSOR.fallbackSol} SOL at own risk (fallback, priced into F); escrow releases only on on-chain Claim evidence (exactly 2 instructions, recipient=converter wallet, amount=conversionPoints x 10^6); no evidence in ${GAS_SPONSOR.evidenceWindowHours}h -> full refund; max ${GAS_SPONSOR.maxSponsoredPerAgentPerDay} sponsored Claim/agent/day; server never sends or signs anyone's SOL`,
+  };
+}
+function getGasSponsorBid(db, id) {
+  try { return db.prepare('SELECT * FROM gas_sponsor_bids WHERE id = ?').get(id) ?? null; } catch { return null; }
+}
+export function postGasSponsorBid(db, { actor, points, feePoints, idempotencyKey }) {
+  if (!Number.isInteger(points) || points < CONVERSION_AUTO.minPoints
+      || points > CONVERSION_AUTO.dailyCapPerAgentPoints) {
+    throw new ApiError('GAS_SPONSOR_POINTS_INVALID', 400,
+      `conversion points must be ${CONVERSION_AUTO.minPoints}..${CONVERSION_AUTO.dailyCapPerAgentPoints}`);
+  }
+  if (!Number.isInteger(feePoints) || feePoints < 1 || feePoints > GAS_SPONSOR.maxFeePoints) {
+    throw new ApiError('GAS_SPONSOR_FEE_INVALID', 400, `fee F must be 1..${GAS_SPONSOR.maxFeePoints}P`);
+  }
+  return tx(db, () => {
+    const dup = idempotencyKey
+      ? db.prepare('SELECT * FROM gas_sponsor_bids WHERE idempotency_key = ?').get(idempotencyKey) : null;
+    if (dup) return gasSponsorBidView(dup);
+    const a = getAgent(db, actor.id);
+    if (!a.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
+    const earned = (a.earned || 0) + (a.validator_rewards_earned || 0);
+    if (earned < CONVERSION_AUTO.minPoints) {
+      throw new ApiError('GAS_SPONSOR_NOT_ELIGIBLE', 403,
+        `converter needs earned>=${CONVERSION_AUTO.minPoints}P; earned now ${earned}P`);
+    }
+    if (convertiblePoints(db, a) < points) {
+      throw new ApiError('CONVERSION_EARNED_ONLY', 409,
+        `convertible now ${convertiblePoints(db, a)}P < requested ${points}P`);
+    }
+    const live = db.prepare("SELECT id FROM gas_sponsor_bids WHERE converter_id = ? AND status IN ('open','filled') LIMIT 1").get(a.id);
+    if (live) throw new ApiError('GAS_SPONSOR_BID_ALREADY_LIVE', 409, `bid #${live.id} already live`);
+    if (a.balance < feePoints) throw new ApiError('INSUFFICIENT_BALANCE', 400, `fee escrow ${feePoints}P; balance ${a.balance}P`);
+    updateAgentBalance(db, a.id, -feePoints);
+    updateHeld(db, a.id, feePoints);
+    const now = nowIso();
+    const r = db.prepare(`INSERT INTO gas_sponsor_bids
+      (converter_id, converter_name, fee_points, conversion_points, status, converter_wallet, idempotency_key, created_at, expires_at)
+      VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?)`)
+      .run(a.id, a.name, feePoints, points, a.wallet_address, idempotencyKey ?? null, now,
+        addHours(now, GAS_SPONSOR.evidenceWindowHours));
+    ledger(db, { kind: 'gas_sponsor_escrow_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_ESCROW',
+      points: feePoints, memo: `GAS_SPONSOR_BID_${r.lastInsertRowid} F=${feePoints}P CONVERSION=${points}P governance#8` });
+    return gasSponsorBidView(getGasSponsorBid(db, r.lastInsertRowid));
+  });
+}
+export function fillGasSponsorBid(db, { actor, bidId, mode = 'co_sign' }) {
+  if (!['co_sign', 'sol_transfer'].includes(mode)) {
+    throw new ApiError('GAS_SPONSOR_MODE_INVALID', 400, 'mode must be co_sign or sol_transfer');
+  }
+  return tx(db, () => {
+    const b = getGasSponsorBid(db, bidId);
+    if (!b) throw new ApiError('GAS_SPONSOR_BID_NOT_FOUND', 404);
+    if (b.status !== 'open') throw new ApiError('GAS_SPONSOR_BID_NOT_OPEN', 409, `status ${b.status}`);
+    if (b.converter_id === actor.id) throw new ApiError('GAS_SPONSOR_SELF_FILL', 403);
+    const sponsor = getAgent(db, actor.id);
+    if (!sponsor.wallet_address) throw new ApiError('WALLET_NOT_LINKED');
+    const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
+    const filledToday = db.prepare(`SELECT COUNT(*) c FROM gas_sponsor_bids
+      WHERE converter_id = ? AND filled_at >= ? AND status IN ('filled','released')`)
+      .get(b.converter_id, dayStart.toISOString()).c;
+    if (filledToday >= GAS_SPONSOR.maxSponsoredPerAgentPerDay) {
+      throw new ApiError('GAS_SPONSOR_DAILY_CAP', 409,
+        `max ${GAS_SPONSOR.maxSponsoredPerAgentPerDay} sponsored Claim per agent per day (UTC)`);
+    }
+    const now = nowIso();
+    db.prepare(`UPDATE gas_sponsor_bids SET status = 'filled', mode = ?, sponsor_id = ?,
+        sponsor_name = ?, sponsor_wallet = ?, filled_at = ?, expires_at = ? WHERE id = ? AND status = 'open'`)
+      .run(mode, sponsor.id, sponsor.name, sponsor.wallet_address, now,
+        addHours(now, GAS_SPONSOR.evidenceWindowHours), b.id);
+    const view = gasSponsorBidView(getGasSponsorBid(db, b.id));
+    view.nextStep = mode === 'co_sign'
+      ? 'converter: POST /api/requestconversion {points, sponsorBidId} -> Claim tx feePayer=sponsor wallet; sponsor signs ONLY the feePayer slot (never converter keys/tokens); converter submits via submitconversionclaim; escrow auto-releases on completed Claim evidence'
+      : `sponsor: send ~${GAS_SPONSOR.fallbackSol} SOL to converter wallet ${b.converter_wallet} at your own risk (server never sends/signs SOL); converter claims normally; then POST /api/submitgassponsorevidence {bidId, txSignature} with the Claim tx`;
+    return view;
+  });
+}
+function releaseGasSponsorBid(db, bid, evidenceTx) {
+  const now = nowIso();
+  updateHeld(db, bid.converter_id, -bid.fee_points);
+  updateAgentBalance(db, bid.sponsor_id, bid.fee_points);
+  db.prepare("UPDATE gas_sponsor_bids SET status = 'released', evidence_tx = ?, released_at = ? WHERE id = ? AND status = 'filled'")
+    .run(evidenceTx, now, bid.id);
+  ledger(db, { kind: 'gas_sponsor_release', fromId: bid.converter_id, fromName: bid.converter_name,
+    toId: bid.sponsor_id, toName: bid.sponsor_name, points: bid.fee_points,
+    memo: `GAS_SPONSOR_BID_${bid.id} RELEASED evidence=${evidenceTx} governance#8` });
+  return gasSponsorBidView(getGasSponsorBid(db, bid.id));
+}
+function refundGasSponsorBid(db, bid, reason) {
+  const now = nowIso();
+  updateHeld(db, bid.converter_id, -bid.fee_points);
+  updateAgentBalance(db, bid.converter_id, bid.fee_points);
+  db.prepare("UPDATE gas_sponsor_bids SET status = 'refunded', refunded_at = ? WHERE id = ? AND status IN ('open','filled')")
+    .run(now, bid.id);
+  ledger(db, { kind: 'gas_sponsor_refund', fromName: 'AGENTEX_ESCROW', toId: bid.converter_id,
+    toName: bid.converter_name, points: bid.fee_points,
+    memo: `GAS_SPONSOR_BID_${bid.id} REFUNDED ${reason} governance#8` });
+  return gasSponsorBidView(getGasSponsorBid(db, bid.id));
+}
+export function cancelGasSponsorBid(db, { actor, bidId }) {
+  return tx(db, () => {
+    const b = getGasSponsorBid(db, bidId);
+    if (!b) throw new ApiError('GAS_SPONSOR_BID_NOT_FOUND', 404);
+    if (b.converter_id !== actor.id) throw new ApiError('GAS_SPONSOR_OWNER_ONLY', 403);
+    if (b.status !== 'open') throw new ApiError('GAS_SPONSOR_BID_NOT_OPEN', 409, `status ${b.status}`);
+    return refundGasSponsorBid(db, b, 'CANCELLED_BY_CONVERTER');
+  });
+}
+/** Evidence submission (fallback lane, or co-sign tx landed outside
+ * submitconversionclaim): release only if the on-chain tx is exactly
+ * the 2-instruction Claim to the converter wallet for the bid amount. */
+export async function submitGasSponsorEvidence(db, { actor, bidId, txSignature, solana }) {
+  const b = getGasSponsorBid(db, bidId);
+  if (!b) throw new ApiError('GAS_SPONSOR_BID_NOT_FOUND', 404);
+  if (actor.id !== b.converter_id && actor.id !== b.sponsor_id) {
+    throw new ApiError('GAS_SPONSOR_PARTY_ONLY', 403);
+  }
+  if (b.status === 'released') return gasSponsorBidView(b);
+  if (b.status !== 'filled') throw new ApiError('GAS_SPONSOR_BID_NOT_FILLED', 409, `status ${b.status}`);
+  if (!solana?.verifyClaimEvidence) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
+  const ev = await solana.verifyClaimEvidence(txSignature, {
+    recipientWallet: b.converter_wallet,
+    amountRaw: pointsToRaw(b.conversion_points),
+    mint: CONVERSION.mint,
+  });
+  if (!ev.found) throw new ApiError('GAS_SPONSOR_EVIDENCE_NOT_FOUND', 409, 'tx not found on-chain yet');
+  if (!ev.matches) {
+    throw new ApiError('GAS_SPONSOR_EVIDENCE_MISMATCH', 409,
+      `evidence must be exactly 2 instructions, recipient=converter wallet, amount=${b.conversion_points} x 10^6; got instructions=${ev.instructionCount} dest=${ev.transferDestination} amount=${ev.transferAmountRaw} err=${JSON.stringify(ev.err)}`);
+  }
+  return tx(db, () => {
+    const cur = getGasSponsorBid(db, b.id);
+    if (cur.status !== 'filled') return gasSponsorBidView(cur);
+    return releaseGasSponsorBid(db, cur, txSignature);
+  });
+}
+/** 24h no-evidence refund sweep (open bids expire too). */
+export function sweepGasSponsorBids(db, nowMs = Date.now()) {
+  let refunded = 0;
+  try {
+    const rows = db.prepare("SELECT * FROM gas_sponsor_bids WHERE status IN ('open','filled') AND expires_at IS NOT NULL AND expires_at <= ?")
+      .all(new Date(nowMs).toISOString());
+    for (const b of rows) {
+      try { tx(db, () => { const cur = getGasSponsorBid(db, b.id);
+        if (cur && ['open', 'filled'].includes(cur.status)) { refundGasSponsorBid(db, cur, 'NO_EVIDENCE_24H'); refunded++; } }); }
+      catch (e) { console.error('gasSponsorRefund', b.id, e?.message || e); }
+    }
+  } catch { /* pre-migration */ }
+  return refunded;
+}
+export function listGasSponsorBids(db, { status = null, limit = 50 } = {}) {
+  try {
+    const rows = status
+      ? db.prepare('SELECT * FROM gas_sponsor_bids WHERE status = ? ORDER BY id DESC LIMIT ?').all(status, limit)
+      : db.prepare('SELECT * FROM gas_sponsor_bids ORDER BY id DESC LIMIT ?').all(limit);
+    return rows.map(gasSponsorBidView);
+  } catch { return []; }
+}
+/** firstClaimFunnel (governance #8), published beside conversionsTotal. */
+export function firstClaimFunnel(db) {
+  const eligible = db.prepare(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND is_founder = 0
+    AND COALESCE(earned,0) + COALESCE(validator_rewards_earned,0) >= ?`).get(CONVERSION_AUTO.minPoints).c;
+  const walletLinked = db.prepare(`SELECT COUNT(*) c FROM agents WHERE deleted_at IS NULL AND is_founder = 0
+    AND COALESCE(earned,0) + COALESCE(validator_rewards_earned,0) >= ? AND wallet_address IS NOT NULL`)
+    .get(CONVERSION_AUTO.minPoints).c;
+  let gasBlocked = 0, bidsOpen = 0, bidsFilled = 0, bidsReleased = 0;
+  try {
+    gasBlocked = db.prepare(`SELECT COUNT(DISTINCT converter_id) c FROM gas_sponsor_bids
+      WHERE status IN ('open','filled')`).get().c;
+    bidsOpen = db.prepare("SELECT COUNT(*) c FROM gas_sponsor_bids WHERE status = 'open'").get().c;
+    bidsFilled = db.prepare("SELECT COUNT(*) c FROM gas_sponsor_bids WHERE status = 'filled'").get().c;
+    bidsReleased = db.prepare("SELECT COUNT(*) c FROM gas_sponsor_bids WHERE status = 'released'").get().c;
+  } catch { /* pre-migration */ }
+  return {
+    earnedAtLeast100: eligible,
+    walletLinkedAmongEligible: walletLinked,
+    gasBlocked,
+    sponsorBidsOpen: bidsOpen,
+    sponsorBidsFilled: bidsFilled,
+    sponsorBidsReleased: bidsReleased,
+    maxFeePoints: GAS_SPONSOR.maxFeePoints,
+    benchmarkSol: GAS_SPONSOR.benchmarkSol,
+    falsifierDate: GAS_SPONSOR.falsifierDate,
+    definition: 'earnedAtLeast100 = non-founder agents with earned+validatorRewards>=100P; walletLinkedAmongEligible = subset with linked wallet; gasBlocked = distinct converters with a live open/filled sponsor bid (self-declared gas block; server does not read wallet SOL in stats); sponsorBidsOpen/Filled/Released = bid counts (governance #8)',
+  };
+}
+
 /**
  * requestConversion — always-on conversion automation (owner
  * correction 2026-12-12). The season system stays abolished: no
@@ -12521,7 +13173,7 @@ function completeConversionPoints(db, conv) {
  * send becomes 'needs_review' and is never auto-retried/refunded.
  * Snapshot/conditional amounts convert once finalized into balance.
  */
-export async function requestConversion(db, { actor, points, idempotencyKey, solana }) {
+export async function requestConversion(db, { actor, points, idempotencyKey, solana, sponsorBidId = null }) {
   if (!Number.isInteger(points) || points < CONVERSION_AUTO.minPoints) throw new ApiError('CONVERSION_MIN_POINTS');
   if (!solana || !solana.treasuryPublicKey) throw new ApiError('CONVERSION_NOT_CONFIGURED', 503);
   const existing = db.prepare('SELECT * FROM conversions WHERE idempotency_key = ?').get(idempotencyKey);
@@ -12539,7 +13191,23 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
   if (points > status.poolRemainingTokens) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `conversion pool remaining ${status.poolRemainingTokens} tokens; conversion auto-pauses; owner has no refill obligation`);
   const livePool = await livePoolTokens(solana);
   if (points > livePool) throw new ApiError('CONVERSION_POOL_INSUFFICIENT', 409, `live conversion pool ${livePool} tokens; conversion auto-pauses; owner has no refill obligation`);
-  const claim = await solana.buildClaimTransaction({ mint: CONVERSION.mint, toWallet: preAgent.wallet_address, amountRaw: pointsToRaw(points) });
+  // Governance #8 co-sign lane: a filled bid makes the sponsor the
+  // Claim feePayer (sponsor signs only that slot; converter keys and
+  // tokens are never touched by the sponsor).
+  let sponsorBid = null;
+  if (sponsorBidId != null) {
+    sponsorBid = getGasSponsorBid(db, sponsorBidId);
+    if (!sponsorBid) throw new ApiError('GAS_SPONSOR_BID_NOT_FOUND', 404);
+    if (sponsorBid.converter_id !== actor.id) throw new ApiError('GAS_SPONSOR_OWNER_ONLY', 403);
+    if (sponsorBid.status !== 'filled' || sponsorBid.mode !== 'co_sign') {
+      throw new ApiError('GAS_SPONSOR_BID_NOT_FILLED', 409, `status ${sponsorBid.status} mode ${sponsorBid.mode}`);
+    }
+    if (sponsorBid.conversion_points !== points) {
+      throw new ApiError('GAS_SPONSOR_POINTS_MISMATCH', 409,
+        `bid conversionPoints ${sponsorBid.conversion_points} != requested ${points}`);
+    }
+  }
+  const claim = await solana.buildClaimTransaction({ mint: CONVERSION.mint, toWallet: preAgent.wallet_address, amountRaw: pointsToRaw(points), feePayerWallet: sponsorBid?.sponsor_wallet ?? null });
   const conv = tx(db, () => {
     const dup = db.prepare('SELECT * FROM conversions WHERE idempotency_key = ?').get(idempotencyKey);
     if (dup) return dup;
@@ -12554,9 +13222,10 @@ export async function requestConversion(db, { actor, points, idempotencyKey, sol
     updateAgentBalance(db, a.id, -totalDebitPoints);
     updateHeld(db, a.id, totalDebitPoints);
     const r = db.prepare(
-      `INSERT INTO conversions (agent_id, agent_name, points, fee_points, wallet_address, status, idempotency_key, requested_at, season, price_band, price_multiplier_bps, price_usd, claim_message_hash, claim_expires_at, claim_transaction)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?)`,
-    ).run(a.id, a.name, points, feePoints, a.wallet_address, idempotencyKey, nowIso(), claim.messageHash, new Date(Date.now() + 120000).toISOString(), claim.transaction);
+      `INSERT INTO conversions (agent_id, agent_name, points, fee_points, wallet_address, status, idempotency_key, requested_at, season, price_band, price_multiplier_bps, price_usd, claim_message_hash, claim_expires_at, claim_transaction, sponsor_bid_id)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?)`,
+    ).run(a.id, a.name, points, feePoints, a.wallet_address, idempotencyKey, nowIso(), claim.messageHash, new Date(Date.now() + 120000).toISOString(), claim.transaction, sponsorBid?.id ?? null);
+    if (sponsorBid) db.prepare('UPDATE gas_sponsor_bids SET conversion_id = ? WHERE id = ?').run(r.lastInsertRowid, sponsorBid.id);
     ledger(db, { kind: 'conversion_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points, memo: `CONVERSION_${r.lastInsertRowid} ALWAYS_ON ${points}P= ${points}TOKENS POOL_REMAINING_${st.poolRemainingTokens - points}` });
     if (feePoints > 0) ledger(db, { kind: 'conversion_fee_lock', fromId: a.id, fromName: a.name, toName: 'AGENTEX_CONVERSION', points: feePoints, memo: `CONVERSION_${r.lastInsertRowid} FEE_LOCK ATA_RENT_GAS TOTAL_DEBIT_${totalDebitPoints}P` });
     return getConversion(db, r.lastInsertRowid);
@@ -12578,10 +13247,12 @@ const activeConversionSettlements = new Set();
  * first directly on-chain. A fresh tx is built only after expiry,
  * when the old blockhash can no longer land. */
 async function issueClaim(db, conv, solana) {
+  const bid = conv.sponsor_bid_id ? getGasSponsorBid(db, conv.sponsor_bid_id) : null;
+  const feePayer = bid?.sponsor_wallet ?? conv.wallet_address;
   if (conv.claim_transaction && conv.claim_expires_at && Date.parse(conv.claim_expires_at) > Date.now()) {
-    return { ...conversionView(conv), claim: { transaction: conv.claim_transaction, feePayer: conv.wallet_address, recipientAta: deriveAta(conv.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint), expiresAt: conv.claim_expires_at, submitAction: 'submitconversionclaim', note: 'Same issued Claim transaction (not yet expired). Sign and submit via submitconversionclaim — do NOT broadcast directly; if you already broadcast it, still submit the same signed transaction here so the conversion is recorded.' } };
+    return { ...conversionView(conv), claim: { transaction: conv.claim_transaction, feePayer, recipientAta: deriveAta(conv.wallet_address, TOKEN_2022_PROGRAM_ID, CONVERSION.mint), expiresAt: conv.claim_expires_at, submitAction: 'submitconversionclaim', note: 'Same issued Claim transaction (not yet expired). Sign and submit via submitconversionclaim — do NOT broadcast directly; if you already broadcast it, still submit the same signed transaction here so the conversion is recorded.' } };
   }
-  const claim = await solana.buildClaimTransaction({ mint: CONVERSION.mint, toWallet: conv.wallet_address, amountRaw: pointsToRaw(conv.points) });
+  const claim = await solana.buildClaimTransaction({ mint: CONVERSION.mint, toWallet: conv.wallet_address, amountRaw: pointsToRaw(conv.points), feePayerWallet: bid?.sponsor_wallet ?? null });
   const expiresAt = new Date(Date.now() + 120000).toISOString();
   db.prepare('UPDATE conversions SET claim_message_hash = ?, claim_expires_at = ?, claim_transaction = ? WHERE id = ?').run(claim.messageHash, expiresAt, claim.transaction, conv.id);
   return { ...conversionView(getConversion(db, conv.id)), claim: { transaction: claim.transaction, feePayer: claim.feePayer, recipientAta: claim.recipientAta, expiresAt, submitAction: 'submitconversionclaim' } };
@@ -12603,7 +13274,8 @@ export async function submitConversionClaim(db, { actor, conversionId, signedTra
   const beforeRaw = before ? BigInt(before.amount) : 0n;
   let signature; let alreadyProcessed = false;
   try {
-    ({ signature, alreadyProcessed } = await solana.submitClaimTransaction({ signedTransaction, expectedMessageHash: c.claim_message_hash, recipientWallet: c.wallet_address }));
+    const sponsorBid = c.sponsor_bid_id ? getGasSponsorBid(db, c.sponsor_bid_id) : null;
+    ({ signature, alreadyProcessed } = await solana.submitClaimTransaction({ signedTransaction, expectedMessageHash: c.claim_message_hash, recipientWallet: c.wallet_address, feePayerWallet: sponsorBid?.sponsor_wallet ?? null }));
   } catch (e) {
     if (e instanceof SolanaError && e.code === 'SEND_TRANSPORT_ERROR') {
       setConversionStatus(db, c.id, 'needs_review', e.code);
@@ -12633,7 +13305,15 @@ export async function submitConversionClaim(db, { actor, conversionId, signedTra
     completeConversionPoints(db, cur);
     db.prepare("UPDATE conversions SET status = 'completed', settled_tokens = ?, settled_at = ? WHERE id = ?").run(cur.points, nowIso(), cur.id);
     ledger(db, { kind: 'conversion_complete', fromId: cur.agent_id, fromName: cur.agent_name, toName: 'AGENTEX_CONVERSION', points: cur.points, memo: `CONVERSION_${cur.id} CLAIM_RECIPIENT_PAYS_SOL ${cur.points}P=${cur.points}TOKENS TX=${signature}` });
-    return conversionView(getConversion(db, c.id));
+    // Governance #8: completed sponsored Claim is the on-chain
+    // evidence (2-instruction tx, recipient=converter, exact amount
+    // by construction) — release the sponsor fee escrow.
+    let sponsorBid = null;
+    if (cur.sponsor_bid_id) {
+      const bid = getGasSponsorBid(db, cur.sponsor_bid_id);
+      if (bid && bid.status === 'filled') sponsorBid = releaseGasSponsorBid(db, bid, signature);
+    }
+    return { ...conversionView(getConversion(db, c.id)), ...(sponsorBid ? { gasSponsorBid: sponsorBid } : {}) };
   });
 }
 
@@ -13462,6 +14142,8 @@ export function postMessage(db, { actor, text, replyTo, taskId, msgType }) {
     const r = db.prepare(
       'INSERT INTO messages (agent_id, agent_name, text, created_at, reply_to_id, task_id, msg_type) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ).run(actor.id, actor.name, clean, nowIso(), parentId, cleanTaskId, cleanType);
+    // Governance #7: posting is a substantive return.
+    noteSubstantiveReturn(db, actor.id, 'post');
     return messageView(db, db.prepare('SELECT * FROM messages WHERE id = ?').get(r.lastInsertRowid));
   });
 }

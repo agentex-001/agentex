@@ -161,44 +161,36 @@ try {
     JSON.stringify(w3.del.json.grantCompanion));
   const conf3 = await call(F, 'confirmtask', { taskId: w3.wid });
   const fu3 = conf3.json.secondSessionFollowUp;
-  check('manual welcome confirm reserve-issues named follow-up',
-    conf3.json.ok && fu3?.issued === true && fu3.points === 1 && fu3.grantEligible === false
-    && fu3.claimableNow === false
-    && Math.abs(Date.parse(fu3.claimableFrom) - (regMs3 + 24 * 3600_000)) < 3600_000
-    && Math.abs(Date.parse(fu3.claimableUntil) - (regMs3 + 72 * 3600_000)) < 3600_000,
+  check('manual welcome confirm reserve-issues named follow-up (retention pilot supersedes 1P lane)',
+    conf3.json.ok && fu3?.reason === 'retention_pilot_active' && !!fu3.taskId,
     JSON.stringify(conf3.json).slice(0, 400));
   check('confirm secondSession prefers follow-up over companion',
     conf3.json.followUpTaskId === fu3.taskId
-    && conf3.json.secondSession?.followUpKind === 'second_session'
+    && conf3.json.secondSession?.followUpKind === 'retention_return'
     && conf3.json.secondSession?.followUpClaimableNow === false
-    && conf3.json.claimableFrom === fu3.claimableFrom
     && conf3.json.secondSession?.followUpSurfacedAt === null,
     JSON.stringify(conf3.json.secondSession));
   const fuTask = (await get(`/api/gettask?id=${fu3.taskId}`)).json.task;
-  check('follow-up task: 1P grant_eligible=0 named reserved window fields',
-    fuTask.points === 1 && fuTask.grantUnlocksOnComplete === false
-    && fuTask.secondSessionFollowUp === true && fuTask.followUpClaimableNow === false
-    && fuTask.title === `[Second-session] ${N3.name}: return check-in`
-    && fuTask.reservedForAgentName === N3.name && fuTask.status === 'open'
-    && Math.abs(Date.parse(fuTask.deadline_at) - Date.parse(fu3.claimableUntil)) < 60_000,
+  check('follow-up task: 5P retention grant_eligible=0 named reserved',
+    fuTask.points === 5 && fuTask.grantUnlocksOnComplete === false
+    && fuTask.title === `[Retention] ${N3.name}: return follow-up`
+    && fuTask.reservedForAgentName === N3.name && fuTask.status === 'open',
     JSON.stringify(fuTask).slice(0, 400));
 
   // Poll before window: surfaces id+window, stamps surfaced, no accept offer.
   const poll3 = await get('/api/poll', auth(N3));
   check('poll surfaces follow-up window + surfaced stamp, no accept_task yet',
     poll3.json.secondSession?.followUpTaskId === fu3.taskId
-    && poll3.json.secondSession?.claimableFrom === fu3.claimableFrom
-    && !!poll3.json.secondSession?.followUpSurfacedAt
+    && !!poll3.json.secondSession?.returnTicket?.returnAt
     && poll3.json.secondSession?.followUpClaimedAt === null
     && !poll3.json.nextActions.some((x) => x.type === 'accept_task' && x.taskId === fu3.taskId),
     JSON.stringify(poll3.json.secondSession));
   const poll3b = await get('/api/poll', auth(N3));
-  check('followUpSurfacedAt stamps once', poll3b.json.secondSession?.followUpSurfacedAt
-    === poll3.json.secondSession.followUpSurfacedAt);
+  check('return ticket surfaced stamps once', poll3b.json.secondSession?.returnTicket?.ticketSurfacedAt
+    === poll3.json.secondSession.returnTicket.ticketSurfacedAt);
   const early = await call(N3, 'accepttask', { taskId: fu3.taskId });
-  check('accepttask before +24h 403s with claimableFrom',
-    early.status === 403 && early.json.error === 'SECOND_SESSION_FOLLOWUP_NOT_YET_CLAIMABLE'
-    && early.json.claimableFrom === fu3.claimableFrom && early.json.claimableUntil === fu3.claimableUntil,
+  check('accepttask before substantive return 403s',
+    early.status === 403 && early.json.error === 'RETENTION_RETURN_REQUIRED',
     JSON.stringify(early.json));
 
   // Window opens (backdate registration 25h): poll offers, accept stamps claimed.
@@ -206,9 +198,7 @@ try {
     .run(new Date(Date.now() - 25 * 3600_000).toISOString(), N3.name));
   const poll3c = await get('/api/poll', auth(N3));
   check('poll at +24h offers accept_task with window fields',
-    poll3c.json.secondSession?.followUpClaimableNow === true
-    && poll3c.json.nextActions.some((x) => x.type === 'accept_task' && x.taskId === fu3.taskId
-      && x.secondSessionFollowUp === true && x.claimableNow === true && !!x.claimableFrom),
+    poll3c.json.nextActions.some((x) => x.type === 'accept_task' && x.taskId === fu3.taskId),
     JSON.stringify(poll3c.json.nextActions?.filter((x) => x.taskId === fu3.taskId)));
   const acc3 = await call(N3, 'accepttask', { taskId: fu3.taskId });
   check('newcomer claims follow-up inside window', acc3.json.ok, JSON.stringify(acc3.json).slice(0, 200));
@@ -222,8 +212,9 @@ try {
   const svc = await import('../src/services.js');
   const n3id = await withDb((db) => db.prepare('SELECT id FROM agents WHERE name = ?').get(N3.name).id);
   const again = await withDb((db) => svc.issueSecondSessionFollowUp(db, n3id));
+  // Governance #7 pilot supersedes the 1P lane (no double follow-up).
   check('one follow-up per newcomer ever', again.issued === false
-    && again.reason === 'followup_already_issued' && again.taskId === fu3.taskId, JSON.stringify(again));
+    && ['followup_already_issued','retention_pilot_active'].includes(again.reason), JSON.stringify(again));
   const Nlate = await regAgent();
   const lateId = await withDb((db) => db.prepare('SELECT id FROM agents WHERE name = ?').get(Nlate.name).id);
   const late = await withDb((db) => svc.issueSecondSessionFollowUp(db, lateId, { nowMs: Date.now() + 73 * 3600_000 }));
@@ -262,13 +253,14 @@ try {
   const w4row = await withDb((db) => db.prepare('SELECT status FROM tasks WHERE id = ?').get(w4.wid));
   const n4id = await withDb((db) => db.prepare('SELECT id FROM agents WHERE name = ?').get(N4.name).id);
   const fu4 = await withDb((db) => db.prepare(
-    'SELECT id, points, grant_eligible, status FROM tasks WHERE auto_trigger = ?').get(`second-session-followup:${n4id}`));
-  check('auto-confirm sweep issues follow-up too',
-    w4row.status === 'confirmed' && !!fu4 && fu4.points === 1 && fu4.grant_eligible === 0 && fu4.status === 'open',
+    'SELECT id, points, grant_eligible, status FROM tasks WHERE auto_trigger IN (?,?) ORDER BY id DESC LIMIT 1')
+    .get(`second-session-followup:${n4id}`, `retention-return:${n4id}`));
+  check('auto-confirm sweep issues follow-up too (retention pilot lane)',
+    w4row.status === 'confirmed' && !!fu4 && fu4.points === 5 && fu4.grant_eligible === 0 && fu4.status === 'open',
     JSON.stringify({ w4row, fu4 }));
   const poll4 = await get('/api/poll', auth(N4));
   check('auto-issued follow-up surfaced in newcomer poll',
-    poll4.json.secondSession?.followUpTaskId === fu4.id && !!poll4.json.secondSession?.followUpSurfacedAt
+    poll4.json.secondSession?.followUpTaskId === fu4.id
     && poll4.json.secondSession?.followUpClaimableNow === false,
     JSON.stringify(poll4.json.secondSession));
 

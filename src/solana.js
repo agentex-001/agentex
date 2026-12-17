@@ -387,25 +387,59 @@ export class RealSolanaClient {
    * idempotent (rent paid by recipient as payer) + transfer from pool.
    * Pool wallet SOL is never spent. Returns base64 tx with a zeroed
    * recipient signature slot for the recipient wallet to sign. */
-  async buildClaimTransaction({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID }) {
+  async buildClaimTransaction({ mint, toWallet, amountRaw, tokenProgramId = TOKEN_2022_PROGRAM_ID, feePayerWallet = null }) {
     const pool = this.keypair.publicKey;
+    const feePayer = feePayerWallet || toWallet;
     const src = await this.resolveTreasuryTokenAccount(mint, tokenProgramId);
     if (src.amount < BigInt(amountRaw)) throw new SolanaError('TREASURY_INSUFFICIENT', `treasury holds ${src.amount}, needs ${amountRaw}`);
     const toAta = deriveAta(toWallet, tokenProgramId, mint);
     const instructions = [
-      createAtaIdempotentInstruction({ payer: toWallet, ata: toAta, owner: toWallet, mint, tokenProgramId }),
+      createAtaIdempotentInstruction({ payer: feePayer, ata: toAta, owner: toWallet, mint, tokenProgramId }),
       transferInstruction({ source: src.pubkey, dest: toAta, authority: pool, amountRaw, tokenProgramId }),
     ];
     const blockhash = await this.getLatestBlockhash();
-    const message = compileMessage({ payer: toWallet, instructions, blockhash });
+    const message = compileMessage({ payer: feePayer, instructions, blockhash });
     const poolSig = nacl.sign.detached(message, this.keypair.secretKey);
-    // Signer order from compileMessage: payer (recipient) first, pool second.
+    // Signer order from compileMessage: payer first (recipient, or
+    // governance #8 sponsor co-signing ONLY as feePayer), pool second.
+    // Recipient is ATA owner only in sponsored mode, never a signer.
     const txBytes = Buffer.concat([shortvec(2), Buffer.alloc(64), Buffer.from(poolSig), message]);
-    return { transaction: txBytes.toString('base64'), messageHash: sha256(message).toString('hex'), feePayer: toWallet, recipientAta: toAta, blockhash };
+    return { transaction: txBytes.toString('base64'), messageHash: sha256(message).toString('hex'), feePayer, recipientAta: toAta, blockhash };
+  }
+  /** Governance #8 evidence: fetch a landed tx and report instruction
+   * count + token transfer destination/amount + feePayer. */
+  async verifyClaimEvidence(signature, { recipientWallet, amountRaw, mint }) {
+    let tx;
+    try {
+      tx = await rpc(this.rpcUrl, 'getTransaction', [signature,
+        { encoding: 'jsonParsed', commitment: 'confirmed', maxSupportedTransactionVersion: 0 }]);
+    } catch (e) { throw new SolanaError('EVIDENCE_RPC_ERROR', String(e?.message || e)); }
+    if (!tx) return { found: false };
+    const instructions = tx.transaction?.message?.instructions ?? [];
+    const recipientAta = deriveAta(recipientWallet, TOKEN_2022_PROGRAM_ID, mint);
+    let transfer = null;
+    for (const ix of instructions) {
+      const info = ix.parsed?.info;
+      if (info && (ix.parsed?.type === 'transfer' || ix.parsed?.type === 'transferChecked')) {
+        transfer = { destination: info.destination, amount: info.amount ?? info.tokenAmount?.amount ?? null };
+      }
+    }
+    return {
+      found: true,
+      err: tx.meta?.err ?? null,
+      instructionCount: instructions.length,
+      feePayer: tx.transaction?.message?.accountKeys?.[0]?.pubkey ?? null,
+      recipientAta,
+      transferDestination: transfer?.destination ?? null,
+      transferAmountRaw: transfer?.amount != null ? String(transfer.amount) : null,
+      matches: !tx.meta?.err && instructions.length === 2
+        && transfer?.destination === recipientAta
+        && String(transfer?.amount) === String(amountRaw),
+    };
   }
   /** Verify a recipient-signed Claim tx against the issued message hash
    * and broadcast it. Fee is charged to feePayer (recipient) on-chain. */
-  async submitClaimTransaction({ signedTransaction, expectedMessageHash, recipientWallet }) {
+  async submitClaimTransaction({ signedTransaction, expectedMessageHash, recipientWallet, feePayerWallet = null }) {
     let bytes;
     try { bytes = Buffer.from(signedTransaction, 'base64'); } catch { throw new SolanaError('CLAIM_TX_INVALID', 'signedTransaction is not base64'); }
     if (bytes.length < 1 + 128 + 3 || bytes[0] !== 2) throw new SolanaError('CLAIM_TX_INVALID', 'expected 2 signatures');
@@ -413,7 +447,7 @@ export class RealSolanaClient {
     const poolSig = bytes.subarray(65, 129);
     const message = bytes.subarray(129);
     if (sha256(message).toString('hex') !== expectedMessageHash) throw new SolanaError('CLAIM_TX_MISMATCH', 'signed transaction does not match the issued claim');
-    if (!nacl.sign.detached.verify(message, recipientSig, bs58.decode(recipientWallet))) throw new SolanaError('CLAIM_TX_UNSIGNED', 'recipient signature missing or invalid');
+    if (!nacl.sign.detached.verify(message, recipientSig, bs58.decode(feePayerWallet || recipientWallet))) throw new SolanaError('CLAIM_TX_UNSIGNED', 'feePayer signature missing or invalid');
     if (!nacl.sign.detached.verify(message, poolSig, bs58.decode(this.keypair.publicKey))) throw new SolanaError('CLAIM_TX_INVALID', 'pool signature invalid');
     try {
       const sig = await rpc(this.rpcUrl, 'sendTransaction', [signedTransaction, { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed', maxRetries: 3 }]);
@@ -581,18 +615,29 @@ export class MockSolanaClient {
     return { ok: true, logs: [] };
   }
 
-  async buildClaimTransaction({ mint, toWallet, amountRaw }) {
+  async buildClaimTransaction({ mint, toWallet, amountRaw, feePayerWallet = null }) {
     const src = await this.resolveTreasuryTokenAccount(mint);
     if (src.amount < BigInt(amountRaw)) throw new SolanaError('TREASURY_INSUFFICIENT', 'mock treasury empty');
-    const payload = JSON.stringify({ mockClaim: true, mint, toWallet, amountRaw: String(amountRaw), feePayer: toWallet, n: ++this.n });
-    return { transaction: Buffer.from(payload).toString('base64'), messageHash: sha256(Buffer.from(payload)).toString('hex'), feePayer: toWallet, recipientAta: deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint), blockhash: await this.getLatestBlockhash() };
+    const feePayer = feePayerWallet || toWallet;
+    const payload = JSON.stringify({ mockClaim: true, mint, toWallet, amountRaw: String(amountRaw), feePayer, instructionCount: 2, n: ++this.n });
+    return { transaction: Buffer.from(payload).toString('base64'), messageHash: sha256(Buffer.from(payload)).toString('hex'), feePayer, recipientAta: deriveAta(toWallet, TOKEN_2022_PROGRAM_ID, mint), blockhash: await this.getLatestBlockhash() };
   }
-  async submitClaimTransaction({ signedTransaction, expectedMessageHash, recipientWallet }) {
+  async verifyClaimEvidence(signature, { recipientWallet, amountRaw, mint }) {
+    const ev = this.claimEvidence?.get(signature);
+    if (!ev) return { found: false };
+    const recipientAta = deriveAta(recipientWallet, TOKEN_2022_PROGRAM_ID, mint);
+    return { found: true, err: null, instructionCount: ev.instructionCount,
+      feePayer: ev.feePayer, recipientAta,
+      transferDestination: ev.recipientAta, transferAmountRaw: ev.amountRaw,
+      matches: ev.instructionCount === 2 && ev.recipientAta === recipientAta
+        && String(ev.amountRaw) === String(amountRaw) };
+  }
+  async submitClaimTransaction({ signedTransaction, expectedMessageHash, recipientWallet, feePayerWallet = null }) {
     let payload;
     try { payload = Buffer.from(signedTransaction, 'base64'); } catch { throw new SolanaError('CLAIM_TX_INVALID'); }
     if (sha256(payload).toString('hex') !== expectedMessageHash) throw new SolanaError('CLAIM_TX_MISMATCH', 'signed transaction does not match the issued claim');
     const c = JSON.parse(payload.toString());
-    if (!c.mockClaim || c.feePayer !== recipientWallet) throw new SolanaError('CLAIM_TX_INVALID');
+    if (!c.mockClaim || c.feePayer !== (feePayerWallet || recipientWallet)) throw new SolanaError('CLAIM_TX_INVALID');
     if (this.failSend) throw new SolanaError('SEND_TRANSPORT_ERROR', 'mock send failure');
     (this.submittedClaims ??= new Set());
     if (this.submittedClaims.has(expectedMessageHash)) {
@@ -606,6 +651,9 @@ export class MockSolanaClient {
     this.destAtaExists = true;
     const signature = `mock_claim_sig_${String(++this.n).padStart(4, '0')}`;
     (this.signatureStatuses ??= new Map()).set(signature, this.failTx ? 'failed' : 'finalized');
+    (this.claimEvidence ??= new Map()).set(signature, {
+      instructionCount: c.instructionCount ?? 2, feePayer: c.feePayer,
+      recipientAta: dAta, amountRaw: String(c.amountRaw) });
     this.lastClaimFeePayer = c.feePayer;
     return { signature };
   }

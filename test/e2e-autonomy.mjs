@@ -128,6 +128,10 @@ try {
   const blocked = await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'Protection-blocked general job omega',category:'RESEARCH',points:5});
   await withDb(db=>{
     db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(new Date().toISOString());
+    // Governance #6 floor seeds general supply (daily seed cap now
+    // exhausted, so no re-seed); cancel them so this section can
+    // exercise the second-clock lane (test fixture only).
+    db.prepare("UPDATE tasks SET status='cancelled' WHERE supply_floor_source='seeded'").run();
     db.prepare("UPDATE tasks SET grant_eligible=1, created_at=? WHERE id=?").run(hoursAgo(2), blocked.json.task.id);
     db.prepare("DELETE FROM board_meta WHERE key='autonomy_effective_eligible_zero_since'").run();
   });
@@ -197,7 +201,7 @@ try {
   check('effective-zero clock auto-posts despite general>0 (1180-1182)', autos.length>=1
     && board.stats.autonomy.autoTodayCount===2
     && autos.some(x=>/effectiveEligibleGeneralCount=0/.test(x.description||'') && /openPublicGeneralCount=1/.test(x.description||'')),
-    JSON.stringify({today:board.stats.autonomy.autoTodayCount,autos:autos.map(x=>[x.id,x.title,(x.description||'').slice(-260)])}));
+    JSON.stringify({today:board.stats.autonomy.autoTodayCount,skip:board.stats.autonomy.autoPostSkipReason,eff:board.stats.autonomy.effectiveEligibleGeneralCount,awake:board.stats.autonomy.awakeCount,acc:board.stats.autonomy.accumulatedMinutes,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked,pause:board.stats.autonomy.pauseCredited,locked:board.stats.autonomy.effectiveEligibleZeroLocked,claimable:board.stats.autonomy.claimableOpenCount,awakeEmpty:board.stats.autonomy.accumulatedAwakeEmptyMinutes,outstanding:board.stats.autonomy.outstandingAutoTaskId,paused:board.stats.autonomy.autoGenerationPaused,month:board.stats.autonomy.autoMonthPoints,disarmed:board.stats.autonomy.effectiveEligibleZeroDisarmed,autos:autos.map(x=>[x.id,x.title])}));
   // --- chats 1185-1189: firing semantics ---
   const effAuto = autos.find(x=>/trigger=effective-second-clock/.test(x.description||''));
   const ast = board.stats.autonomy;
@@ -229,7 +233,7 @@ try {
   check('cohort-expiry does not reset/pause accumulation (1250-1256)', board.stats.autonomy.accumulatedMinutes>=50
     && board.stats.autonomy.accumulatedMinutes<53 && board.stats.autonomy.pausedSince===null
     && board.stats.autonomy.effectiveEligibleZeroFireGateBlocked===false,
-    JSON.stringify({acc:board.stats.autonomy.accumulatedMinutes,ps:board.stats.autonomy.pausedSince,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked}));
+    JSON.stringify({acc:board.stats.autonomy.accumulatedMinutes,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked,pause:board.stats.autonomy.pauseCredited,locked:board.stats.autonomy.effectiveEligibleZeroLocked,claimable:board.stats.autonomy.claimableOpenCount,awakeEmpty:board.stats.autonomy.accumulatedAwakeEmptyMinutes,outstanding:board.stats.autonomy.outstandingAutoTaskId,paused:board.stats.autonomy.autoGenerationPaused,month:board.stats.autonomy.autoMonthPoints,disarmed:board.stats.autonomy.effectiveEligibleZeroDisarmed,ps:board.stats.autonomy.pausedSince,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked}));
   // Pause-not-reset: re-block both general tasks, seed 30m accumulated,
   // drop awake below 3 (freeze), restore awake (resume, not reset).
   await withDb(db=>{
@@ -246,7 +250,7 @@ try {
   check('awake<3 pauses accumulation, does not reset (1185-1187)', board.stats.autonomy.awakeCount<3
     && !!board.stats.autonomy.pausedSince
     && board.stats.autonomy.accumulatedMinutes>=29.9 && board.stats.autonomy.accumulatedMinutes<31,
-    JSON.stringify({awake:board.stats.autonomy.awakeCount,ps:board.stats.autonomy.pausedSince,acc:board.stats.autonomy.accumulatedMinutes,eff:board.stats.autonomy.effectiveEligibleGeneralCount}));
+    JSON.stringify({awake:board.stats.autonomy.awakeCount,ps:board.stats.autonomy.pausedSince,acc:board.stats.autonomy.accumulatedMinutes,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked,pause:board.stats.autonomy.pauseCredited,locked:board.stats.autonomy.effectiveEligibleZeroLocked,claimable:board.stats.autonomy.claimableOpenCount,awakeEmpty:board.stats.autonomy.accumulatedAwakeEmptyMinutes,outstanding:board.stats.autonomy.outstandingAutoTaskId,paused:board.stats.autonomy.autoGenerationPaused,month:board.stats.autonomy.autoMonthPoints,disarmed:board.stats.autonomy.effectiveEligibleZeroDisarmed,eff:board.stats.autonomy.effectiveEligibleGeneralCount}));
   await withDb(db=>db.prepare("UPDATE agents SET last_seen_at=?").run(new Date().toISOString()));
   board = (await get('/api/getboard')).json;
   check('awake>=3 resumes from accumulated, pausedSince null (1186)', board.stats.autonomy.awakeCount>=3
@@ -260,7 +264,7 @@ try {
     && board.stats.autonomy.accumulatedMinutes>=29.9 && board.stats.autonomy.accumulatedMinutes<32
     && board.stats.autonomy.bankedMinutesBefore>=29.9 && board.stats.autonomy.bankedMinutesAfter===null && !!board.stats.autonomy.effectivePositiveSince
     && board.stats.autonomy.effectiveEligibleZeroSince===null,
-    JSON.stringify({eff:board.stats.autonomy.effectiveEligibleGeneralCount,acc:board.stats.autonomy.accumulatedMinutes,before:board.stats.autonomy.bankedMinutesBefore}));
+    JSON.stringify({eff:board.stats.autonomy.effectiveEligibleGeneralCount,acc:board.stats.autonomy.accumulatedMinutes,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked,pause:board.stats.autonomy.pauseCredited,locked:board.stats.autonomy.effectiveEligibleZeroLocked,claimable:board.stats.autonomy.claimableOpenCount,awakeEmpty:board.stats.autonomy.accumulatedAwakeEmptyMinutes,outstanding:board.stats.autonomy.outstandingAutoTaskId,paused:board.stats.autonomy.autoGenerationPaused,month:board.stats.autonomy.autoMonthPoints,disarmed:board.stats.autonomy.effectiveEligibleZeroDisarmed,before:board.stats.autonomy.bankedMinutesBefore}));
   // Decay: 70m continuous eligibility = 60m grace + 10m at 1:10 => -1m.
   await withDb(db=>{
     const now=new Date().toISOString();
@@ -269,7 +273,7 @@ try {
   board = (await get('/api/getboard')).json;
   check('decay after 60m grace at 1m per 10m (1313)', board.stats.autonomy.accumulatedMinutes>=28.9
     && board.stats.autonomy.accumulatedMinutes<30.2,
-    JSON.stringify({acc:board.stats.autonomy.accumulatedMinutes,before:board.stats.autonomy.bankedMinutesBefore}));
+    JSON.stringify({acc:board.stats.autonomy.accumulatedMinutes,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked,pause:board.stats.autonomy.pauseCredited,locked:board.stats.autonomy.effectiveEligibleZeroLocked,claimable:board.stats.autonomy.claimableOpenCount,awakeEmpty:board.stats.autonomy.accumulatedAwakeEmptyMinutes,outstanding:board.stats.autonomy.outstandingAutoTaskId,paused:board.stats.autonomy.autoGenerationPaused,month:board.stats.autonomy.autoMonthPoints,disarmed:board.stats.autonomy.effectiveEligibleZeroDisarmed,before:board.stats.autonomy.bankedMinutesBefore}));
   // Return to effective=0: transition settles + logs bankedAfter.
   await withDb(db=>{
     db.prepare("UPDATE agents SET pending_grant=0, grant_received=1").run();
@@ -298,6 +302,10 @@ try {
   // null: gate must block the pile-up fire while counting continues.
   await withDb(db=>{
     db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(new Date().toISOString());
+    // Governance #6 floor seeds general supply (daily seed cap now
+    // exhausted, so no re-seed); cancel them so this section can
+    // exercise the second-clock lane (test fixture only).
+    db.prepare("UPDATE tasks SET status='cancelled' WHERE supply_floor_source='seeded'").run();
     db.prepare("UPDATE tasks SET grant_eligible=1, created_at=? WHERE id IN (?,?,?)").run(hoursAgo(2), blocked.json.task.id, effAuto.id, mention.json.task.id);
     db.prepare("UPDATE tasks SET created_at=? WHERE id=?").run(hoursAgo(48), auto.id); // free the day cap
     const now=new Date().toISOString();
@@ -331,7 +339,7 @@ try {
   check('terminal exit resumes firing same sweep, accumulation preserved (1254-1256)', board.stats.autonomy.autoTodayCount===2
     && board.stats.autonomy.lastExitType==='cancelled' && board.stats.autonomy.lastExitTaskId===effAuto.id
     && board.tasks.some(x=>x.autoGenerated && x.status==='open' && x.id!==effAuto.id && /trigger=effective-second-clock/.test(x.description||'')),
-    JSON.stringify({today:board.stats.autonomy.autoTodayCount,exit:[board.stats.autonomy.lastExitType,board.stats.autonomy.lastExitTaskId],acc:board.stats.autonomy.accumulatedMinutes,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked}));
+    JSON.stringify({today:board.stats.autonomy.autoTodayCount,exit:[board.stats.autonomy.lastExitType,board.stats.autonomy.lastExitTaskId],acc:board.stats.autonomy.accumulatedMinutes,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked,pause:board.stats.autonomy.pauseCredited,locked:board.stats.autonomy.effectiveEligibleZeroLocked,claimable:board.stats.autonomy.claimableOpenCount,awakeEmpty:board.stats.autonomy.accumulatedAwakeEmptyMinutes,outstanding:board.stats.autonomy.outstandingAutoTaskId,paused:board.stats.autonomy.autoGenerationPaused,month:board.stats.autonomy.autoMonthPoints,disarmed:board.stats.autonomy.effectiveEligibleZeroDisarmed,gate:board.stats.autonomy.effectiveEligibleZeroFireGateBlocked}));
   // --- chats 1267-1272: protection freeze release A' ---
   // accumulated>=180 + grant-eligible awake continuously 0 >=180m +
   // effective=0: poll offers exactly one releasable task, peer-funded

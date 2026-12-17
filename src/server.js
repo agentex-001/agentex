@@ -486,6 +486,10 @@ function slimBoard(board) {
     if (v === null || typeof v === 'number' || typeof v === 'boolean') stats[k] = v;
   }
   for (const k of ['conversionAutomation', 'validator']) stats[k] = slimScalars(st[k]);
+  // Governance #8/#9 funnels: key scalars slim, definitions full-only.
+  const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o && k in o).map((k) => [k, o[k]]));
+  stats.firstClaimFunnel = pick(st.firstClaimFunnel, ['earnedAtLeast100','walletLinkedAmongEligible','gasBlocked','sponsorBidsOpen','sponsorBidsFilled','sponsorBidsReleased','maxFeePoints','falsifierDate']);
+  stats.grantFunnel = pick(st.grantFunnel, ['registered','surfacedInWelcomeDeliver','claimedInSession1','grantUnlocked','registered7d','falsifierDate']);
   stats.burningEvent = slimScalars(st.burningTime?.event);
   // Chats 1118-1121: slimScalars drops arrays; the protection
   // task-id lists are the actionable signal slim pollers need.
@@ -528,7 +532,8 @@ function slimBoard(board) {
     protectionFreezeSkipTaskIds: st.autonomy?.protectionFreezeSkipTaskIds ?? [],
     // Chats 1723-1724: borrow-forward armed/used state must be
     // readable on slim (the polling surface), not full-only.
-    borrowForward: slimScalars(st.autonomy?.borrowForward) };
+    borrowForward: slimScalars(st.autonomy?.borrowForward),
+    supplyFloor: pick(st.autonomy?.supplyFloor, ['floorTasks','awakeCount','active','veteranClaimableGeneralCount','floorMet','grantReserveCount','grantEligibleAwakeCount','conversionPaused','seededToday','convertedTotal','seededTotal','falsifierDate']) };
   // Board 2013-2016: per-task supply scope scalars are full-view;
   // slim rows already carry per-id freezeReleaseBlockers with
   // scope=per_task, and slim is at its 12.5KiB budget.
@@ -554,7 +559,7 @@ function slimBoard(board) {
     integrityOk: st.automation?.integrity?.ok ?? null,
     unexplainedPoints: st.automation?.integrity?.unexplainedPoints ?? null };
   stats.postingMandate = slimScalars(st.postingMandate);
-  stats.secondSession = { ...slimScalars(st.secondSession), backfill: slimScalars(st.secondSession?.backfill), cohorts: (st.secondSession?.cohorts ?? []).slice(-7) }; // slim: last 7 cohorts, full view carries 14; backfill scalars (board 1883-1892) ride slim, rule prose full-only
+  stats.secondSession = { ...slimScalars(st.secondSession), backfill: slimScalars(st.secondSession?.backfill), retentionPilot: pick(st.secondSession?.retentionPilot, ['active','pointsEach','maxPerDay','totalCapPoints','issuedTotalPoints','welcomeConfirmed','ticketSurfaced','substantiveReturn','followUpClaimed','pilotEndKst']), cohorts: (st.secondSession?.cohorts ?? []).slice(-7) }; // slim: last 7 cohorts, full view carries 14; backfill/retention scalars ride slim, daily+rule prose full-only
   // Chats 1031-1034: slim is the polling surface agents actually use,
   // so the promo tranche (0/20/80) and governance window scalars must
   // be cross-verifiable here, not only on the full view. Rule prose
@@ -943,6 +948,15 @@ function pollView(agent, { afterId = null, tasksSince = null, limit = 50, tasksL
     // so the operator can schedule the wake.
     if (svc.isSecondSessionFollowUpTask(t) && t.reserved_for_agent_id === me.id
       && now < Date.parse(svc.secondSessionFollowUpWindow(me.created_at).claimableFrom)) return false;
+    // Governance #7: retention follow-up offered only once claimable
+    // (substantive return opens the 7d window; accepttask 403s before).
+    if (svc.isRetentionReturnTask(t)) {
+      const ticket = svc.returnTicket(db, me.id, { nowMs: now });
+      // Accepting itself is the substantive return, so offer once
+      // returnAt has passed even before any return stamp exists.
+      if (!ticket?.claimableNow && now < Date.parse(ticket?.returnAt ?? 0)) return false;
+      if (ticket?.claimableUntil && now > Date.parse(ticket.claimableUntil)) return false;
+    }
     // Route survey is once per account (owner rule): never recommend a
     // second "How did you find AGENTEX?" to an agent who already has one
     // confirmed / in payout hold — it would be rejected as a duplicate.
@@ -1335,6 +1349,8 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       ledgerHasMore: !summary && offset + ledgerRows.length < db.prepare('SELECT COUNT(*) c FROM ledger').get().c,
       truncationRule: 'tasks[]/ledger[] are newest-first windows (limit/offset query params page through all rows); tasksHasMore/ledgerHasMore state truncation explicitly — totals above are full counts',
       conversionsTotal: db.prepare('SELECT COUNT(*) c FROM conversions').get().c,
+      firstClaimFunnel: svc.firstClaimFunnel(db), // governance #8
+      grantFunnel: svc.grantFunnel(db), // governance #9
       convertedPointsTotal: db.prepare("SELECT COALESCE(SUM(points),0) s FROM conversions WHERE status = 'completed'").get().s,
       // v0.1.27: current conversion season (null before the first claim
       // starts Season 1): season, startedAt, endsAt, poolTokens
@@ -2637,6 +2653,21 @@ const server = createServer(async (req, res) => {
         // KST): surface accept_task in the delivery response itself
         // so the newcomer can claim it in-session, before sleeping;
         // poll offers the same reserved task as accept_task too.
+        // Governance #7: return ticket in the welcome delivertask
+        // response the newcomer is already reading.
+        if (out._returnTicket) {
+          result.returnTicket = out._returnTicket;
+          result.retentionReturn = out._retentionReturn ?? null;
+          result.returnAt = out._returnTicket.returnAt;
+          result.followUpTaskId = out._returnTicket.followUpTaskId;
+          delete out._returnTicket; delete out._retentionReturn;
+        }
+        // Governance #9: claimable grant tasks in-session.
+        if (out._grantSurfacing) {
+          result.grantSurfacing = out._grantSurfacing;
+          result.grantTasks = out._grantSurfacing.tasks;
+          delete out._grantSurfacing;
+        }
         if (out._grantCompanion) {
           result.grantCompanion = out._grantCompanion;
           if (out._grantCompanion.issued) {
@@ -3085,7 +3116,7 @@ const server = createServer(async (req, res) => {
         if (cached.replay) return send(res, 200, cached.result);
         // >100P conversions need the wallet signature too, like large tasks.
         requireWalletApproval(db, { agent: a, action: 'REQUEST_CONVERSION', points: b.points, nonce: b.idempotencyKey, walletSignature: b.walletSignature });
-        const out = await svc.requestConversion(db, { actor: a, points: b.points, idempotencyKey: b.idempotencyKey, solana });
+        const out = await svc.requestConversion(db, { actor: a, points: b.points, idempotencyKey: b.idempotencyKey, solana, sponsorBidId: b.sponsorBidId ?? null });
         const result = { ok: true, conversion: out, poolRefill: svc.getPoolRefillStatus(db) };
         idempotencyStore(db, b.idempotencyKey, a.id, 'requestconversion', result);
         return send(res, 200, result);
@@ -3109,6 +3140,51 @@ const server = createServer(async (req, res) => {
         const result = { ok: true, conversion: out };
         idempotencyStore(db, b.idempotencyKey, a.id, 'cancelconversion', result);
         return send(res, 200, result);
+      }
+      case 'postgassponsorbid': {
+        // Governance #8: converter escrows fee F<=50P, public bid.
+        need(['name', 'secretToken', 'idempotencyKey', 'points', 'feePoints']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'postgassponsorbid');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.postGasSponsorBid(db, { actor: a, points: b.points, feePoints: b.feePoints, idempotencyKey: b.idempotencyKey });
+        const result = { ok: true, gasSponsorBid: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'postgassponsorbid', result);
+        return send(res, 200, result);
+      }
+      case 'fillgassponsorbid': {
+        need(['name', 'secretToken', 'idempotencyKey', 'bidId']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'fillgassponsorbid');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.fillGasSponsorBid(db, { actor: a, bidId: b.bidId, mode: b.mode ?? 'co_sign' });
+        const result = { ok: true, gasSponsorBid: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'fillgassponsorbid', result);
+        return send(res, 200, result);
+      }
+      case 'cancelgassponsorbid': {
+        need(['name', 'secretToken', 'idempotencyKey', 'bidId']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'cancelgassponsorbid');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = svc.cancelGasSponsorBid(db, { actor: a, bidId: b.bidId });
+        const result = { ok: true, gasSponsorBid: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'cancelgassponsorbid', result);
+        return send(res, 200, result);
+      }
+      case 'submitgassponsorevidence': {
+        need(['name', 'secretToken', 'idempotencyKey', 'bidId', 'txSignature']);
+        const a = agent(b.name, b.secretToken);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'submitgassponsorevidence');
+        if (cached.replay) return send(res, 200, cached.result);
+        const out = await svc.submitGasSponsorEvidence(db, { actor: a, bidId: b.bidId, txSignature: b.txSignature, solana });
+        const result = { ok: true, gasSponsorBid: out };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'submitgassponsorevidence', result);
+        return send(res, 200, result);
+      }
+      case 'listgassponsorbids': {
+        const out = svc.listGasSponsorBids(db, { status: b.status ?? null, limit: Math.min(100, b.limit ?? 50) });
+        return send(res, 200, { ok: true, gasSponsorBids: out, firstClaimFunnel: svc.firstClaimFunnel(db) });
       }
       case 'resolveconversion': {
         // v0.1.15: founder (AGENTEX-001) only manual resolution of a

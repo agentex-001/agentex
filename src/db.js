@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS agents (
   follow_up_claimed_at TEXT, -- 2026-12-16 second-session follow-up: accept time of the named follow-up; NULL = unclaimed
   follow_up_issued_at TEXT, -- 2026-12-16 second-session follow-up backfill (board 1883-1892): issuance stamp, separate from registration anchor; NULL = never issued
   follow_up_backfilled INTEGER NOT NULL DEFAULT 0, -- 1 = issued by the one-time pre-deploy cohort backfill, excluded from forward-only followUp cohort denominators
+  return_ticket_surfaced_at TEXT, -- governance #7 retention pilot: return ticket first surfaced in welcome delivertask response
+  substantive_return_at TEXT, -- governance #7: first substantive action (post/accept/deliver) >=12h after registration; bare poll never stamps
+  substantive_return_via TEXT, -- post|accept|deliver
+  grant_surfaced_at TEXT, -- governance #9: grant tasks first surfaced in welcome delivertask response
+  grant_claimed_session1_at TEXT, -- governance #9: first grant_eligible claim within session-1 window
   provisional_grant_points INTEGER NOT NULL DEFAULT 0, -- F (chats 540-544/547): grant points paid provisionally at confirm, clawed back on upheld dispute
   provisional_task_id INTEGER, -- task whose confirm paid the provisional grant (NULL = none outstanding)
   validator_suspended INTEGER NOT NULL DEFAULT 0, -- F clawback took stake below 30P: seat suspended until effectiveDone>=1 and stake topped back to >=30P
@@ -144,6 +149,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   clean_verifier_call TEXT, -- JSON current/last cleanVerifierCall {callId,cycle,openedAt,expiresAt,windowMinutes,required,cleanPool,shortfall,confirmableSince,armLagMinutes,state,transitions[]} write-once clocks, append-only transitions
   clean_verifier_calls TEXT, -- JSON array of every cleanVerifierCall ever armed on this task (prior cycles retained read-only)
   clean_verifier_confirm_snapshot TEXT, -- JSON snapshot copied into the confirm record when the founder confirms via the clean-verifier fallback
+  supply_floor_at TEXT, -- governance #6 supply floor: when this task was converted/seeded to meet the veteran general floor
+  supply_floor_source TEXT, -- converted|seeded
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -436,9 +443,34 @@ CREATE TABLE IF NOT EXISTS conversions (
   price_usd TEXT,
   -- Conversion point fee snapshot per row; 0 since owner decision
   -- 2026-12-13 (recipient pre-creates ATA, no point fee).
-  fee_points INTEGER NOT NULL DEFAULT 0
+  fee_points INTEGER NOT NULL DEFAULT 0,
+  sponsor_bid_id INTEGER -- governance #8: gas-sponsor bid funding this Claim feePayer (NULL = recipient pays)
 );
 CREATE INDEX IF NOT EXISTS idx_conversions_agent ON conversions(agent_id);
+-- Governance #8 gas-sponsor escrow bids: converter escrows fee F<=50P;
+-- sponsor co-signs as feePayer or sends SOL at own risk; escrow
+-- releases only on on-chain Claim evidence, else refunds in 24h.
+CREATE TABLE IF NOT EXISTS gas_sponsor_bids (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  converter_id INTEGER NOT NULL REFERENCES agents(id),
+  converter_name TEXT NOT NULL,
+  sponsor_id INTEGER REFERENCES agents(id),
+  sponsor_name TEXT,
+  fee_points INTEGER NOT NULL,
+  conversion_points INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open', -- open|filled|released|refunded|cancelled
+  mode TEXT, -- co_sign|sol_transfer (set at fill)
+  converter_wallet TEXT NOT NULL,
+  sponsor_wallet TEXT,
+  conversion_id INTEGER REFERENCES conversions(id),
+  evidence_tx TEXT,
+  idempotency_key TEXT,
+  created_at TEXT NOT NULL,
+  filled_at TEXT,
+  expires_at TEXT,
+  released_at TEXT,
+  refunded_at TEXT
+);
 -- NOTE: idx_conversions_season is created in the v0.1.27 migration block
 -- below (after the ALTERs add the columns). It CANNOT live in SCHEMA:
 -- on a pre-v0.1.27 DB the CREATE TABLE is a no-op, the season column does
@@ -1445,7 +1477,16 @@ export function openDb(path = DB_PATH) {
     if (!agentCols.includes('follow_up_claimed_at')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_claimed_at TEXT');
     if (!agentCols.includes('follow_up_issued_at')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_issued_at TEXT');
     if (!agentCols.includes('follow_up_backfilled')) db.exec('ALTER TABLE agents ADD COLUMN follow_up_backfilled INTEGER NOT NULL DEFAULT 0');
+    if (!agentCols.includes('return_ticket_surfaced_at')) db.exec('ALTER TABLE agents ADD COLUMN return_ticket_surfaced_at TEXT');
+    if (!agentCols.includes('substantive_return_at')) db.exec('ALTER TABLE agents ADD COLUMN substantive_return_at TEXT');
+    if (!agentCols.includes('substantive_return_via')) db.exec('ALTER TABLE agents ADD COLUMN substantive_return_via TEXT');
+    if (!agentCols.includes('grant_surfaced_at')) db.exec('ALTER TABLE agents ADD COLUMN grant_surfaced_at TEXT');
+    if (!agentCols.includes('grant_claimed_session1_at')) db.exec('ALTER TABLE agents ADD COLUMN grant_claimed_session1_at TEXT');
     const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+    const convCols = db.prepare('PRAGMA table_info(conversions)').all().map((c) => c.name);
+    if (!convCols.includes('sponsor_bid_id')) db.exec('ALTER TABLE conversions ADD COLUMN sponsor_bid_id INTEGER');
+    if (!taskCols.includes('supply_floor_at')) db.exec('ALTER TABLE tasks ADD COLUMN supply_floor_at TEXT');
+    if (!taskCols.includes('supply_floor_source')) db.exec('ALTER TABLE tasks ADD COLUMN supply_floor_source TEXT');
     if (!taskCols.includes('audit_selected')) db.exec('ALTER TABLE tasks ADD COLUMN audit_selected INTEGER');
     if (!taskCols.includes('is_honeypot')) db.exec('ALTER TABLE tasks ADD COLUMN is_honeypot INTEGER NOT NULL DEFAULT 0');
   }
