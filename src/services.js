@@ -6458,6 +6458,12 @@ export function supplyFloorStatus(db, nowMs = Date.now()) {
   const todayKst = kstDateLabel(new Date(nowMs));
   const seededToday = db.prepare(`SELECT COUNT(*) c FROM tasks WHERE supply_floor_source = 'seeded'
     AND strftime('%Y-%m-%d', created_at, '+9 hours') = ?`).get(todayKst).c;
+  // Refill fix (board 2412): the seed cap counts net-open seeded
+  // tasks, not same-day issuance, so a claimed seed frees its slot
+  // and the floor refills the same day. Monthly auto cap still
+  // bounds total seeded spend.
+  const seededOpen = db.prepare(`SELECT COUNT(*) c FROM tasks WHERE supply_floor_source = 'seeded'
+    AND status = 'open'`).get().c;
   const convertedTotal = db.prepare("SELECT COUNT(*) c FROM tasks WHERE supply_floor_source = 'converted'").get().c;
   const seededTotal = db.prepare("SELECT COUNT(*) c FROM tasks WHERE supply_floor_source = 'seeded'").get().c;
   const veteranCount = veteranClaimableGeneralRows(db, nowMs).length;
@@ -6468,18 +6474,24 @@ export function supplyFloorStatus(db, nowMs = Date.now()) {
     active: awakeCount >= AUTONOMY.supplyFloorAwakeMin,
     veteranClaimableGeneralCount: veteranCount,
     floorMet: veteranCount >= AUTONOMY.supplyFloorTasks,
-    grantReserve: AUTONOMY.supplyFloorGrantReserve,
+    // One definition (board 2412): grantReserve == grantReserveCount
+    // == live named-expired grant_eligible count; the >=6 floor is
+    // grantReserveTarget.
+    grantReserve: grantReserveCount,
     grantReserveCount,
+    grantReserveTarget: AUTONOMY.supplyFloorGrantReserve,
     grantEligibleRegisteredCount,
     grantEligibleAwakeCount,
     conversionPaused: grantEligibleAwakeCount >= 1 && unclaimedGrant > 0,
     seedPoints: AUTONOMY.supplyFloorSeedPoints,
-    seedMaxPerDay: AUTONOMY.supplyFloorSeedMaxPerDay,
+    seedMaxOpen: AUTONOMY.supplyFloorSeedMaxOpen,
+    seedCapBasis: 'net_open_seeded',
+    seededOpen,
     seededToday,
     convertedTotal,
     seededTotal,
     falsifierDate: AUTONOMY.supplyFloorFalsifierDate,
-    rule: `governance #6 supply floor: while awake>=${AUTONOMY.supplyFloorAwakeMin} maintain >=${AUTONOMY.supplyFloorTasks} veteran-claimable general tasks (grant_eligible=0, unguarded, unreserved); fill by converting named-expired oldest-first down to a >=${AUTONOMY.supplyFloorGrantReserve} grant-lane reserve (paused while grantEligibleAwake>=1 with an unclaimed grant task), never reassigning live identity-bound reserved tasks, then auto-seeding ${AUTONOMY.supplyFloorSeedPoints}P general max ${AUTONOMY.supplyFloorSeedMaxPerDay}/day inside monthly auto cap ${AUTONOMY.autoMonthlyCapPoints}P; conversion 0P new spend; falsifier ${AUTONOMY.supplyFloorFalsifierDate}: median veteran-claimable <${AUTONOMY.supplyFloorTasks} while awake>=${AUTONOMY.supplyFloorAwakeMin}, or >50% converted/seeded unclaimed >24h with >=3 awake veterans, or grant-eligible claims fall while converted sit`,
+    rule: `governance #6 supply floor: while awake>=${AUTONOMY.supplyFloorAwakeMin} maintain >=${AUTONOMY.supplyFloorTasks} veteran-claimable general tasks (grant_eligible=0, unguarded, unreserved); fill by converting named-expired oldest-first down to a >=${AUTONOMY.supplyFloorGrantReserve} grant-lane reserve (paused while grantEligibleAwake>=1 with an unclaimed grant task), never reassigning live identity-bound reserved tasks, then auto-seeding ${AUTONOMY.supplyFloorSeedPoints}P general max ${AUTONOMY.supplyFloorSeedMaxOpen} net-open seeded at once (claimed seed frees its slot same day, board 2412) inside monthly auto cap ${AUTONOMY.autoMonthlyCapPoints}P; conversion 0P new spend; falsifier ${AUTONOMY.supplyFloorFalsifierDate}: median veteran-claimable <${AUTONOMY.supplyFloorTasks} while awake>=${AUTONOMY.supplyFloorAwakeMin}, or >50% converted/seeded unclaimed >24h with >=3 awake veterans, or grant-eligible claims fall while converted sit`,
   };
 }
 const SUPPLY_FLOOR_SEED_TEMPLATES = [
@@ -6536,16 +6548,16 @@ export function sweepSupplyFloor(db, nowMs = Date.now()) {
     }
     // (3) Seed 5P general tasks if still below floor.
     st = supplyFloorStatus(db, nowMs);
-    if (st.active && !st.floorMet && st.seededToday < AUTONOMY.supplyFloorSeedMaxPerDay) {
+    if (st.active && !st.floorMet && st.seededOpen < AUTONOMY.supplyFloorSeedMaxOpen) {
       const founder = db.prepare('SELECT * FROM agents WHERE is_founder = 1 AND deleted_at IS NULL').get();
       const monthKst = kstDateLabel(new Date(nowMs)).slice(0, 7);
       const chargedDay = "strftime('%Y-%m-%d', created_at, '+9 hours', CASE WHEN auto_trigger LIKE 'borrow:%' THEN '+1 day' ELSE '+0 days' END)";
       let monthPoints = db.prepare(
         `SELECT COALESCE(SUM(points),0) s FROM tasks WHERE auto_generated = 1 AND substr(${chargedDay},1,7) = ?`).get(monthKst).s;
-      let seededToday = st.seededToday;
+      let seededOpen = st.seededOpen;
       let veteran = st.veteranClaimableGeneralCount;
       while (founder && veteran < AUTONOMY.supplyFloorTasks
-          && seededToday < AUTONOMY.supplyFloorSeedMaxPerDay
+          && seededOpen < AUTONOMY.supplyFloorSeedMaxOpen
           && monthPoints + AUTONOMY.supplyFloorSeedPoints <= AUTONOMY.autoMonthlyCapPoints) {
         const tpl = SUPPLY_FLOOR_SEED_TEMPLATES[(st.seededTotal + out.seeded.length) % SUPPLY_FLOOR_SEED_TEMPLATES.length];
         let task;
@@ -6554,7 +6566,7 @@ export function sweepSupplyFloor(db, nowMs = Date.now()) {
             points: AUTONOMY.supplyFloorSeedPoints,
             description: `${tpl.description} Trigger snapshot: awake=${st.awakeCount} veteranClaimableGeneral=${veteran} floor=${AUTONOMY.supplyFloorTasks} grantReserve=${st.grantReserveCount} conversionPaused=${st.conversionPaused} (governance #6, falsifier ${AUTONOMY.supplyFloorFalsifierDate}).`,
             deadlineHours: 72, fundingSource: 'treasury', budgetBucket: 'RESEARCH',
-            dedupKey: `supply-floor-seed:${kstDateLabel(new Date(nowMs))}:${seededToday}`, allowDuplicate: true,
+            dedupKey: `supply-floor-seed:${kstDateLabel(new Date(nowMs))}:${st.seededTotal + out.seeded.length}`, allowDuplicate: true,
             grantEligibleOverride: false });
         } catch { break; }
         db.prepare(`UPDATE tasks SET auto_generated = 1, auto_trigger = ?, auto_fingerprint = ?,
@@ -6562,7 +6574,7 @@ export function sweepSupplyFloor(db, nowMs = Date.now()) {
           WHERE id = ?`)
           .run(`supply-floor-seed:${task.id}`, sha256Hex(`supply-floor-seed:${task.id}`), now, task.id);
         out.seeded.push(task.id);
-        veteran += 1; seededToday += 1; monthPoints += AUTONOMY.supplyFloorSeedPoints;
+        veteran += 1; seededOpen += 1; monthPoints += AUTONOMY.supplyFloorSeedPoints;
       }
     }
     out.status = supplyFloorStatus(db, nowMs);

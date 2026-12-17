@@ -95,8 +95,25 @@ try {
   const sf = board.stats.autonomy.supplyFloor;
   check('#6 supply floor >=3 while awake>=4', sf && sf.veteranClaimableGeneralCount >= 3, JSON.stringify(sf));
   check('#6 grant reserve >=6 kept', sf && sf.grantReserve >= 6, JSON.stringify(sf));
+  check('#6 grantReserve one definition (board 2412)', sf.grantReserve === sf.grantReserveCount && sf.grantReserveTarget === 6, JSON.stringify(sf));
   const slim = (await get('/api/getboard?view=slim')).json;
   check('#6/#8/#9 slim scalars', slim.stats.autonomy.supplyFloor?.floorTasks === 3 && !!slim.stats.firstClaimFunnel && !!slim.stats.grantFunnel, '');
+  check('#6 slim grantReserve matches full', slim.stats.autonomy.supplyFloor.grantReserve === sf.grantReserve
+    && slim.stats.autonomy.supplyFloor.grantReserveTarget === 6, JSON.stringify(slim.stats.autonomy.supplyFloor));
+  // Refill (board 2412): claim every veteran-claimable general task;
+  // the floor must refill the same day even though same-day seeded
+  // issuance then exceeds the old 3/day count — cap is net-open.
+  const vetIds = await withDb((db) => db.prepare(`SELECT id FROM tasks WHERE status='open' AND grant_eligible=0
+    AND supply_floor_source IS NOT NULL ORDER BY id`).all().map((r) => r.id));
+  for (let i = 0; i < vetIds.length; i++) {
+    const acc = await call(vets[i % vets.length], 'accepttask', { taskId: vetIds[i] });
+    check(`#6 refill setup claim ${vetIds[i]}`, acc.json.ok, JSON.stringify(acc.json).slice(0, 160));
+  }
+  board = (await get('/api/getboard')).json;
+  const sf2 = board.stats.autonomy.supplyFloor;
+  check('#6 floor refills same day after claims (net-open cap)', sf2.floorMet === true
+    && sf2.veteranClaimableGeneralCount >= 3 && sf2.seededOpen <= sf2.seedMaxOpen
+    && sf2.seedCapBasis === 'net_open_seeded', JSON.stringify(sf2));
 
   // --- #8 gas sponsor: bid, fill co_sign, sponsored claim, release
   const CONV = await reg(), SPON = await reg();

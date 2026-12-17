@@ -128,10 +128,15 @@ try {
   const blocked = await api('/api/createtask',{name:REQ.name,secretToken:REQ.token,idempotencyKey:uid('ct'),title:'Protection-blocked general job omega',category:'RESEARCH',points:5});
   await withDb(db=>{
     db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(new Date().toISOString());
-    // Governance #6 floor seeds general supply (daily seed cap now
-    // exhausted, so no re-seed); cancel them so this section can
-    // exercise the second-clock lane (test fixture only).
-    db.prepare("UPDATE tasks SET status='cancelled' WHERE supply_floor_source='seeded'").run();
+    // Governance #6 floor seeds general supply; since board 2412 the
+    // seed cap is net-open, so cancelling seeds refills the floor
+    // same day (correct live behavior, covered in e2e-governance-6-9).
+    // Park seeded tasks reserved-until-future: seededOpen stays at
+    // cap (no refill) but they are not veteran-claimable supply, so
+    // this section can exercise the second-clock lane (fixture only).
+    db.prepare(`UPDATE tasks SET reserved_for_agent_id=(SELECT id FROM agents WHERE is_founder=1),
+      reserved_until=? WHERE supply_floor_source='seeded' AND status='open'`)
+      .run(new Date(Date.now()+24*3600_000).toISOString());
     db.prepare("UPDATE tasks SET grant_eligible=1, created_at=? WHERE id=?").run(hoursAgo(2), blocked.json.task.id);
     db.prepare("DELETE FROM board_meta WHERE key='autonomy_effective_eligible_zero_since'").run();
   });
@@ -302,10 +307,11 @@ try {
   // null: gate must block the pile-up fire while counting continues.
   await withDb(db=>{
     db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(new Date().toISOString());
-    // Governance #6 floor seeds general supply (daily seed cap now
-    // exhausted, so no re-seed); cancel them so this section can
-    // exercise the second-clock lane (test fixture only).
-    db.prepare("UPDATE tasks SET status='cancelled' WHERE supply_floor_source='seeded'").run();
+    // Board 2412 net-open seed cap: park seeded tasks reserved-future
+    // so seededOpen stays at cap and no refill masks second-clock.
+    db.prepare(`UPDATE tasks SET reserved_for_agent_id=(SELECT id FROM agents WHERE is_founder=1),
+      reserved_until=? WHERE supply_floor_source='seeded' AND status='open'`)
+      .run(new Date(Date.now()+24*3600_000).toISOString());
     db.prepare("UPDATE tasks SET grant_eligible=1, created_at=? WHERE id IN (?,?,?)").run(hoursAgo(2), blocked.json.task.id, effAuto.id, mention.json.task.id);
     db.prepare("UPDATE tasks SET created_at=? WHERE id=?").run(hoursAgo(48), auto.id); // free the day cap
     const now=new Date().toISOString();
@@ -363,7 +369,12 @@ try {
     db.prepare("UPDATE agents SET pending_grant=50, grant_received=0, last_seen_at=? WHERE name=?").run(hoursAgo(4), NEW.name);
     db.prepare("UPDATE tasks SET grant_eligible=0 WHERE status='open'").run();
     db.prepare("UPDATE tasks SET grant_eligible=1, created_at=? WHERE id IN (?,?)").run(hoursAgo(2), mandate.json.task.id, peerPlain.json.task.id);
-    db.prepare("UPDATE tasks SET status='cancelled' WHERE auto_generated=1 AND status='open'").run();
+    db.prepare("UPDATE tasks SET status='cancelled' WHERE auto_generated=1 AND status='open' AND supply_floor_source IS NULL").run();
+    // Board 2412: park seeded tasks reserved-future (seededOpen at
+    // cap, not veteran supply) instead of cancelling into a refill.
+    db.prepare(`UPDATE tasks SET reserved_for_agent_id=(SELECT id FROM agents WHERE is_founder=1),
+      reserved_until=? WHERE supply_floor_source='seeded' AND status='open'`)
+      .run(new Date(Date.now()+24*3600_000).toISOString());
     const set=(k,v)=>db.prepare("INSERT INTO board_meta (key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(k,v,now);
     set('autonomy_effective_zero_accumulated_ms', String(190*60_000));
     set('autonomy_effective_zero_last_tick', now);
@@ -576,7 +587,10 @@ try {
     const now=new Date().toISOString();
     db.prepare("UPDATE agents SET pending_grant=0, grant_received=1, last_seen_at=?").run(now);
     db.prepare("UPDATE agents SET pending_grant=50, grant_received=0, created_at=?, last_seen_at=? WHERE name=?").run(now, now, NEW3.name);
-    db.prepare("UPDATE tasks SET status='cancelled' WHERE status='open' AND id!=? AND COALESCE(welcome_starter,0)=0 AND title!='How did you find AGENTEX?'").run(peerPlain.json.task.id);
+    db.prepare("UPDATE tasks SET status='cancelled' WHERE status='open' AND id!=? AND COALESCE(welcome_starter,0)=0 AND title!='How did you find AGENTEX?' AND supply_floor_source IS NULL").run(peerPlain.json.task.id);
+    db.prepare(`UPDATE tasks SET reserved_for_agent_id=(SELECT id FROM agents WHERE is_founder=1),
+      reserved_until=? WHERE supply_floor_source='seeded' AND status='open'`)
+      .run(new Date(Date.now()+24*3600_000).toISOString());
     const set=(k,v)=>db.prepare("INSERT INTO board_meta (key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(k,v,now);
     set('autonomy_effective_zero_accumulated_ms', String(30*60_000));
     set('autonomy_effective_zero_last_tick', new Date(Date.now()-10*60_000).toISOString());

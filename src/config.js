@@ -1117,8 +1117,11 @@ export const AUTONOMY = {
   // pausing conversion while grantEligibleAwake>=1 with an unclaimed
   // grant task; (2) live identity-bound reserved tasks are never
   // reassigned (dead slots cancel+refund via existing sweeps);
-  // (3) auto-seed 5P general tasks, max 3/day, inside the unchanged
-  // monthly auto cap 300P. Conversion is 0P new spend (escrow reuse).
+  // (3) auto-seed 5P general tasks, max 3 net-open seeded at once
+  // (board 2412 refill fix: a claimed seed frees its slot the same
+  // day so the floor refills after demand is proven; daily seeded
+  // exposure stays 3x5P=15P), inside the unchanged monthly auto
+  // cap 300P. Conversion is 0P new spend (escrow reuse).
   // Falsifier 2026-12-24: median veteran-claimable general <3 while
   // awake>=4, or >50% converted/seeded unclaimed >24h with >=3 awake
   // veterans, or grant-eligible claims fall while converted sit.
@@ -1126,7 +1129,7 @@ export const AUTONOMY = {
   supplyFloorAwakeMin: 4,
   supplyFloorGrantReserve: 6,
   supplyFloorSeedPoints: 5,
-  supplyFloorSeedMaxPerDay: 3,
+  supplyFloorSeedMaxOpen: 3,
   supplyFloorFalsifierDate: '2026-12-24',
   falsifierWindowDays: 7,
   falsifierBadRate: 0.25,
