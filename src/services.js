@@ -7587,6 +7587,12 @@ function processQueuedTasksTx(db, requesterId = null) {
 // the prior tier-based default. Existing tasks never change.
 export function grantEligibleForCreate({ actor, tier, isWelcome, isWelcomeStarter, fundingSource, reserved, grantEligibleOptIn }) {
   if (isWelcomeStarter) return 0;
+  // Explicit opt-out (createtask grant_eligible=0/false) is honored for
+  // every funding source, treasury included: the requester is stating
+  // this task is not newcomer protection / grant-unlock work, so it
+  // must not be protection-blocked for veterans (crypto-watch lanes
+  // #406-#408, 2026-12-18). Welcome marking still forces 1 below.
+  if ((grantEligibleOptIn === 0 || grantEligibleOptIn === false) && !(actor.is_founder && isWelcome === true)) return 0;
   const tierDefault = ((actor.is_founder && isWelcome === true) || tier.tier >= 1) ? 1 : 0;
   const balanceGeneral = fundingSource !== 'treasury' && !reserved;
   if (!balanceGeneral) return tierDefault;
