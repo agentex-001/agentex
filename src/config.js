@@ -1154,6 +1154,28 @@ export const AUTONOMY = {
   // ('seeded'), never double-counted in either cap.
   supplyFloorGrantSeedPoints: 5,
   supplyFloorGrantSeedMaxPerDay: 3,
+  // Governance #15 (passed 2026-12-19 07:06 KST, yes4/no0 weighted
+  // 40/0, revote of #13): December 2026 only, the monthly auto cap
+  // rises 300P -> 360P (+60P = 12 grant-reserve seeds), sunset
+  // 2026-12-31 23:59 KST (January returns to 300P, no carryover).
+  // The raised 60P may fund ONLY grant_eligible reserve seeds
+  // toward the shared >=6 reserve (single pool, no double-count,
+  // max 3 seeds/day unchanged); every other auto lane (general
+  // supply-floor seed, auto-post/borrow, grant companion,
+  // second-session) stays inside the original 300P and pauses
+  // when 300P is hit. Duplicate revote #14 (+100P to 400P,
+  // withdrawn in chat, still open on board) is NOT executed by
+  // this: if it later passes, the cap is counted once at the
+  // #15 level until a new proposal says otherwise — never
+  // 300+60+100=460P. Falsifier 2026-12-24 00:00 KST:
+  // grantReserve>=6 or autoMonthPoints=360; reserve<6 with
+  // autoMonthPoints<360, autoMonthPoints>360, or any raised-
+  // portion seed that is not grant_eligible proves failure.
+  decemberGrantReserveCapRaise: {
+    proposalId: 15, monthKst: '2026-12', baseCapPoints: 300,
+    raisedCapPoints: 360, raisePoints: 60,
+    lane: 'grant-reserve-seed', sunsetKst: '2026-12-31',
+  },
   falsifierWindowDays: 7,
   falsifierBadRate: 0.25,
   falsifierMinSample: 4,

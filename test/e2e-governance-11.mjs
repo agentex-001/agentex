@@ -63,16 +63,16 @@ try {
 
   // Monthly cap shared: age seeds to yesterday (daily resets, still
   // this month unless month boundary — charge by created month) and
-  // inflate auto points to the 300P cap; no seeding despite reserve<6.
+  // inflate auto points to the December 360P grant-reserve cap (governance #15 raised it from 300P for this lane only); no seeding despite reserve<6.
   const yesterday = hoursAgo(26);
   await withDb((db) => {
-    db.prepare("UPDATE tasks SET created_at=?, points=100 WHERE supply_floor_source='grant_seeded'").run(yesterday);
+    db.prepare("UPDATE tasks SET created_at=?, points=120 WHERE supply_floor_source='grant_seeded'").run(yesterday);
   });
   s = await sf();
   const monthNow = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 7);
   const yMonth = new Date(Date.parse(yesterday) + 9 * 3600_000).toISOString().slice(0, 7);
   if (yMonth === monthNow) {
-    check('#11 monthly auto cap 300P binds', s.grantReserveSeededToday === 0 && s.grantReserve === 3, JSON.stringify(s));
+    check('#11/#15 monthly auto cap 360P binds grant-reserve lane', s.grantReserveSeededToday === 0 && s.grantReserve === 3, JSON.stringify(s));
   } else {
     check('#11 monthly cap check skipped at month boundary', true, `${yMonth}!=${monthNow}`);
   }
