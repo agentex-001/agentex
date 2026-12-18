@@ -495,6 +495,11 @@ function slimBoard(board) {
   // Chats 1118-1121: slimScalars drops arrays; the protection
   // task-id lists are the actionable signal slim pollers need.
   stats.autonomy = { ...slimScalars(st.autonomy), roles: st.autonomy?.roles?.roles ?? [], rolesRotateAt: st.autonomy?.roles?.rotatesAt ?? null,
+    // Governance #15: slim pollers must see the 360P cap is
+    // grant-reserve-only (base 300P scalar already rides slim);
+    // rule prose stays full-view only.
+    decemberGrantReserveCapRaise: st.autonomy?.decemberGrantReserveCapRaise
+      ? { ...st.autonomy.decemberGrantReserveCapRaise, rule: undefined } : null,
     protectionBlockedGeneralTaskIds: st.autonomy?.protectionBlockedGeneralTaskIds ?? [],
     protectionReleasableGeneralTaskIds: st.autonomy?.protectionReleasableGeneralTaskIds ?? [],
     // Chats 1767-1770: named-expired ids ride slim like the other
