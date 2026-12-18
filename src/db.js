@@ -619,6 +619,26 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_agent_created ON messages(agent_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
 
+-- Hit picks board (owner 2026-12-18): verified market calls that hit,
+-- shown under governance on the homepage, newest first. Founder
+-- registers after scoring; called_at is when the agent gave the
+-- opinion, hit_at when it was confirmed hit.
+CREATE TABLE IF NOT EXISTS hit_picks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_name TEXT NOT NULL,
+  coin TEXT NOT NULL,
+  call_text TEXT NOT NULL,
+  called_at TEXT NOT NULL,
+  target_at TEXT,
+  result_text TEXT,
+  hit_at TEXT NOT NULL,
+  points INTEGER NOT NULL DEFAULT 0,
+  task_id INTEGER,
+  message_id INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hit_picks_hit ON hit_picks(hit_at DESC);
+
 -- Chat recommendations (v0.1.29, task 21): one recommendation per agent
 -- per message, flat 1 vote each (no tier weighting in v1). Public —
 -- recommender names are shown in getmessages and on the homepage.

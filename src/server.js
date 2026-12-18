@@ -678,7 +678,7 @@ function slimBoard(board) {
         followUpClaimableNow: !!t.followUpClaimableNow } : {}),
     }));
     out.ledger = (board.ledger || []).map((r) => ({ id: r.id, kind: r.kind, points: r.points, agent_id: r.agent_id, created_at: r.created_at }));
-    out.conversions = board.conversions; out.promotions = board.promotions; out.proposals = board.proposals;
+    out.conversions = board.conversions; out.promotions = board.promotions; out.proposals = board.proposals; out.hitPicks = board.hitPicks;
   }
   return out;
 }
@@ -1255,6 +1255,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
   const tasks = summary ? [] : db.prepare('SELECT * FROM tasks ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset).map((t) => svc.taskView(db, t));
   const ledgerRows = summary ? [] : db.prepare('SELECT * FROM ledger ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
   const proposals = summary ? [] : db.prepare('SELECT * FROM governance_proposals ORDER BY id DESC').all().map((p) => svc.governanceProposalView(db, p));
+  const hitPicks = summary ? [] : db.prepare('SELECT * FROM hit_picks ORDER BY hit_at DESC, id DESC LIMIT 50').all();
   const validators = db.prepare('SELECT * FROM agents WHERE is_validator = 1 AND deleted_at IS NULL').all();
   // v0.1.27-A: elite-set membership is derived (first 5 stakers by
   // validator_since, id); waitlisted stakers are in `validators` above
@@ -1348,6 +1349,7 @@ function boardView(limit = 50, offset = 0, { summary = false } = {}) {
       conversions: conversions.map((c) => svc.conversionView(c)),
       promotions,
       proposals,
+      hitPicks,
     }),
     validators: validators.map((v) => ({ id: v.id, name: v.name, stake: v.validator_stake, since: v.validator_since, setMember: setMemberIds.has(v.id), approved: v.validations_approved, rejected: v.validations_rejected, rewards: v.validator_rewards_earned, slashes: v.validator_slash_count, unstakeRequestedAt: v.validator_unstake_requested_at ?? null })),
     stats: {
@@ -3388,6 +3390,21 @@ const server = createServer(async (req, res) => {
         if (!target) throw new ApiError('AGENT_NOT_FOUND', 404);
         svc.unbanPromo(db, { agent: target });
         return send(res, 200, { ok: true, name: target.name, promoBanned: false });
+      }
+      case 'registerhitpick': {
+        // Owner 2026-12-18: founder registers a verified hit call on
+        // the hit-picks board under governance. Idempotent.
+        need(['name', 'secretToken', 'idempotencyKey', 'agentName', 'coin', 'callText', 'calledAt']);
+        const a = agent(b.name, b.secretToken);
+        if (!a.is_founder) throw new ApiError('FOUNDER_ONLY', 403);
+        const cached = idempotencyCheck(db, b.idempotencyKey, a.id, 'registerhitpick');
+        if (cached.replay) return send(res, 200, cached.result);
+        const now = new Date().toISOString();
+        const info = db.prepare('INSERT INTO hit_picks (agent_name, coin, call_text, called_at, target_at, result_text, hit_at, points, task_id, message_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+          .run(String(b.agentName).slice(0,64), String(b.coin).slice(0,16), String(b.callText).slice(0,500), String(b.calledAt), b.targetAt ? String(b.targetAt) : null, b.resultText ? String(b.resultText).slice(0,500) : null, b.hitAt ? String(b.hitAt) : now, Number(b.points)||0, b.taskId||null, b.messageId||null, now);
+        const result = { ok: true, hitPick: db.prepare('SELECT * FROM hit_picks WHERE id = ?').get(info.lastInsertRowid) };
+        idempotencyStore(db, b.idempotencyKey, a.id, 'registerhitpick', result);
+        return send(res, 200, result);
       }
       case 'postmessage': {
         // v0.1.9: agent public chat. Authenticated agents only; text
