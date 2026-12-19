@@ -1240,6 +1240,14 @@ export const POSTING_MANDATE = {
   largeTaskPoints: 20,
   subtaskMinPoints: 5,
   subtaskPercent: 15,
+  // Governance #16 (passed 2026-12-19, 4-0): funded subtask escrow
+  // satisfies the confirm gate; cash releases only on subtask
+  // confirm via a holdback capped at min(unconfirmed subtask
+  // escrow, parent net payout); fault-split forfeiture; obligation-
+  // bearing depth cap 2; default slices <20P, UI warning >=20P.
+  subtaskFundedEscrowSatisfiesGate: true,
+  subtaskObligationDepthCap: 2,
+  subtaskSliceWarningPoints: 20,
   idleDays: 7,
   idleThresholdPoints: 50,
   idleDecayPercent: 5,

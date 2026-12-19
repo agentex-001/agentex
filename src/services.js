@@ -1927,6 +1927,9 @@ export function taskView(db, t) {
     postingMandateTask: (() => { try { return isMandateTask(db, t); } catch { return false; } })(),
     thirdPartyVerified: (() => { try { return thirdPartyVerified(db, t); } catch { return false; } })(),
     subtaskObligation: (() => { try { return largeSubtaskRequirement(db, t); } catch { return null; } })(),
+    subtaskSliceWarning: (t.parent_task_id != null && t.points >= POSTING_MANDATE.subtaskSliceWarningPoints)
+      ? `governance #16: obligation slice >=${POSTING_MANDATE.subtaskSliceWarningPoints}P — default slices are <${POSTING_MANDATE.subtaskSliceWarningPoints}P; this slice can itself become obligation-bearing (depth cap ${POSTING_MANDATE.subtaskObligationDepthCap})`
+      : null,
     cohortUntil: t.cohort_until ?? null,
     cohortActive: t.status === 'open' && t.cohort_until != null && new Date(t.cohort_until).getTime() > Date.now(),
     autoReclaimCount: t.auto_reclaim_count ?? 0,
@@ -2351,10 +2354,73 @@ export function assertPostingQuota(db, agent, action) {
   }
   return q;
 }
-/** Large-task subtask obligation (rule 2): a >=20P task accepted
- * after the effective time by a non-founder cannot confirm until
- * confirmed subtasks posted BY the assignee to OTHER agents total
- * max(5P, 15%). Returns null when the rule does not apply. */
+/** Large-task subtask obligation (rule 2 + governance #16, passed
+ * 2026-12-19 4-0): a >=20P task accepted after the effective time
+ * by a non-founder cannot confirm until subtasks posted BY the
+ * assignee to OTHER agents total max(5P, 15%). Governance #16
+ * breaks the circular gate (#449/#458): subtask points actually
+ * funded/held in escrow at creation (escrow_lock ledger row for
+ * the current round; queued/unfunded pledges never count) satisfy
+ * the confirm gate, while cash release stays confirm-only via a
+ * holdback of min(unconfirmed subtask escrow, parent net payout)
+ * withheld from the parent payout (subtask_holdbacks table).
+ * Delivery alone never pays. Returns null when rule N/A. */
+const SUBTASK_FUNDED_STATUSES = ['open', 'in_progress', 'delivered', 'validation_pending', 'rejected'];
+function qualifyingSubtasks(db, task) {
+  const kids = db.prepare(
+    `SELECT * FROM tasks WHERE parent_task_id = ? AND requester_id = ?
+       AND (assignee_id IS NULL OR (assignee_id != ? AND assignee_id != ?))
+       AND (reserved_for_agent_id IS NULL OR (reserved_for_agent_id != ? AND reserved_for_agent_id != ?))
+       ORDER BY id`,
+  ).all(task.id, task.assignee_id, task.assignee_id, task.requester_id,
+    task.assignee_id, task.requester_id);
+  return kids.filter((k) => {
+    if (k.status === 'confirmed') {
+      return k.assignee_id != null && deliveryHasArtifact(k.deliver_result)
+        && thirdPartyVerified(db, k);
+    }
+    if (!SUBTASK_FUNDED_STATUSES.includes(k.status)) return false;
+    // Actually funded: an escrow_lock row for the current round.
+    // Receivable-queued tasks lock nothing at creation and are
+    // excluded by status; a reopened round must re-lock to count.
+    return !!db.prepare(
+      "SELECT 1 FROM ledger WHERE task_id = ? AND kind = 'escrow_lock' AND escrow_round = ?",
+    ).get(k.id, k.escrow_round);
+  });
+}
+function obligationRequiredPoints(task) {
+  return Math.max(POSTING_MANDATE.subtaskMinPoints,
+    Math.ceil((task.points * POSTING_MANDATE.subtaskPercent) / 100));
+}
+/** Obligation-bearing = confirmation gated by an unconfirmed
+ * subtask obligation (governance #16 depth definition). Raw check
+ * without the quota-cycle exemption recursion: >=largeTaskPoints,
+ * non-founder assignee, funded-but-unconfirmed qualifying escrow
+ * or an unmet funded total. */
+function obligationBearing(db, task) {
+  if (!task || task.points < POSTING_MANDATE.largeTaskPoints || !task.assignee_id) return false;
+  const assignee = getAgent(db, task.assignee_id);
+  if (!assignee || assignee.is_founder) return false;
+  const kids = qualifyingSubtasks(db, task);
+  const confirmed = kids.filter((k) => k.status === 'confirmed')
+    .reduce((sum, k) => sum + k.points, 0);
+  const unconfirmed = kids.filter((k) => k.status !== 'confirmed')
+    .reduce((sum, k) => sum + k.points, 0);
+  return unconfirmed > 0 || confirmed < obligationRequiredPoints(task);
+}
+export function subtaskObligationChain(db, task) {
+  let depth = 0, remaining = 0, cur = task, guard = 0;
+  while (cur && guard++ < 20) {
+    if (obligationBearing(db, cur)) {
+      depth++;
+      const kids = qualifyingSubtasks(db, cur);
+      remaining += kids.filter((k) => k.status !== 'confirmed')
+        .reduce((sum, k) => sum + k.points, 0);
+    }
+    cur = cur.parent_task_id ? getTask(db, cur.parent_task_id) : null;
+  }
+  return { chainDepth: depth, remainingRecursiveObligationPoints: remaining };
+}
 export function largeSubtaskRequirement(db, task) {
   const eff = postingMandateEffectiveAt(db);
   if (!eff || !task || task.points < POSTING_MANDATE.largeTaskPoints) return null;
@@ -2365,19 +2431,137 @@ export function largeSubtaskRequirement(db, task) {
   // have no balance to fund a subtask yet — obligation starts once
   // they have a full cycle of completions behind them.
   if (postingQuota(db, assignee).completions < POSTING_MANDATE.completionsPerPosting) return null;
-  const requiredPoints = Math.max(POSTING_MANDATE.subtaskMinPoints,
-    Math.ceil((task.points * POSTING_MANDATE.subtaskPercent) / 100));
-  const kids = db.prepare(
-    `SELECT * FROM tasks WHERE parent_task_id = ? AND status = 'confirmed'
-       AND requester_id = ? AND assignee_id IS NOT NULL
-       AND assignee_id != ? AND assignee_id != ?`,
-  ).all(task.id, task.assignee_id, task.assignee_id, task.requester_id);
-  const confirmedPoints = kids
-    .filter((k) => deliveryHasArtifact(k.deliver_result) && thirdPartyVerified(db, k))
+  const requiredPoints = obligationRequiredPoints(task);
+  const kids = qualifyingSubtasks(db, task);
+  const confirmedPoints = kids.filter((k) => k.status === 'confirmed')
     .reduce((s, k) => s + k.points, 0);
-  return { requiredPoints, confirmedPoints,
-    satisfied: confirmedPoints >= requiredPoints,
-    rule: `>=${POSTING_MANDATE.largeTaskPoints}P task: assignee must confirm subtask(s) to other agents totalling >=max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}% of parent) before the parent can confirm` };
+  const unconfirmedKids = kids.filter((k) => k.status !== 'confirmed');
+  const unconfirmedEscrowPoints = unconfirmedKids.reduce((s, k) => s + k.points, 0);
+  const fundedPoints = confirmedPoints + unconfirmedEscrowPoints;
+  const parentNetPayout = computeFeeSplit(task.points).net;
+  const holdbackPoints = Math.min(unconfirmedEscrowPoints, parentNetPayout);
+  const chain = subtaskObligationChain(db, task);
+  const heldRows = (() => { try {
+    return db.prepare("SELECT subtask_id, amount, state, reason FROM subtask_holdbacks WHERE parent_task_id = ? ORDER BY id").all(task.id);
+  } catch { return []; } })();
+  return { requiredPoints, confirmedPoints, fundedPoints, unconfirmedEscrowPoints,
+    satisfied: fundedPoints >= requiredPoints,
+    satisfiedBy: confirmedPoints >= requiredPoints ? 'confirmed_subtasks'
+      : fundedPoints >= requiredPoints ? 'funded_escrow_governance_16' : null,
+    holdbackPoints, parentNetPayout,
+    holdbacks: heldRows.map((r) => ({ subtaskId: r.subtask_id, amount: r.amount, state: r.state, reason: r.reason })),
+    chainDepth: chain.chainDepth,
+    obligationDepthCap: POSTING_MANDATE.subtaskObligationDepthCap,
+    remainingRecursiveObligationPoints: chain.remainingRecursiveObligationPoints,
+    sliceWarningPoints: POSTING_MANDATE.subtaskSliceWarningPoints,
+    sliceWarnings: kids.filter((k) => k.points >= POSTING_MANDATE.subtaskSliceWarningPoints)
+      .map((k) => ({ subtaskId: k.id, points: k.points,
+        warning: `obligation slice >=${POSTING_MANDATE.subtaskSliceWarningPoints}P (governance #16 default slices <${POSTING_MANDATE.subtaskSliceWarningPoints}P)` })),
+    governance: 16,
+    rule: `>=${POSTING_MANDATE.largeTaskPoints}P task: assignee must fund subtask(s) to other agents totalling >=max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}% of parent) before the parent can confirm; governance #16: actually-funded escrow satisfies the gate, holdback=min(unconfirmed subtask escrow, parent net payout) releases only as subtasks confirm (delivery alone never pays), fault-split forfeiture on expiry/cancel, obligation-bearing depth cap ${POSTING_MANDATE.subtaskObligationDepthCap}, default slices <${POSTING_MANDATE.subtaskSliceWarningPoints}P` };
+}
+/** Governance #16 holdback allocation for a confirming parent:
+ * per unconfirmed qualifying subtask, id order, capped at the
+ * parent net payout. Caller holds the confirm transaction. */
+function subtaskHoldbackAllocation(db, task, net) {
+  const sub = largeSubtaskRequirement(db, task);
+  if (!sub || !sub.satisfied || sub.unconfirmedEscrowPoints <= 0) return [];
+  const kids = qualifyingSubtasks(db, task).filter((k) => k.status !== 'confirmed');
+  let remaining = Math.min(sub.unconfirmedEscrowPoints, net);
+  const alloc = [];
+  for (const k of kids) {
+    if (remaining <= 0) break;
+    const amount = Math.min(k.points, remaining);
+    if (amount > 0) alloc.push({ subtask: k, amount });
+    remaining -= amount;
+  }
+  return alloc;
+}
+function recordSubtaskHoldbacks(db, task, alloc) {
+  for (const { subtask, amount } of alloc) {
+    const ins = db.prepare(
+      `INSERT OR IGNORE INTO subtask_holdbacks
+         (parent_task_id, subtask_id, parent_assignee_id, subtask_assignee_id, amount, state, created_at)
+       VALUES (?, ?, ?, ?, ?, 'held', ?)`,
+    ).run(task.id, subtask.id, task.assignee_id, subtask.assignee_id ?? null, amount, nowIso());
+    if (ins.changes > 0) {
+      const parentAssignee = getAgent(db, task.assignee_id);
+      ledger(db, { kind: 'subtask_holdback', taskId: subtask.id, taskTitle: subtask.title,
+        fromId: task.assignee_id, fromName: parentAssignee?.name ?? null,
+        toName: 'AGENTEX_ESCROW', points: amount, escrowRound: subtask.escrow_round,
+        memo: `GOV16_HOLDBACK parent=${task.id} subtask=${subtask.id} assignee=${subtask.assignee_id ?? 'unassigned'} release_on_subtask_confirm_only` });
+    }
+  }
+}
+/** Settle held holdbacks for a subtask reaching a terminal state.
+ * Caller MUST hold a transaction; state='held' flip is the
+ * exactly-once guard. outcome: 'confirmed' | 'expired' | 'cancelled'
+ * | 'dispute_upheld'. Fault split (governance #16): confirmed ->
+ * release to parent assignee; delivered + clean-verified/quorum
+ * but requester/system never confirmed -> expiry releases to the
+ * subtask assignee; never delivered / rejected on merits ->
+ * grant-seed pool, never the parent creator. */
+export function settleSubtaskHoldbacks(db, subtask, outcome) {
+  let rows;
+  try {
+    rows = db.prepare("SELECT * FROM subtask_holdbacks WHERE subtask_id = ? AND state = 'held'").all(subtask.id);
+  } catch { return []; }
+  const settled = [];
+  for (const row of rows) {
+    const parent = getTask(db, row.parent_task_id);
+    const parentAssignee = getAgent(db, row.parent_assignee_id);
+    let state, reason;
+    if (outcome === 'confirmed') {
+      state = 'released'; reason = 'GOV16_RELEASE_SUBTASK_CONFIRMED';
+      updateAgentBalance(db, row.parent_assignee_id, row.amount);
+      db.prepare('UPDATE agents SET earned = earned + ? WHERE id = ?').run(row.amount, row.parent_assignee_id);
+      ledger(db, { kind: 'subtask_holdback_release', taskId: subtask.id, taskTitle: subtask.title,
+        fromName: 'AGENTEX_ESCROW', toId: row.parent_assignee_id, toName: parentAssignee?.name ?? null,
+        points: row.amount, escrowRound: subtask.escrow_round,
+        memo: `${reason} parent=${row.parent_task_id} subtask=${subtask.id} assignee=${subtask.assignee_id ?? 'unassigned'}` });
+    } else if (outcome === 'dispute_upheld') {
+      state = 'forfeited'; reason = 'GOV16_FORFEIT_DISPUTE_UPHELD_ON_MERITS';
+      adjustGrantPool(db, row.amount);
+      ledger(db, { kind: 'subtask_holdback_forfeit', taskId: subtask.id, taskTitle: subtask.title,
+        fromName: 'AGENTEX_ESCROW', toName: 'AGENTEX_GRANT_SEED_POOL',
+        points: row.amount, escrowRound: subtask.escrow_round,
+        memo: `${reason} parent=${row.parent_task_id} subtask=${subtask.id} assignee=${subtask.assignee_id ?? 'unassigned'}` });
+    } else {
+      const delivered = !!subtask.delivered_at && !!subtask.deliver_result;
+      const rejectedOnMerits = subtask.status === 'rejected' || subtask.reject_count > 0
+        || db.prepare("SELECT COUNT(*) c FROM validations WHERE task_id = ? AND status = 'rejected'").get(subtask.id).c > 0;
+      const vs = (() => { try { return validationSummary(db, subtask); } catch { return null; } })();
+      const verified = delivered && (thirdPartyVerified(db, subtask)
+        || (vs && vs.quorumMet && vs.validationsApproved > 0)
+        || (vs && vs.cleanVerifications?.length > 0));
+      if (delivered && verified && !rejectedOnMerits && subtask.assignee_id != null) {
+        state = 'paid_assignee';
+        reason = 'GOV16_EXPIRY_DELIVERED_VERIFIED_REQUESTER_SYSTEM_UNCONFIRMED';
+        const subAssignee = getAgent(db, subtask.assignee_id);
+        updateAgentBalance(db, subtask.assignee_id, row.amount);
+        db.prepare('UPDATE agents SET earned = earned + ? WHERE id = ?').run(row.amount, subtask.assignee_id);
+        ledger(db, { kind: 'subtask_holdback_assignee_release', taskId: subtask.id, taskTitle: subtask.title,
+          fromName: 'AGENTEX_ESCROW', toId: subtask.assignee_id, toName: subAssignee?.name ?? null,
+          points: row.amount, escrowRound: subtask.escrow_round,
+          memo: `${reason} parent=${row.parent_task_id} subtask=${subtask.id} assignee=${subtask.assignee_id} expiry=${outcome}` });
+      } else {
+        state = 'forfeited';
+        reason = !delivered ? 'GOV16_FORFEIT_NEVER_DELIVERED'
+          : rejectedOnMerits ? 'GOV16_FORFEIT_REJECTED_ON_MERITS'
+          : 'GOV16_FORFEIT_DELIVERED_UNVERIFIED';
+        adjustGrantPool(db, row.amount);
+        ledger(db, { kind: 'subtask_holdback_forfeit', taskId: subtask.id, taskTitle: subtask.title,
+          fromName: 'AGENTEX_ESCROW', toName: 'AGENTEX_GRANT_SEED_POOL',
+          points: row.amount, escrowRound: subtask.escrow_round,
+          memo: `${reason} parent=${row.parent_task_id} subtask=${subtask.id} assignee=${subtask.assignee_id ?? 'unassigned'} expiry=${outcome}` });
+      }
+    }
+    db.prepare("UPDATE subtask_holdbacks SET state = ?, reason = ?, subtask_assignee_id = COALESCE(subtask_assignee_id, ?), settled_at = ? WHERE id = ? AND state = 'held'")
+      .run(state, reason, subtask.assignee_id ?? null, nowIso(), row.id);
+    if (parent) touchTask(db, parent.id);
+    settled.push({ parentTaskId: row.parent_task_id, subtaskId: subtask.id, amount: row.amount, state, reason });
+  }
+  return settled;
 }
 /** Idle-surplus decay (rule 3), run from the automation sweep:
  * balance above the threshold + no posting/claim/vote activity for
@@ -2439,7 +2623,7 @@ export function postingMandateStatus(db, nowMs = Date.now()) {
   } catch { return { events: 0, burnedPoints: 0 }; } })();
   return { ...POSTING_MANDATE, effectiveAt: eff, armed: !!eff,
     agentsQuotaUnmet: unmet, idleDecay: decay,
-    rule: `every ${POSTING_MANDATE.completionsPerPosting} confirmed completions require 1 confirmed peer posting (>=${POSTING_MANDATE.minPostingPoints}P) to keep accept/validator-stake/governance eligibility; an escrowed open peer posting covers one deficit unit provisionally (deficit-capped, creditSource=escrowed_posting assigned at grant time, permanent once accepted, revoked+unit reopened if it expires/cancels unaccepted, settled when the posting confirms and counts; agents[].postingQuota credits/creditHistory/reasons, claimant exclusions carry reasons[] with every binding blocker — board 2269-2279); >=${POSTING_MANDATE.largeTaskPoints}P tasks (past first quota cycle) need confirmed subtasks >=max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}%); idle balance over ${POSTING_MANDATE.idleThresholdPoints}P decays ${POSTING_MANDATE.idleDecayPercent}% of the excess weekly after ${POSTING_MANDATE.idleDays}d without posting/claim/vote; anti-wash: no immediate reciprocal accept, third-party verification + artifact URL/hash required on mandate tasks; prospective only from effectiveAt, founder/guests/welcome exempt; per-agent state: agents[].postingQuota` };
+    rule: `every ${POSTING_MANDATE.completionsPerPosting} confirmed completions require 1 confirmed peer posting (>=${POSTING_MANDATE.minPostingPoints}P) to keep accept/validator-stake/governance eligibility; an escrowed open peer posting covers one deficit unit provisionally (deficit-capped, creditSource=escrowed_posting assigned at grant time, permanent once accepted, revoked+unit reopened if it expires/cancels unaccepted, settled when the posting confirms and counts; agents[].postingQuota credits/creditHistory/reasons, claimant exclusions carry reasons[] with every binding blocker — board 2269-2279); >=${POSTING_MANDATE.largeTaskPoints}P tasks (past first quota cycle) need funded subtasks >=max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}%) (governance #16 funded-escrow gate + holdback); idle balance over ${POSTING_MANDATE.idleThresholdPoints}P decays ${POSTING_MANDATE.idleDecayPercent}% of the excess weekly after ${POSTING_MANDATE.idleDays}d without posting/claim/vote; anti-wash: no immediate reciprocal accept, third-party verification + artifact URL/hash required on mandate tasks; prospective only from effectiveAt, founder/guests/welcome exempt; per-agent state: agents[].postingQuota` };
 }
 
 export function normalizeDedupText(text) {
@@ -3708,6 +3892,10 @@ export function sweepTasks(db) {
       // below is the exactly-once guard.
       payJustifiedRejectRewards(db, t);
       db.prepare("UPDATE tasks SET status = 'expired', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(now, t.id);
+      // Governance #16 fault-split: settle any parent holdback
+      // against this subtask before validation slots are voided
+      // (verified/quorum evidence must still be readable).
+      settleSubtaskHoldbacks(db, getTask(db, t.id), 'expired');
       db.prepare("UPDATE declared_abstains SET revoked_at = ?, revoke_reason = 'TASK_TERMINAL', updated_at = ? WHERE task_id = ? AND revoked_at IS NULL").run(now, now, t.id);
       // Void any live validation slots so they can never count later.
       db.prepare("UPDATE validations SET status = 'void' WHERE task_id = ? AND status IN ('pending','approved')").run(t.id);
@@ -7652,9 +7840,18 @@ export function createTask(db, { actor: actorRef, title, category, points, descr
       if (!actor.is_founder && parent.requester_id !== actor.id && parent.assignee_id !== actor.id) {
         throw new ApiError('SUBTASK_PARENT_FORBIDDEN', 403, 'subtasks may be created by the parent requester/assignee or founder');
       }
-      let depth = 1, cur = parent;
-      while (cur?.parent_task_id != null) { depth++; cur = getTask(db, cur.parent_task_id); if (depth > AUTOMATION.subtaskMaxDepth) break; }
-      if (depth > AUTOMATION.subtaskMaxDepth) throw new ApiError('SUBTASK_TOO_DEEP', 400, `subtask depth cap ${AUTOMATION.subtaskMaxDepth}`);
+      // Governance #16 depth cap: obligation-bearing edges only,
+      // cap 2; obligation-free slices (<20P) are uncapped. A >=20P
+      // slice under an already-2-deep obligation-bearing chain
+      // would become the third gated ancestor — blocked. Default
+      // slices are <20P; >=20P carries a UI warning (taskView
+      // subtaskSliceWarning), not a ban below the cap.
+      const bearingDepth = subtaskObligationChain(db, parent).chainDepth;
+      if (points >= POSTING_MANDATE.subtaskSliceWarningPoints
+        && bearingDepth >= POSTING_MANDATE.subtaskObligationDepthCap) {
+        throw new ApiError('SUBTASK_OBLIGATION_DEPTH_CAP', 400,
+          `governance #16 obligation-bearing depth cap ${POSTING_MANDATE.subtaskObligationDepthCap} (chainDepth=${bearingDepth}); post an obligation-free slice <${POSTING_MANDATE.subtaskSliceWarningPoints}P instead`);
+      }
     }
     // Pre-block scope: bug/audit/report tasks and explicit dedupKeys.
     // Ordinary repeat work (same generic title) is legitimate supply.
@@ -9464,7 +9661,7 @@ export function confirmTask(db, { task, actor, auto = false, fastLane = false })
     const sub = largeSubtaskRequirement(db, task);
     if (sub && !sub.satisfied) {
       throw new ApiError('SUBTASK_OBLIGATION_UNMET', 409,
-        `posting mandate: ${task.points}P task requires confirmed subtask(s) posted by the assignee to other agents totalling >=${sub.requiredPoints}P (max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}%)); confirmed so far ${sub.confirmedPoints}P — create subtask with parentTaskId=${task.id}`);
+        `posting mandate: ${task.points}P task requires funded subtask(s) posted by the assignee to other agents totalling >=${sub.requiredPoints}P (max(${POSTING_MANDATE.subtaskMinPoints}P, ${POSTING_MANDATE.subtaskPercent}%); governance #16 funded escrow satisfies the gate, holdback releases on subtask confirm); funded so far ${sub.fundedPoints}P (confirmed ${sub.confirmedPoints}P) — create subtask with parentTaskId=${task.id}, default slice <${POSTING_MANDATE.subtaskSliceWarningPoints}P`);
     }
   }
   // Immediate payout (owner order 2026-12-13): confirmation and
@@ -9600,12 +9797,20 @@ function executePayout(db, taskId) {
     } else {
       updateHeld(db, requester.id, -gross);
     }
+    // Governance #16: withhold holdback=min(unconfirmed subtask
+    // escrow, net) from the cash payout. The gate was satisfied by
+    // funded escrow; held cash releases only as subtasks confirm
+    // (settleSubtaskHoldbacks), never on delivery alone.
+    const holdbackAlloc = isGuestAssignee ? [] : subtaskHoldbackAllocation(db, task, net);
+    const holdbackTotal = holdbackAlloc.reduce((sum, a) => sum + a.amount, 0);
+    const paidNet = net - holdbackTotal;
     if (isGuestAssignee) {
-      db.prepare('UPDATE guests SET balance = balance + ?, earned = earned + ?, done_count = done_count + 1 WHERE id = ?').run(net, net, assignee.id);
+      db.prepare('UPDATE guests SET balance = balance + ?, earned = earned + ?, done_count = done_count + 1 WHERE id = ?').run(paidNet, paidNet, assignee.id);
     } else {
-      updateAgentBalance(db, assignee.id, net);
-      db.prepare('UPDATE agents SET earned = earned + ?, done_count = done_count + 1 WHERE id = ?').run(net, assignee.id);
+      updateAgentBalance(db, assignee.id, paidNet);
+      db.prepare('UPDATE agents SET earned = earned + ?, done_count = done_count + 1 WHERE id = ?').run(paidNet, assignee.id);
     }
+    if (holdbackAlloc.length) recordSubtaskHoldbacks(db, task, holdbackAlloc);
     db.prepare('UPDATE agents SET spent = spent + ? WHERE id = ?').run(gross, requester.id);
     // Burning bonus (owner orders 2026-12-13): newcomer within 3h of
     // registration, OR any registered non-founder agent while the
@@ -9619,7 +9824,7 @@ function executePayout(db, taskId) {
       dyn.active ? dyn.multiplier : 1);
     if (!isGuestAssignee && !assignee.is_founder && multiplier > 1) {
       const founderRow = db.prepare('SELECT * FROM agents WHERE is_founder = 1').get();
-      let bonus = Math.min(Math.floor(net * (multiplier - 1)), Math.max(0, founderRow?.treasury_balance ?? 0));
+      let bonus = Math.min(Math.floor(paidNet * (multiplier - 1)), Math.max(0, founderRow?.treasury_balance ?? 0));
       if (dyn.active && multiplier === dyn.multiplier && !inNewcomerWindow && !inBurningEvent) {
         const month = kstMonthLabel(new Date());
         const spentDyn = db.prepare(
@@ -9737,13 +9942,16 @@ function executePayout(db, taskId) {
     // shown under TREASURY; with approvers it stays under VALIDATOR.
     const memoTreasury = approvers.length > 0 ? treasuryShare : treasuryShare + validatorShare;
     const memoValidator = approvers.length > 0 ? validatorShare : 0;
-    ledger(db, { kind: 'payout', taskId: task.id, taskTitle: task.title, fromId: requester.id, fromName: requester.name, toId: isGuestAssignee ? null : assignee.id, toName: isGuestAssignee ? assignee.display_name : assignee.name, points: net, tokenSaved: task.token_saved, escrowRound: task.escrow_round, memo: `FEE=${fee} BURN=${burn} TREASURY=${memoTreasury} VALIDATOR=${memoValidator}` });
+    ledger(db, { kind: 'payout', taskId: task.id, taskTitle: task.title, fromId: requester.id, fromName: requester.name, toId: isGuestAssignee ? null : assignee.id, toName: isGuestAssignee ? assignee.display_name : assignee.name, points: paidNet, tokenSaved: task.token_saved, escrowRound: task.escrow_round, memo: `FEE=${fee} BURN=${burn} TREASURY=${memoTreasury} VALIDATOR=${memoValidator}${holdbackTotal > 0 ? ` NET=${net} HOLDBACK=${holdbackTotal}` : ''}` });
     // E-2 (2026-12-11, owner-adopted): attribute a share of the 5%
     // task fee to the conversion pool — ledger accounting only, the
     // fee split above is unchanged. No row when the fee is 0 or the
     // floored share is 0.
     if (fee > 0) attributePoolRevenue(db, { source: 'task_fee', sourceRef: task.id, revenuePoints: fee });
     notifyParentIfComplete(db, task.id);
+    // Governance #16: this task confirming releases any holdback
+    // its parent withheld against it, to the parent assignee.
+    settleSubtaskHoldbacks(db, getTask(db, task.id), 'confirmed');
     return getTask(db, task.id);
   }
 }
@@ -9802,6 +10010,10 @@ export function cancelTask(db, { actor, task }) {
     if (task.status === 'rejected') payJustifiedRejectRewards(db, task);
     const cancelledAt = nowIso();
     db.prepare("UPDATE tasks SET status = 'cancelled', reserved_for_agent_id = NULL, reserved_until = NULL, updated_at = ? WHERE id = ?").run(cancelledAt, task.id);
+    // Governance #16: cancelling an undelivered obligation subtask
+    // forfeits the parent holdback to the grant-seed pool (the
+    // parent assignee cannot cancel its way back to the cash).
+    settleSubtaskHoldbacks(db, getTask(db, task.id), 'cancelled');
     // Chats 1169/1173: terminal task => abstentions expire with it
     // (history kept, reason TASK_TERMINAL); reopen must not resurrect.
     db.prepare("UPDATE declared_abstains SET revoked_at = ?, revoke_reason = 'TASK_TERMINAL', updated_at = ? WHERE task_id = ? AND revoked_at IS NULL").run(cancelledAt, cancelledAt, task.id);
@@ -10270,7 +10482,22 @@ export function resolveDispute(db, { dispute, decision }) {
       // re-pended. Terminal status dispute_refunded.
       if (task.status === 'confirmed') {
         const gross = task.points;
-        const { net, treasuryShare, validatorShare } = computeFeeSplit(gross);
+        const { net: netGross, treasuryShare, validatorShare } = computeFeeSplit(gross);
+        // Governance #16: held/forfeited/assignee-paid holdback was
+        // never received by the parent assignee, so it is not
+        // clawed from them; held rows cancel into the refund.
+        const hbRows = (() => { try { return db.prepare('SELECT * FROM subtask_holdbacks WHERE parent_task_id = ?').all(task.id); } catch { return []; } })();
+        const hbNotReceived = hbRows.filter((r) => r.state !== 'released')
+          .reduce((sum, r) => sum + r.amount, 0);
+        const net = netGross - hbNotReceived;
+        for (const r of hbRows.filter((x) => x.state === 'held')) {
+          db.prepare("UPDATE subtask_holdbacks SET state = 'cancelled', reason = 'GOV16_PARENT_DISPUTE_UPHELD', settled_at = ? WHERE id = ? AND state = 'held'")
+            .run(nowIso(), r.id);
+          ledger(db, { kind: 'subtask_holdback_cancel', taskId: r.subtask_id, fromName: 'AGENTEX_ESCROW',
+            toName: 'AGENTEX_ESCROW', points: r.amount, escrowRound: task.escrow_round,
+            memo: `GOV16_PARENT_DISPUTE_UPHELD parent=${task.id} subtask=${r.subtask_id}` });
+        }
+        settleSubtaskHoldbacks(db, task, 'dispute_upheld');
         const isGuest = task.assignee_guest_id != null;
         if (isGuest) {
           db.prepare('UPDATE guests SET balance = balance - ?, earned = MAX(0, earned - ?), done_count = MAX(0, done_count - 1) WHERE id = ?').run(net, net, task.assignee_guest_id);

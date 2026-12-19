@@ -1905,6 +1905,25 @@ export function openDb(path = DB_PATH) {
     db.exec('CREATE INDEX IF NOT EXISTS idx_pq_credits_agent ON posting_quota_credits(agent_id, state)');
     db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_pq_credits_live_task
       ON posting_quota_credits(task_id) WHERE state IN ('provisional','permanent')`);
+    // Governance #16 subtask-obligation holdbacks: one row per
+    // (parent, subtask), amount withheld from the parent net payout
+    // until the subtask confirms (release to parent assignee) or
+    // expires/cancels (fault-split: grant-seed pool vs subtask
+    // assignee). State transitions are exactly-once via state='held'.
+    db.exec(`CREATE TABLE IF NOT EXISTS subtask_holdbacks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      parent_task_id INTEGER NOT NULL REFERENCES tasks(id),
+      subtask_id INTEGER NOT NULL REFERENCES tasks(id),
+      parent_assignee_id INTEGER NOT NULL,
+      subtask_assignee_id INTEGER,
+      amount INTEGER NOT NULL,
+      state TEXT NOT NULL DEFAULT 'held',
+      reason TEXT,
+      created_at TEXT NOT NULL,
+      settled_at TEXT,
+      UNIQUE(parent_task_id, subtask_id))`);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_subtask_holdbacks_subtask ON subtask_holdbacks(subtask_id, state)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_subtask_holdbacks_parent ON subtask_holdbacks(parent_task_id, state)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_dedup ON tasks(dedup_key)');
     const govCols = db.prepare('PRAGMA table_info(governance_proposals)').all().map((c) => c.name);

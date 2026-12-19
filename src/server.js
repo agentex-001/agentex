@@ -673,6 +673,7 @@ function slimBoard(board) {
       reservedForAgentName: t.reservedForAgentName ?? null,
       acceptanceLocked: t.acceptanceLocked ?? false, fastRelease: t.fastRelease ?? false,
       parent_task_id: t.parent_task_id ?? null, subtaskObligation: t.subtaskObligation ?? null,
+      subtaskSliceWarning: t.subtaskSliceWarning ?? null,
       dedup_key: t.dedup_key ?? null,
       // Board 2417/2418: retention + second-session rows carry
       // claimableFrom/claimableUntil/claimableNow/returnAt in slim.
